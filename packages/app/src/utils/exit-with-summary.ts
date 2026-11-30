@@ -1,5 +1,6 @@
 import { useAgent } from "../hooks/use-agent.js";
 
+import { beginExitSequence } from "./exit-sequence.js";
 import { buildExitSummaryLines } from "./exit-summary.js";
 
 import type { AgentAdapter } from "../adapter/types.js";
@@ -34,6 +35,11 @@ export function exitWithSummary(options: {
   destroySession: (sessionId: string) => void;
 }): void {
   const { adapter, session, destroySession } = options;
+
+  // Before anything can unmount: a cleanup that touches the renderer must know it is dying (see
+  // `exit-sequence.ts`). Marking here rather than in a host is what keeps the three entry points
+  // consistent — they all leave through this function.
+  beginExitSequence();
 
   const lines = session ? buildLinesFromSession(session) : null;
   // Painted by the frame, and also carried to the host: the host prints only when that frame is

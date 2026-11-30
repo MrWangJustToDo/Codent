@@ -185,6 +185,31 @@ assert.ok(
 assert.deepEqual(handedToHost, captured, "the host receives the same lines the frame paints");
 
 // ---------------------------------------------------------------------------
+// exitWithSummary — the renderer is marked as dying BEFORE anything unmounts
+// ---------------------------------------------------------------------------
+// `adapter.exit` is what unmounts the tree (and the CLI host awaits `destroy()`, which ends the
+// render worker, before it does). A cleanup that asks the renderer to switch buffers then writes to
+// a closed pipe — the workspace panel's alternate-screen restore, reported as "Render worker error:
+// write EPIPE" after the session had already exited. The bit has to be set by the time `exit` runs,
+// so it is asserted from inside the adapter here.
+const { isExitSequence } = await import("../dist/index.mjs");
+let markedBeforeExit = null;
+exitWithSummary({
+  adapter: {
+    exit: () => {
+      markedBeforeExit = isExitSequence();
+    },
+  },
+  session: null,
+  destroySession: () => {},
+});
+assert.equal(
+  markedBeforeExit,
+  true,
+  "the exit sequence is marked before the host is asked to exit (its unmount follows)"
+);
+
+// ---------------------------------------------------------------------------
 // exitWithSummary — the commit handshake the host waits on
 // ---------------------------------------------------------------------------
 // The host does not unmount until the summary is both committed and painted (otherwise it released

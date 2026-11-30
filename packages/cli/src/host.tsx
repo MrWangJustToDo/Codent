@@ -36,6 +36,7 @@ import {
   resetWheelAsArrows,
   wheelModeReleaseSequence,
   beginRuntimeSuspend,
+  beginExitSequence,
   useEditorHandoff,
 } from "@codent/app";
 import {
@@ -518,6 +519,12 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
       // report has two possible owners — a second copy of a summary the frame already carries.
       if (exitStarted) return;
       exitStarted = true;
+      // Tell the UI layer the renderer is on its way out BEFORE anything unmounts: a cleanup that asks
+      // the renderer to switch buffers writes to the dead render worker ("Render worker error: write
+      // EPIPE" — the workspace panel's alternate-screen restore was the one doing it). `exitWithSummary`
+      // marks it too; hosts can reach `exit()` without that helper (the `--help` screen), so the
+      // host-side invariant is stated here as well. Idempotent.
+      beginExitSequence();
       const lines = report && report.length > 0 ? report : null;
       // Teardown (`session:shutdown` → per-extension flush → deactivate → MCP/background kill) lives
       // behind `adapter.destroy()`; the app's unmount only fires it as `void`. Await it (bounded, so a

@@ -27,6 +27,8 @@ export { WorkspaceImagePreview } from "./components/WorkspaceImagePreview.js";
 // extension surface test can drive it directly instead of mounting the component.
 export { ANSI_RESET, boundAnsiText, sanitizeAnsi } from "./utils/ansi.js";
 export { isAlternateScreenActive, resetWheelAsArrows, wheelModeReleaseSequence } from "./utils/alternate-screen.js";
+// Host-initiated exit: the renderer is being torn down, so an unmount cleanup must not write to it.
+export { beginExitSequence, isExitSequence } from "./utils/exit-sequence.js";
 // Host-initiated suspend: the one seam that lets a host unmount the UI without ending the session.
 export {
   beginRuntimeSuspend,

@@ -3,6 +3,7 @@ import { useEffect } from "react";
 
 import { useWorkspacePanel } from "../hooks/use-workspace-panel.js";
 import { claimWheelAsArrows, setAlternateScreenActive } from "../utils/alternate-screen.js";
+import { isExitSequence } from "../utils/exit-sequence.js";
 import { isRuntimeSuspended } from "../utils/runtime-suspend.js";
 
 import { PanelOverlay } from "./PanelOverlay.js";
@@ -40,7 +41,13 @@ export const WorkspacePanel = () => {
       // dying renderer to switch buffers throws EPIPE out of its render worker. The screen was
       // already released when the handoff started (see the editor action), and the renderer the
       // resume creates starts on the primary screen, so there is nothing left to switch here.
-      if (isRuntimeSuspended()) return;
+      //
+      // An EXIT unmounts for the same reason and must skip it too — and this is the common path, not
+      // an edge: the CLI host awaits `destroy()` (which ends the render worker) before it unmounts,
+      // so the switch met a closed pipe and surfaced as "Render worker error: write EPIPE" while the
+      // session was already gone. The host leaves the alternate screen itself, reading the ownership
+      // before it unmounts.
+      if (isRuntimeSuspended() || isExitSequence()) return;
       setOptions({ isAlternateBufferEnabled: false });
     };
   }, [setOptions]);
