@@ -204,12 +204,28 @@ ctx.registerCommand({
   async execute(args, ctx) {        // args is the split remainder; "" -> []
     return "text shown to the user"; // or void for no message
   },
-  // Optional: a browseable secondary menu, shown after "/my-thing "
+  // Optional: a browseable menu. Enter on the command row only CONFIRMS it — the menu opens and
+  // nothing runs yet, so the user is choosing with the options on screen (the \`/usage\` shape).
   getOptions: (args) => [{ label: "alpha", value: "alpha", description: "…" }],
   // Optional: inject the returned text as a user message, starting a model turn
   injectMessage: (args, result) => (args[0] ? \`Act on \\\`\${args[0]}\\\` now.\` : undefined),
 });
 \`\`\`
+
+**Menu levels.** \`getOptions(args)\` serves ONE level. At the root \`args\` is \`[]\`; at every level
+below it is the path already chosen (\`["restart"]\` for the row that opened it), so one resolver can
+answer all of them. \`execute\` then receives the whole wording (\`["restart", "java"]\`), which is why
+the action is usually the first argument. A row says whether it opens a level or is already the action:
+
+| Row field | Meaning |
+|---|---|
+| \`label\` / \`value\` / \`description\` | What the row shows; selecting it runs \`/cmd <path…> <value>\`. |
+| \`submenu: true\` | This row opens another level: the host re-asks \`getOptions\` with the row's value appended to the path. Declare it only when the resolver can answer something — an empty level looks exactly like a broken one. |
+| \`runOnSelect: true\` | This row IS the action: the host runs \`/cmd <path…> <value>\` on selection instead of leaving the input editable. Extension commands are editable by default (that is what lets \`/skill <name>\` take a follow-up prompt), so a complete action has to say so. |
+
+\`/lsp\` is the reference shape: three actions one level down, the language list one level below that,
+\`status\` and each \`restart <language>\` row \`runOnSelect\`, and each \`config <language>\` row left
+editable because the server command is still to be typed.
 
 Command names must not collide with a **built-in** slash command — a conflicting
 extension command is skipped with a console warning (\`/new\`, \`/compact\`, \`/mode\`,
@@ -438,6 +454,9 @@ a typo can look like "nothing happened", so check the panel and the log first.
   objects the host does not recognise.
 - **Command collisions:** a name that clashes with a built-in slash command is silently
   skipped (console warning only). Prefix your commands.
+- **A menu is a shortcut over the grammar, not a second parser.** Every row's wording must be
+  something \`execute\` accepts when typed by hand (\`/my-thing restart java\`), because the
+  menu and the hand-typed form reach it through the same argument list.
 - **Do not capture per-run state at activation.** Activation happens once; a tool may run
   for a subagent. Read live values per call (\`opts.agentId\`, \`ctx.ui.getContext()\`).
 - **\`present\` and context providers must be pure / re-evaluated** — see their sections.

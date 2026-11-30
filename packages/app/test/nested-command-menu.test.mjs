@@ -428,4 +428,91 @@ console.log("nested-command-menu: ok");
   assert.deepEqual(labels(), ["calendar"], "the typed prefix filters the view rows");
 }
 
+// ---------------------------------------------------------------------------
+// 17. `/lsp`'s shape: the first Enter CONFIRMS the command and opens its actions
+//
+// Like `/usage`, Enter on the command row does not run anything — it fills `/name ` and shows the
+// level, so the user is choosing with the choices in front of them. From there a `runOnSelect` row
+// acts on the next Enter (status / restart <language>), while a row that is only a prefix for the
+// action still leaves the input editable (the `/lsp config <language> <command>` shape).
+// ---------------------------------------------------------------------------
+registerExtensionCommand({
+  name: "menu-probe",
+  description: "probe",
+  usage: "/menu-probe",
+  allowCustomInput: true,
+  // What the app's extension bridge sets for every command with options: a selected row stays editable
+  // unless the row says it is the whole action.
+  insertOnSelect: true,
+  // ASYNC, like the real bridge (`getOptions` dispatches through the session): the level must still
+  // land, which is what the name-based ownership check in `openLevel` is for.
+  getOptions: async (_ctx, path) =>
+    path && path.length > 0
+      ? buildDepth()
+      : [
+          { label: "run", value: "run", runOnSelect: true },
+          { label: "cfg", value: "cfg", getOptions: async () => [{ label: "java", value: "java" }] },
+        ],
+  execute: () => ({ ok: true }),
+});
+{
+  autocomplete.dismiss();
+  useUserInput.getActions().setValue("");
+  autocomplete.update("/menu-probe");
+  assert.equal(state().mode, "commands", "the unfinished input is a plain command row");
+  assert.deepEqual(
+    autocomplete.accept("/menu-probe"),
+    { type: "input", value: "/menu-probe " },
+    "the first Enter confirms the command instead of running it"
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(state().mode, "options", "the confirming Enter opens the level");
+  assert.deepEqual(labels(), ["run", "cfg", "type custom…"], "the (async) actions are in the dropdown");
+
+  // Second Enter on the default row: `runOnSelect` makes it act rather than fill the input again.
+  select("run");
+  assert.deepEqual(autocomplete.accept("/menu-probe "), { type: "execute", value: "/menu-probe run" });
+
+  // A branch descends; its rows carry no `runOnSelect`, so the language stays editable —
+  // that is the `/lsp config <language> <command>` shape.
+  autocomplete.update("/menu-probe ");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  select("cfg");
+  assert.deepEqual(autocomplete.accept("/menu-probe "), { type: "input", value: "/menu-probe cfg " });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  select("java");
+  assert.deepEqual(
+    autocomplete.accept("/menu-probe cfg "),
+    { type: "input", value: "/menu-probe cfg java " },
+    "a prefix row stays editable (insertOnSelect) instead of running half an action"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 18. An ASYNC root level renders its rows
+//
+// `/resume`, `/skill`, `/memory` and every extension command resolve their root list through a session
+// call, so "the rows arrive a tick later" is the normal case, not an edge. The ownership check used to
+// compare the COMMAND OBJECT, and the store hands back a proxy for what it was given — so the check was
+// always false and those menus rendered nothing at all.
+// ---------------------------------------------------------------------------
+registerExtensionCommand({
+  name: "async-root-probe",
+  description: "probe",
+  usage: "/async-root-probe",
+  allowCustomInput: true,
+  getOptions: async () => [{ label: "later", value: "later" }],
+  execute: () => ({ ok: true }),
+});
+{
+  autocomplete.dismiss();
+  useUserInput.getActions().setValue("");
+  autocomplete.update("/async-root-probe ");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(labels(), ["later", "type custom…"], "an async root level is rendered, not dropped");
+  assert.equal(state().levels.length, 1, "the level landed on the stack");
+  select("later");
+  assert.deepEqual(autocomplete.accept("/async-root-probe "), { type: "execute", value: "/async-root-probe later" });
+}
+
 console.log("nested-command-menu validation passed");

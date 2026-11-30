@@ -429,6 +429,24 @@ check("skill documents only real ctx.ui members", () => {
   assert.deepEqual(unknown, [], `skill references unknown ctx.ui members: ${unknown.join(", ")}`);
 });
 
+// The command-menu fields the skill teaches must be the ones core accepts: a doc that still promises
+// `submenu` after the field was renamed teaches every extension author a row that opens nothing.
+check("skill's command-menu rows match the extension API", async () => {
+  const typesSource = await readFile(path.join(root, "packages/core/src/agent/extension/types.ts"), "utf8");
+  const readInterface = (name) => {
+    const start = typesSource.indexOf(`export interface ${name} `);
+    assert.ok(start >= 0, `${name} is still declared`);
+    return typesSource.slice(start, typesSource.indexOf("\n}", start));
+  };
+  // A row is `ExtensionCommandOption`; the resolver belongs to the command.
+  const row = readInterface("ExtensionCommandOption");
+  const command = readInterface("ExtensionCommand");
+  for (const [field, owner] of Object.entries({ getOptions: command, submenu: row, runOnSelect: row })) {
+    assert.ok(new RegExp(`\\b${field}\\?:`).test(owner), `${field} is gone from the interface the skill teaches`);
+    assert.ok(body.includes(field), `the skill does not document ${field}`);
+  }
+});
+
 check("skill documents every hook name", () => {
   for (const hook of HOOK_NAMES) {
     assert.ok(body.includes(hook), `hook "${hook}" is not documented`);

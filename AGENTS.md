@@ -1113,6 +1113,10 @@ It is deliberately **not** an `AgentEventBus` interceptor: interceptor mode is a
 
 Validate: `pnpm --filter @codent/core run validate:extension-message-transform` (registration/ownership/wire-only/zero-overhead/placement), `validate:extension-tool-restore` (a disabled extension gives back the tool it shadowed — including the built-in it overwrote and that tool's `toModelOutput` handler — in every disable order, and the same extension id loaded onto two agents stays two independent claims — the two registries are process-global, so `ManagedAgent` namespaces the owner id by agent), `validate:wire-override-reaches-adapter` (drives a real `AgentRunner` + `chat()` and asserts the capability strip and continuation prompt reach the adapter), and `validate:middleware-order` (the adjacency is asserted against the pipeline `buildAgentRunner` actually assembles — phase sorting cannot order same-phase middlewares, so the array position decides it).
 
+### Extension command menus
+
+`ctx.registerCommand({ name, description, execute, getOptions? })` is one command per subject, not one per verb: `getOptions(args)` serves a level of the menu from the args chosen so far, and a row may declare `submenu` (another level behind it) or `runOnSelect` (the row is the whole action, so a host that otherwise keeps a selection editable runs it). Enter on the command row always **confirms** it and opens the level — never runs the command — so the user is choosing with the choices on screen (the `/usage` shape). `/lsp` is the worked example (`agent/lsp/commands.ts`): one row at `/`, three actions one level down, language lists one level below that, `status` and each restart row runnable, each config row left editable because the server command is still to be typed. The payload stays flat and serializable — a deeper level is fetched by re-dispatching `extension.getCommandOptions` with the path as `args`, so a remote session needs no extra protocol. Validate: `pnpm --filter @codent/core run validate:lsp-extension`, `pnpm --filter @codent/app test` (`extension-commands`, `nested-command-menu`).
+
 ## Built-in LSP Extension
 
 CLI local mode enables the built-in LSP extension when `ManagedAgentConfig.lsp !== false` (`createLspExtension()` in `agent-factory.ts`). Requires `@codent/node` (`CoreEnv.createLspConnection`); remote/extension hosts degrade gracefully.
@@ -1123,7 +1127,7 @@ CLI local mode enables the built-in LSP extension when `ManagedAgentConfig.lsp !
 | `lsp_rename` / `lsp_code_actions` | LSP queries skipped by default (`DEFAULT_DISABLED_LSP_TOOLS`) to save per-turn context — re-enable via `lsp: { enableAll: true }` or omit them from `disabledTools` |
 | `ast_search` / `code_rewrite` / `code_overview` | Structural tree-sitter tools skipped by default — re-enable via `lsp: { enableAll: true }`. `ast_search`/`code_rewrite` are structure search/rewrite (no LSP equivalent); `code_overview` overlaps `lsp_symbols`. `code_rewrite` writes with `dry_run: false`, so it declares `needsApproval: true` — a static flag, which means a preview asks too (it is off by default; the alternative was a bulk multi-file write with no prompt at all). Plan mode additionally withholds it as an `edits` tool. |
 
-**Config:** workspace `.lsp.json` (`autoStart`, `servers`, `lombokJar`, `autoInjectDiagnostics`). Commands: `/lsp`, `/lsp-restart`, `/lsp-config`.
+**Config:** workspace `.lsp.json` (`autoStart`, `servers`, `lombokJar`, `autoInjectDiagnostics`). One command, three actions: `/lsp` (status), `/lsp restart <language>`, `/lsp config <language> <command> [args...]` — the dropdown has a single row and the language list is the second menu level.
 
 #### Per-tool toggle — `ManagedAgentConfig.lsp`
 

@@ -273,8 +273,10 @@ export const useAutocomplete = createState(() => ({ ...initialState }), {
         // `insertOnSelect` commands keep the input editable after selecting an
         // option (fill `/cmd <path…> <value> `) so the user can append follow-up
         // text before submitting — e.g. /skill <name> + instructions. Other
-        // commands (e.g. /resume) execute immediately on selection.
-        if (command.insertOnSelect) return { type: "input", value: `/${suffix} ` };
+        // commands (e.g. /resume) execute immediately on selection, and a row that
+        // declares `runOnSelect` executes even under such a command: `/lsp restart java`
+        // is a whole action, while `/lsp config java` still needs the command typed after it.
+        if (command.insertOnSelect && !selected.option?.runOnSelect) return { type: "input", value: `/${suffix} ` };
         return { type: "execute", value: `/${suffix}` };
       }
 

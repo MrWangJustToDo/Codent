@@ -10,7 +10,7 @@
  * Verifies:
  *   - extension activates cleanly (state === "active", no error)
  *   - 11 tools registered (8 LSP + 3 tree-sitter)
- *   - 3 commands registered (/lsp, /lsp-restart, /lsp-config)
+ *   - 1 command registered (/lsp: status / restart / config behind one name)
  *   - turn-context provider registered (LSP guidance)
  *   - lsp_diagnostics works with a real node transport against the mock server
  *     (trigger server start, wait, then read cached diagnostics)
@@ -150,9 +150,53 @@ record(
 
 // ---- 3. Commands registered ----
 const cmdNames = registeredCommands.map((c) => c.name).sort();
-const expectedCmds = ["lsp", "lsp-restart", "lsp-config"].sort();
-const missingCmds = expectedCmds.filter((c) => !cmdNames.includes(c));
-record("3 commands registered", missingCmds.length === 0, cmdNames.join(", "));
+record("1 command registered (/lsp)", cmdNames.join(",") === "lsp", cmdNames.join(", ") || "none");
+
+// ---- 3b. Menu levels: one name, three actions, language lists one level down ----
+// The actions used to be three separately registered commands; they are one command now, so the
+// dropdown has one row and the levels below it are what keeps the language pickers reachable.
+const lspCommandDef = registeredCommands.find((c) => c.name === "lsp");
+const rootOptions = (await lspCommandDef?.getOptions?.([])) ?? [];
+const rootValues = rootOptions.map((o) => o.value).join(",");
+record("the root menu is the three actions", rootValues === "status,restart,config", rootValues || "no rows");
+record(
+  "restart/config declare a submenu and status does not",
+  rootOptions.find((o) => o.value === "status")?.submenu !== true &&
+    rootOptions.find((o) => o.value === "restart")?.submenu === true &&
+    rootOptions.find((o) => o.value === "config")?.submenu === true,
+  rootOptions.map((o) => `${o.value}:${o.submenu === true ? "submenu" : "leaf"}`).join(" ") || "no rows"
+);
+// `runOnSelect`: status IS the action (the row the user lands on must act), while a language row for
+// `config` is only a prefix — running it would ask the user to spell `/lsp config <lang> <command>`
+// into the void of a usage message.
+const statusRow = rootOptions.find((o) => o.value === "status");
+record(
+  "status is a runnable row",
+  statusRow?.runOnSelect === true,
+  statusRow?.runOnSelect === true ? "runOnSelect" : "editable"
+);
+const restartLevel = (await lspCommandDef?.getOptions?.(["restart"])) ?? [];
+record(
+  "restart lists the configured languages",
+  restartLevel.some((o) => o.value === "typescript"),
+  restartLevel.map((o) => o.value).join(", ") || "no rows"
+);
+record(
+  "a restart row runs on selection (nothing left to type)",
+  restartLevel.every((o) => o.runOnSelect === true),
+  `${restartLevel.filter((o) => o.runOnSelect === true).length}/${restartLevel.length} rows`
+);
+const configLevel = (await lspCommandDef?.getOptions?.(["config"])) ?? [];
+record(
+  "config lists the languages that can be configured",
+  configLevel.some((o) => o.value === "typescript") && configLevel.some((o) => o.value === "python"),
+  `${configLevel.length} rows`
+);
+record(
+  "a config row stays editable (the server command is still to type)",
+  configLevel.every((o) => o.runOnSelect !== true),
+  `${configLevel.filter((o) => o.runOnSelect === true).length}/${configLevel.length} rows run`
+);
 
 // ---- 4. Turn-context provider registered ----
 const appends = await runner.collectBeforeAgentStart("hello", "sess-1");
@@ -163,6 +207,29 @@ record("turn-context provider contributes LSP guidance", Boolean(lspSection), ls
 const lspCmd = registeredCommands.find((c) => c.name === "lsp");
 const lspStatus = await lspCmd.execute([]);
 record("/lsp status runs (servers configured)", /typescript/.test(lspStatus), lspStatus.replace(/\n/g, " | "));
+// `status` is the same action spelled out — the menu's first row fills exactly this.
+const lspStatusAlias = await lspCmd.execute(["status"]);
+record("/lsp status == /lsp", lspStatusAlias === lspStatus, lspStatusAlias.split("\n")[0]);
+// The two deeper actions explain themselves instead of acting when the argument is missing/partial.
+const restartHint = await lspCmd.execute(["restart"]);
+record(
+  "/lsp restart without a language explains the usage",
+  /Usage: \/lsp restart <language>/.test(restartHint),
+  restartHint.split("\n")[0]
+);
+const configHint = await lspCmd.execute(["config"]);
+record(
+  "/lsp config without arguments explains the usage",
+  /Usage: \/lsp config <language> <command>/.test(configHint),
+  configHint.split("\n")[0]
+);
+// A typo must say so rather than silently showing status (the pre-merge names are now typos).
+const unknownAction = await lspCmd.execute(["restartt", "typescript"]);
+record(
+  "an unknown action is rejected",
+  /Unknown subcommand 'restartt'/.test(unknownAction),
+  unknownAction.split("\n")[0]
+);
 
 // ---- helper: emit a tool:after:read_file event to trigger file-sync (didOpen) ----
 const eventBus = runner.getEventBus();

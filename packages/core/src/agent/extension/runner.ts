@@ -1273,7 +1273,7 @@ export class ExtensionRunner {
             : undefined,
         tools: [...instance.registrations.tools],
         // Expose whether each command has a secondary menu (getOptions) so the app
-        // can treat pure-display commands (e.g. /lsp, /mcp) without an options menu.
+        // can treat pure-display commands (e.g. /mcp) without an options menu.
         // This extension's OWN definition (not the live one): the panel describes what each
         // extension registers, and a shadowed command is still this extension's command.
         commands: instance.registrations.commands.map((name) => {

@@ -53,6 +53,15 @@ export interface CommandOption {
    * from a broken one, and the user would be stuck one level deep with nothing to pick.
    */
   getOptions?: CommandOptionResolver;
+  /**
+   * This row IS the action: accepting it runs `/cmd <path…> <value>` even for a command whose
+   * selections normally stay editable (`insertOnSelect`).
+   *
+   * The distinction is what a menu needs to be useful in both directions: `/lsp status` is a
+   * complete action, while `/lsp config <language>` still needs the server command typed after it.
+   * Only a leaf can act — a row with `getOptions` opens its level either way.
+   */
+  runOnSelect?: boolean;
 }
 
 export interface Command {

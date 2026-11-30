@@ -4,7 +4,8 @@
  * Provides:
  * - 8 LSP tools: lsp_diagnostics, lsp_hover, lsp_definition, lsp_references,
  *   lsp_symbols, lsp_rename, lsp_completions, lsp_code_actions
- * - 3 commands: /lsp, /lsp-restart, /lsp-config
+ * - 1 command: /lsp (status by default, plus `/lsp restart <language>` and
+ *   `/lsp config <language> <command> [args...]`)
  * - Auto file-sync (didOpen/didChange) after read/write/edit
  * - Auto-diagnostics injection into write/edit tool results
  * - 3 tree-sitter tools: code_overview, ast_search, code_rewrite (Phase 7)

@@ -157,9 +157,17 @@ export function descend(
 ): boolean {
   state.loadToken += 1;
   const token = state.loadToken;
-  /** Whether this continuation still owns the menu state. */
+  /**
+   * Whether this continuation still owns the menu state.
+   *
+   * The command is compared by NAME: the store hands back a proxy for the object it was given, so an
+   * identity check against the raw registration was always false and every ASYNCHRONOUS root level
+   * (`/resume`, `/skill`, `/memory`, and the `/lsp` menu this file's caller opens inline) silently
+   * dropped its rows — the level stayed empty and the menu closed on the next keystroke. Names are the
+   * registry's key, so equality is exactly "same command".
+   */
   const current = () =>
-    token === state.loadToken && state.currentCommand === command && state.levels.length === path.length + 1;
+    token === state.loadToken && state.currentCommand?.name === command.name && state.levels.length === path.length + 1;
 
   if (options instanceof Promise) {
     state.optionPath = path;
@@ -203,7 +211,8 @@ export function openLevel(state: AutocompleteState, command: Command, optionPref
   if (options instanceof Promise) {
     options
       .then((rows) => {
-        if (token !== state.loadToken || state.currentCommand !== command) return;
+        // Same name comparison as `descend`: the store's proxy is not the registration object.
+        if (token !== state.loadToken || state.currentCommand?.name !== command.name) return;
         state.levels = [rows];
         applyOptionsToState(state, command, rows, optionPrefix);
       })

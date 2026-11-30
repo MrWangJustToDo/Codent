@@ -95,6 +95,25 @@ export interface ExtensionCommandOption {
   label: string;
   value: string;
   description?: string;
+  /**
+   * This row opens another level of the same menu instead of acting.
+   *
+   * The payload stays flat and serializable: the deeper rows are not carried here — a host asks for
+   * them by re-querying `getOptions` with this row's value appended to the args it already has (the
+   * same path semantics `CommandOption.getOptions` has), so one resolver can serve every level and a
+   * remote session pays one dispatch per level opened, not one per row.
+   */
+  submenu?: boolean;
+  /**
+   * This row is the whole action: selecting it runs `/cmd <path…> <value>` instead of leaving the
+   * input editable.
+   *
+   * A host that lets a selection stay editable (`insertOnSelect`, e.g. `/skill <name>` + a prompt)
+   * needs this to tell a complete action (`/lsp restart java`) from a prefix for one
+   * (`/lsp config java` … the server command). Only a leaf can act — a row with {@link submenu}
+   * opens its level either way.
+   */
+  runOnSelect?: boolean;
 }
 
 export interface ExtensionCommand {
