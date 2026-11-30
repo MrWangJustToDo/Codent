@@ -68,9 +68,9 @@ function resolveId(input: AgentStreamResetInput): { id: string; channel: AgentSt
 }
 
 /** Max completed commands retained for remount (both stdout/stderr channels count as one). */
-const MAX_COMPLETED_COMMAND_ENTRIES = 16;
+export const MAX_COMPLETED_COMMAND_ENTRIES = 16;
 /** Completed task summaries retained for `/summary-streams` after their run ends. */
-const MAX_COMPLETED_TASK_ENTRIES = 16;
+export const MAX_COMPLETED_TASK_ENTRIES = 16;
 /** A newline-free chunk may not grow a task/compact preview's pending line past this. */
 const MAX_SUMMARY_PENDING_LENGTH = 64 * 1024;
 /** Max settled command ids remembered to reject late transport chunks. */
@@ -255,6 +255,10 @@ export class AgentStreamHub {
       if (entry.source !== "task" || entry.status !== "ended" || key === keepKey) continue;
       completed.push(key);
     }
+    // `>=`, not `>` like `pruneCommandEntries`: `keepKey` is EXCLUDED from `completed` above, so
+    // the just-ended entry is the one this loop does not count. Leaving `MAX - 1` others plus that
+    // kept key is exactly `MAX` retained task summaries. (Command entries pass a key that is not in
+    // their `completed` group at all, so the two loops differ on purpose.)
     while (completed.length >= MAX_COMPLETED_TASK_ENTRIES) {
       const oldest = completed.shift();
       if (!oldest) break;

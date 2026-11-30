@@ -21,6 +21,12 @@ export interface AgentToolEntry {
   tool: unknown;
   ownerId: string;
   rank: DispatchRank;
+  /**
+   * The registration came from a core-shipped extension (a rendering fact, not a dispatch one).
+   *
+   * Set from the extension API marker (`agent/extension/builtin-origin.ts`), never from `order`.
+   */
+  builtin?: boolean;
 }
 
 export interface ResolvedAgentTool extends AgentToolEntry {
@@ -66,6 +72,31 @@ export class AgentToolRegistry {
     return this.resolve(name)?.ownerId === INCUMBENT_TOOL_OWNER;
   }
 
+  /**
+   * Whether the live registration is a built-in IMPLEMENTATION: the seeded incumbent, or a tool a
+   * core-shipped extension registered (`agent/extension/builtin-origin.ts`).
+   *
+   * {@link isIncumbent} answers the narrow question "is the seeded implementation still live",
+   * which is what approval/policy need: a shadowing extension must not inherit the built-in's
+   * output schema. This predicate answers the RENDERING question "is this tool core's own" — and
+   * core's built-in extensions (LSP, skills, memory, code-mode, computer-use) register through
+   * `ctx.registerTool`, so they are not incumbents while still being core-owned. Reading
+   * `isIncumbent` there classified every one of them as a third-party extension: their `text`
+   * never folded in compact mode and the built-in `summary` was never merged, which is exactly the
+   * regression `row-rules.ts` documents as fixed.
+   *
+   * The mark is carried by the registration (`builtin`), NOT derived from dispatch `order`:
+   * `BUILTIN_EXTENSION_ORDER` is a value any extension may declare — the shipped write-extension
+   * skill recommends it — so keying ownership on the number let a third-party extension borrow the
+   * built-in descriptor for a shadowed name, which also flipped plan mode's read/write
+   * classification.
+   */
+  isBuiltinImplementation(name: string): boolean {
+    const entry = this.resolve(name);
+    if (!entry) return false;
+    return entry.ownerId === INCUMBENT_TOOL_OWNER || entry.builtin === true;
+  }
+
   /** Seed a built-in/existing tool without claiming extension ownership. */
   seed(name: string, tool: unknown): void {
     const stack = this.stacks.get(name);
@@ -104,7 +135,7 @@ export class AgentToolRegistry {
   }
 
   /** Register a tool under an owner. Re-registering the same owner replaces its entry. */
-  register(name: string, tool: unknown, ownerId: string, rank?: DispatchRank): void {
+  register(name: string, tool: unknown, ownerId: string, rank?: DispatchRank, builtin?: boolean): void {
     let stack = this.stacks.get(name);
     const existing = (this.tools as Record<string, unknown>)[name];
     if (!stack) {
@@ -114,8 +145,15 @@ export class AgentToolRegistry {
 
     const resolvedRank = rank ?? { order: 0, seq: ++this.registrationSeq };
     const own = stack.findIndex((entry) => entry.ownerId === ownerId);
-    if (own === -1) stack.push({ name, tool, ownerId, rank: resolvedRank });
-    else stack[own] = { name, tool, ownerId, rank: resolvedRank };
+    const entry: AgentToolEntry = {
+      name,
+      tool,
+      ownerId,
+      rank: resolvedRank,
+      ...(builtin ? { builtin: true } : {}),
+    };
+    if (own === -1) stack.push(entry);
+    else stack[own] = entry;
     this.materialize(name);
   }
 

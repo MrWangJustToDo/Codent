@@ -487,11 +487,7 @@ export async function dehydrateUIMessages(
 }
 
 // ============================================================================
-// Hydrate
-// ============================================================================
-
-// ============================================================================
-// Hydration diagnostics
+// Hydration (miss diagnostics + hydrateUIMessages)
 // ============================================================================
 
 /** Which part of a UIMessage held a `media://` ref that failed to hydrate. */

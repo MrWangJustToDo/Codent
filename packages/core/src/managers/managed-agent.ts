@@ -994,6 +994,7 @@ export class ManagedAgent {
         setSessionData: (data) => this.setSessionData(data),
         getSessionStore: () => this.getSessionStore(),
         awaitPersistIdle: () => this.session.awaitPersistIdle(),
+        getTranscriptMessages: () => this.getUI()?.getMessages() ?? [],
         // Cross-process exclusivity after a commit: `/new` never passes through the restore read,
         // so the session it just created would otherwise stay unlocked while another process could
         // resume it. Idempotent for the restore path (it already holds the id).
@@ -2249,8 +2250,8 @@ export class ManagedAgent {
 
   /**
    * Persist `uiMessages` when an explicit trigger fires and the fingerprint changed.
-   * Reasons: see `SessionSaveReason` (`user-message` | `client-tool-result` | `pump-complete` | `force`),
-   * via {@link saveSessionUIMessages}.
+   * Reasons: see `SessionSaveReason` (`user-message` | `client-tool-result` | `pump-complete` |
+   * `force` | `session-switch`), via {@link saveSessionUIMessages}.
    * Fire-and-forget — dehydrate + disk write happen in the background.
    */
   maybeSaveSessionUIMessages(uiMessages: TanStackUIMessage[], reason: SessionSaveReason): Promise<boolean> | undefined {
@@ -2522,11 +2523,14 @@ export class ManagedAgent {
     def: ExtensionToolDefinition,
     extensionId = this.id,
     rank?: DispatchRank,
-    options: { publishCatalog?: boolean } = {}
+    options: { publishCatalog?: boolean; builtin?: boolean } = {}
   ): void {
     this.extensions.registerTool(def, {
       tools: this.tools,
       ownerId: this.scopedOwnerId(extensionId),
+      // Core-shipped extension → the tool may use the built-in presentation table and folds its
+      // `text` like a built-in. Decided by the runner from the API object, never by `order`.
+      ...(options.builtin ? { builtin: true } : {}),
       warn: (message) => this.emitDiagnostic("tool", message, { level: "warn" }),
       onToolsChanged: () => {
         this.setRunnerConfigKey(undefined);
@@ -3567,11 +3571,13 @@ export class ManagedAgent {
   /**
    * Agent-local tool presentation; the live tool entry wins.
    *
-   * The built-in table is a fallback for the tool the agent was SEEDED with, never for a tool that
-   * merely shares its name: an extension may register a write tool called `read_file` and declare
-   * no presentation, and borrowing the built-in's descriptor would (a) let plan mode classify it as
-   * read-only (the fail-closed rule needs "unknown ⇒ editing") and (b) render its output through a
-   * formatter written for a different schema, producing confident but false summaries.
+   * The built-in table is a fallback for a CORE implementation — the tool the agent was SEEDED with,
+   * or one a core-shipped extension registered (LSP / skills / memory / code-mode / computer-use).
+   * Never for a third-party tool that merely shares a name: an extension may register a write tool
+   * called `read_file` and declare no presentation, and borrowing the built-in's descriptor would
+   * (a) let plan mode classify it as read-only (the fail-closed rule needs "unknown ⇒ editing") and
+   * (b) render its output through a formatter written for a different schema, producing confident
+   * but false summaries. Ownership comes from the extension marker, not from `order`.
    */
   getToolPresentation(toolName: string): ToolPresentation | undefined {
     return this.toolFacet.getToolPresentation(toolName);
@@ -3726,9 +3732,14 @@ export class ManagedAgent {
 
   /** @internal Wire chat / subagent UI channel (hosts read via {@link getUI}). */
   setUIChannel(ui: AgentUIChannel | undefined): void {
+    // A destroyed agent allocates nothing. `ensureUIChannel` can run after teardown (a late producer
+    // in the pre-fork/subagent window), and re-binding here revived a channel that retained on a
+    // removed bus node and re-registered an approval listener — "resurrect a graph nobody will
+    // release", which every other entry point rejects.
+    if (this.destroyed) return;
     ui?.setToolPresentationResolver((name) => this.getToolPresentation(name));
-    // The display fallback is keyed by name; only the seeded built-in's schema may drive it.
-    ui?.setToolBuiltinResolver((name) => this.toolService.isIncumbent(name));
+    // The display fallback is keyed by name; only a core implementation's schema may drive it.
+    ui?.setToolBuiltinResolver((name) => this.toolService.isBuiltinImplementation(name));
     this.runnerWiring.setUIChannel(ui);
   }
 }

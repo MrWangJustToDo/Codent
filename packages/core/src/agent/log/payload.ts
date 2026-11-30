@@ -32,6 +32,26 @@ const KEEP_FIELD_RE =
 
 const PREVIEW_MAX_CHARS = 200;
 const KEEP_STRING_MAX_CHARS = 120;
+/**
+ * Redact, then truncate — the only order that cannot ship a secret's prefix.
+ *
+ * Every formatter that builds its own preview must use this instead of bare `truncateText`: cutting
+ * first hands the seam a fragment too short for the token patterns (`sk-…` needs 8+ characters), so
+ * a key split at the boundary is no longer recognizable and reaches disk. `summarizeEntry` below has
+ * always done it in this order; the rule table's previews now share the same helper.
+ *
+ * The scan is BOUNDED for the same reason `summarizeEntry` bounds it: thirteen patterns over an
+ * unbounded provider body (a `agent:retry` error can be the whole 4xx body text) runs on the
+ * agent's synchronous path. The cut is far past the preview window, so every token whose pattern
+ * does not require a closing delimiter is still seen. The one exception is URL userinfo
+ * (`scheme://user:pass@host`), which needs the trailing `@`: a credential longer than the window
+ * would keep its visible prefix. That is inherited from the seam's own cap, and the private-key rule
+ * is the only pattern with a dedicated "unterminated" fallback.
+ */
+export function redactedPreview(text: string, maxChars: number): string {
+  const scan = text.length > maxChars * 16 ? text.slice(0, maxChars * 16) : text;
+  return truncateText(redactSecrets(scan), maxChars);
+}
 /** Upper bound for an entry's human-readable message (the `data` previews are bounded separately). */
 export const MAX_LOG_MESSAGE_CHARS = 400;
 /**

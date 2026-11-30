@@ -389,6 +389,7 @@ export {
   renderAgentStreamDisplayRows,
   agentStreamKey,
 } from "../agent/stream-hub";
+export { MAX_COMPLETED_COMMAND_ENTRIES, MAX_COMPLETED_TASK_ENTRIES } from "../agent/stream-hub/agent-stream-hub.js";
 export { createJobsExtension, summarizeJobs } from "../agent/jobs/extension.js";
 export { JobTransitionTracker } from "../agent/jobs/job-transition-tracker.js";
 // The background-work trunk: the facade, its two sources, and the task output shapes. Validators

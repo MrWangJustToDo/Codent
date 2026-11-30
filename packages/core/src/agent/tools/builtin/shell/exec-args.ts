@@ -1,4 +1,4 @@
-import { ExecutionError } from "../../../../env/types";
+import { ExecutionError } from "../../../../env/types.js";
 import { truncateToUtf8Bytes } from "../../../../utils/bytes.js";
 import {
   SEARCH_COMMAND_TIMEOUT,

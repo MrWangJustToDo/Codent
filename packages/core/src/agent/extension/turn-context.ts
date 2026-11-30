@@ -20,6 +20,7 @@ import { errorMessage } from "../../utils/errors.js";
 import { sortByDispatchRank } from "../dispatch-order.js";
 
 import { EXTENSION_CALLBACK_TIMEOUT_MS, normalizeCallbackTimeout, withCallbackTimeout } from "./callback-timeout.js";
+import { EXTENSION_ID_RE } from "./extension-id.js";
 
 import type { DispatchRank } from "../dispatch-order.js";
 import type {
@@ -245,6 +246,10 @@ export class ExtensionTurnContext {
 
   /** Store (or, with an empty string, opt out of) the extension's disabled notice. */
   setDisabledNotice(extensionId: string, notice: string): void {
+    // The DISABLE path is the only writer that used to skip the id grammar check (load and enable
+    // both refuse an invalid id). Writing one anyway puts a `<ctx kind="ext:<bad id>">` into the
+    // session that the notice parser cannot recover — so the notice is dropped, the disable is not.
+    if (!EXTENSION_ID_RE.test(extensionId)) return;
     const trimmed = notice.trim();
     if (trimmed) this.statusNotices.set(extensionId, trimmed);
     else this.statusNotices.delete(extensionId);
@@ -259,6 +264,7 @@ export class ExtensionTurnContext {
    * extension is gone").
    */
   setEnabledNotice(extensionId: string, notice: string, sectionNames: readonly string[] = []): void {
+    if (!EXTENSION_ID_RE.test(extensionId)) return;
     const trimmed = notice.trim();
     if (trimmed) this.statusNotices.set(extensionId, trimmed);
     for (const name of sectionNames) {
@@ -272,6 +278,10 @@ export class ExtensionTurnContext {
 
   /** Store one named section's disabled notice (body is trimmed; empty is ignored). */
   setSectionNotice(extensionId: string, sectionName: string, content: string): void {
+    // The last write path into `<ctx kind="ext:…">`, and the only one that could compose an
+    // unparseable kind: both halves become part of the envelope. Depth in front of
+    // `normalizeSections` (the producer-side validation) rather than a second source of it.
+    if (!EXTENSION_ID_RE.test(extensionId) || !SECTION_NAME_RE.test(sectionName)) return;
     const trimmed = content.trim();
     if (trimmed) this.sectionNotices.set(this.sectionKind(extensionId, sectionName), { extensionId, content: trimmed });
   }

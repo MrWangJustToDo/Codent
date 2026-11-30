@@ -10,7 +10,7 @@
 
 import { z } from "zod";
 
-import { FileError } from "../../../../env/types";
+import { FileError } from "../../../../env/types.js";
 import { headDisplayLines } from "../../../../utils/display-lines.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";

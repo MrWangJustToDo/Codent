@@ -57,10 +57,13 @@ export interface CodentAgentOptions {
   env: CoreEnv;
   /** LLM plane. Omit for `--remote-session` (the agent loop runs server-side). */
   provider?: ModelProvider;
-  /** Convenience: build a direct provider from these fields. Ignored when `provider` is set. */
+  /**
+   * Convenience: build a direct provider from these fields. Ignored when `provider` is set, and
+   * ignored when the injected manager carries its own runtime (that runtime already has a provider,
+   * so the object built here would attach to nothing). Both cases are silent by contract.
+   */
   // TODO(core-init): unused by every in-repo caller (each passes `provider`). Only
-  // `validate:agent-runtime-instances` uses it. Kept as sugar — but note the "ignored when
-  // `provider` is set" rule is silent: passing both drops `direct` with no warning.
+  // `validate:agent-runtime-instances` uses it. Kept as sugar.
   direct?: { model: string; style?: ModelStyle; baseURL?: string; apiKey?: string };
   /**
    * Human label for the runtime (defaults to the workspace root's basename).
@@ -79,11 +82,24 @@ export interface CodentAgentOptions {
    */
   ownsManager?: boolean;
   /**
-   * Whether this runtime owns the **runtime** it runs on (its provider and env) for dispose.
-   * Default `false` when a manager is injected (that runtime is borrowed and may be shared), and
-   * `true` when this call built the runtime.
+   * Whether this runtime owns the **runtime** it runs on (its env, and the provider it BUILT) for
+   * dispose. Default `false` when a manager is injected (that runtime is borrowed and may be
+   * shared), and `true` when this call built the runtime.
+   *
+   * The provider is a SEPARATE question: passing `provider` marks it as the caller's object, so a
+   * borrowed provider survives `dispose` even under `ownsRuntime: true`. Use
+   * {@link CodentAgentOptions.ownsProvider} to release one you built and handed in.
    */
   ownsRuntime?: boolean;
+  /**
+   * Whether {@link CodentAgent.dispose} may destroy the provider.
+   *
+   * Default: only a provider THIS call built (`direct`, with no `provider` given) and attached to
+   * the runtime. A host that constructs its own provider and passes it takes ownership explicitly
+   * with `ownsProvider: true` — and must NOT do that when the object is shared with another runtime
+   * (ACP hands one provider to its boot runtime and every per-session runtime).
+   */
+  ownsProvider?: boolean;
   /** `--remote-session`: a remote AgentSessionHost; skips the local manager. */
   host?: AgentSessionHost;
   /**
@@ -111,6 +127,13 @@ export class CodentAgent {
   private readonly ownsManager: boolean;
   /** Whether {@link dispose} destroys the runtime's provider/env. A borrowed runtime's stay. */
   private readonly ownsRuntime: boolean;
+  /**
+   * Whether {@link dispose} may destroy the runtime's provider.
+   *
+   * Separate from {@link ownsRuntime} on purpose: an injected `provider` is the caller's object (a
+   * shared remote provider owns connections/timers), while the runtime around it may still be ours.
+   */
+  private readonly ownsProvider: boolean;
   private readonly models?: ModelCatalogRead;
   /** Agent ids this runtime created, and therefore owns for disposal. */
   private readonly ownedSessionIds = new Set<string>();
@@ -140,7 +163,8 @@ export class CodentAgent {
     manager: AgentManager | undefined,
     models: ModelCatalogRead | undefined,
     ownsManager: boolean,
-    ownsRuntime: boolean
+    ownsRuntime: boolean,
+    ownsProvider: boolean
   ) {
     this.runtime = runtime;
     this.host = host;
@@ -148,6 +172,7 @@ export class CodentAgent {
     this.models = models;
     this.ownsManager = ownsManager;
     this.ownsRuntime = ownsRuntime;
+    this.ownsProvider = ownsProvider;
   }
 
   /**
@@ -166,11 +191,12 @@ export class CodentAgent {
       );
     }
     const provider: ModelProvider | undefined =
-      options.provider ?? (options.direct ? createDirectModelProvider(options.direct) : undefined);
-    // Only a provider THIS call built may be destroyed by its cleanup: `options.provider` is the
-    // caller's object (a shared remote provider owns connections/timers), and `bindRuntime` can
-    // throw after it is attached.
-    const ownsProvider = options.provider === undefined && options.direct !== undefined;
+      options.provider ??
+      // `direct` is sugar for a provider THIS call builds. With an injected runtime the runtime
+      // already carries its own provider, so building another one here would be an object nobody
+      // attaches to anything (and `ownsProvider`'s identity check would then be false, leaving it
+      // unowned). Skip it instead of creating it.
+      (options.direct && !injectedRuntime ? createDirectModelProvider(options.direct) : undefined);
     const runtimeOptions: AgentRuntimeOptions = {
       env: options.env,
       ...(provider ? { modelProvider: provider } : {}),
@@ -185,6 +211,17 @@ export class CodentAgent {
     // only way `getEnv()` / the provider / the model catalog describe the same workspace as the
     // manager; constructing a second runtime here silently split those two planes.
     const runtime = injectedRuntime ?? new AgentRuntime(runtimeOptions);
+    // Only a provider THIS call built (and attached to THIS runtime) may be destroyed by its
+    // cleanup: `options.provider` is the caller's object (a shared remote provider owns
+    // connections/timers), and `bindRuntime` can throw after it is attached. The identity check
+    // matters when a manager carries its own runtime: `ownsRuntime` can still be true (this call
+    // built nothing else) while `runtime.modelProvider` belongs to the injector.
+    // A provider may only be destroyed by the handle that ATTACHED it to the runtime being disposed.
+    // An explicit `ownsProvider: true` is therefore honoured only for that object, and ignored when
+    // a manager carried its own runtime (ACP shares one provider across its boot runtime and every
+    // session runtime — disposing one session must not destroy it).
+    const attachedProvider = provider !== undefined && runtime.modelProvider === provider;
+    const ownsProvider = attachedProvider && (options.ownsProvider ?? options.provider === undefined);
     // An injected manager built with `new AgentManager()` has no runtime and would keep using the
     // ambient env for every agent it creates. Bind it to the runtime this handle is built on, so
     // there is one workspace plane. No-op when it was already bound to this runtime; refuses a
@@ -195,15 +232,15 @@ export class CodentAgent {
     // to the injector (disposing it here would destroy every root agent another runtime is using).
     const ownsManager = options.ownsManager ?? options.manager === undefined;
     // The RUNTIME is a different question: an injected `new AgentManager()` has no runtime, so this
-    // call built one and owns its provider/env; only an injected runtime (and its plane) is borrowed.
-    // Pass `ownsRuntime: false` explicitly to keep a caller-owned provider alive.
+    // call built one and owns its env; only an injected runtime (and its plane) is borrowed.
+    // The provider is a THIRD question (`ownsProvider`) — passing one keeps it the caller's.
     const ownsRuntime = options.ownsRuntime ?? (options.manager === undefined || injectedRuntime === undefined);
     let manager: AgentManager | undefined;
     try {
       options.manager?.bindRuntime(runtime);
       manager = options.manager ?? (options.host ? undefined : new AgentManager(runtime));
       const host = options.host ?? createLocalAgentSessionHost({ manager: manager! });
-      return new CodentAgent(runtime, host, manager, options.models, ownsManager, ownsRuntime);
+      return new CodentAgent(runtime, host, manager, options.models, ownsManager, ownsRuntime, ownsProvider);
     } catch (error) {
       // `new AgentManager` starts the log extension and registers a PROCESS-EXIT hook; the runtime may
       // own a provider/env. A throw after either point used to leak both — the same failure the
@@ -211,24 +248,24 @@ export class CodentAgent {
       if (manager && ownsManager) {
         await manager.dispose().catch(() => undefined);
       }
-      if (ownsRuntime) {
-        // Release what this call created: the provider it built and (only when the runtime owns it)
-        // the workspace env, with the same registry clear `dispose()` performs. The provider gate is
-        // separate — an injected `provider` is the caller's object and must survive this failure.
-        if (ownsProvider) {
-          try {
-            await runtime.modelProvider?.destroy?.();
-          } catch {
-            // Best-effort: the throw below is the caller's error.
-          }
+      if (ownsProvider) {
+        // Same gate as `dispose`: this call built the provider and attached it to this runtime.
+        // Nested under `ownsRuntime` made an explicit `ownsProvider: true` inert on a borrowed
+        // runtime.
+        try {
+          await runtime.modelProvider?.destroy?.();
+        } catch {
+          // Best-effort: the throw below is the caller's error.
         }
-        if (runtime.ownsEnv) {
-          try {
-            if (peekCoreEnv() === runtime.sourceEnv) clearCoreEnv();
-            await runtime.env.destroy?.();
-          } catch {
-            // Best-effort.
-          }
+      }
+      if (ownsRuntime && runtime.ownsEnv) {
+        // Release the workspace this call created (only when the runtime owns it), with the same
+        // registry clear `dispose()` performs.
+        try {
+          if (peekCoreEnv() === runtime.sourceEnv) clearCoreEnv();
+          await runtime.env.destroy?.();
+        } catch {
+          // Best-effort.
         }
       }
       throw error;
@@ -319,10 +356,11 @@ export class CodentAgent {
 
   /**
    * Destroy every session this runtime created and release what it OWNS: the manager (only when
-   * this runtime built it, not when one was injected), the provider and the environment (gated by
-   * {@link CodentAgentOptions.ownsRuntime}, which defaults to "no manager was injected" — an
-   * injected runtime belongs to its injector; `ownsEnv` further gates the env). Pass
-   * `ownsRuntime: true` when you inject a manager but still want the provider released. Idempotent.
+   * this runtime built it, not when one was injected), the provider and the environment. The env is
+   * gated by {@link CodentAgentOptions.ownsRuntime} (default "no manager was injected" — an injected
+   * runtime belongs to its injector) and `ownsEnv` further gates it; the provider is gated by
+   * {@link CodentAgentOptions.ownsProvider} (default "built here from `direct` and attached to this
+   * runtime"), so an injected provider survives even under `ownsRuntime: true`. Idempotent.
    *
    * When this runtime built the manager, disposing it also tears down any session that was created
    * by calling `host.create()` directly — that host is the runtime's own, and its log sink / extension
@@ -375,24 +413,29 @@ export class CodentAgent {
       }
     }
 
-    if (this.ownsRuntime) {
+    // The provider and the env are separate questions: `ownsProvider` is the caller's object
+    // defaulting to "this call built it and attached it to this runtime", while `ownsRuntime`/
+    // `ownsEnv` govern the workspace. Nested release here made `ownsProvider: true` inert whenever
+    // the runtime was borrowed.
+    if (this.ownsProvider) {
       try {
         await this.runtime.modelProvider?.destroy?.();
       } catch (error) {
         firstError ??= error;
       }
-      if (this.runtime.ownsEnv) {
-        try {
-          // A host that followed the bootstrap sequence also called `registerCoreEnv(env)`.
-          // Destroying the env without clearing the registry left `getEnv()` handing out a
-          // torn-down workspace, and skipped the teardown hooks `clearCoreEnv` owns (background-job
-          // reaping). Compare the SOURCE env: `runtime.env` is the resolved wrapper, a different
-          // object, so an identity check against it never matched (dead code).
-          if (peekCoreEnv() === this.runtime.sourceEnv) clearCoreEnv();
-          await this.runtime.env.destroy?.();
-        } catch (error) {
-          firstError ??= error;
-        }
+    }
+
+    if (this.ownsRuntime && this.runtime.ownsEnv) {
+      try {
+        // A host that followed the bootstrap sequence also called `registerCoreEnv(env)`.
+        // Destroying the env without clearing the registry left `getEnv()` handing out a
+        // torn-down workspace, and skipped the teardown hooks `clearCoreEnv` owns (background-job
+        // reaping). Compare the SOURCE env: `runtime.env` is the resolved wrapper, a different
+        // object, so an identity check against it never matched (dead code).
+        if (peekCoreEnv() === this.runtime.sourceEnv) clearCoreEnv();
+        await this.runtime.env.destroy?.();
+      } catch (error) {
+        firstError ??= error;
       }
     }
     if (firstError !== undefined) throw firstError;

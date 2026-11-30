@@ -14,6 +14,8 @@
  * Run: pnpm --filter @codent/core run validate:code-mode-extension
  */
 
+import { readdirSync, readFileSync } from "node:fs";
+
 import { createCodeModeExtension } from "../dist/dev.mjs";
 
 // Minimal fake driver: does not actually execute TS, only satisfies the shape.
@@ -277,6 +279,21 @@ function check(label, cond) {
   afterRestore = console.error === probe;
   console.error = savedError;
   check("console.error is restored after the call", afterRestore);
+}
+
+// The extension has always honoured `disabled`; the ONE construction site picked fields by hand and
+// dropped it, so `{ disabled: true }` silently ENABLED the sandbox — the opposite of the config. A
+// behavioural check would need a whole bootstrap, so this pins the forwarding itself. Read the
+// BUNDLE (every other assertion here runs against `dist`), across every emitted chunk: source-only
+// would stay green with a stale dist, which is exactly the state ("fixed in src, not in the
+// artifact") worth catching.
+{
+  const distDir = new URL("../dist/", import.meta.url);
+  const bundle = readdirSync(distDir)
+    .filter((name) => name.endsWith(".mjs"))
+    .map((name) => readFileSync(new URL(name, distDir), "utf8"))
+    .join("\n");
+  check("the bootstrap forwards codeMode.disabled", /disabled:\s*codeModeConfig\?\.disabled/.test(bundle));
 }
 
 console.log(`\n${failures === 0 ? "ALL PASSED" : `${failures} FAILURE(S)`}`);

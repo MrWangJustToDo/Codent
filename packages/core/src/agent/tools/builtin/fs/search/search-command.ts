@@ -1,5 +1,5 @@
 import { defaultPath } from "../../../../../env";
-import { FileError } from "../../../../../env/types";
+import { FileError } from "../../../../../env/types.js";
 import { splitDisplayLines } from "../../../../../utils/display-lines.js";
 import { toPosixPathKey } from "../../../../../utils/posix-path.js";
 

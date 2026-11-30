@@ -83,7 +83,13 @@ export class ToolBeforeHookLedger {
         if (this.epoch === epoch) this.outcomes.set(toolCallId, outcome);
         return outcome;
       })
-      .finally(() => this.inFlight.delete(toolCallId));
+      // Identity, not just the key: `clear()` drops the whole map at a phase boundary, and a
+      // provider reuses tool-call ids across requests (`call_0`). A stale producer settling after
+      // that would otherwise delete the NEW entry registered under the same id, so both seams miss
+      // it and the interceptor chain runs a second time (double side effects, double metering).
+      .finally(() => {
+        if (this.inFlight.get(toolCallId) === promise) this.inFlight.delete(toolCallId);
+      });
     this.inFlight.set(toolCallId, promise);
     return promise;
   }

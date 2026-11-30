@@ -37,10 +37,6 @@ export type {
 export { MODEL_CAPABILITY_FLAGS, buildModelCapabilityFlags } from "./message-transform-types.js";
 
 // ============================================================================
-// Lifecycle Hooks
-// ============================================================================
-
-// ============================================================================
 // Tool registration
 // ============================================================================
 
@@ -305,10 +301,6 @@ export interface ExtensionPromptAppends {
   /** Per-extension turn-context sections (each emitted under its own kind). */
   turnContextSections?: ExtensionTurnContextSection[];
 }
-
-// ============================================================================
-// Union type for tool lifecycle events
-// ============================================================================
 
 // ============================================================================
 // Session lifecycle events (per-agent ExtensionEventBus)

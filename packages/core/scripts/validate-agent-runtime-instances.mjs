@@ -148,6 +148,89 @@ const fakeEnv = (root) => ({
 }
 
 // ---------------------------------------------------------------------------
+// 2a-bis. An INJECTED provider belongs to the caller, even when the runtime is ours
+// ---------------------------------------------------------------------------
+//
+// `create`'s failure path has always gated on `ownsProvider` ("an injected `provider` is the
+// caller's object and must survive this failure"), but `disposeInner` only checked `ownsRuntime`.
+// ACP passes one provider object to its boot runtime AND every per-session runtime, so deleting one
+// session destroyed the shared provider — harmless only while no provider implements `destroy`.
+{
+  const env = fakeEnv("/tmp/injected-provider");
+  let providerDisposals = 0;
+  const provider = {
+    destroy: async () => {
+      providerDisposals += 1;
+    },
+  };
+  const agent = await CodentAgent.create({ env, provider });
+  await agent.dispose();
+  assert.equal(providerDisposals, 0, "an injected provider is the caller's object and survives dispose");
+
+  // A host that BUILT the provider and handed it in takes ownership explicitly. Without this the
+  // only release point a host had was `ownsRuntime: true`, which (before the identity check) could
+  // destroy a runtime it merely borrowed.
+  let explicitDisposals = 0;
+  const ownedProvider = {
+    destroy: async () => {
+      explicitDisposals += 1;
+    },
+  };
+  const explicit = await CodentAgent.create({
+    env: fakeEnv("/tmp/explicit-provider"),
+    provider: ownedProvider,
+    ownsProvider: true,
+  });
+  await explicit.dispose();
+  assert.equal(explicitDisposals, 1, "ownsProvider: true releases a caller-built provider");
+}
+
+// ---------------------------------------------------------------------------
+// 2a-bis-2. `ownsRuntime: true` does not imply the provider is ours
+// ---------------------------------------------------------------------------
+{
+  const env = fakeEnv("/tmp/borrowed-provider");
+  let providerDisposals = 0;
+  const provider = {
+    destroy: async () => {
+      providerDisposals += 1;
+    },
+  };
+  const agent = await CodentAgent.create({ env, provider, ownsRuntime: true });
+  await agent.dispose();
+  assert.equal(
+    providerDisposals,
+    0,
+    "ownsRuntime governs the runtime; a provider passed in stays the caller's (that is `ownsProvider`)"
+  );
+
+  // An explicit claim is honoured only for the provider THIS handle attached. With an injected
+  // runtime the caller's object was never attached (the runtime carries its own), so `true` must not
+  // reach into a provider the injector still owns — ACP shares one across every session runtime.
+  const sharedRuntime = new AgentRuntime({
+    env: fakeEnv("/tmp/shared-provider-runtime"),
+    modelProvider: { destroy: async () => undefined },
+  });
+  const sharedManager = new AgentManager(sharedRuntime);
+  let sharedDisposals = 0;
+  sharedRuntime.modelProvider.destroy = async () => {
+    sharedDisposals += 1;
+  };
+  const shared = await CodentAgent.create({
+    env: fakeEnv("/tmp/shared-provider-runtime"),
+    provider: { destroy: async () => undefined },
+    ownsProvider: true,
+    manager: sharedManager,
+  });
+  await shared.dispose();
+  assert.equal(
+    sharedDisposals,
+    0,
+    "ownsProvider cannot claim a provider this handle never attached (an injected runtime's own)"
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 2b. Remote-session dispose only destroys sessions this runtime created
 // ---------------------------------------------------------------------------
 {

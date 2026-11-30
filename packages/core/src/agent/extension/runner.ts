@@ -5,9 +5,11 @@ import { errorMessage, toError } from "../../utils/errors.js";
 import { createAgentEventBus, snapshotInterceptorRewrite } from "../agent-event-bus";
 import { compareDispatchRank, resolveExtensionOrder } from "../dispatch-order.js";
 
+import { isBuiltinExtension } from "./builtin-origin.js";
 import { BusExtensionEventBus } from "./bus-extension-event-bus.js";
 import { EXTENSION_CALLBACK_TIMEOUT_MS, withCallbackTimeout } from "./callback-timeout.js";
 import { createExtensionContext, type ContextFactoryHost } from "./context-factory.js";
+import { EXTENSION_ID_RE } from "./extension-id.js";
 import { ExtensionLlmError } from "./extension-llm-error.js";
 import { createExtensionUiBridge } from "./extension-ui-bridge.js";
 import { INTERCEPTOR_HOOK_HELP, isInterceptorHook } from "./interceptor-hooks.js";
@@ -54,20 +56,6 @@ import type { ModelMessage } from "@tanstack/ai";
 // ExtensionRunner
 // ============================================================================
 
-/**
- * Extension ids.
- *
- * They allow `/` in addition to the general slug set below — `author/name` is a common namespacing
- * convention, and a slash is safe inside a `<ctx kind>` tag (recovery splits on whitespace, not
- * punctuation).
- *
- * The id and any section name alike become part of that shell, and the kind is recovered from
- * message text by splitting on whitespace, so anything outside this set (a space, a quote, `>`)
- * corrupts the envelope and breaks per-kind admission. Section names are narrower — they are
- * validated by `SECTION_NAME_RE` in `turn-context.ts` (through `normalizeSections`), not here.
- */
-const EXTENSION_ID_RE = /^[A-Za-z][A-Za-z0-9._/-]*$/;
-
 /** Result of one activation transaction — see {@link ExtensionRunner.activateInstance}. */
 type ActivationOutcome =
   | { kind: "active" }
@@ -81,7 +69,7 @@ export interface ExtensionRunnerOptions {
    * Register a tool on the host. `rank` carries the extension's resolved dispatch position so the
    * host's authoritative tool stack can pick the live entry when a name is shadowed.
    */
-  onRegisterTool?: (def: ExtensionToolDefinition, ownerId: string, rank: DispatchRank) => void;
+  onRegisterTool?: (def: ExtensionToolDefinition, ownerId: string, rank: DispatchRank, builtin: boolean) => void;
   /**
    * Drop one extension's registrations for a tool name.
    *
@@ -351,7 +339,7 @@ export class ExtensionRunner {
         this.stacks.registerTool(extensionId, def, rank);
         // The rank travels with the registration: the authoritative tool stack (which entry is
         // live) lives in the host's registry, which cannot see the extension's own order.
-        this.options.onRegisterTool?.(def, extensionId, rank);
+        this.options.onRegisterTool?.(def, extensionId, rank, this.isBuiltinExtensionId(extensionId));
         // Activation publishes one catalog after ALL tools are in. A runtime registration has no
         // such batch boundary, so publish immediately after it lands.
         if (!this.activating.has(extensionId)) {
@@ -958,11 +946,26 @@ export class ExtensionRunner {
       return { kind: "active" };
     } catch (err) {
       const error = toError(err);
-      // `isContextLive` too: a disable / destroyAll during `activate` revokes the lease and has
-      // already torn this incarnation down. Writing `state: "error"` afterwards contradicted the
-      // user's explicit disable (the panel said "error" with the activation exception) and ran the
-      // teardown a second time. The failure is still reported by the event below.
-      if (instance.context === context && this.isContextLive(context)) {
+      // Ownership is the CONTEXT, not the lease: a disable / destroyAll during `activate` revokes
+      // the lease and already ran one teardown — but that teardown happened BEFORE `activate`
+      // returned, so anything its tail acquired after the revoke (an LSP server registered in
+      // `onManager`, an MCP client) has no other owner. `isContextLive` is false for that external
+      // revoke, so gating teardown on it leaked those resources with nothing left to release them.
+      // Teardown is idempotent by contract (the success path above relies on the same property), so
+      // running it again is the safe side of that choice.
+      if (instance.context === context) {
+        // An external revoke already ran (or is running) its OWN flush → teardown → deactivate
+        // sequence. Flushing again here would run the extension's flush CONCURRENTLY with that one:
+        // the teardown join only covers the teardown pass, not the flush before it, and a flush is
+        // not contractually re-entrant. `revoking` is consulted too because the revoke path sets it
+        // BEFORE its own `flushExtension` await and only records `revokedIncarnations` after it —
+        // that window was exactly the concurrent-flush case this guard exists for.
+        //
+        // This is keyed by extension id, not by incarnation: it can only be "another incarnation"
+        // when a re-enable starts while this catch is still unwinding, and the `activating` marker
+        // (cleared only after the revoke's synchronous tail) prevents that today. Relaxing that
+        // marker would need this check to compare incarnations.
+        const revokedElsewhere = this.revokedIncarnations.has(context) || this.revoking.has(instance.api.id);
         // Release anything acquired before the throw (MCP clients, LSP servers) and roll back the
         // artifacts, so a retry starts clean instead of stacking a second copy. Contained: a
         // teardown failure (it reaches host callbacks and the extension's own `deactivate`) must
@@ -971,8 +974,11 @@ export class ExtensionRunner {
         try {
           // Flush before teardown, like every other exit path: an extension that registered a
           // flush and then threw during activate otherwise loses its buffered data forever.
-          await this.flushExtension(instance);
-          await this.teardownIncarnation(instance);
+          if (!revokedElsewhere) await this.flushExtension(instance);
+          // Pin the incarnation: `instance.context` may be replaced by a re-enable that lands in the
+          // `flushExtension` window above (a revoke clears `activating`/`pendingToggles`, so the
+          // toggle is free immediately). Reading it again here tore down the NEW incarnation.
+          await this.teardownIncarnation(instance, context);
         } catch (teardownError) {
           this.emitExtensionEvent("agent:extension-error", {
             extensionId: instance.api.id,
@@ -980,10 +986,10 @@ export class ExtensionRunner {
             error: toError(teardownError).message,
           });
         }
-        // Re-check AFTER the awaits. `isContextLive` is false for BOTH an external revoke and the
-        // teardown we just ran ourselves, so the marker — not the lease — decides: an external
-        // disable already published "disabled" and its verdict must stand. `instance.context`
-        // still guards against a newer incarnation owning the instance.
+        // Re-check AFTER the awaits. An EXTERNAL revoke already published "disabled" and its verdict
+        // must stand: the marker — not the lease — decides whether this failure may still be
+        // reported as the instance's state. `instance.context` still guards against a newer
+        // incarnation owning the instance.
         if (instance.context === context && !this.revokedIncarnations.has(context)) {
           instance.state = "error";
           instance.error = error;
@@ -1936,6 +1942,20 @@ export class ExtensionRunner {
    */
   private isContextLive(context: ExtensionContext): boolean {
     return this.contexts.get(context.id) === context;
+  }
+
+  /**
+   * Whether this extension id belongs to a core-shipped extension.
+   *
+   * Read from the API object (`builtin-origin.ts`), never from `order`: `BUILTIN_EXTENSION_ORDER` is
+   * a value any extension may declare — the shipped `write-extension` skill recommends it — so it
+   * cannot decide ownership. This is what lets a tool registration mark itself as "core's own" for
+   * the rendering contract (built-in presentation table, compact folding) without letting a
+   * third-party extension opt in and borrow a descriptor for a name it shadows.
+   */
+  private isBuiltinExtensionId(extensionId: string): boolean {
+    const instance = this.extensions.find((entry) => entry.api.id === extensionId);
+    return instance ? isBuiltinExtension(instance.api) : false;
   }
 
   /** Refuse a post-disable registration: one warning per revoke, then silence. */

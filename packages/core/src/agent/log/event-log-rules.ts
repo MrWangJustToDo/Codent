@@ -5,9 +5,7 @@
  * Default event → AgentLog mapping for {@link bridgeTelemetryToAgentLog}.
  */
 
-import { truncateText } from "../../utils/text-truncation.js";
-
-import { readEventPayload as p } from "./payload.js";
+import { readEventPayload as p, redactedPreview } from "./payload.js";
 
 import type { TelemetryEventType } from "../../runtime-types/agent-events.js";
 import type { AgentEvent, AgentEventType } from "../agent-event-bus";
@@ -306,7 +304,7 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     category: "chat",
     formatMessage: (event) => {
       const prompt = p(event).prompt as string | undefined;
-      const preview = prompt ? truncateText(prompt, 80) : "";
+      const preview = prompt ? redactedPreview(prompt, 80) : "";
       const msgCount = p(event).contextMessageCount ?? "?";
       // A released steer/follow-up is a prompt too, but it did not start the turn — say so.
       const queued = p(event).source === "queued" ? " (queued)" : "";
@@ -445,7 +443,7 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
       const d = p(event);
       const head = `Retry ${d.attempt ?? "?"}/${d.maxAttempts ?? "?"} (${d.strategy ?? "unknown"})`;
       const wait = typeof d.delayMs === "number" ? ` in ${Math.round(d.delayMs / 1000)}s` : "";
-      const err = d.error ? `: ${String(d.error).slice(0, 120)}` : "";
+      const err = d.error ? `: ${redactedPreview(String(d.error), 120)}` : "";
       return `${head}${wait}${err}`;
     },
   },
@@ -619,7 +617,7 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
       const d = p(event);
       const output = d.output as { answer?: unknown; cancelled?: unknown } | undefined;
       const answer = typeof output?.answer === "string" ? output.answer : "";
-      const suffix = answer ? ` — ${truncateText(answer, 120)}` : output?.cancelled === true ? " — cancelled" : "";
+      const suffix = answer ? ` — ${redactedPreview(answer, 120)}` : output?.cancelled === true ? " — cancelled" : "";
       return `Client tool result: ${d.tool_name ?? d.tool_call_id ?? "unknown"}${suffix}`;
     },
   },
@@ -748,7 +746,7 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     // an unbounded JSONL line. Truncated here, same as the payload previews.
     formatMessage: (event) => {
       const summary =
-        typeof p(event).summary === "string" ? truncateText(p(event).summary as string, 200) : "(no summary)";
+        typeof p(event).summary === "string" ? redactedPreview(p(event).summary as string, 200) : "(no summary)";
       // The child's own cost, because the parent's `llm:response` rows cover only the parent's calls
       // (a worker runs its whole loop in ONE `chat()`), so this is the only row where a delegated
       // run's billing is visible.

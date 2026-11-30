@@ -10,6 +10,7 @@
 import { CODE_MODE_LAZY_TOOL_NAMES, CODE_MODE_TOOL_NAMES, createCodeModeExtension } from "../agent/code-mode";
 import { createComputerUseExtension } from "../agent/computer-use/extension.js";
 import { ExtensionLoader, ExtensionRunner, getDefaultExtensionDirs } from "../agent/extension";
+import { markBuiltinExtension } from "../agent/extension/builtin-origin.js";
 import { readExtensionSummary } from "../agent/extension/extension-summary.js";
 import { createJobsExtension } from "../agent/jobs/extension.js";
 import { createLspExtension } from "../agent/lsp";
@@ -296,7 +297,8 @@ export class AgentBootstrap {
       managed.publishToolPresentationCatalog();
     };
     const extensionRunner = new ExtensionRunner({
-      onRegisterTool: (def, ownerId, rank) => managed.registerTool(def, ownerId, rank, { publishCatalog: false }),
+      onRegisterTool: (def, ownerId, rank, builtin) =>
+        managed.registerTool(def, ownerId, rank, { publishCatalog: false, builtin }),
       // The batch callback below publishes the catalog once, so per-name removal must not.
       onUnregisterTool: (name, ownerId) => managed.unregisterExtensionTool(name, ownerId, { publishCatalog: false }),
       // Live run/session facts and one-shot model access for extensions (`ctx.signal`,
@@ -341,7 +343,11 @@ export class AgentBootstrap {
       cwd: rootPath,
       agentId: managed.id,
       getCoreEnv: () => env,
-      eventBus: manager.of(managed.id, undefined),
+      // Defensive: `bootstrapRoot` only runs for roots today, so this equals the literal
+      // `undefined` it replaced. Passing the real parent keeps the scope contract ("create with its
+      // parent on the first call") true if bootstrap is ever extended to children — the child scope
+      // is otherwise created earlier by `agent-factory.setEventBus`.
+      eventBus: manager.of(managed.id, managed.parentId),
       // Extension failures/logs ride the agent's telemetry funnel (same envelope as every other
       // domain event); the bus above stays as the runner's standalone fallback.
       emitEvent: (type, payload) => managed.emitEvent(type, payload as never),
@@ -446,7 +452,7 @@ export class AgentBootstrap {
         recordExtensionResult(
           report,
           "codent-lsp",
-          await extensionRunner.loadExtension(createLspExtension(lspOptions))
+          await extensionRunner.loadExtension(markBuiltinExtension(createLspExtension(lspOptions)))
         );
       } catch (err) {
         recordExtensionError(report, "codent-lsp", err);
@@ -463,7 +469,9 @@ export class AgentBootstrap {
           report,
           "codent-skills",
           await extensionRunner.loadExtension(
-            createSkillsExtension({ skillRegistry: await this.createSkillRegistry(report), config: skillsConfig })
+            markBuiltinExtension(
+              createSkillsExtension({ skillRegistry: await this.createSkillRegistry(report), config: skillsConfig })
+            )
           )
         );
       } catch (err) {
@@ -484,13 +492,15 @@ export class AgentBootstrap {
             report,
             "codent-memory",
             await extensionRunner.loadExtension(
-              createMemoryExtension({
-                memoryManager,
-                // The owning agent's service: it owns the per-turn query, surfaced set and pending
-                // commit, so a session switch resets them through the normal lifecycle hook.
-                selection: managed.memory,
-                ...(memoryConfig ? { config: memoryConfig } : {}),
-              })
+              markBuiltinExtension(
+                createMemoryExtension({
+                  memoryManager,
+                  // The owning agent's service: it owns the per-turn query, surfaced set and pending
+                  // commit, so a session switch resets them through the normal lifecycle hook.
+                  selection: managed.memory,
+                  ...(memoryConfig ? { config: memoryConfig } : {}),
+                })
+              )
             )
           );
         } catch (err) {
@@ -545,13 +555,19 @@ export class AgentBootstrap {
           report,
           "codent-code-mode",
           await extensionRunner.loadExtension(
-            createCodeModeExtension({
-              tools: codeModeTools,
-              lazyToolNames: codeModeLazyNames,
-              timeout: codeModeConfig?.timeout,
-              memoryLimit: codeModeConfig?.memoryLimit,
-              lazyToolsConfig: codeModeConfig?.lazyToolsConfig,
-            })
+            markBuiltinExtension(
+              createCodeModeExtension({
+                tools: codeModeTools,
+                lazyToolNames: codeModeLazyNames,
+                timeout: codeModeConfig?.timeout,
+                memoryLimit: codeModeConfig?.memoryLimit,
+                lazyToolsConfig: codeModeConfig?.lazyToolsConfig,
+                // `disabled` is a real opt-out (a host that wants the sandbox gone without turning
+                // the whole extension off). Picking fields by hand dropped it, so `{ disabled: true }`
+                // silently ENABLED the sandbox — the opposite of what the config says.
+                disabled: codeModeConfig?.disabled,
+              })
+            )
           )
         );
       } catch (err) {
@@ -571,7 +587,9 @@ export class AgentBootstrap {
         recordExtensionResult(
           report,
           "codent-computer-use",
-          await extensionRunner.loadExtension(createComputerUseExtension(env.computer, computerUseConfig))
+          await extensionRunner.loadExtension(
+            markBuiltinExtension(createComputerUseExtension(env.computer, computerUseConfig))
+          )
         );
       } catch (err) {
         recordExtensionError(report, "codent-computer-use", err);

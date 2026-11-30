@@ -61,6 +61,14 @@ export interface SessionTranscriptPort {
    */
   lockSession?(sessionId: string): Promise<void>;
   awaitPersistIdle(): Promise<void>;
+  /**
+   * The live channel's messages — the one thing {@link SessionLifecycleService} force-writes before
+   * a switch replaces the transcript.
+   *
+   * Optional: a structural host (a validator's double) may not expose a channel at all, and the
+   * flush is best-effort by definition.
+   */
+  getTranscriptMessages?(): UIMessage[];
   getChatController(): AgentChatController | undefined;
   emitSessionNew(sessionId: string, reason: "session-new"): void;
   emitSessionSwitch(

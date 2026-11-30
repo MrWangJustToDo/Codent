@@ -140,8 +140,27 @@ export class CompactionController {
     };
     this.active = { lease, previousStatus: this.deps.getStatus(), ...(controller ? { controller } : {}) };
 
-    if (this.deps.transition) this.deps.transition({ type: "compaction-start" });
-    else this.deps.setStatus("compacting", "compaction-start");
+    // The claim and its transition are one unit: a throwing transition must not leave an `active`
+    // lease nobody holds (`isRunning()` would stay true forever and every `/compact` would be
+    // refused). `finish`/`release` already have this shape; `begin` did not.
+    try {
+      if (this.deps.transition) this.deps.transition({ type: "compaction-start" });
+      else this.deps.setStatus("compacting", "compaction-start");
+    } catch (error) {
+      const claimed = this.active;
+      this.active = null;
+      // The transition can publish `compacting` and THEN throw (a host writer inside the status
+      // path). Dropping the lease without restoring the phase would leave the run axis wedged with
+      // no owner able to publish `compaction-end`; `restoreStatusFor` is a no-op when nothing moved.
+      if (claimed && this.deps.getStatus() === "compacting") {
+        try {
+          this.restoreStatusFor(kind, claimed.previousStatus);
+        } catch {
+          // Best-effort: the original error is what the caller must see.
+        }
+      }
+      throw error;
+    }
     // The transition can be refused by the state machine (a run phase that cannot be preempted,
     // a pending wait, a destroyed agent). Return no lease then: producers already treat null as
     // "could not start", while a lease against a status that never became `compacting` would let a
@@ -262,15 +281,20 @@ export class CompactionController {
   cancel(reason = "user-cancelled"): boolean {
     if (this.active?.lease.kind !== "manual") return false;
     const { previousStatus } = this.active;
-    this.deps.onUserCancel();
-    this.abortActive(reason);
-    // Restore the phase the lease took. `onUserCancel()` is a no-op once the projection is
-    // terminal (`outcome: "error" | "aborted"`), and dropping the lease removes the only owner
-    // that could publish `compaction-end` — the run phase then stayed `compacting` forever, which
-    // rejects every later `prepare` and `compaction-start` while the terminal projection hides it.
+    // `onUserCancel` reaches host writers. A throw must not skip the abort below: without it the
+    // summarizer keeps running, the lease stays held and Esc did nothing.
+    try {
+      this.deps.onUserCancel();
+    } catch {
+      // Continue: dropping the lease is what actually cancels the summarizer.
+    }
+    // Restore the phase the lease took. `onUserCancel()` is a no-op once the projection is terminal
+    // (`outcome: "error" | "aborted"`), and dropping the lease removes the only owner that could
+    // publish `compaction-end` — the run phase then stayed `compacting` forever, which rejects every
+    // later `prepare` and `compaction-start` while the terminal projection hides it.
     // `restoreStatusFor` reads the run AXIS and is a no-op when a transition already moved on, so
     // this is safe on both branches (it keeps the `aborted` verdict `interrupt` just wrote).
-    this.restoreStatusFor("manual", previousStatus);
+    this.abortAndRestore(reason, "manual", previousStatus);
     return true;
   }
 
@@ -303,7 +327,6 @@ export class CompactionController {
     }
     const { kind } = this.active.lease;
     const { previousStatus } = this.active;
-    this.abortActive(reason);
     // This call DROPS the lease, and `interrupt` (the caller's next step) may no longer steal the
     // run phase from a live one — so this is the last owner that can publish `compaction-end`.
     // Without it the phase stays `compacting` forever: every later `prepare` is rejected while the
@@ -313,8 +336,7 @@ export class CompactionController {
     // phase (so no pre-compaction status is restored), then `compaction-end` takes its "a finish
     // landed" branch. Both project `aborted`, so `agent:status` publishes ONE net move
     // (`compacting → aborted`) — the old `compacting → <previous> → aborted` flicker is not back.
-    this.deps.transition?.({ type: "interrupt" });
-    this.restoreStatusFor(kind, previousStatus);
+    this.abortAndRestore(reason, kind, previousStatus, () => this.deps.transition?.({ type: "interrupt" }));
   }
 
   /**
@@ -331,8 +353,36 @@ export class CompactionController {
     if (!this.active) return;
     const { kind } = this.active.lease;
     const { previousStatus } = this.active;
-    this.abortActive(reason);
-    this.restoreStatusFor(kind, previousStatus);
+    this.abortAndRestore(reason, kind, previousStatus);
+  }
+
+  /**
+   * Abort the active lease, run an optional step in between, then restore the phase it replaced.
+   *
+   * One failure must not skip the other: a throwing abort listener used to leave the run phase
+   * `compacting` with no owner able to publish `compaction-end`, and a throwing restore inside
+   * `finally` used to replace the abort's error with its own. The FIRST error wins (it is closer to
+   * the cause); a restore that fails on its own still surfaces.
+   */
+  private abortAndRestore(
+    reason: string,
+    kind: CompactionKind,
+    previousStatus: AgentStatus | undefined,
+    onAborted?: () => void
+  ): void {
+    let failure: unknown;
+    try {
+      this.abortActive(reason);
+      onAborted?.();
+    } catch (error) {
+      failure = error;
+    }
+    try {
+      this.restoreStatusFor(kind, previousStatus);
+    } catch (error) {
+      failure ??= error;
+    }
+    if (failure !== undefined) throw failure;
   }
 
   /** Whether any compaction currently owns the agent. */
@@ -380,10 +430,12 @@ export class CompactionController {
   }
 
   private abortActive(reason: string): void {
-    this.active?.controller?.abort(reason);
+    const controller = this.active?.controller;
     // Dropping the lease IS the invalidation: a late `finish`/`release` from the aborted producer
-    // is a no-op, so it cannot apply a checkpoint or restore a status.
+    // is a no-op, so it cannot apply a checkpoint or restore a status. Done BEFORE the abort so a
+    // throwing listener cannot leave a lease nobody can release.
     this.active = null;
+    controller?.abort(reason);
   }
 
   private restoreStatus(kind: CompactionKind, outcome?: CompactionOutcome): void {

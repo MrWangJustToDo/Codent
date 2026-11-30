@@ -11,7 +11,7 @@
  * resort with the policy's `--exclude-dir` list.
  */
 
-import { ExecutionError } from "../../../../../env/types";
+import { ExecutionError } from "../../../../../env/types.js";
 import { toPosixPath } from "../../../../../utils/posix-path.js";
 import { canExecArgs, execArgs } from "../../shell/exec-args.js";
 

@@ -288,6 +288,90 @@ const toolDef = (name) => ({
 }
 
 // ============================================================================
+// 3b. A revoke during activate that then FAILS still releases the tail
+// ============================================================================
+//
+// The success path above already re-ran teardown for that race. The catch branch gated on
+// `isContextLive`, which is false for an external revoke, so an `activate` that threw AFTER the
+// revoke skipped teardown entirely — the LSP extension's case: its `onManager` (and the server
+// process) is assigned after an await, so the revoke-time `deactivate` could not see it.
+{
+  const { runner } = makeRunner();
+  let finishActivate;
+  let deactivations = 0;
+  const activationGate = new Promise((resolve) => {
+    finishActivate = resolve;
+  });
+  const loading = runner.loadExtension({
+    id: "doomed-fail",
+    name: "doomed-fail",
+    async activate(ctx) {
+      ctx.registerTool(toolDef("doomed-fail-tool"));
+      await activationGate;
+      throw new Error("boom after the revoke");
+    },
+    async deactivate() {
+      deactivations += 1;
+    },
+  });
+  await tick();
+
+  await runner.destroyAll();
+  finishActivate();
+  await loading;
+
+  assert.equal(
+    deactivations,
+    2,
+    "the failure path releases again: the revoke's deactivate ran before activate returned, so " +
+      "anything acquired afterwards had no other owner"
+  );
+  // The runtime is already destroyed by `destroyAll`, so this only proves nothing came back — the
+  // real subject of the assertion is the second `deactivate()` above.
+  assert.deepEqual(runner.getTools(), [], "and nothing the tail registered survives");
+}
+
+// ============================================================================
+// 3c. A revoke-then-failure does not lock the toggle
+// ============================================================================
+// This does NOT reproduce the original defect (a pre-fix run also enables again); it guards the
+// FIX's side effects — the catch must not leave the instance in `error`, and the toggle token must
+// be released so the next enable activates a fresh incarnation.
+{
+  const { runner } = makeRunner();
+  let finishActivate;
+  let attempt = 0;
+  const activationGate = new Promise((resolve) => {
+    finishActivate = resolve;
+  });
+  const loading = runner.loadExtension({
+    id: "revoked-then-enabled",
+    name: "revoked-then-enabled",
+    async activate(ctx) {
+      attempt += 1;
+      if (attempt === 1) {
+        await activationGate;
+        throw new Error("failed after the revoke");
+      }
+      ctx.registerTool(toolDef("second-incarnation-tool"));
+    },
+    async deactivate() {},
+  });
+  await tick();
+
+  await runner.setEnabled("revoked-then-enabled", false);
+  finishActivate();
+  await loading;
+
+  const on = await runner.setEnabled("revoked-then-enabled", true);
+  assert.equal(on.ok, true, "the revoked-then-failed activation releases the toggle");
+  assert.ok(
+    runner.getTools().some((tool) => tool.name === "second-incarnation-tool"),
+    "and the next enable activates a fresh incarnation whose tool is live"
+  );
+}
+
+// ============================================================================
 // 4. Re-enable hands out a fresh context; a stale one is dead
 // ============================================================================
 {

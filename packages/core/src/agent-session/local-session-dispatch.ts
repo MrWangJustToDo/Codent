@@ -62,7 +62,6 @@ const PLAN_MUTATIONS = new Set<AgentSessionCommand["type"]>([
 
 export async function dispatchLocalAgentSessionCommand(
   managed: ManagedAgent,
-  _manager: unknown,
   command: AgentSessionCommand
 ): Promise<AgentSessionCommandResult> {
   const isSubagent = Boolean(managed.parentId);

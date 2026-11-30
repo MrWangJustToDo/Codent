@@ -216,6 +216,38 @@ function observeRunEvents(events) {
 }
 
 // ============================================================================
+// 1b. A caller-supplied transcript is rolled back — including on CANCEL
+// ============================================================================
+// `compact({ messages })` replaces the live channel, so a compaction that never applies must put the
+// previous transcript back; otherwise the next persist writes the caller's compaction INPUT as the
+// conversation. The first cut of that rollback was gated on the compaction lease, and `abortActive`
+// clears the lease BEFORE it aborts the signal — so the cancel path (the common one) was a no-op.
+{
+  const { managed, chat } = await makeAgent("manual-compact-input-cancel");
+  const channel = chat.getUIChannel();
+  channel.addUserMessage("keep me");
+  const original = channel.getMessages().map((message) => message.id);
+  const supplied = [{ id: "supplied-only", role: "user", parts: [{ type: "text", content: "compact input" }] }];
+
+  const compacting = managed.compact({ messages: supplied });
+  assert.deepEqual(
+    channel.getMessages().map((message) => message.id),
+    ["supplied-only"],
+    "the caller's transcript replaces the channel while the compaction runs"
+  );
+
+  chat.stop();
+  await compacting;
+  assert.deepEqual(
+    channel.getMessages().map((message) => message.id),
+    original,
+    "a cancelled compaction restores the transcript it replaced"
+  );
+
+  manager.destroyAgent(managed.id);
+}
+
+// ============================================================================
 // 2. Input typed during the compaction is queued, then released when it ends
 // ============================================================================
 {

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { defaultPath } from "../../../../env";
-import { ExecutionError } from "../../../../env/types";
+import { ExecutionError } from "../../../../env/types.js";
 import { isAbortError } from "../../../../runtime-types/abort.js";
 import { toPosixPath } from "../../../../utils/posix-path.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";

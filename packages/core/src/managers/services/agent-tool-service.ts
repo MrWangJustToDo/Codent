@@ -35,6 +35,12 @@ export interface AgentToolRegistrationContext {
    * third `execute` argument so they can reach `ctx.llm`, the run signal and the conversation.
    */
   getExtensionContext?: () => ExtensionContext | undefined;
+  /**
+   * The registration comes from a CORE-SHIPPED extension. Rendering only: built-in presentation
+   * table fallback + compact folding. Never derived from dispatch `order` — see
+   * `agent/extension/builtin-origin.ts`.
+   */
+  builtin?: boolean;
 }
 
 export class AgentToolService {
@@ -130,20 +136,28 @@ export class AgentToolService {
     const decorators = this.decorators.get(name);
     if (!decorators || decorators.length === 0) return entry;
     // Metadata belongs to the LIVE tool — the same rule `ToolRegistry.resolve` applies to `present`
-    // and `toModelOutput`. Two ways to match:
+    // and `toModelOutput`. Three ways to match:
     //   - identity: the tool this decorator was registered against is still live;
+    //   - same owner: `ctx.registerTool` is replace-by-owner, so a re-registration builds a new
+    //     object while the decorator keeps describing that owner's entry;
     //   - explicit incumbent intent (`followIncumbent`, used by core's built-ins): the decorator
     //     targets the seeded implementation, so it applies while that implementation is live —
     //     whether or not a user extension was shadowing the name when it registered, and after that
     //     shadow is removed (dropping it there made LSP diagnostics vanish for the rest of the
     //     session, including when LSP activated AFTER a startup shadow).
     // A decorator registered against an extension's tool never leaks onto the built-in once that
-    // extension is disabled: it has no incumbent intent, and `entry.tool` is then a different object.
-    // `liveTool !== undefined` keeps "registered before anything existed" meaning "wraps nothing".
+    // extension is disabled: it has no incumbent intent, and `entry.ownerId` is then a different
+    // owner. For `followIncumbent`, `liveTool !== undefined` keeps "registered before anything
+    // existed" meaning "wraps nothing".
     const incumbentLive = this.registry.isIncumbent(name);
     const applicable = decorators.filter(
       (decorator) =>
         decorator.liveTool === entry.tool ||
+        // Same owner: `ctx.registerTool` is replace-by-owner, so a re-registration builds a NEW
+        // tool object and the identity above goes permanently stale — the decorator silently
+        // stopped applying (no log, no error). One owner's decorator belongs to that owner's live
+        // entry, whichever object currently implements it.
+        decorator.ownerId === entry.ownerId ||
         (decorator.followIncumbent && incumbentLive && decorator.liveTool !== undefined)
     );
     if (applicable.length === 0) return entry;
@@ -166,7 +180,8 @@ export class AgentToolService {
     options: { followIncumbent?: boolean } = {}
   ): () => void {
     // Capture the live tool this decorator was written for. `undefined` (registered before the tool
-    // exists) means it applies to nothing, rather than to whatever takes the name later.
+    // exists) applies once the SAME owner registers it — the `ownerId` match in `resolve` covers
+    // that case — but never to whatever another owner later puts under the name.
     const liveTool = this.registry.resolve(toolName)?.tool;
     const entry = { ownerId, fn, liveTool, followIncumbent: options.followIncumbent === true };
     const list = this.decorators.get(toolName) ?? [];
@@ -206,15 +221,27 @@ export class AgentToolService {
   }
 
   /**
+   * Whether the live implementation is core's own — the seeded built-in OR a built-in extension's
+   * tool (LSP / skills / memory / code-mode / computer-use). This is the RENDERING question; see
+   * {@link AgentToolRegistry.isBuiltinImplementation}.
+   */
+  isBuiltinImplementation(name: string): boolean {
+    return this.registry.isBuiltinImplementation(name);
+  }
+
+  /**
    * The one presentation resolution rule: the live entry's descriptor, else the built-in table only
-   * for the implementation this agent was seeded with. A shadowing extension tool without its own
-   * `present` is undeclared rather than borrowing a descriptor for a different output shape.
+   * for a CORE implementation this agent was seeded with or a built-in extension registered. A
+   * shadowing extension tool without its own `present` is undeclared rather than borrowing a
+   * descriptor for a different output shape.
    */
   resolvePresentation(name: string): ToolPresentation | undefined {
     const declared = this.resolve(name)?.present;
-    // The built-in fallback is only for the SEEDED implementation: an extension shadowing a built-in
-    // name must not inherit its output schema (that is what `isIncumbent` answers).
-    const builtin = this.registry.isIncumbent(name) ? getBuiltinToolPresentation(name) : undefined;
+    // The built-in fallback is only for a CORE implementation: an extension shadowing a built-in
+    // name must not inherit its output schema (that is what the incumbent/built-in distinction
+    // answers). Built-in extensions register like any other extension, so `isIncumbent` alone
+    // dropped the header `summary` for every `lsp_*` / `memory_*` / skills tool.
+    const builtin = this.registry.isBuiltinImplementation(name) ? getBuiltinToolPresentation(name) : undefined;
     if (!builtin) return declared;
     if (!declared) return builtin;
     // Field-wise merge: the tool's own declaration wins, the built-in table supplies what it does
@@ -229,8 +256,11 @@ export class AgentToolService {
       (name) => this.resolvePresentation(name)
     ).map((info) => ({
       ...info,
-      // The one field a host cannot derive from the name: which implementation is live.
-      origin: this.registry.isIncumbent(info.name) ? "builtin" : "extension",
+      // The one field a host cannot derive from the name: which implementation is live. A built-in
+      // extension's tool is core's own, so it must read as `builtin` here too — the app's compact
+      // fold and the remote publisher both derive "may a built-in renderer handle this row?" from
+      // this field, and answering `extension` made local and remote disagree.
+      origin: this.registry.isBuiltinImplementation(info.name) ? "builtin" : "extension",
     }));
   }
 
@@ -283,7 +313,7 @@ export class AgentToolService {
       toModelOutput: def.toModelOutput,
     });
 
-    this.registry.register(def.name, serverTool, ctx.ownerId, ctx.rank);
+    this.registry.register(def.name, serverTool, ctx.ownerId, ctx.rank, ctx.builtin);
     ctx.onToolsChanged?.();
   }
 

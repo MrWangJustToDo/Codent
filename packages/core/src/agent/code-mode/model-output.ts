@@ -14,9 +14,10 @@
  * Everything else keeps the persisted JSON text unchanged, so an ordinary script result is not
  * reshaped.
  *
- * Scope: `applyToolCompact` is skipped for subagents (`tool-compact-middleware`), so a subagent's
- * `execute_typescript` media still reaches the wire as text — the same pre-existing limit `read_file`
- * has on that path, not something this projection can reach.
+ * Scope: `applyToolCompact` runs for ROOT and CHILD runs alike, so this projection applies to a
+ * child run that holds the tool as well. (It used to be skipped for subagents; that limit is gone
+ * and this comment was the only place still claiming it. Subagents' read-only toolset normally
+ * excludes `execute_typescript`, so the lift is the same code path rather than a new capability.)
  */
 
 import { isContentPartArray } from "@tanstack/ai";

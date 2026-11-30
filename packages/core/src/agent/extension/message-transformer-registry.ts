@@ -184,7 +184,11 @@ export class MessageTransformerRegistry {
           );
           continue;
         }
-        current = result;
+        // The NEXT transformer gets its own copy: the one that just returned may keep — and cache —
+        // the array it produced, and an in-place edit by the next stage would then leak back into it
+        // (and be replayed on a later call). The contract is "exclusively owned for the duration of
+        // this call", which has to hold for every stage, not just the first.
+        current = result.map(cloneModelMessage);
       } catch (err) {
         // Drop the FAILED transformer's copy: a timeout is not cancellation (see
         // `callback-timeout`), so the transformer may still hold the array it was handed and mutate

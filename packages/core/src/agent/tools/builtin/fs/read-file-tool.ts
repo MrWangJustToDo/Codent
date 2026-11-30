@@ -17,7 +17,7 @@ import { formatReadFileToolResult } from "./read/format-result.js";
 import { scanTextWindow } from "./read/window.js";
 
 import type { TextWindowResult } from "./read/window.js";
-import type { FileStat } from "../../../../env/types";
+import type { FileStat } from "../../../../env/types.js";
 import type { UsageTracker } from "../../../../runtime-types/hosts.js";
 
 // ============================================================================

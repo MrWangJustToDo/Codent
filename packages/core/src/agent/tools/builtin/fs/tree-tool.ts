@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { getEnv, type CoreEnvFs } from "../../../../env";
-import { ExecutionError } from "../../../../env/types";
+import { ExecutionError } from "../../../../env/types.js";
 import { isAbortError, TOOL_CANCELLED_MESSAGE } from "../../../../runtime-types/abort.js";
 import { compareCodeUnits } from "../../../../utils/code-unit-order.js";
 import { headDisplayLines } from "../../../../utils/display-lines.js";

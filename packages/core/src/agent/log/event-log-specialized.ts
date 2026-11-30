@@ -9,12 +9,11 @@
  * so the marker and the implementation cannot drift.
  */
 
-import { truncateText } from "../../utils/text-truncation.js";
 import { backgroundWorkKind, backgroundWorkNoun } from "../jobs/background-work.js";
 
 import { eventError } from "./event-error.js";
 import { hookEchoesEnabled } from "./hooks-echo.js";
-import { readEventPayload as p, summarizePayload } from "./payload.js";
+import { readEventPayload as p, redactedPreview, summarizePayload } from "./payload.js";
 import { logCategorySchema } from "./schemas.js";
 
 import type { SessionDiagnosticArea } from "../../runtime-types/agent-event-payloads.js";
@@ -157,7 +156,7 @@ function logJobChanged(log: AgentLog, event: AgentEvent): void {
   const previous = typeof d.previousStatus === "string" ? d.previousStatus : undefined;
   const terminal = status !== "running";
   const exit = typeof d.exitCode === "number" ? ` (exit ${d.exitCode})` : "";
-  const label = typeof d.label === "string" ? ` — ${truncateText(d.label, 80)}` : "";
+  const label = typeof d.label === "string" ? ` — ${redactedPreview(d.label, 80)}` : "";
   // Both background kinds report through this one event, so the noun has to travel with it — a task
   // row logged as "Job job_x" would send anyone reading the timeline to the wrong surface.
   const kind = backgroundWorkKind(d.kind);

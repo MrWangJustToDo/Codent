@@ -45,6 +45,21 @@ A built-in declares `text` so full display shows a readable body (a session page
 results). Treating that as a row policy made every such tool permanently unfoldable in compact
 display — the mode whose purpose is density.
 
+#### Scenario: Core-shipped extension tools count as built-in for rendering
+
+- **WHEN** a tool is registered by a core-shipped extension (LSP, skills, memory, code-mode,
+  computer-use) through `ctx.registerTool`
+- **THEN** it is a built-in for the rendering rules above: compact display folds its body unless the
+  built-in table declares `keepRow` for that name, and the table supplies its header summary where
+  it has an entry
+
+Ownership SHALL be carried by the registration (the extension API marker), NOT inferred from
+dispatch `order`: `BUILTIN_EXTENSION_ORDER` is a value any extension may declare — the shipped
+`write-extension` skill recommends it — so keying ownership on the number let a third-party
+extension borrow the built-in descriptor of a name it shadows, which also changed plan mode's
+read/write classification. MCP is deliberately excluded: its tool names are server-defined, absent
+from the built-in table, and carry their own descriptor.
+
 #### Scenario: Extension tool with a result renderer keeps its row
 
 - **WHEN** a completed tool that is **not** a built-in has a result-text renderer

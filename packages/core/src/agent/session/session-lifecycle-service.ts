@@ -10,6 +10,12 @@ import { errorMessage } from "../../utils/errors.js";
 import { isCallbackTimeoutError, withCallbackTimeout } from "../extension/callback-timeout.js";
 
 import { isRestoreReadFailure, markRestoreReadFailure } from "./session-restore.js";
+import {
+  attachQueuedInput,
+  isSessionUnloadIncomplete,
+  markSessionUnloadIncomplete,
+  queuedInputOf,
+} from "./session-unload-failure.js";
 
 import type { SessionSwitchReason } from "../../runtime-types/agent-event-payloads.js";
 import type { QueuedMessagesSnapshot } from "../../runtime-types/session-payloads.js";
@@ -118,12 +124,20 @@ export class SessionLifecycleService {
     step("command previews", () => this.rt.sidecars.streamHub.endAllCommands());
     if (failures.length > 0) {
       // Report first, so a later throw cannot hide which steps failed.
-      this.rt.sidecars.warn?.("session unload completed with errors", { reason, failures });
+      this.warnSidecar("session unload completed with errors", { reason, failures });
     }
     if (critical.length > 0) {
       // The caller's recovery path (re-open the departure) is the right outcome: committing a
       // switch while the old pump/summarizer may still write is worse than not switching at all.
-      throw new Error(`Session unload could not stop ${critical.join(", ")}; the switch was aborted.`);
+      // Both facts travel on the error (`session-unload-failure.ts`): the marker tells recovery NOT
+      // to reload the transcript, and the queue snapshot is what the failed switch must give back —
+      // `stop()` already cleared it below, so nothing else can.
+      throw attachQueuedInput(
+        markSessionUnloadIncomplete(
+          new Error(`Session unload could not stop ${critical.join(", ")}; the switch was aborted.`)
+        ),
+        queued
+      );
     }
     return queued;
   }
@@ -339,7 +353,9 @@ export class SessionLifecycleService {
     const steer = queued?.steer.length ?? 0;
     const followUp = queued?.followUp.length ?? 0;
     if (steer + followUp === 0) return;
-    this.rt.sidecars.warn?.("Queued messages were dropped by the session switch", { steer, followUp });
+    // Commit-adjacent: a throwing sink must not turn "the switch succeeded, with one dropped
+    // message" into a failed `/new`.
+    this.warnSidecar("Queued messages were dropped by the session switch", { steer, followUp });
   }
 
   /** The post-commit tail of `/new` (also used by the committed-failure path). */
@@ -418,8 +434,61 @@ export class SessionLifecycleService {
   private async unloadCurrent(reason: SessionLifecycleReason): Promise<QueuedMessagesSnapshot> {
     // `stop` captures the queue synchronously, before its abort can clear it.
     const queued = this.stop(reason);
-    await this.rt.transcript.awaitPersistIdle();
+    try {
+      await this.rt.transcript.awaitPersistIdle();
+      await this.flushLeavingTranscript();
+    } catch (error) {
+      // Both steps are documented as non-throwing, but a host/fake that does throw must not cost the
+      // user their queued input: `stop()` already cleared it, and the caller recovers it from the
+      // error (see `session-unload-failure.ts`).
+      throw attachQueuedInput(error, queued);
+    }
     return queued;
+  }
+
+  /**
+   * Force the leaving transcript onto disk before the switch replaces it.
+   *
+   * `awaitPersistIdle` only drains writes that were already ENQUEUED: an idle agent queues nothing,
+   * and a write that failed earlier is not re-queued. The channel can therefore be ahead of disk,
+   * and this is the last moment that tail can be written — after adoption the tracker belongs to the
+   * target and the leaving id is gone.
+   *
+   * Uses `maybeSave` rather than a forced write: the tracker is marked only on a SUCCESSFUL write,
+   * so this doubles as the dirty check — a failed earlier write still differs and lands, while a
+   * transcript the drain just wrote is skipped instead of paying a second full dehydrate.
+   */
+  private async flushLeavingTranscript(): Promise<void> {
+    const messages = this.rt.transcript.getTranscriptMessages?.();
+    if (!messages || messages.length === 0) return;
+    try {
+      const landed = await this.rt.transcript.sessionPersistence.maybeSave(messages, "session-switch");
+      if (landed === false) {
+        // A refusal here is the one thing the flush exists to catch: silence would leave the tail
+        // unpersisted with only a debug-level `session:persist{written:false}` behind it.
+        this.warnSidecar("failed to persist the leaving session before switching", {
+          error: "the final transcript write was refused or failed",
+        });
+      }
+    } catch (error) {
+      // Best-effort: a disk failure must not abort the switch (the write's own error path already
+      // reports it). What must not happen is the SWITCH being why the tail is lost.
+      this.warnSidecar("failed to persist the leaving session before switching", { error: errorMessage(error) });
+    }
+  }
+
+  /**
+   * Report a switch-sidecar failure without letting the sink fail the transaction.
+   *
+   * `warn` reaches a host-provided sink; a throwing one turned a best-effort cleanup failure into a
+   * failed switch, the opposite of what every caller here documents.
+   */
+  private warnSidecar(message: string, data?: Record<string, unknown>): void {
+    try {
+      this.rt.sidecars.warn?.(message, data);
+    } catch {
+      // Nothing else to do — the original outcome is what the caller must see.
+    }
   }
 
   private async newSessionInner(reason: "session-new"): Promise<SessionData> {
@@ -479,8 +548,13 @@ export class SessionLifecycleService {
           } catch {
             // Best-effort recovery: the original failure is what the caller must see.
           }
-          if (queued) this.rt.transcript.getChatController()?.restoreQueuedMessages(queued);
         }
+        // Outside `if (current)`: the queue belongs to the chat controller, not to the departure's
+        // session record (a bootstrap stand-in has none), and `stop()` already cleared it.
+        // A CRITICAL unload failure throws before `unloadCurrent` can return the snapshot, so it
+        // travels on the error.
+        const restored = queued ?? queuedInputOf(error);
+        if (restored) this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
       }
       throw error;
     }
@@ -664,7 +738,10 @@ export class SessionLifecycleService {
         // `recoverLeavingSession` re-reads the transcript from disk; the queue is in-memory only
         // and is not part of that record, so restore it explicitly. Only on the non-commit path:
         // a post-commit failure kept the target, and the departure's queue does not belong to it.
-        if (queued) this.rt.transcript.getChatController()?.restoreQueuedMessages(queued);
+        // A critical unload failure throws before `unloadCurrent` returns, so the snapshot comes
+        // from the error.
+        const restored = queued ?? queuedInputOf(error);
+        if (restored) this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
       }
       throw error;
     }
@@ -699,6 +776,27 @@ export class SessionLifecycleService {
     // A failure after the read may have applied the target's model/mode/UI, so that case still
     // reloads (and the disk record is authoritative because writes were drained before the load).
     if (isRestoreReadFailure(cause)) return;
+    // A critical producer could not be stopped, so it may STILL be writing the live channel, and the
+    // switch did not commit, so the lease generation never moved and that producer cannot see it is
+    // stale. Reloading the disk record here swaps the channel under it, and it finalizes a half turn
+    // into the reloaded transcript. Nothing was adopted either, so the live state already is the
+    // departure's: re-assert the parked interaction state and keep the transcript.
+    if (isSessionUnloadIncomplete(cause)) {
+      try {
+        // The LIVE channel, not `SessionData.uiMessages`: the latter is only refreshed on persist,
+        // and this path throws before the leaving transcript's flush — so the newest part (possibly
+        // the very `ask_user` / approval the re-assert is for) is not in it. An empty channel falls
+        // back to the snapshot rather than clearing the parked state.
+        const live = this.rt.transcript.getSessionData();
+        const transcript = this.rt.transcript.getTranscriptMessages?.();
+        const messages = transcript && transcript.length > 0 ? transcript : live?.uiMessages;
+        if (messages) this.rt.run.syncInteractionStateFromUIMessages?.(messages);
+        this.rt.transcript.refreshState();
+      } catch {
+        // Best-effort: the caller still receives the original failure.
+      }
+      return;
+    }
     try {
       await this.rt.transcript.sessionPersistence.restore(leavingId, { repairRuntime: false, silent: true });
     } catch (error) {

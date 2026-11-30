@@ -224,6 +224,28 @@ export async function runManualCompact(
   if (!channel) {
     return { ok: false, error: "Agent UI channel not available" };
   }
+  const owned = () => host.compactions.isCurrent(host.lease);
+  // A caller-supplied transcript replaces the live channel below. Every failure BEFORE the
+  // summarizer applies must put it back: otherwise the next persist writes a transcript the caller
+  // only meant as compaction input, and the previous conversation is gone.
+  //
+  // The guard is deliberately NOT the compaction lease: `abortActive` clears the lease BEFORE it
+  // aborts the signal, so on a user cancel (Esc) `owned()` is already false — gating on it made
+  // exactly the cancel path a no-op. What must not be rolled back is a DIFFERENT conversation, so
+  // the check is "same channel, same session generation".
+  const previousMessages = options?.messages?.length ? channel.getMessages() : undefined;
+  const generation = channel.getSessionGeneration?.();
+  /**
+   * Whether a checkpoint (or a completion) has been applied. Past that point the channel no longer
+   * holds the caller's input, so a failure in the tail must not "roll back" to it.
+   */
+  let landed = false;
+  const restoreInput = (): void => {
+    if (!previousMessages || landed) return;
+    if (host.getUI() !== channel) return;
+    if (channel.getSessionGeneration?.() !== generation) return;
+    channel.setMessages(previousMessages);
+  };
 
   if (options?.messages?.length) {
     // A caller-supplied transcript is user text: it must not be able to install a forged
@@ -246,6 +268,7 @@ export async function runManualCompact(
   );
   const messages = getModelVisibleMessages(allModelMessages, keepOptions);
   if (messages.length === 0) {
+    restoreInput();
     return { ok: false, error: "No messages to compact" };
   }
 
@@ -254,11 +277,13 @@ export async function runManualCompact(
   const tokensBeforeEstimate = estimateTokens(messages);
   const actualTokens = host.usage.getContextFillTokens();
   const abortSignal = host.lease.signal;
-  const owned = () => host.compactions.isCurrent(host.lease);
 
   // The lease was claimed (status published) before this function was entered; a stale caller must
   // not apply anything to the transcript that replaced the one it started on.
-  if (!owned()) return { ok: false, error: "Compaction aborted" };
+  if (!owned()) {
+    restoreInput();
+    return { ok: false, error: "Compaction aborted" };
+  }
 
   try {
     const result = await autoCompact(messages, host.compactionConfig || {}, host.id, manager, {
@@ -272,6 +297,7 @@ export async function runManualCompact(
     // The session may have switched while the summarizer was finishing. Do not apply a summary
     // to the transcript that replaced the one this compaction started on.
     if (!owned() || abortSignal?.aborted) {
+      restoreInput();
       host.compactions.release(host.lease);
       return { ok: false, error: "Compaction aborted" };
     }
@@ -285,20 +311,25 @@ export async function runManualCompact(
 
     if (!applied) {
       if (abortSignal?.aborted) {
+        restoreInput();
         host.compactions.release(host.lease);
         return { ok: false, error: "Compaction aborted" };
       }
       // The summarizer boundary tags its own cancel; a bare `skipped` here reported a cancel as
       // "Nothing to compact" with `ok: true` (remote/ACP treated it as completed).
       if (result.aborted) {
+        restoreInput();
         host.compactions.release(host.lease);
         return { ok: false, error: "Compaction aborted" };
       }
       if (result.error) {
+        restoreInput();
         host.compactions.finish(host.lease, { status: "failed", error: result.error });
         return { ok: false, error: result.error };
       }
-      // No progress: restore the status, but report nothing (a no-op is not a completion).
+      // No progress: restore the status, but report nothing (a no-op is not a completion). The
+      // caller's input is dropped here too — nothing was compacted, so it was never adopted.
+      restoreInput();
       host.compactions.finish(host.lease, { status: "skipped" });
       return {
         ok: true,
@@ -313,6 +344,11 @@ export async function runManualCompact(
       host.compactions.release(host.lease);
       return { ok: false, error: "Compaction aborted" };
     }
+
+    // Past this point the checkpoint IS on the channel: a failure in the tail (a host writer, the
+    // persist, the window seed) must not roll the transcript back to the caller's input, which
+    // would leave the summary applied and the window usage measuring a transcript that is gone.
+    landed = true;
 
     const tokensBefore = result.tokensBefore ?? tokensBeforeEstimate;
     const tokensAfter = result.tokensAfter;
@@ -343,11 +379,13 @@ export async function runManualCompact(
     if (isCompactionCancel(error, host.lease.signal)) {
       // A cancel already took the status (and invalidated the lease); `release` is the no-op case
       // where the summarizer itself threw an abort without one.
+      restoreInput();
       host.compactions.release(host.lease);
       return { ok: false, error: "Compaction aborted" };
     }
     const err = toError(error);
     // A cancel is silent (the auto path does the same); a real failure is not.
+    restoreInput();
     host.compactions.finish(host.lease, { status: "failed", error: err.message });
     return { ok: false, error: `Compaction failed: ${err.message}` };
   }

@@ -40,12 +40,15 @@ assert.equal(last.runId, "run-1", "runId is resolved from the owning agent");
 assert.equal(last.sessionId, "ses_1", "sessionId is resolved from the owning agent");
 assert.equal(last.agentId, "child");
 
-// A retained replay is a snapshot of the past and must not inherit the CURRENT run id.
+// A retained replay is a snapshot of the past and must not inherit the CURRENT run id — but the
+// session id IS current (it describes the agent the frame is delivered to), and leaving it out made
+// the first frame of a replay un-attributable while `session.subscribe()`'s replay carried it.
 child.retain("session:start", () => ({ cwd: "/old" }));
 const replayed = [];
 child.on("session:start", (event) => replayed.push(event));
 assert.equal(replayed.length, 1, "retained value replays immediately");
 assert.equal(replayed[0].runId, undefined, "a retained replay carries no run id");
+assert.equal(replayed[0].sessionId, "ses_1", "but it carries the delivering agent's current session");
 
 scope.delete("child");
 const fresh = scope.of("child", "a");

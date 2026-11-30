@@ -617,7 +617,15 @@ export class DefaultAgentEventBus implements AgentEventBus {
     type: T,
     payload: AgentEvent<T>["payload"],
     meta?: AgentEventMetaInput,
-    /** Retained replay must not inherit the CURRENT run/session of the node it came from. */
+    /**
+     * Whether a retained replay may inherit the node's CURRENT run.
+     *
+     * A replay is a snapshot of the past, so the run id must not be stamped (it would lie about
+     * which run produced the value). `sessionId` is different: it describes the agent the frame is
+     * being delivered to right now, and leaving it out made the FIRST frame of
+     * `bus.on(type, handler, { replay: true })` un-attributable while `session.subscribe()`'s
+     * replay carried it — a consumer filtering on `event.sessionId` silently dropped that frame.
+     */
     resolveOwnMeta = true
   ): AgentEvent<T> {
     // A scope under another AGENT is a child scope; a scope under the synthetic root node is a root
@@ -628,21 +636,22 @@ export class DefaultAgentEventBus implements AgentEventBus {
     const parentNode = node.parent;
     const parentId = meta?.parentId ?? (parentNode && parentNode.parent !== null ? parentNode.id : undefined);
     const agentId = meta?.agentId ?? node.id;
-    // Resolve only what the caller left out: an explicit envelope always wins, and a retained
-    // replay is a snapshot of the past (stamping it with the agent's current run would be a lie).
+    // Resolve only what the caller left out: an explicit envelope always wins. `sessionId` is
+    // resolved even for a replay (it is the delivering agent's current session); `runId` is not
+    // (see `resolveOwnMeta`).
     const resolved =
-      resolveOwnMeta && (meta?.runId === undefined || meta?.sessionId === undefined)
-        ? this.resolveMeta?.(agentId)
-        : undefined;
+      meta?.sessionId === undefined || meta?.runId === undefined ? this.resolveMeta?.(agentId) : undefined;
     const sessionId = meta?.sessionId ?? resolved?.sessionId;
     // `sessionId` and `runId` are one identity: an explicit session that is not the resolved one
     // (a late save for the session a `/resume` just left) must not inherit the CURRENT run. The
     // telemetry funnel already suppresses it; resolving it again here put it back.
     const runId =
       meta?.runId ??
-      (meta?.sessionId !== undefined && resolved?.sessionId !== undefined && meta.sessionId !== resolved.sessionId
+      (!resolveOwnMeta
         ? undefined
-        : resolved?.runId);
+        : meta?.sessionId !== undefined && resolved?.sessionId !== undefined && meta.sessionId !== resolved.sessionId
+          ? undefined
+          : resolved?.runId);
     return {
       type,
       ts: meta?.ts ?? Date.now(),

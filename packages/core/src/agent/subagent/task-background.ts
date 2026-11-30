@@ -69,8 +69,14 @@ export interface StartBackgroundTaskInput {
    * Serial spawn, used only when no pre-fork seat is registered for this call (the middleware
    * normally spawned one at `TOOL_CALL_END`). The signal is the background run's OWN controller — not
    * the parent run's — so a parent abort cannot kill work it was told to leave running.
+   *
+   * The child id is supplied by the caller ({@link serialSubagentId}) rather than generated inside
+   * this closure, because the `running` handle returned to the model is built synchronously, before
+   * the serial spawn is ever invoked, and it must name the run it started.
    */
   spawn: (abortSignal: AbortSignal) => Promise<SubagentResult>;
+  /** The id {@link spawn} will use. Only read when no pre-fork seat exists for the call. */
+  serialSubagentId: string;
 }
 
 /**
@@ -96,16 +102,22 @@ export interface StartBackgroundTaskInput {
  * The settle itself is unconditional (`finally`): a footer row that never ends and an unhandled
  * rejection are the same bug seen from two sides, and `buildTaskOutput` really can throw (its disk
  * cache write goes through CoreEnv).
+ *
+ * Returns the id the `running` handle should name — the pre-forked child's once a concurrency slot
+ * admitted it, else the id the serial spawn will use — or `undefined` while a pre-fork seat is
+ * still queued (no child exists yet, so naming one would point the row at nothing).
  */
-export function startBackgroundTask(input: StartBackgroundTaskInput): void {
+export function startBackgroundTask(input: StartBackgroundTaskInput): string | undefined {
   const { managed, coreEnv, toolCallId, label } = input;
   const runs = subagentRuns(managed);
   const run = runs.beginBackground({ toolCallId, label });
   const epoch = run.epoch;
 
+  let started: { promise: Promise<SubagentResult>; preforked: boolean };
   let settled: Promise<SubagentResult>;
   try {
-    settled = detachOrStart(runs, input);
+    started = detachOrStart(runs, input);
+    settled = started.promise;
   } catch (error) {
     // Registration refused: settle the row we just opened instead of handing back a handle nobody
     // holds, then report the failure to the model through the tool call.
@@ -121,6 +133,8 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): void {
     (result) => finalize(result),
     (error: unknown) => finalize(null, error)
   );
+
+  return started.preforked ? runs.prefork.spawnedSubagentId(toolCallId) : input.serialSubagentId;
 
   async function finalize(result: SubagentResult | null, error?: unknown): Promise<void> {
     try {
@@ -206,10 +220,13 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): void {
  * Both end up detached, which is what keeps run-lifecycle discards (`abortAll`) away from it: a
  * background task is only stopped by the session-switch path.
  */
-function detachOrStart(runs: SubagentRuns, input: StartBackgroundTaskInput): Promise<SubagentResult> {
+function detachOrStart(
+  runs: SubagentRuns,
+  input: StartBackgroundTaskInput
+): { promise: Promise<SubagentResult>; preforked: boolean } {
   const { toolCallId } = input;
   const detached = runs.prefork.detach(toolCallId);
-  if (detached) return detached;
+  if (detached) return { promise: detached, preforked: true };
 
   const controller = new AbortController();
   runs.prefork.start(
@@ -223,7 +240,7 @@ function detachOrStart(runs: SubagentRuns, input: StartBackgroundTaskInput): Pro
     // reporting a running handle for a run nobody holds.
     throw new Error(`Background task ${toolCallId} could not be registered`);
   }
-  return started;
+  return { promise: started, preforked: false };
 }
 
 /**

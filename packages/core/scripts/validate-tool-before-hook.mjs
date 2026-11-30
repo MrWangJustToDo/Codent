@@ -41,6 +41,43 @@ const srcRoot = resolve(here, "../src");
   assert.equal(produced, 2, "clear() starts a new conversation's ledger");
 }
 
+// --- a stale settle does not evict the next turn's entry --------------------
+//
+// `clear()` drops the in-flight map at a phase boundary, and a provider REUSES tool-call ids across
+// requests (`call_0`). The old `.finally` deleted by key only, so the first producer settling after
+// the boundary removed the NEW entry registered under the same id — both seams then missed it and
+// the interceptor chain ran a second time (double side effects, double metering).
+{
+  const ledger = new ToolBeforeHookLedger();
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const first = ledger.runOnce("call-0", async () => {
+    await firstGate;
+    return { skip: false };
+  });
+
+  ledger.clear(); // phase boundary while the first producer is still running
+
+  let producedSecond = 0;
+  const second = ledger.runOnce("call-0", async () => {
+    producedSecond += 1;
+    return { skip: true };
+  });
+
+  releaseFirst();
+  await first; // the stale producer settles AFTER the new entry exists
+
+  const joined = await ledger.runOnce("call-0", async () => {
+    producedSecond += 1;
+    return { skip: false };
+  });
+  assert.equal(producedSecond, 1, "the second seam joins the live entry instead of re-running the chain");
+  assert.equal(joined.skip, true, "and sees the live verdict");
+  await second;
+}
+
 // --- the emitter maps the event fields onto the outcome ---------------------
 {
   let emitted = 0;

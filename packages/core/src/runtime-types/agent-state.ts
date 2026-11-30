@@ -98,7 +98,15 @@ export function projectAgentStatus(state: AgentState): AgentStatus {
   }
 
   if (state.outcome === "completed") return "completed";
-  if (state.lifecycle === "busy") return "running";
+  // A `busy` lifecycle with no run and no wait is a transient axis set, not a running turn:
+  // `pause` accepts an idle agent (a host may assert a question before its part is visible) and
+  // `resume` only clears the wait. Projecting that as `running` left a spinner with no pump behind
+  // it — `clearUnbackedWait` only fires for parked statuses, `stop()` finds nothing to abort, and
+  // `isWakeableStatus("running")` is false, so nothing ever corrected it (and `isIdle()` stayed
+  // false, handing extensions a stale run signal). `onRunFinish` can still settle the axes; this
+  // VIEW must not claim work is in flight.
+  //
+  // Everything above already returned for a non-idle `run`, so this is the only way to reach here.
   return "idle";
 }
 
@@ -122,7 +130,9 @@ export function isSettledCompletion(state: Pick<AgentState, "outcome" | "wait">)
 
 /** Active = a run is in flight or the session is parked on a human. */
 export function isActiveState(state: AgentState): boolean {
-  return state.wait !== "none" || (state.lifecycle === "busy" && state.outcome === "none");
+  // `busy` alone is not enough: `pause` accepts an idle agent and `resume` only clears the wait, so
+  // `busy + idle + no wait` is a real axis set that holds no work at all.
+  return state.wait !== "none" || (state.lifecycle === "busy" && state.run !== "idle" && state.outcome === "none");
 }
 
 // ============================================================================

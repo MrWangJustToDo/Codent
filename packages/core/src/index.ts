@@ -34,7 +34,7 @@ export {
 // LSP transport (optional, Node.js only — feature-detected by LSP extension)
 // ============================================================================
 
-export type { LspServerConfig, LspConnection, LspMessage, LspRequestOptions } from "./env/lsp";
+export type { LspServerConfig, LspConnection, LspMessage, LspRequestOptions } from "./env/lsp.js";
 export type { LspConnectionFactory } from "./env";
 
 // ============================================================================
@@ -459,16 +459,16 @@ export type { TaskOutput } from "./agent/subagent/task-tool.js";
 // CoreEnv errors & workspace I/O types (node / server adapters)
 // ============================================================================
 
-export { FileError, ExecutionError } from "./env/types";
+export { FileError, ExecutionError } from "./env/types.js";
 // `deleteSession` refuses a log another process holds, and that is a HOST-facing distinction (retry
 // later vs. broken), not an internal detail: a host that only sees a boolean cannot tell the two
 // apart, and a transport that stringifies the error loses the class.
-export { SessionLockedError } from "./agent/persistence/session-lock";
+export { SessionLockedError } from "./agent/persistence/session-lock.js";
 // Typed rejection of an extension model completion: callers branch on `code`, so the class has to be
 // reachable from the public entry (same precedent as the adapter errors above).
 export { ExtensionLlmError, type ExtensionLlmErrorCode } from "./agent/extension/extension-llm-error.js";
 export type { CoreEnvExecFileOptions } from "./env";
-export type { CoreEnvShellInfo } from "./env/types";
+export type { CoreEnvShellInfo } from "./env/types.js";
 export type {
   FileEntry,
   FileStat,
@@ -477,7 +477,7 @@ export type {
   CommandJobStatus,
   StartCommandOptions,
   StartCommandHandle,
-} from "./env/types";
+} from "./env/types.js";
 
 // ============================================================================
 // Extension types (Session-safe). Loaders/runners stay package-private / `dev.ts`.

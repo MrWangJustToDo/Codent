@@ -87,7 +87,8 @@ export const BUILTIN_PRESENTATION: Partial<Record<BuiltinToolName, BuiltinPresen
   complete_plan: { category: "other", keepRow: true, detailed: true },
   create_plan: { category: "other" },
   update_plan: { category: "other" },
-  // Subagent marker: structured ("summary phase unlocked"), so it owns its row.
+  // Subagent marker: structured ("summary phase unlocked"), but it does NOT own a row — it has no
+  // `text`/`keepRow`, so compact display folds it like any other body-less tool.
   begin_summary: { category: "other" },
 };
 

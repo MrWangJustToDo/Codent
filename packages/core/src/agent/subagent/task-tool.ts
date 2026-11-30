@@ -217,18 +217,23 @@ Example use cases:
       // not a spawn — which is why the completion path can reuse the exact same result shaping.
       if (run_in_background) {
         if (!parentManaged) throw new Error("Background tasks require a live parent agent");
-        startBackgroundTask({
+        // The id the serial fallback (no pre-fork seat) will run under. Generated here because the
+        // returned handle is built synchronously, before that spawn is invoked, and the row must
+        // name the run it started rather than always saying "queued".
+        const serialSubagentId = generateId("subagent", { exists: (id) => manager.getAgent(id) != null });
+        const runningId = startBackgroundTask({
           managed: parentManaged,
           coreEnv,
           toolCallId,
           label: taskLabel({ prompt, description }),
           input: { prompt, description },
+          serialSubagentId,
           // Serial fallback (no pre-fork seat): still capped by the coordinator's window inside
           // `startBackgroundTask`, and driven by its own controller so a parent abort cannot end it.
           spawn: (signal) =>
             runSubagent(
               {
-                subagentId: generateId("subagent", { exists: (id) => manager.getAgent(id) != null }),
+                subagentId: serialSubagentId,
                 prompt,
                 description,
                 parentAgentId,
@@ -240,7 +245,7 @@ Example use cases:
               { manager }
             ),
         });
-        return runningTaskOutput();
+        return runningTaskOutput(runningId);
       }
 
       // Prefer the subagent's own wall-clock run duration — for pre-forked

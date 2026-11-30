@@ -157,9 +157,11 @@ async function activateMcp(
       //
       // The flags are the ones the renderer actually branches on, not preferences:
       //   keepRow  — the row survives compact display instead of folding into a count
-      //   detailed — `ToolOutputView` only skips its "no renderer" guard for a detailed
-      //              tool; with keepRow alone `isDetailed` is false and the block is
-      //              dropped even though the row is kept
+      //   detailed — asks for a full-display body. It does NOT by itself paint one:
+      //              `shouldRenderResultBlock` also requires non-empty output, and this tool declares
+      //              no `text` renderer, so an MCP row renders header-only in both densities. The flag
+      //              is kept for catalog consistency (this host's `hasDetailedOutputBlock` treats
+      //              `keepRow` as implied `detailed`; other consumers read the fields independently).
       // `category` is deliberately generic: an MCP name is server-defined, so nothing
       // here can tell whether the call was a read or a write, and a wrong bucket
       // misreports what happened. No `text` renderer — that field claims a single

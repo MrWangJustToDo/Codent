@@ -5,7 +5,7 @@
 import { mediaPartTypeForMime } from "../../../../media/types.js";
 
 import type { ResolvedCoreEnv } from "../../../../../env";
-import type { FileStat } from "../../../../../env/types";
+import type { FileStat } from "../../../../../env/types.js";
 
 export type ReadFileType = "text" | "image" | "pdf" | "directory" | "binary";
 

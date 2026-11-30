@@ -14,6 +14,7 @@ import {
   agentStreamWindowFromSnapshot,
   emptyAgentStreamDisplayWindow,
   emptyAgentStreamLineBuffer,
+  MAX_COMPLETED_TASK_ENTRIES,
   renderAgentStreamDisplayRows,
   agentStreamKey,
 } from "../dist/dev.mjs";
@@ -207,6 +208,28 @@ import {
   assert.equal(clears.includes("pruned-0"), true, "a pruned command still receives tool:clear");
   assert.equal(clears.includes("pruned-17"), true);
   unsub();
+}
+
+// --- task previews: bounded entry count (the newest is kept and counted) ---
+{
+  const hub = new AgentStreamHub();
+  for (let i = 0; i < 18; i++) {
+    const key = agentStreamKey("task", `task-${i}`);
+    hub.reset({ source: "task", toolCallId: `task-${i}` });
+    hub.append(key, `summary-${i}`);
+    hub.end(key);
+  }
+  const retained = hub.listSnapshots().filter((snapshot) => snapshot.source === "task");
+  assert.equal(
+    retained.length,
+    MAX_COMPLETED_TASK_ENTRIES,
+    "completed task previews are capped at the exported maximum (the newest is kept)"
+  );
+  assert.equal(hub.getSnapshot(agentStreamKey("task", "task-0")), null, "the oldest completed task is evicted");
+  assert.ok(
+    hub.getSnapshot(agentStreamKey("task", "task-17")),
+    "and the task that just ended is never the one dropped"
+  );
 }
 
 // --- reset / restore cleanup ---

@@ -254,6 +254,17 @@ export class TaskPreforkCoordinator {
   }
 
   /**
+   * The most recent subagent id recorded for this call's run, if one has been recorded.
+   *
+   * `undefined` means the seat exists but has not been admitted yet (the child is genuinely queued),
+   * which is what lets the `running` handle say "queued" instead of naming a run that does not exist.
+   * The LAST id wins: `spawned` can hold an orphan from a discarded eager run before the live one.
+   */
+  spawnedSubagentId(toolCallId: string): string | undefined {
+    return (this.detached.get(toolCallId) ?? this.entries.get(toolCallId))?.spawned.at(-1);
+  }
+
+  /**
    * Move a registered pre-fork out of the discard / join paths, so it outlives the run that started
    * it. Returns its promise (the caller attaches the completion handler), or `null` when nothing is
    * registered for that call — the serial fallback then starts one and detaches it.

@@ -1,5 +1,3 @@
-import { truncateText } from "../../utils/text-truncation.js";
-
 import { eventError } from "./event-error.js";
 import {
   DEFAULT_EVENT_LOG_RULES,
@@ -8,7 +6,7 @@ import {
   type EventLogRule,
 } from "./event-log-rules.js";
 import { SPECIALIZED_EVENT_LOG_HANDLERS } from "./event-log-specialized.js";
-import { MAX_LOG_MESSAGE_CHARS, readEventPayload as p, summarizePayload } from "./payload.js";
+import { MAX_LOG_MESSAGE_CHARS, readEventPayload as p, redactedPreview, summarizePayload } from "./payload.js";
 
 import type { AgentEvent, AgentEventBus, AgentEventType } from "../agent-event-bus";
 import type { AgentLog } from "../agent-log/agent-log.js";
@@ -76,7 +74,13 @@ function writeLog(log: AgentLog, rule: EventLogRule, event: AgentEvent, message:
   // `data` strings are bounded by `summarizePayload`; the message itself is truncated at the seam
   // (`AgentLog.log`) for EVERY writer. It is bounded again here because this text is also reused
   // as the `error` message below, and an error object's `message` is not bounded by the schema.
-  message = truncateText(message, MAX_LOG_MESSAGE_CHARS);
+  //
+  // REDACT BEFORE CUTTING: many formatters splice raw payload text into the message
+  // (`agent:stream-error`, `agent:tool-error`, `subagent:error`, …). Cutting first left a
+  // credential straddling the 400-char boundary as a fragment too short for its own pattern, which
+  // the seam then could not recognize. `redactedPreview` is the one helper for that order (bounded
+  // scan included), so the bridge cannot drift from the formatters that use it.
+  message = redactedPreview(message, MAX_LOG_MESSAGE_CHARS);
 
   // One shape for every fault row: the LEVEL decides how loud a line is, never whether the
   // structured `entry.error` exists. Building it only for `level === "error"` meant every

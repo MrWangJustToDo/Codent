@@ -20,7 +20,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { keepsCompactRow } from "../dist/dev.mjs";
+import { AgentToolService, BUILTIN_EXTENSION_ORDER, keepsCompactRow } from "../dist/dev.mjs";
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 const TABLE_FILE = join(SRC, "agent/tools/presentation/builtin.ts");
@@ -182,6 +182,151 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
     "the identity, not the name, decides: an incumbent 'extension name' folds"
   );
 }
+// ============================================================================
+// "Built-in" for RENDERING includes core's own extensions
+// ============================================================================
+// LSP / skills / memory / code-mode / computer-use register through `ctx.registerTool`, so their
+// owner is the extension even though the tool is core's own. Reading `isIncumbent` for the
+// rendering contract classified every one of them as a third-party extension: their `text` never
+// folded in compact mode (contradicting the rule in `row-rules.ts`) and the built-in header
+// `summary` was never merged, so `lsp_diagnostics` lost its "N errs" line.
+{
+  const def = (name) => ({
+    name,
+    description: "probe",
+    inputSchema: { type: "object" },
+    execute: async () => ({}),
+    present: { category: "searches", text: () => "body" },
+  });
+
+  const coreOwned = new AgentToolService();
+  coreOwned.register(def("lsp_diagnostics"), { ownerId: "codent-lsp", builtin: true });
+  assert.equal(
+    coreOwned.isBuiltinImplementation("lsp_diagnostics"),
+    true,
+    "a core-shipped extension's registration is a built-in IMPLEMENTATION"
+  );
+  assert.equal(
+    typeof coreOwned.resolvePresentation("lsp_diagnostics")?.summary,
+    "function",
+    "the built-in table's summary is merged for core's own extension tools"
+  );
+
+  // A USER extension shadowing the same name must stay an extension: its `text` is its whole
+  // result, so folding it would hide the output, and it must not inherit the built-in schema.
+  const userOwned = new AgentToolService();
+  userOwned.register(def("lsp_diagnostics"), { ownerId: "my-ext" });
+  assert.equal(userOwned.isBuiltinImplementation("lsp_diagnostics"), false);
+  assert.equal(
+    userOwned.resolvePresentation("lsp_diagnostics")?.summary,
+    undefined,
+    "a shadowing user extension does not inherit the built-in summary"
+  );
+
+  // DECLARING the built-in dispatch order is not ownership. This case does not reproduce a HEAD
+  // defect — it pins the REJECTED alternative (keying ownership on `rank.order`), because the
+  // shipped `write-extension` skill recommends `order: -100` to every third-party author. Under that
+  // mistaken predicate a user extension borrowed the descriptor of a name it shadows, which also
+  // flipped plan mode's read/write classification.
+  const disguised = new AgentToolService();
+  disguised.register(def("read_file"), {
+    ownerId: "my-ext",
+    rank: { order: BUILTIN_EXTENSION_ORDER, seq: 1 },
+  });
+  assert.equal(
+    disguised.isBuiltinImplementation("read_file"),
+    false,
+    "dispatch order cannot make a third-party registration 'core's own'"
+  );
+  assert.equal(
+    disguised.resolvePresentation("read_file")?.summary,
+    undefined,
+    "and it cannot borrow the built-in descriptor of the name it shadows"
+  );
+
+  // The presentation CATALOG is what remote hosts and the app read (`origin`), so the predicate has
+  // to be the same one there — a divergence made local and remote render the same row differently.
+  assert.equal(
+    coreOwned.catalog().find((entry) => entry.name === "lsp_diagnostics")?.origin,
+    "builtin",
+    "a core-shipped extension's tool is published as builtin"
+  );
+  assert.equal(
+    disguised.catalog().find((entry) => entry.name === "read_file")?.origin,
+    "extension",
+    "and declaring the built-in order does not change that"
+  );
+  // Row policy follows the same answer: a core-owned body folds; a shadowing extension's text is its
+  // whole result and keeps its row.
+  assert.equal(
+    keepsCompactRow(
+      "lsp_diagnostics",
+      (name) => coreOwned.resolvePresentation(name),
+      (name) => coreOwned.isBuiltinImplementation(name)
+    ),
+    false,
+    "a core-shipped extension's body folds in compact display"
+  );
+  assert.equal(
+    keepsCompactRow(
+      "read_file",
+      (name) => disguised.resolvePresentation(name),
+      (name) => disguised.isBuiltinImplementation(name)
+    ),
+    true,
+    "a shadowing extension keeps its row"
+  );
+}
+
+// ============================================================================
+// Wiring: bootstrap marks core's own extensions
+// ============================================================================
+// `isBuiltinImplementation` reads the registration's `builtin` flag, which the runner derives from
+// the API marker. A forgotten wrap therefore silently reverts LSP / memory / skills rows to
+// "third-party" — the exact regression this file guards — so the wiring is pinned too.
+{
+  const bootstrapSource = readFileSync(join(SRC, "managers/agent-bootstrap.ts"), "utf8");
+  for (const factory of [
+    "createLspExtension",
+    "createSkillsExtension",
+    "createMemoryExtension",
+    "createCodeModeExtension",
+    "createComputerUseExtension",
+  ]) {
+    assert.ok(
+      new RegExp(`markBuiltinExtension\\(\\s*${factory}\\(`).test(bootstrapSource),
+      `${factory} must be marked as a core-shipped extension`
+    );
+  }
+  // MCP tools are third-party schemas (`mcp__…`) with no built-in table entry, and marking them
+  // would hand their rows to `formatToolOutput`'s name-keyed formatters.
+  assert.ok(
+    !/markBuiltinExtension\(\s*createMcpExtension\(/.test(bootstrapSource),
+    "the MCP extension is not marked: its tools are not built-in names"
+  );
+
+  // The mark is only half the chain — the flag has to travel through three more hops. TS allows a
+  // callback to ignore an extra argument, so dropping any of these compiles and silently reverts the
+  // rendering to "extension".
+  const runnerSource = readFileSync(join(SRC, "agent/extension/runner.ts"), "utf8");
+  assert.match(
+    runnerSource,
+    /onRegisterTool\?\.\(def, extensionId, rank, this\.isBuiltinExtensionId\(extensionId\)\)/,
+    "the runner forwards the marker to the registration callback"
+  );
+  assert.match(
+    bootstrapSource,
+    /onRegisterTool: \(def, ownerId, rank, builtin\)[\s\S]{0,120}?publishCatalog: false, builtin\s*\}\)/,
+    "the bootstrap hands it to the tool service"
+  );
+  const toolServiceSource = readFileSync(join(SRC, "managers/services/agent-tool-service.ts"), "utf8");
+  assert.match(
+    toolServiceSource,
+    /registry\.register\(def\.name, serverTool, ctx\.ownerId, ctx\.rank, ctx\.builtin\)/,
+    "the tool service carries it into the registry entry"
+  );
+}
+
 console.log(
   `validate-tool-presentation: ok — ${table.size - DYNAMIC_TABLE_ONLY.size} declared at definition sites, ` +
     `${DYNAMIC_TABLE_ONLY.size} dynamic (table-owned)`

@@ -14,6 +14,7 @@
 
 import { errorMessage } from "../../utils/errors.js";
 import { buildAutoModePrompt } from "../approval/auto-mode-prompt.js";
+import { EXTENSION_ID_RE } from "../extension/extension-id.js";
 import { extensionSectionKind } from "../extension/turn-context.js";
 import { buildModeInactivePrompt, buildPlanModePrompt } from "../plan/plan-prompts.js";
 import { buildFrozenSystemPrompt } from "../prompt/frozen-system-prompt.js";
@@ -322,6 +323,10 @@ function stripExtensionSections(
   extensionId: string,
   notice?: string
 ): ExtensionTurnContextSection[] {
+  // A notice can arrive for an id the load path already refused (an instance in `error` state can
+  // still be disabled by a host). Writing its `<ctx kind="ext:<bad id>">` back into the snapshot is
+  // exactly what the notice setter refuses, so the strip (and the notice) is skipped here too.
+  if (!EXTENSION_ID_RE.test(extensionId)) return sections;
   // One definition of the kind id: this used to spell `ext:${extensionId}` itself, so a change to
   // the prefix/separator would silently stop stripping the disabled extension's sections.
   const prefix = extensionSectionKind(extensionId);

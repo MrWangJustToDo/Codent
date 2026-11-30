@@ -59,6 +59,7 @@ export { RunCoordinator, type RunToken } from "../agent/run/run-coordinator.js";
 export { CompactionService } from "../managers/services/compaction-service.js";
 export { SessionService } from "../managers/services/session-service.js";
 export { SessionLifecycleService } from "../agent/session/session-lifecycle-service.js";
+export { isSessionUnloadIncomplete } from "../agent/session/session-unload-failure.js";
 export { MemoryService } from "../managers/services/memory-service.js";
 export { ExtensionRegistryService } from "../managers/services/extension-registry-service.js";
 export { AgentCommandService } from "../managers/services/agent-command-service.js";

@@ -11,7 +11,7 @@
  * already uses for `run_command` timeouts.
  */
 
-import { ExecutionError } from "../../../env/types";
+import { ExecutionError } from "../../../env/types.js";
 import { abortError, TOOL_CANCELLED_MESSAGE } from "../../../runtime-types/abort.js";
 
 export function createTimeoutAbort(options: { timeoutMs: number; signal?: AbortSignal }): {

@@ -935,7 +935,7 @@ console.log("approval request + resolution bridged: OK");
   const before = (await readEntries()).length;
   bus.emit("agent:stream-error", { error: "E".repeat(20_000) }, { agentId: "agent-1", sessionId: "ses_late_row" });
   const rows = await waitFor(readEntries, (snapshot) => snapshot.length > before);
-  const row = rows.find((entry) => entry.event === "agent:stream-error");
+  const row = rows.slice(before).find((entry) => entry.event === "agent:stream-error");
   assert.ok(row, "the stream-error row is written");
   assert.equal(row.sessionId, "ses_late_row", "the envelope session is recorded on the row");
   assert.ok(
@@ -954,6 +954,53 @@ console.log("approval request + resolution bridged: OK");
     `a specialized error body is bounded at the seam (got ${compactRow.error?.message.length} chars)`
   );
   console.log("error bodies are bounded and rows carry their session — ok");
+}
+
+// ---------------------------------------------------------------------------
+// A formatter's OWN preview is redacted before it is cut.
+// ---------------------------------------------------------------------------
+// `payload.ts` documents the rule ("cutting first can leave a secret's prefix too short for the
+// pattern") but the rule table's formatters used to truncate first and hand the fragment to the
+// seam: a key straddling the preview boundary arrived as `sk-AB`, too short for `sk-…{8,}`, and the
+// prefix reached disk. Redaction must see the WHOLE string.
+{
+  const before = (await readEntries()).length;
+  // 66 chars, so the total (82) is actually CUT at 80 — a shorter prompt is not truncated at all and
+  // the seam's own redaction would make this assertion pass without exercising the formatter. At 66,
+  // the pre-fix cut leaves `sk-ABCDEFG` (7 chars after `sk-`, below the pattern's 8), while the fixed
+  // order redacts to `aaaa… [redacted]` (77 chars, no ellipsis).
+  const prompt = `${"a".repeat(66)} sk-ABCDEFGHIJKL`;
+  bus.emit("prompt:submit", { prompt, contextMessageCount: 1 }, { agentId: "agent-1" });
+  const rows = await waitFor(readEntries, (snapshot) => snapshot.length > before);
+  const row = rows.slice(before).find((entry) => entry.event === "prompt:submit");
+  assert.ok(row, "the prompt row is written");
+  assert.doesNotMatch(
+    row.message,
+    /sk-[A-Za-z0-9]/,
+    `a secret split at the preview boundary must not ship its prefix (got: ${row.message})`
+  );
+  assert.match(row.message, /\[redacted\]/, "the credential is replaced, not merely cut off");
+  console.log("formatter previews redact before truncating — ok");
+}
+
+// The bridge's OWN 400-char cut must also redact first: several formatters splice raw payload text
+// into the message (`agent:stream-error`, `agent:tool-error`, `subagent:error`), so a credential
+// straddling that boundary reached the seam as a fragment it could no longer recognize.
+{
+  const before = (await readEntries()).length;
+  bus.emit("agent:stream-error", { error: `${"x".repeat(372)} sk-ABCDEFGHIJKL` }, { agentId: "agent-1" });
+  const rows = await waitFor(readEntries, (snapshot) => snapshot.length > before);
+  const row = rows.slice(before).find((entry) => entry.event === "agent:stream-error");
+  assert.ok(row, "the stream-error row is written");
+  assert.doesNotMatch(
+    row.message,
+    /sk-[A-Za-z0-9]/,
+    `the bridge's message cut is redacted first (got: ${row.message})`
+  );
+  // A "drop the tail" implementation would also pass the assertion above, so pin the replacement.
+  // At 372 the pre-fix cut leaves `sk-ABCDEFG`; the fixed order fits the whole marker in 397 chars.
+  assert.match(row.message, /\[redacted\]/, "the credential was replaced, not merely dropped");
+  console.log("bridge message cut redacts before truncating — ok");
 }
 
 console.log("event-log-bridge validation passed");

@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- this file keeps the whole switch transaction on ONE shared fake-host adapter (`runtime()` + `activeLease()`) plus module-level store/media fixtures (`saves` / `existing` / `mediaWriteGate`): queued-persist retargeting, step isolation, queue restore, critical-failure recovery, the leaving-transcript flush, and the command-dispatch refusals. Splitting it would duplicate that fixture and make the cases order-dependent. */
 /**
  * Validates that a session switch cannot retarget an already-queued persist, and that starting a
  * new session drains the old one without blanking it.
@@ -13,6 +14,7 @@ import {
   SessionPersistence,
   SessionService,
   dispatchLocalAgentSessionCommand,
+  isSessionUnloadIncomplete,
 } from "../dist/dev.mjs";
 
 import { fakeModeState } from "./helpers/mode-state.mjs";
@@ -59,6 +61,7 @@ function runtime(host) {
       setSessionData: host.setSessionData ?? (() => {}),
       getSessionStore: host.getSessionStore ?? (() => null),
       awaitPersistIdle: host.awaitSessionPersistIdle ?? (async () => {}),
+      getTranscriptMessages: host.getTranscriptMessages,
       getChatController: host.getChatController ?? (() => undefined),
       emitSessionNew: host.emitSessionNew ?? (() => {}),
       emitSessionSwitch: host.emitSessionSwitch ?? (() => {}),
@@ -524,14 +527,14 @@ assert.equal(
     { type: "addToolResult", toolCallId: "t1", output: {} },
   ];
   for (const command of cases) {
-    const result = await dispatchLocalAgentSessionCommand(managed, {}, command);
+    const result = await dispatchLocalAgentSessionCommand(managed, command);
     assert.equal(result.ok, false, `"${command.type}" must refuse while switching`);
     assert.match(String(result.error), /switching/i, `"${command.type}" must explain the refusal`);
   }
 
   // A queued send is still a success: it was accepted, just not delivered yet.
   const queued = { ...managed, getChatController: () => ({ ...refused, sendMessage: async () => "queued" }) };
-  const queuedResult = await dispatchLocalAgentSessionCommand(queued, {}, { type: "send", content: "hello" });
+  const queuedResult = await dispatchLocalAgentSessionCommand(queued, { type: "send", content: "hello" });
   assert.deepEqual(queuedResult, { ok: true }, "a queued message is accepted");
 }
 
@@ -548,38 +551,26 @@ assert.equal(
     getChatController: () => chat,
     setClientToolWaiting: () => "compacting",
   };
-  const approval = await dispatchLocalAgentSessionCommand(
-    managed,
-    {},
-    {
-      type: "respondApproval",
-      approvalId: "a1",
-      approved: true,
-    }
-  );
+  const approval = await dispatchLocalAgentSessionCommand(managed, {
+    type: "respondApproval",
+    approvalId: "a1",
+    approved: true,
+  });
   assert.equal(approval.ok, false);
   assert.match(String(approval.error), /no longer pending/i);
 
-  const result = await dispatchLocalAgentSessionCommand(
-    managed,
-    {},
-    {
-      type: "addToolResult",
-      toolCallId: "t1",
-      output: {},
-    }
-  );
+  const result = await dispatchLocalAgentSessionCommand(managed, {
+    type: "addToolResult",
+    toolCallId: "t1",
+    output: {},
+  });
   assert.equal(result.ok, false);
   assert.match(String(result.error), /rejected/i);
 
-  const waiting = await dispatchLocalAgentSessionCommand(
-    managed,
-    {},
-    {
-      type: "setClientToolWaiting",
-      active: true,
-    }
-  );
+  const waiting = await dispatchLocalAgentSessionCommand(managed, {
+    type: "setClientToolWaiting",
+    active: true,
+  });
   assert.equal(waiting.ok, false);
   assert.match(String(waiting.error), /compaction/i);
 }
@@ -739,7 +730,18 @@ assert.equal(
   );
   // A failed `stopActiveRun` is CRITICAL: the switch must not commit while the pump may still be
   // alive. The remaining steps still ran, so the departure is as unloaded as it could get.
-  assert.throws(() => lifecycle.stop("session-switch"), /could not stop active run/);
+  let unloadError;
+  try {
+    lifecycle.stop("session-switch");
+  } catch (error) {
+    unloadError = error;
+  }
+  assert.match(unloadError?.message ?? "", /could not stop active run/);
+  assert.equal(
+    isSessionUnloadIncomplete(unloadError),
+    true,
+    "the failure is tagged so recovery knows a producer may still be writing"
+  );
   assert.deepEqual(
     ran,
     ["compaction", "run", "queue", "children", "prefork", "previews"],
@@ -772,6 +774,165 @@ assert.equal(
   );
   assert.doesNotThrow(() => lifecycle.stop("session-switch"));
   assert.deepEqual(ran, ["run", "queue", "children", "prefork"], "the rest still ran");
+}
+
+// A CRITICAL unload failure must NOT reload the departure.
+//
+// The producer that could not be stopped may still be writing the live channel, and the switch did
+// not commit, so `SessionLease.generation` never moved and that producer's `isStale` cannot see it.
+// Reloading the disk record here swapped the channel under it, which then finalized a half turn
+// into the reloaded transcript — the abort was silently upgraded into corruption.
+{
+  const leaving = {
+    id: "ses_unload_incomplete",
+    uiMessages: [{ id: "m1", role: "user", parts: [] }],
+    model: "m",
+    modelStyle: "openai",
+  };
+  let reloads = 0;
+  let reasserted = 0;
+  const lifecycle = new SessionLifecycleService(
+    runtime({
+      getSessionData: () => leaving,
+      lease: activeLease(leaving.id),
+      getSessionStore: () => ({ exists: async () => true }),
+      peekQueuedInput: () => ({ steer: [], followUp: [] }),
+      stopActiveRun: () => {
+        throw new Error("pump will not stop");
+      },
+      // The recovery's OTHER half: skipping the reload must not skip re-asserting the parked
+      // interaction state (a session that comes back from a failed switch still owes a question).
+      syncInteractionStateFromUIMessages: () => {
+        reasserted += 1;
+      },
+      sessionPersistence: {
+        pauseWrites: () => {},
+        resumeWrites: () => {},
+        restore: async () => {
+          reloads += 1;
+          return leaving;
+        },
+        resetTracker: () => {},
+        clearRestorePlaceholder: () => {},
+      },
+      warn: () => {},
+    })
+  );
+  await assert.rejects(() => lifecycle.resume("ses_unload_target"), /could not stop active run/);
+  assert.equal(reloads, 0, "recovery must not reload a transcript a live producer may still be writing");
+  assert.equal(reasserted, 1, "but it still re-asserts the departed session's parked interaction state");
+}
+
+// A switch forces the LIVE transcript onto disk before it replaces it.
+//
+// `awaitPersistIdle` only drains writes that were already ENQUEUED: an idle agent queues nothing,
+// and a write that failed earlier is not re-queued. Without this flush, a tail that the channel
+// holds but the file does not was lost at the switch — `/resume` came back to the older record and
+// the only evidence was one `session:save-error`.
+{
+  const live = {
+    id: "ses_flush_leave",
+    uiMessages: [{ id: "live-message", role: "user", parts: [] }],
+    model: "m",
+    modelStyle: "openai",
+  };
+  const flushed = [];
+  const warnings = [];
+  const next = { id: "ses_flush_target", uiMessages: [], model: "m", modelStyle: "openai" };
+  const lifecycle = new SessionLifecycleService(
+    runtime({
+      getSessionData: () => live,
+      lease: activeLease(live.id),
+      getTranscriptMessages: () => live.uiMessages,
+      getSessionStore: () => ({ create: () => next, exists: async () => true, clearCache: () => {} }),
+      setSessionData: () => {},
+      peekQueuedInput: () => ({ steer: [], followUp: [] }),
+      sessionPersistence: {
+        pauseWrites: () => {},
+        resumeWrites: () => {},
+        maybeSave: async (messages, reason) => {
+          flushed.push({ ids: messages.map((message) => message.id), reason });
+          return true;
+        },
+        resetTracker: () => {},
+        clearRestorePlaceholder: () => {},
+      },
+      warn: (message) => warnings.push(message),
+    })
+  );
+  const created = await lifecycle.newSession("session-new");
+  assert.equal(created.id, next.id);
+  assert.deepEqual(
+    flushed,
+    [{ ids: ["live-message"], reason: "session-switch" }],
+    "the leaving transcript is written before adoption, under its own save reason"
+  );
+  assert.deepEqual(warnings, [], "a successful flush warns about nothing");
+}
+
+// A REFUSED final write is reported: it is the last chance that tail has to reach disk.
+{
+  const live = {
+    id: "ses_flush_refused",
+    uiMessages: [{ id: "m", role: "user", parts: [] }],
+    model: "m",
+    modelStyle: "openai",
+  };
+  const warnings = [];
+  const next = { id: "ses_flush_refused_target", uiMessages: [], model: "m", modelStyle: "openai" };
+  const lifecycle = new SessionLifecycleService(
+    runtime({
+      getSessionData: () => live,
+      lease: activeLease(live.id),
+      getTranscriptMessages: () => live.uiMessages,
+      getSessionStore: () => ({ create: () => next, exists: async () => true, clearCache: () => {} }),
+      setSessionData: () => {},
+      peekQueuedInput: () => ({ steer: [], followUp: [] }),
+      sessionPersistence: {
+        pauseWrites: () => {},
+        resumeWrites: () => {},
+        maybeSave: async () => false,
+        resetTracker: () => {},
+        clearRestorePlaceholder: () => {},
+      },
+      warn: (message) => warnings.push(message),
+    })
+  );
+  await lifecycle.newSession("session-new");
+  assert.equal(warnings.length, 1, "a refused final write is reported instead of silently dropped");
+  assert.match(warnings[0], /leaving session/);
+}
+
+// A fingerprint no-op (`maybeSave` → undefined) is NOT a failure: the drain already wrote it.
+{
+  const live = {
+    id: "ses_flush_skip",
+    uiMessages: [{ id: "m", role: "user", parts: [] }],
+    model: "m",
+    modelStyle: "openai",
+  };
+  const warnings = [];
+  const next = { id: "ses_flush_skip_target", uiMessages: [], model: "m", modelStyle: "openai" };
+  const lifecycle = new SessionLifecycleService(
+    runtime({
+      getSessionData: () => live,
+      lease: activeLease(live.id),
+      getTranscriptMessages: () => live.uiMessages,
+      getSessionStore: () => ({ create: () => next, exists: async () => true, clearCache: () => {} }),
+      setSessionData: () => {},
+      peekQueuedInput: () => ({ steer: [], followUp: [] }),
+      sessionPersistence: {
+        pauseWrites: () => {},
+        resumeWrites: () => {},
+        maybeSave: async () => undefined,
+        resetTracker: () => {},
+        clearRestorePlaceholder: () => {},
+      },
+      warn: (message) => warnings.push(message),
+    })
+  );
+  await lifecycle.newSession("session-new");
+  assert.deepEqual(warnings, [], "an unchanged transcript is skipped without a warning");
 }
 
 console.log("session-switch-safety validation passed");

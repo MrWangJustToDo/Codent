@@ -515,9 +515,7 @@ class LocalAgentSessionImpl implements AgentSession {
   async dispatch<C extends AgentSessionCommand["type"]>(
     command: Extract<AgentSessionCommand, { type: C }>
   ): Promise<AgentSessionCommandResultFor<C>> {
-    return dispatchLocalAgentSessionCommand(this.managed, this.manager, command) as Promise<
-      AgentSessionCommandResultFor<C>
-    >;
+    return dispatchLocalAgentSessionCommand(this.managed, command) as Promise<AgentSessionCommandResultFor<C>>;
   }
 }
 

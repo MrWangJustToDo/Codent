@@ -18,8 +18,9 @@ type ToolCallApproval = ToolCallPart["approval"] & { reason?: string };
  * - `client-tool-result` — the host answered a client tool (`ask_user`); not user text
  * - `pump-complete` — chat pump idle (finished, waiting, error, or abort cleanup)
  * - `force` — slash commands (`/new`, etc.)
+ * - `session-switch` — the leaving transcript's final flush before a `/new` / `/resume` replaces it
  */
-export type SessionSaveReason = "user-message" | "client-tool-result" | "pump-complete" | "force";
+export type SessionSaveReason = "user-message" | "client-tool-result" | "pump-complete" | "force" | "session-switch";
 
 export interface SessionSyncSnapshot {
   messageCount: number;

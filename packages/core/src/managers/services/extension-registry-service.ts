@@ -44,6 +44,14 @@ export interface ExtensionToolRegistrationContext {
   onToolsChanged: () => void;
   /** Owning agent id, used as a fallback when the run context supplies none. */
   agentId?: string;
+  /**
+   * The registration comes from a CORE-SHIPPED extension (`agent/extension/builtin-origin.ts`).
+   *
+   * Rendering only: it lets the built-in presentation table describe the tool and lets compact mode
+   * fold its `text`. It is deliberately not derived from `order` — a third-party extension declaring
+   * `BUILTIN_EXTENSION_ORDER` must not inherit a descriptor for a name it shadows.
+   */
+  builtin?: boolean;
 }
 
 export class ExtensionRegistryService {
@@ -103,6 +111,7 @@ export class ExtensionRegistryService {
     this.tools.register(def, {
       ownerId: ctx.ownerId,
       ...(ctx.rank ? { rank: ctx.rank } : {}),
+      ...(ctx.builtin ? { builtin: true } : {}),
       warn: ctx.warn,
       onToolsChanged: ctx.onToolsChanged,
       ...(ctx.agentId ? { agentId: ctx.agentId } : {}),

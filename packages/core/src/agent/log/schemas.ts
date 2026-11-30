@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { AGENT_PROFILE_IDS } from "../../runtime-types/agent-profile.js";
 
-import type { LogCategory, LogEntry } from "../agent-log/types.js";
+import type { LogCategory, LogEntry, LogScope } from "../agent-log/types.js";
 
 /**
  * Log **entry schemas** — the validation boundary of the log extension, not of the seam.
@@ -99,3 +99,26 @@ type LogEntrySchemaFieldCoverage = AssertNever<
 >;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 type LogEntrySchemaCoverage = LogEntrySchemaFieldCoverage;
+
+/**
+ * The same guard for the two NESTED objects.
+ *
+ * The top-level check above compares only top-level keys, so a field added to `LogScope` (or to
+ * `LogEntry["error"]`) while `schemas.ts` stayed behind passes type-checking — and because both are
+ * `strictObject`, the sink then rejects EVERY entry: the agent looks healthy and the log file stays
+ * empty, with one 60s-throttled `console.error` as the only evidence. `agentId` / `taskCallId` were
+ * added to `LogScope` exactly this way, which is why these two exist.
+ */
+type LogScopeSchemaCoverage = AssertNever<
+  | Exclude<keyof LogScope, keyof z.infer<typeof logEntrySchema>["scope"]>
+  | Exclude<keyof z.infer<typeof logEntrySchema>["scope"], keyof LogScope>
+>;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+type LogScopeCoverage = LogScopeSchemaCoverage;
+
+type LogErrorSchemaCoverage = AssertNever<
+  | Exclude<keyof NonNullable<LogEntry["error"]>, keyof NonNullable<z.infer<typeof logEntrySchema>["error"]>>
+  | Exclude<keyof NonNullable<z.infer<typeof logEntrySchema>["error"]>, keyof NonNullable<LogEntry["error"]>>
+>;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+type LogErrorCoverage = LogErrorSchemaCoverage;

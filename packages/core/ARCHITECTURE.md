@@ -148,7 +148,7 @@ table. It enforces **three** properties:
 
 - `agent/**` MUST NOT import `managers/**` (the manager-side ports it needs are declared in `runtime-types/hosts.ts`)
 - `models/**` MUST NOT import `managers/**`
-- `runtime-types/**` may only reach upward from the five named port files (`hosts.ts`, `session-host.ts`, `session-runtime.ts`, `chat-host.ts`, `run-host.ts`), type-only, and the layer gate pins both their sources and targets
+- `runtime-types/**` may reach upward only through named port files, type-only, and the layer gate pins `onlySources` for each upward edge (and `onlyTargets` where the target set is narrower than a layer): `→ agent` allows exactly six (`hosts.ts`, `session-host.ts`, `session-runtime.ts`, `chat-host.ts`, `run-host.ts`, `event-payloads/session.ts`); `→ managers`, `→ models` and `→ env` each have their own `onlySources` (read `scripts/validate-layer-boundaries.mjs` rather than paraphrasing it)
 - `env/index.ts` is the bottom of the stack and must not import upward — process-scoped teardown is registered via `env/teardown.ts` hooks instead
 - Edges that must stay type-only: `agent → agent-session`, `runtime-types → {managers, agent, models}`. `models → agent` is `allow` but narrowed to two leaf modules (`stream/stream-errors`, `usage/usage-history-service`); a third target is a table change.
 - Package-wide stream helpers live in `agent/stream/` (not under `subagent/`)
@@ -805,11 +805,12 @@ save / clear / persist / restore entry points; `SessionService` remains the seri
 ### 6.2 Write paths (unified persist)
 
 | Trigger                                    | Function                                                                                   | What is saved                                                                                      |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
 | **Run finalizes** (finish / abort / error) | `ManagedAgent.finalizeRun` → `SessionService.persistSession`                               | Session state: `usage`, `cost`, `contextTokens`, `todos`, `planMode`, `model`/`modelStyle`, `name`; auto-title if `"New Session"` |
-| **User message (core)**                    | `AgentChatController` after `addUserMessage` (send / drained steer                         | follow-up) → `maybeSaveSessionUIMessages(..., "user-message")`                                     | Session state **plus** `uiMessages` when fingerprint changed |
+| **User message (core)**                    | `AgentChatController` after `addUserMessage` (send / drained steer / follow-up) → `maybeSaveSessionUIMessages(..., "user-message")` | Session state **plus** `uiMessages` when fingerprint changed |
 | **Pump idle (core)**                       | `AgentChatController.persistMessages` → `maybeSaveSessionUIMessages(..., "pump-complete")` | Same; also on Esc/abort after cancelling incomplete tools                                          |
 | **Manual flush**                           | `saveSessionUIMessages` (slash commands)                                                   | Force full persist                                                                                 |
+| **Session switch**                         | `SessionLifecycleService.flushLeavingTranscript` → `maybeSave(..., "session-switch")`       | Force the LEAVING transcript before `/new` / `/resume` adopts the target. Dirty-checked (the tracker only marks a successful write), so it repairs a tail whose earlier write failed and skips one the drain just wrote |
 
 App hosts subscribe to Session `messages`/`state` for UI only — they do **not** checkpoint to disk. Approval decisions mutate the tool-call message part (`pending` on request, `approved`/`denied` on `y`/`n` or auto-approve), so they ride the same persist triggers as `uiMessages` (the message line is re-emitted). The decision timestamp is written onto that part by `AgentUIChannel.addToolApprovalResponse`, which returns it so `AgentChatController` hands the *same* value to the in-memory approval table (`approvals.upsert`) — one time value for the log and the table. On restore the table is derived from the messages (`normalizeSessionApprovals`); chat middleware rebuilds `resumeToolState.approvals` from it (pending omitted).
 

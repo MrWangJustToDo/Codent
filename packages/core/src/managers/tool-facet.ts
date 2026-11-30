@@ -71,9 +71,14 @@ export class ToolFacet {
     // unregistered (an extension disabled, a code-mode tool on a restored session) made the local
     // and remote renderings disagree.
     //
+    // The live answer is `isBuiltinImplementation`, not `isIncumbent`: core's built-in extensions
+    // (LSP / skills / memory / code-mode / computer-use) register through `ctx.registerTool`, so an
+    // incumbent check reported every one of them as a third-party extension — their compact rows
+    // never folded. A user extension shadowing a built-in name still answers `false`.
+    //
     // Identity checks that must be exact (task pre-fork, plan-mode `run_command`) deliberately do
     // NOT use this predicate; they ask the registry's `isIncumbent` through the run deps.
-    return service.isIncumbent(toolName) || !service.resolve(toolName);
+    return service.isBuiltinImplementation(toolName) || !service.resolve(toolName);
   }
 
   /**

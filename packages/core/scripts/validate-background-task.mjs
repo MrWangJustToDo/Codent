@@ -570,6 +570,26 @@ const runs = subagentRuns(managed);
   assert.equal(victimRuns.prefork.isDetached("tc-reject"), false, "the seat is released");
   await victimWork.markDelivered(await victimWork.pending());
 
+  // (a2) the handle names the run it started, instead of always claiming "queued".
+  //
+  // This pins the ECHO contract of `startBackgroundTask` (the id it is given comes back out). The
+  // real coupling — that `task-tool` passes the SAME id to `runSubagent` — is one variable in that
+  // file and is not observable from here.
+  {
+    const serialId = "sub_serial_handle";
+    const returned = startBackgroundTask({
+      managed: victim,
+      coreEnv: victim.getCoreEnv(),
+      toolCallId: "tc-handle-id",
+      label: "serial handle",
+      input: { prompt: "hi" },
+      serialSubagentId: serialId,
+      spawn: async () => settled("done"),
+    });
+    assert.equal(returned, serialId, "a serial spawn's handle carries the id its run will use");
+    await drain();
+  }
+
   // (b) the result arrives but cannot be RECORDED (the disk cache write throws). The row must still
   // end, so the footer clears and the model is told what happened rather than being told to wait for a
   // notification that no ledger row will ever produce.

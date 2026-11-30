@@ -30,12 +30,15 @@ const ZERO_USAGE = { inputTokens: 0, outputTokens: 0, totalTokens: 0, billedInpu
  * "this is not the result yet". Mirrors `run_command`'s background branch, which returns
  * `exitCode: -1` + `status: "running"` for the same reason.
  *
- * `subagentId` is empty while the run is still queued: the child does not exist until a concurrency
- * slot admits it, and inventing an id would make the row point at nothing.
+ * `subagentId` is empty only while the run is still QUEUED: the child does not exist until a
+ * concurrency slot admits it, and inventing an id would make the row point at nothing. Once a
+ * pre-fork seat (or the serial spawn) has an id, the handle carries it so the row can say which
+ * run it is — the renderer uses exactly that to distinguish "running in background: <id>" from
+ * "[queued in background]".
  */
-export function runningTaskOutput(): TaskOutput {
+export function runningTaskOutput(subagentId = ""): TaskOutput {
   return {
-    subagentId: "",
+    subagentId,
     summary: "",
     truncated: false,
     iterations: 0,

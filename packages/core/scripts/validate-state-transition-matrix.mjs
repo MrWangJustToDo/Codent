@@ -147,6 +147,20 @@ assert.equal(projectAgentStatus(transition(idle, { type: "reset" })), "idle");
   assert.throws(() => transition(deriveAgentState("idle"), { type: "resume" }), /requires a pending wait/);
 }
 
+// --- a wait asserted before any run does not leave a phantom `running` ----------
+// `pause` accepts an idle agent (a host may assert a question before its part is visible) and
+// `resume` only clears the wait, so `busy + idle + no wait` is a real axis set. Projecting it as
+// `running` left a spinner with no pump: `clearUnbackedWait` only fires for parked statuses,
+// `stop()` finds nothing to abort, and `isWakeableStatus("running")` is false.
+{
+  let state = transition(deriveAgentState("idle"), { type: "pause", wait: "question" });
+  assert.equal(projectAgentStatus(state), "awaiting_user");
+  state = transition(state, { type: "resume" });
+  assert.equal(state.lifecycle, "busy", "the axes still let `onRunFinish` settle the turn");
+  assert.equal(projectAgentStatus(state), "idle", "the projection must not claim a run is in flight");
+  assert.equal(isActiveState(state), false, "and it holds no work to cancel");
+}
+
 // --- illegal transitions: strict throws, non-strict records without corruption
 {
   const destroyed = transition(initState(), { type: "teardown" });
