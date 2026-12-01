@@ -109,9 +109,10 @@ export const FileDiffContent = forwardRef<DiffViewRef, FileDiffContentProps>(fun
       ""
     );
     file.initTheme("dark");
-    file.init();
+    file.initRaw();
+    file.initSyntax({ registerHighlighter: highlighter });
     return file;
-  }, [diffPayload]);
+  }, [diffPayload, highlighter]);
 
   const handleScrollChange = (next: ScrollState) => {
     setScrollState(next);
@@ -164,7 +165,6 @@ export const FileDiffContent = forwardRef<DiffViewRef, FileDiffContentProps>(fun
           diffViewMode={diffMode}
           diffViewHideOperator
           diffViewHighlight
-          {...(highlighter ? { registerHighlighter: highlighter } : {})}
           diffViewNoBG
           diffViewTheme="dark"
           onScrollChange={handleScrollChange}

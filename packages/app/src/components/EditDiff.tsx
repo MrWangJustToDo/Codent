@@ -47,7 +47,9 @@ export const EditDiff = memo(
 
       diffFile.initTheme("dark");
 
-      diffFile.init();
+      diffFile.initRaw();
+
+      diffFile.initSyntax({ registerHighlighter: highlighter });
 
       const finalWidth = width;
 
