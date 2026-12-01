@@ -139,6 +139,7 @@ export function buildAgentRunner(
       createStatusMiddleware({
         status: statusController,
         getRunToken: () => run.getRunToken(),
+        isAttemptRecovering: () => run.isAttemptRecovering(),
         onApprovalRequested: (approvalId, toolCallId) => {
           approvals.upsert({ id: approvalId, toolCallId, status: "pending" });
         },
@@ -152,6 +153,7 @@ export function buildAgentRunner(
       createLifecycleMiddleware({
         usage: usage,
         getPricing: () => usage.getPricing(),
+        isAttemptRecovering: () => run.isAttemptRecovering(),
         // Per-user-turn identity: a retried attempt keeps the same id, so `firstOutput` is not
         // reported twice when the engine is re-entered.
         getRunToken: () => deps.getCurrentRunId?.() ?? null,

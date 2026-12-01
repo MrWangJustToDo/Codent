@@ -196,6 +196,9 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
   // Strip the capability state of any previous turn before the first wire build, so
   // a strip armed by an earlier run cannot leak into this one.
   options.managed.run.resetWireOverride();
+  // A previous recovery may have ended the run (exhausted budgets) with the flag still set; a new
+  // run's first attempt owns its terminal hooks again. Cleared per attempt below as well.
+  options.managed.run.clearAttemptRecovering();
   // Arm the pre-send capability strip for this run. The drop set is applied by the
   // `wire-recovery` middleware on every wire build — see `armCapabilityStrip`.
   // The messages are passed so the strip is only *reported* when this run actually carries a
@@ -246,6 +249,8 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
       retryStrategy = result.strategy;
     };
 
+    // Each attempt owns its terminal hooks until this loop decides to replace it.
+    options.managed.run.clearAttemptRecovering();
     const stream = options.run(messages);
     assertAsyncIterable<StreamChunk>(stream, "AgentRunner.run");
 
@@ -273,6 +278,10 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
           const runError = runErrorFromChunk(chunk);
           lastErrorMessage = runError.message;
           const result = await attemptErrorRecovery(options, runError, multimodalStripAttempted, recoveryAttempts);
+          // Breaking here makes TanStack run a terminal hook for the attempt (1.4.1+: `onError` for
+          // a stop at RUN_ERROR). This attempt is being replaced (a retry) or reported by us below
+          // (a terminal error), so the hook must not become the run's verdict.
+          options.managed.run.markAttemptRecovering();
           if (result) {
             applyRecovery(result);
             break;
@@ -286,6 +295,9 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
           const finishReason = (chunk as { finishReason?: string }).finishReason;
           if (finishReason === "length") {
             truncationDetected = true;
+            // Same guard as RUN_ERROR: `handleMaxTokensTruncation` decides the continuation AFTER
+            // this stop, and the stop itself must not settle the run as aborted.
+            options.managed.run.markAttemptRecovering();
             break;
           }
         }

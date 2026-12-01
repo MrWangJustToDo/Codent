@@ -32,6 +32,15 @@ export interface StatusMiddlewareDeps {
    * user cancel).
    */
   getRunToken?: () => RunToken | null;
+  /**
+   * Whether the attempt that just stopped is being retried/continued.
+   *
+   * The recovery loop stops the stream itself on `RUN_ERROR` / `finishReason: "length"`; TanStack
+   * ≥ 1.4.1 then runs a terminal hook for that stop (`onError` at `RUN_ERROR`, `onFinish` at
+   * `RUN_FINISHED`), which would settle an attempt the run is about to replace. The guard keeps the
+   * terminal status owned by the pump.
+   */
+  isAttemptRecovering?: () => boolean;
 }
 
 export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddleware<ToolRunContext> {
@@ -66,14 +75,19 @@ export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddlewa
     },
     onFinish: (ctx, info) => {
       if (isSuperseded(ctx)) return;
+      // A `length` stop is followed by our max_tokens continuation; settling `finished` here ended
+      // the run before that continuation (1.4.0 ran no hook on the break, so this restores parity).
+      if (deps.isAttemptRecovering?.()) return;
       deps.status.onRunFinish(info.finishReason);
     },
     onAbort: (ctx) => {
       if (isSuperseded(ctx)) return;
+      if (deps.isAttemptRecovering?.()) return;
       deps.status.onRunAbort();
     },
     onError: (ctx, info) => {
       if (isSuperseded(ctx)) return;
+      if (deps.isAttemptRecovering?.()) return;
       const message = errorMessage(info.error);
       deps.status.onRunError(message);
     },

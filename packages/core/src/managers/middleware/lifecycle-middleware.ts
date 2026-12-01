@@ -53,6 +53,14 @@ export interface LifecycleMiddlewareDeps {
    * retried attempt is still the turn's first output.
    */
   getRunToken?: () => unknown;
+  /**
+   * Whether the attempt that just stopped is being retried/continued.
+   *
+   * TanStack ≥ 1.4.1 runs `onFinish` when the consumer stops at `RUN_FINISHED` (the max_tokens
+   * break). 1.4.0 ran nothing there, and this row reports ONE request — the replacement attempt
+   * emits its own, so a row for the abandoned attempt would be a duplicate of the same turn.
+   */
+  isAttemptRecovering?: () => boolean;
 }
 
 export function createLifecycleMiddleware(deps: LifecycleMiddlewareDeps): ChatMiddleware<ToolRunContext> {
@@ -270,6 +278,7 @@ export function createLifecycleMiddleware(deps: LifecycleMiddlewareDeps): ChatMi
       });
     },
     onFinish: (_ctx, info) => {
+      if (deps.isAttemptRecovering?.()) return;
       // Rounds are already recorded per-iteration in onUsage; nothing to add
       // here. Emit telemetry with the overall run duration.
       // This ROW is one request. `window.outputTokens` accumulates across iterations/turns, so

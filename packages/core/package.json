@@ -344,11 +344,11 @@
     "validate:session-lock": "pnpm run build && node scripts/validate-session-lock.mjs"
   },
   "dependencies": {
-    "@tanstack/ai": "^1.4.0",
-    "@tanstack/ai-anthropic": "^1.1.1",
-    "@tanstack/ai-code-mode": "^1.1.1",
-    "@tanstack/ai-mcp": "^1.2.0",
-    "@tanstack/openai-base": "^1.0.4",
+    "@tanstack/ai": "^1.10.1",
+    "@tanstack/ai-anthropic": "^1.2.3",
+    "@tanstack/ai-code-mode": "^1.1.4",
+    "@tanstack/ai-mcp": "^1.3.3",
+    "@tanstack/openai-base": "^1.1.3",
     "htmlparser2": "^12.0.0",
     "openai": "^7.30.0",
     "pathe": "^2.0.3",

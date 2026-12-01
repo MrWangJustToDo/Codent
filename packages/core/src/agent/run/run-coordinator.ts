@@ -240,6 +240,16 @@ export class RunCoordinator {
   /** When true, next prepareForRun skips memory prefetch / prompt:submit (steer / tool continue). */
   private prepareAsContinuation = false;
   /**
+   * The CURRENT attempt is being replaced by a retry / max_tokens continuation, not ending the run.
+   *
+   * TanStack >= 1.4.1 runs a middleware terminal hook when the consumer stops iterating (`onError`
+   * for a stop at `RUN_ERROR`, `onFinish` for one at `RUN_FINISHED`). This loop stops on both —
+   * deliberately, so it can retry/continue without feeding the failure to the pump — so those hooks
+   * would settle an attempt the run is about to replace. The status middleware consults this flag and stands down; the
+   * recovery layer clears it when the next attempt starts.
+   */
+  private attemptRecovering = false;
+  /**
    * When true, the next prepareForRun starts a NEW turn even though the channel's last message is
    * not a user message — the background-completion wake, which runs a turn nobody typed.
    *
@@ -273,6 +283,21 @@ export class RunCoordinator {
   /** Clear a leftover continuation mark (e.g. on turn finalize). */
   clearPrepareAsContinuation(): void {
     this.prepareAsContinuation = false;
+  }
+
+  /** Mark the current attempt as retried/continued, so its SDK terminal hook is not the run's. */
+  markAttemptRecovering(): void {
+    this.attemptRecovering = true;
+  }
+
+  /** The next attempt owns its own terminal hooks again. */
+  clearAttemptRecovering(): void {
+    this.attemptRecovering = false;
+  }
+
+  /** Whether the attempt that just stopped is being replaced (see `markAttemptRecovering`). */
+  isAttemptRecovering(): boolean {
+    return this.attemptRecovering;
   }
 
   /** Consume and clear the continuation flag for prepareForRun. */
