@@ -5,11 +5,11 @@
  * template that can reference captured metavariables. Supports dry-run preview.
  */
 
-import { errorMessage } from "../../../utils/errors.js";
 import { truncateText } from "../../../utils/text-truncation.js";
 import { compilePattern } from "../../tree-sitter/pattern-compiler.js";
 import { computeRewrites, applyRewrites } from "../../tree-sitter/rewrite-engine.js";
 import { searchFiles } from "../../tree-sitter/search-engine.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import { truncateHead } from "./tool-shared.js";
 
@@ -64,8 +64,7 @@ export function createCodeRewriteTool(deps: CodeRewriteToolDeps) {
       try {
         compiled = await compilePattern(params.pattern ?? "", params.language ?? "", deps.treeSitter);
       } catch (err) {
-        const msg = errorMessage(err);
-        return { text: `Error: ${msg}`, ok: false, matchCount: 0, filesModified: 0, dryRun: isDryRun };
+        throwLspFailure("Failed to compile pattern", err);
       }
 
       if (!deps.treeSitter.available()) {
@@ -77,7 +76,7 @@ export function createCodeRewriteTool(deps: CodeRewriteToolDeps) {
         };
       }
       if (!compiled) {
-        return { text: "Failed to compile pattern.", ok: false, matchCount: 0, filesModified: 0, dryRun: isDryRun };
+        throw new Error("Failed to compile pattern.");
       }
 
       // Validate that replacement references only known metavars
@@ -87,12 +86,12 @@ export function createCodeRewriteTool(deps: CodeRewriteToolDeps) {
       while ((refMatch = refRe.exec(params.replacement ?? "")) !== null) {
         const name = refMatch[1] ?? refMatch[2];
         if (!knownVars.has(name)) {
-          return {
-            text: `Error: Replacement references $${name} but pattern doesn't capture it. Pattern captures: ${compiled.metavars.join(", ") || "(none)"}`,
-            matchCount: 0,
-            filesModified: 0,
-            dryRun: isDryRun,
-          };
+          // A failure, thrown like the two compile errors above: returning a success-shaped result
+          // made this row render as "done" with no error text, while the same file's other failures
+          // are error rows.
+          throw new Error(
+            `Replacement references $${name} but the pattern doesn't capture it. Pattern captures: ${compiled.metavars.join(", ") || "(none)"}`
+          );
         }
       }
 

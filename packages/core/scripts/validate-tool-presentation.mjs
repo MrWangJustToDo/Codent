@@ -24,6 +24,7 @@ import { AgentToolService, BUILTIN_EXTENSION_ORDER, keepsCompactRow } from "../d
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 const TABLE_FILE = join(SRC, "agent/tools/presentation/builtin.ts");
+const NAMES_FILE = join(SRC, "agent/tools/catalog/tool-names.ts");
 
 /**
  * Names assembled at runtime rather than written as a `name:` literal (the lazy-tool
@@ -113,6 +114,24 @@ const table = collectTable();
 const declared = collectDeclarations();
 assert.ok(table.size > 20, `fallback table parsed (${table.size} entries)`);
 
+/**
+ * The canonical built-in name union.
+ *
+ * The table is keyed by `BuiltinToolName`, so a MISSING entry still compiles (it is a `Partial`).
+ * Without this direction a new built-in that declared `present` at its definition site but forgot
+ * the fallback entry passed both this script and `validate:builtin-tool-names` (whose `expected`
+ * set is the union of the table and the declarations).
+ */
+function collectBuiltinNames() {
+  const src = readFileSync(NAMES_FILE, "utf8");
+  const names = new Set();
+  for (const [, value] of src.matchAll(/^\s{2}[A-Za-z_$][\w$]*:\s*"([a-z_]+)",$/gm)) names.add(value);
+  return names;
+}
+
+const builtinNames = collectBuiltinNames();
+assert.ok(builtinNames.size > 30, `BUILTIN_TOOL_NAMES parsed (${builtinNames.size} names)`);
+
 const problems = [];
 for (const [name, expected] of table) {
   const actual =
@@ -131,6 +150,13 @@ for (const [name, expected] of table) {
       problems.push(`${name}.${key}: declared ${actual[key]}, fallback table says ${expected[key]}`);
     }
   }
+}
+
+for (const name of builtinNames) {
+  if (!table.has(name)) problems.push(`${name}: in BUILTIN_TOOL_NAMES but missing from the fallback table`);
+}
+for (const name of table.keys()) {
+  if (!builtinNames.has(name)) problems.push(`${name}: in the fallback table but not in BUILTIN_TOOL_NAMES`);
 }
 
 assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")}`);

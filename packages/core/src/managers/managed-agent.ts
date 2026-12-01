@@ -417,6 +417,17 @@ export type ManagedAgentConfig<T = ManagedAgent> = AgentConfig & {
 // ============================================================================
 
 /**
+ * Copy the finalized iteration reading.
+ *
+ * It rides a broadcast payload (`agent:state`) that every observer receives, so a handler writing to
+ * it must not reach the run's stored object — the same rule the live counter follows in
+ * `readIteration`.
+ */
+function copyIterationState(state: AgentIterationState | null): AgentIterationState | null {
+  return state ? { ...state } : null;
+}
+
+/**
  * Central runtime object. Owns composed services and orchestrates cross-service calls.
  * Individual services ({@link MemoryService}, {@link SessionService}, {@link RunCoordinator})
  * hold only their own state; they never reference each other.
@@ -816,6 +827,7 @@ export class ManagedAgent {
       },
       setModel: (next, options) => this.setModel(next, options),
       getCompactionConfig: () => this.getCompactionConfig(),
+      refreshState: () => this.refreshState(),
       emitEvent: (type, payload) => this.emitEvent(type, payload as never),
       emitDiagnostic: (area, message, options) =>
         this.emitDiagnostic(area, message, options as Parameters<typeof this.emitDiagnostic>[2]),
@@ -1414,17 +1426,25 @@ export class ManagedAgent {
   getL1State(): AgentL1State {
     return {
       status: this.currentStatus,
-      state: this.agentState,
+      // The AXES object is copied: the payload is broadcast to every observer, and the status
+      // machine mutates it in place, so a handler writing `payload.state.run = "idle"` would edit the
+      // agent's state machine. `lastIteration` is copied below for the same reason (ACP reads it);
+      // `modelInfo` stays shared because it is replaced wholesale, never mutated.
+      state: { ...this.agentState },
       name: this.name,
       sessionId: this.getSessionData()?.id ?? null,
       error: this.getError(),
       pendingApprovalCount: this.pendingApprovalCount,
-      ...(this.run.getRetryState() ? { retry: this.run.getRetryState() } : {}),
+      // Copied for the same reason as `state`: this payload reaches every observer, and the retry
+      // object is the run's own. `modelInfo` below stays shared on purpose — it is replaced wholesale
+      // by `setModelInfo` and never mutated in place, so it has a read-only contract rather than a
+      // copy.
+      ...(this.run.getRetryState() ? { retry: { ...this.run.getRetryState()! } } : {}),
       model: this.config.model,
       modelInfo: this.modelInfo,
       reasoningEffort: this.config.reasoningEffort ?? null,
       lastFinishReason: this.run.getLastFinishReason(),
-      lastIteration: this.run.getLastIterationState(),
+      lastIteration: copyIterationState(this.run.getLastIterationState()),
       // Set at the end of a run, so it has to ride the state event that follows the status flip.
       lastStreamDurationMs: this.getLastStreamDurationMs(),
     };

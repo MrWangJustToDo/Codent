@@ -5,10 +5,10 @@
  * Supports `$NAME` for single-node wildcards and `$$$NAME` for variadic.
  */
 
-import { errorMessage } from "../../../utils/errors.js";
 import { truncateText } from "../../../utils/text-truncation.js";
 import { compilePattern } from "../../tree-sitter/pattern-compiler.js";
 import { searchFiles } from "../../tree-sitter/search-engine.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import { truncateHead } from "./tool-shared.js";
 
@@ -50,8 +50,7 @@ export function createCodeSearchTool(deps: CodeSearchToolDeps) {
       try {
         compiled = await compilePattern(params.pattern ?? "", params.language ?? "", deps.treeSitter);
       } catch (err) {
-        const msg = errorMessage(err);
-        return { text: `Error: ${msg}`, ok: false, matchCount: 0, filesSearched: 0 };
+        throwLspFailure("Failed to compile pattern", err);
       }
 
       if (!deps.treeSitter.available()) {
@@ -62,7 +61,7 @@ export function createCodeSearchTool(deps: CodeSearchToolDeps) {
         };
       }
       if (!compiled) {
-        return { text: "Failed to compile pattern.", ok: false, matchCount: 0, filesSearched: 0 };
+        throw new Error("Failed to compile pattern.");
       }
 
       const matches = await searchFiles(compiled, rootDir, deps.treeSitter, deps.env, {

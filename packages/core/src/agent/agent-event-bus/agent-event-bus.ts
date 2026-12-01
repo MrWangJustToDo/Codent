@@ -242,7 +242,13 @@ export class DefaultAgentEventBus implements AgentEventBus {
   // Observer mode
   // --------------------------------------------------------------------------
 
-  on<T extends AgentEventType>(type: T, listener: AgentEventListener<T>, options?: { replay?: boolean }): () => void;
+  // Mirror the interface exactly: a caller holding the concrete class (it is exported) must not be
+  // rejected for `includeParents`, which the implementation accepts.
+  on<T extends AgentEventType>(
+    type: T,
+    listener: AgentEventListener<T>,
+    options?: { replay?: boolean; includeParents?: boolean }
+  ): () => void;
   on(type: "*", listener: AgentEventWildcardListener): () => void;
   on(
     type: AgentEventType | "*",

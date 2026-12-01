@@ -94,16 +94,22 @@ export async function prepareManagedAgentForRun(
     // own contract ("max 1 per run") was therefore unenforceable. `resetTurnLifecycle` runs per
     // pump, which is why this lives at the run boundary instead.
     host.getCompaction().resetReactiveCompactRetries();
-    const runId = Math.random().toString(36).slice(2, 10);
-    host.setCurrentRunId(runId);
-    // Emitted AFTER the id exists: a wake turn has no `prompt:submit`, so this row is the only
-    // explanation of why the agent is working, and it has to slice with the run it explains.
-    if (forcedNewTurn) {
-      // Debug-level on purpose — it explains a run without being part of the readable story.
-      //
-      // `unknown` when no cause was marked: this is the ONLY row that explains an unprompted turn,
-      // and defaulting to `job` invented a reason (a task wake read as a command completing).
-      host.emitEvent("run:wake", { cause: host.takePendingWakeCause() ?? "unknown" });
+    // A CHILD's run id belongs to whoever spawned it: `run-subagent` mints one and stamps
+    // `subagent:created` / `subagent:started` with it before this call. Minting again here
+    // re-scoped every later LLM/tool row of the same child run to a second id, so those two rows
+    // could never be sliced with the run they explain.
+    if (!host.parentId) {
+      const runId = Math.random().toString(36).slice(2, 10);
+      host.setCurrentRunId(runId);
+      // Emitted AFTER the id exists: a wake turn has no `prompt:submit`, so this row is the only
+      // explanation of why the agent is working, and it has to slice with the run it explains.
+      if (forcedNewTurn) {
+        // Debug-level on purpose — it explains a run without being part of the readable story.
+        //
+        // `unknown` when no cause was marked: this is the ONLY row that explains an unprompted turn,
+        // and defaulting to `job` invented a reason (a task wake read as a command completing).
+        host.emitEvent("run:wake", { cause: host.takePendingWakeCause() ?? "unknown" });
+      }
     }
   }
 

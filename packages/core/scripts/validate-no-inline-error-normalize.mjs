@@ -20,6 +20,10 @@ runGuard({
   patterns: [
     { re: /instanceof Error \?[^;\n]*: new Error\(String\(/, reason: "manual error normalization" },
     { re: /instanceof Error \?[^;\n]*\.message : String\(/, reason: "manual error message extraction" },
+    // The literal-fallback spelling (`reason instanceof Error ? reason : new Error("Aborted")`).
+    // `toError(reason, "Aborted")` is the same rule with a fallback, and three sites had re-derived
+    // it (abort-timeout, computer-use) while this guard stayed green because only `String(` matched.
+    { re: /instanceof Error \?[^;\n]*: new Error\((?!String\()/, reason: "manual error normalization with fallback" },
     { re: /name === "AbortError"/, reason: "inline abort classification" },
   ],
   note: "Call toError / errorMessage / isAbortError from @codent/core.",
@@ -30,6 +34,7 @@ const hostOffenders = scanPackages({
   patterns: [
     { re: /\b\w+ instanceof Error \?\s*\w+ : new Error\(String\(\w+\)\)/, reason: "manual error normalization" },
     { re: /\b\w+ instanceof Error \?\s*\w+\.message : String\(\w+\)/, reason: "manual error message extraction" },
+    { re: /instanceof Error \?[^;\n]*: new Error\((?!String\()/, reason: "manual error normalization with fallback" },
   ],
 });
 

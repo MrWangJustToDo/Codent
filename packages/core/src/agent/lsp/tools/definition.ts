@@ -2,9 +2,9 @@
  * lsp_definition — go to the definition of a symbol.
  */
 
-import { errorMessage } from "../../../utils/errors.js";
 import { findDefinition, getNodeAtPosition } from "../../tree-sitter/symbol-extractor.js";
 import { formatLocation, formatLocationLink } from "../shared/format.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import { POSITION_PROPERTIES, normalizeLspPath, positionParams, resolvePosition, withResolved } from "./tool-shared.js";
 
@@ -101,7 +101,7 @@ export function createDefinitionTool(deps: DefinitionToolDeps) {
       const filePath = normalizeLspPath(params.path) ?? "";
 
       const pos = await resolvePosition(deps.manager, filePath, params, { signal: options?.abortSignal });
-      if (pos.error) return { text: pos.error, ok: false, count: 0 };
+      if (pos.error) throw new Error(pos.error);
       const { line, character, resolvedFrom } = pos;
 
       const client = await deps.manager.getClientForFile(filePath).catch(() => null);
@@ -141,8 +141,7 @@ export function createDefinitionTool(deps: DefinitionToolDeps) {
               : `Definitions:\n${locations.map((l) => `  ${l}`).join("\n")}`;
           return { text: withResolved(resolvedFrom, text), count: locations.length };
         } catch (err) {
-          const msg = errorMessage(err);
-          return { text: `LSP definition request failed: ${msg}`, ok: false, count: 0 };
+          throwLspFailure("LSP definition request failed", err, options?.abortSignal);
         }
       }
 

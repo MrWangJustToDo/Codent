@@ -16,6 +16,7 @@ import {
   insertDot,
   lspTextToModelOutput,
   shouldSyntheticTrigger,
+  throwLspFailure,
 } from "../dist/dev.mjs";
 
 assert.equal(DIAGNOSTIC_SETTLE_DELAY_MS, 1500);
@@ -31,6 +32,28 @@ const textOut = lspTextToModelOutput({
   output: { text: "hello", count: 1 },
 });
 assert.equal(textOut, "hello");
+
+// A failure must THROW: the transcript blanks a failure-looking output before it consults
+// `present.text`, and `formatToolOutput` has no case for `lsp_*` — a returned `{ ok:false, text }`
+// reached the model and never the user.
+{
+  assert.throws(
+    () => throwLspFailure("LSP hover request failed", new Error("boom")),
+    /LSP hover request failed: boom/,
+    "a failure throws with the tool-specific prefix"
+  );
+
+  // An abort is rethrown UNTOUCHED: `isAbortError` classifies by identity/name, and wrapping it would
+  // turn a cancelled call into a red failure row.
+  const controller = new AbortController();
+  controller.abort("user-cancelled");
+  try {
+    throwLspFailure("LSP hover request failed", controller.signal.reason, controller.signal);
+    assert.fail("an abort must be rethrown");
+  } catch (error) {
+    assert.equal(error, "user-cancelled", "the abort reason is thrown as-is");
+  }
+}
 
 const root = await mkdtemp(join(tmpdir(), "lsp-parity-"));
 const envDir = join(root, "env", "Lombok-1.18.30", "runtime", "lib");

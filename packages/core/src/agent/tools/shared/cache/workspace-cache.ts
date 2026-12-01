@@ -8,7 +8,7 @@
  * | artifact             | age     | why                                                                |
  * |----------------------|---------|---------------------------------------------------------------------|
  * | `tool-output/*.txt`  | 7 days  | the transcript keeps naming `cachedOutputPath`, so a spill has to stay readable for as long as the session log does |
- * | `command-jobs/*.log` | 24 h    | full stdout is a debugging aid; the record below keeps status + tail, which is all a later notification needs |
+ * | `command-jobs/*.log` | 24 h    | full stdout is a debugging aid; the record below keeps status + tail, which is all a later notification needs. A log whose record still says `running` is EXEMPT (a silent dev server is live, not abandoned) |
  * | `command-jobs/*.json`| 7 days  | identity/status/notification flag must survive a restart, so an un-notified completion is delivered exactly once |
  * | `media/<hash>.<ext>` | 90 days | content-addressed session attachments; the longest horizon because losing one is user-visible (`mediaMissing`) |
  *
@@ -28,7 +28,7 @@ import { MEDIA_DIR } from "../../../media/types.js";
 
 import { createStaleFileSweeper } from "./stale-sweep.js";
 
-import type { StaleSweepOptions } from "./stale-sweep.js";
+import type { StaleFileSweepSpec, StaleSweepOptions } from "./stale-sweep.js";
 import type { ResolvedCoreEnv } from "../../../../env";
 
 // ============================================================================
@@ -65,7 +65,7 @@ export const TOOL_OUTPUT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  */
 export const TOOL_OUTPUT_ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000;
 
-/** Background job logs: one day (the record keeps the status/tail afterwards). */
+/** Background job logs: one day, unless the record still says `running` (then it is live, not stale). */
 export const MAX_JOB_LOG_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** Background job records: one week (an un-notified completion survives a restart). */
@@ -92,18 +92,48 @@ const MEDIA_FILE_PATTERN = /^[0-9a-f]{64}\.[A-Za-z0-9]+$/;
 
 export type WorkspaceCacheKind = "toolOutput" | "jobLog" | "jobRecord" | "media";
 
-interface WorkspaceCacheSpec {
-  dir: string;
-  suffix: string;
-  maxAgeMs: number;
-  /** Override the suffix test for artifacts that do not share one extension (`media`). */
-  match?: (name: string) => boolean;
+/**
+ * The table row is exactly the sweeper's spec, minus what the table never sets.
+ *
+ * Derived rather than re-declared: the two shapes had already drifted in their doc comments, and a
+ * new option on the walker would have needed a second declaration here.
+ */
+type WorkspaceCacheSpec = Pick<StaleFileSweepSpec, "dir" | "suffix" | "maxAgeMs" | "match" | "keepFile">;
+
+/**
+ * Whether a job log belongs to a record that still says `running`.
+ *
+ * The record is written at create and rewritten at every lifecycle change, so it outlives the
+ * log's own mtime: a background command that has printed nothing for a day is alive, and its log
+ * is the only complete copy of what it printed earlier. Deleting it made a later append recreate
+ * the file with no header and no history while the notification still pointed at it.
+ *
+ * A crashed process also leaves `running` behind (until its session resumes and rewrites it), so
+ * this keeps that log too. The bound is the record's own 7-day sweep: the four kinds sweep
+ * CONCURRENTLY, so a record removed in this pass may already have been consulted by the jobLog pass
+ * — the log is then released by a LATER pass (the next process, since the sweep is once per root per
+ * process). Longer than the number suggests, never unbounded.
+ */
+async function jobLogStillRunning(env: ResolvedCoreEnv, path: string): Promise<boolean> {
+  try {
+    const recordPath = `${path.slice(0, -".log".length)}.json`;
+    const raw = (await env.fs.readFile(recordPath)) as string;
+    const record = JSON.parse(raw) as { status?: unknown };
+    return record.status === "running";
+  } catch {
+    return false;
+  }
 }
 
 /** The one place a cache's directory/suffix/age is decided. Exhaustive by construction. */
 export const WORKSPACE_CACHE_RETENTION = {
   toolOutput: { dir: TOOL_OUTPUT_CACHE_DIR, suffix: ".txt", maxAgeMs: TOOL_OUTPUT_MAX_AGE_MS },
-  jobLog: { dir: COMMAND_JOB_CACHE_DIR, suffix: ".log", maxAgeMs: MAX_JOB_LOG_AGE_MS },
+  jobLog: {
+    dir: COMMAND_JOB_CACHE_DIR,
+    suffix: ".log",
+    maxAgeMs: MAX_JOB_LOG_AGE_MS,
+    keepFile: jobLogStillRunning,
+  },
   jobRecord: { dir: COMMAND_JOB_CACHE_DIR, suffix: ".json", maxAgeMs: MAX_JOB_RECORD_AGE_MS },
   // `.agents/media` is not under `.agents/cache`, but it is a workspace artifact with the same
   // problem and the same answer: without a row here it was the only one that never shrank.

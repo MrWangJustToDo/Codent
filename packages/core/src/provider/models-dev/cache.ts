@@ -18,13 +18,22 @@
  * is workspace-scoped, so with MORE THAN ONE runtime in a process the ambient env is the last
  * `registerCoreEnv`, and the disk cache binds to that runtime's root. Single-runtime hosts
  * (CLI / ACP) are unaffected.
+ *
+ * The ambient env is OPTIONAL: a `CodentAgent`-only host (the recommended path) builds a runtime
+ * with its own env and never registers the ambient one. Requiring it here made every disk read
+ * throw inside a `try/catch`, which also skipped the network fetch — so the whole catalog came
+ * back empty and the host silently lost context windows, capabilities and pricing. With no env we
+ * skip the disk plane and fetch straight into the process-global memory cache — so such a host pays
+ * the ~9 MB fetch once per process, and an offline host has no cached fallback (the catalog is
+ * unavailable rather than stale-but-present).
  */
 
-import { getEnv } from "../../env";
+import { getEnv, hasCoreEnv } from "../../env";
 import { errorMessage } from "../../utils/errors.js";
 import { AGENT_CACHE_DIR } from "../../utils/workspace-paths.js";
 
 import type { ModelsDevData } from "./types.js";
+import type { ResolvedCoreEnv } from "../../env";
 
 /** Endpoint for the metadata dataset. Internal: the module exposes `fetchModelsDev`, not the URL. */
 const MODELS_DEV_URL = "https://models.dev/api.json";
@@ -50,8 +59,18 @@ let refreshInFlight: Promise<void> | null = null;
 /** Cause of the most recent network failure, so the "no data at all" throw can name it. */
 let lastNetworkError: string | null = null;
 
-function getCachePath(): string {
-  const env = getEnv();
+/**
+ * The ambient CoreEnv, or `null` when the process never registered one.
+ *
+ * Optional on purpose: the documented host path builds a `CodentAgent` with its own env and does
+ * not touch the ambient registry. Treating a missing registry as "no disk plane" keeps the
+ * network fetch alive, which is the only source of metadata for that host.
+ */
+function ambientEnv(): ResolvedCoreEnv | null {
+  return hasCoreEnv() ? getEnv() : null;
+}
+
+function getCachePath(env: ResolvedCoreEnv): string {
   return env.path.join(env.rootPath, AGENT_CACHE_DIR, "models-dev.json");
 }
 
@@ -63,8 +82,9 @@ function getCachePath(): string {
  */
 async function getDiskCacheAgeMs(): Promise<number | null> {
   try {
-    const env = getEnv();
-    const stat = await env.fs.stat(getCachePath());
+    const env = ambientEnv();
+    if (!env) return null;
+    const stat = await env.fs.stat(getCachePath(env));
     if (!stat) return null;
     if (stat.isDirectory) return null;
     const mtimeMs = stat.mtime instanceof Date ? stat.mtime.getTime() : Number(stat.mtime);
@@ -82,8 +102,9 @@ async function getDiskCacheAgeMs(): Promise<number | null> {
 /** Read the disk cache regardless of TTL — the caller decides whether it is stale. */
 async function readDiskCache(): Promise<ModelsDevData | null> {
   try {
-    const env = getEnv();
-    const content = await env.fs.readFile(getCachePath());
+    const env = ambientEnv();
+    if (!env) return null;
+    const content = await env.fs.readFile(getCachePath(env));
     return JSON.parse(content as string) as ModelsDevData;
   } catch {
     return null;
@@ -92,8 +113,9 @@ async function readDiskCache(): Promise<ModelsDevData | null> {
 
 async function writeDiskCache(data: ModelsDevData): Promise<void> {
   try {
-    const env = getEnv();
-    const path = getCachePath();
+    const env = ambientEnv();
+    if (!env) return;
+    const path = getCachePath(env);
     const dir = env.path.dirname(path);
     // Ensure directory exists (recursive mkdir)
     try {
@@ -115,8 +137,11 @@ async function writeDiskCache(data: ModelsDevData): Promise<void> {
  */
 async function fetchModelsDevFromNetwork(): Promise<boolean> {
   try {
-    const env = getEnv();
-    const response = await env.fetch(MODELS_DEV_URL, {
+    // Prefer the CoreEnv fetch (proxy-aware, runtime-scoped) and fall back to the platform's own
+    // when the host never registered an ambient env — see `ambientEnv`.
+    const env = ambientEnv();
+    const doFetch = env ? env.fetch.bind(env) : globalThis.fetch.bind(globalThis);
+    const response = await doFetch(MODELS_DEV_URL, {
       // An unreachable models.dev must not hang model resolution (CLI startup,
       // `POST /api/agent`, ACP bootstrap) — fail over to the disk cache.
       signal: AbortSignal.timeout(MODELS_DEV_FETCH_TIMEOUT_MS),

@@ -195,8 +195,23 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
     /needsToolPhaseContinue\(currentMessages(?:, [^)]*)?\)/,
     "a settled TOOL turn is not drained"
   );
-  assert.match(phaseZero, /drainSteerIntoChannel\(\)/, "phase 0 drains steering");
-  assert.match(phaseZero, /if \(!steered\) this\.drainFollowUpIntoChannel\(\)/, "follow-up only when no steer");
+  assert.match(
+    phaseZero,
+    /this\.drainQueuedInputIntoChannel\(\)/,
+    "phase 0 drains queued input before the first model call"
+  );
+  // The policy moved into the helper so no call site can re-implement half of it: steering wins over
+  // follow-up, and the drain's own `prompt:submit` rows are never duplicated by `prepareForRun`.
+  const drainHelper = src.slice(
+    src.indexOf("private drainQueuedInputIntoChannel"),
+    src.indexOf("private emitQueuedPromptRows")
+  );
+  assert.match(
+    drainHelper,
+    /if \(!this\.drainSteerIntoChannel\(\) && !this\.drainFollowUpIntoChannel\(\)\) return false;/,
+    "steering wins; follow-up only when no steer"
+  );
+  assert.match(drainHelper, /markNextPreparePromptRowsEmitted\(\)/, "the drain marks its prompt rows once");
 
   // Esc is a turn outcome: it goes through the shared finalizer (status + finalizeRun + summary),
   // not a hand-rolled sequence that skipped `turn:summary`.

@@ -11,13 +11,15 @@
  * - **unbounded**: background output is always written to the file, never sized
  *   against a cap and never truncated. Disk growth is bounded by the 24 h stale
  *   sweep plus deletion with the job record, not by cutting the file, so
- *   `read_file` offsets stay valid for as long as the file exists
+ *   `read_file` offsets stay valid for as long as the file exists. A log whose
+ *   record still says `running` is EXEMPT from that sweep (a silent dev server is
+ *   live, not abandoned)
  * - every failure degrades silently (no path, no throw): logging must never
  *   affect the command result
  *
  * Deleting the file belongs to the job record (registry eviction / teardown);
  * files left behind by an earlier run are swept opportunistically by the shared
- * age sweep (`stale-file-sweep.ts`).
+ * age sweep (`stale-sweep.ts`).
  */
 
 import { getEnv } from "../../../../../env";
@@ -307,10 +309,11 @@ export async function removeJobLog(path: string, env?: ResolvedCoreEnv): Promise
 /**
  * Delete logs whose job can no longer be queried (older than `MAX_JOB_LOG_AGE_MS` in
  * `tools/shared/cache/workspace-cache.ts`). Runs at most once per process unless forced.
- * Age-based on purpose: concurrent sessions may share a workspace root, and a
- * live session's logs are never older than the threshold. Shares its walk with
- * the tool-output spill sweep (`stale-file-sweep.ts`) — same policy, and the
- * `.log` suffix keeps the two caches from ever deleting each other's files.
+ * Age-based on purpose: concurrent sessions may share a workspace root. A log whose record still
+ * says `running` is exempt (see `jobLogStillRunning` in `tools/shared/cache/workspace-cache.ts`) — a silent background command is live even
+ * when its mtime is old, and its log is the only complete copy of the earlier output. Shares its
+ * walk with the tool-output spill sweep (`stale-file-sweep.ts`) — same policy, and the `.log`
+ * suffix keeps the two caches from ever deleting each other's files.
  */
 export function sweepStaleJobLogs(options?: StaleSweepOptions, env?: ResolvedCoreEnv): Promise<number> {
   return sweepWorkspaceCache(env ?? getEnv(), "jobLog", options);

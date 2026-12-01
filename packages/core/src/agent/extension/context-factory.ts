@@ -245,10 +245,18 @@ export function createExtensionContext(
         return () => {};
       }
       const unsub = host.registerInterceptor(api.id, eventType, handler, host.rankOf(api.id));
-      registrations?.unsubInterceptors.push(unsub);
+      const list = registrations?.unsubInterceptors;
+      list?.push(unsub);
       return () => {
         if (!host.isLive(context)) return;
         unsub();
+        // A self-retired interceptor is no longer an artifact — same rule as
+        // `createObserverSurface` / `ExtensionUiBridge.subscribe`. Leaving it in the ledger made
+        // `hasLiveArtifacts()` true forever, so the "already disabled" fast path never ran.
+        if (list) {
+          const index = list.indexOf(unsub);
+          if (index >= 0) list.splice(index, 1);
+        }
       };
     },
 
@@ -258,10 +266,17 @@ export function createExtensionContext(
         return () => {};
       }
       const unsub = host.registerContextProvider(api.id, provider, host.rankOf(api.id));
-      registrations?.unsubTurnContext.push(unsub);
+      const list = registrations?.unsubTurnContext;
+      list?.push(unsub);
       return () => {
         if (!host.isLive(context)) return;
         unsub();
+        // Same ledger rule as `registerInterceptor`: a provider the extension retired itself is no
+        // longer an artifact that a teardown still has to release.
+        if (list) {
+          const index = list.indexOf(unsub);
+          if (index >= 0) list.splice(index, 1);
+        }
       };
     },
 
@@ -364,12 +379,17 @@ export function createExtensionContext(
         const unsub = host.registerInterceptor(api.id, type, handler, host.rankOf(api.id));
         // Same bookkeeping as `registerInterceptor`: without it, an interceptor registered through
         // this entry point kept firing (and cancelling tools) after the extension was disabled.
-        registrations?.unsubInterceptors.push(unsub);
+        const list = registrations?.unsubInterceptors;
+        list?.push(unsub);
         // Lease-checked disposer, matching `ctx.registerInterceptor`: a context retained from a
         // previous incarnation must not be able to unregister anything.
         return () => {
           if (!host.isLive(context)) return;
           unsub();
+          if (list) {
+            const index = list.indexOf(unsub);
+            if (index >= 0) list.splice(index, 1);
+          }
         };
       },
       off: (type, handler) => {

@@ -363,6 +363,20 @@ export class AgentManager {
     };
     await stage(() => this.lifecycle.reset());
     await stage(() => this.lifecycle.settleTeardowns());
+    await stage(async () => {
+      // A build that exceeded `BUILD_WAIT_TIMEOUT_MS` still holds its construction log here. The
+      // next stage detaches every shared sink, and `constructionLogs.clear()` would then drop the
+      // buffered bootstrap diagnostics with no record — exactly the entries the pending buffer
+      // exists for. Flush first; best-effort, like every other teardown write.
+      for (const log of this.constructionLogs.values()) {
+        try {
+          log.flushSync();
+          await log.flush();
+        } catch {
+          // Non-fatal: keep flushing the remaining logs.
+        }
+      }
+    });
     await stage(() => this.logExtension.dispose());
     await stage(() => this.busScope.dispose());
     if (firstError !== undefined) throw firstError;

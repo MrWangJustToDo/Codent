@@ -12,12 +12,15 @@ runPackageGuard({
   name: "validate-no-inline-char-truncation",
   definitionFiles: ["packages/core/src/utils/text-truncation.ts"],
   patterns: [
-    { re: /\.slice\(0,\s*[^)]*\)\s*\+\s*["'](?:\.\.\.|…)["']/, reason: "slice + omission marker" },
+    { re: /\.slice\(0,\s*[^)]*\)\s*\+\s*["'][^"'\n]*(?:\.\.\.|…)[^"']*["']/, reason: "slice + omission marker" },
     { re: /\.slice\(0,\s*[^)]*\)\}?\s*(?:\.\.\.|…)[`"']/, reason: "template slice + omission marker" },
     // `substring` is the same truncation spelled differently — and the conditional-marker form
     // (`substring(0, 50) + (len > 50 ? "..." : "")`) is what a `slice`-only pattern cannot see.
-    { re: /\.substring\(0,\s*[^)]*\)[^\n]*["'](?:\.\.\.|…)["']/, reason: "substring + omission marker" },
-    { re: /\.slice\(0,\s*[^)]*\)[^\n]*["'](?:\.\.\.|…)["']/, reason: "slice + conditional omission marker" },
+    { re: /\.substring\(0,\s*[^)]*\)[^\n]*["'][^"'\n]*(?:\.\.\.|…)[^"']*["']/, reason: "substring + omission marker" },
+    {
+      re: /\.slice\(0,\s*[^)]*\)[^\n]*["'][^"'\n]*(?:\.\.\.|…)[^"']*["']/,
+      reason: "slice + conditional omission marker",
+    },
   ],
   note: "Call truncateText from @codent/core (packages/core/src/utils/text-truncation.ts).",
 });

@@ -14,7 +14,7 @@ import { parseStringifiedMultimodalContent } from "../media/repair-stringified-m
 
 import type { ContentPart, ModelMessage } from "@tanstack/ai";
 
-const CHARS_PER_TOKEN = 4;
+export const CHARS_PER_TOKEN = 4;
 
 /**
  * Length in the estimator's char units: 1 per ASCII character, {@link CHARS_PER_TOKEN} per
@@ -27,6 +27,35 @@ export function estimateCharUnits(text: string): number {
     units += text.charCodeAt(i) < 0x80 ? 1 : CHARS_PER_TOKEN;
   }
   return units;
+}
+
+/**
+ * How many char units a token budget is worth, in the SAME unit `estimateCharUnits` counts.
+ *
+ * The one conversion. A tools-side budget that multiplied tokens by 4 and compared it against
+ * `String.length` (UTF-16 code units) over-sent by 4x for CJK: the estimator charges a non-ASCII
+ * character a full token, that arithmetic charged it a quarter of one.
+ */
+export function charUnitsForTokens(tokens: number): number {
+  return Math.max(0, tokens) * CHARS_PER_TOKEN;
+}
+
+/**
+ * Longest prefix of `text` whose {@link estimateCharUnits} count fits `budget`.
+ *
+ * Returns a UTF-16 index, so the caller can `slice` without splitting a surrogate pair: a code point
+ * outside the BMP costs two code units in `estimateCharUnits`, and this charges the same.
+ */
+export function charUnitsPrefixLength(text: string, budget: number): number {
+  let units = 0;
+  let index = 0;
+  for (const char of text) {
+    const cost = char.codePointAt(0)! < 0x80 ? 1 : CHARS_PER_TOKEN * char.length;
+    if (units + cost > budget) break;
+    units += cost;
+    index += char.length;
+  }
+  return index;
 }
 
 function getStringLength(value: unknown): number {

@@ -3,6 +3,7 @@
  */
 
 import { measureSerializedConversationChars, serializedMessageChars } from "./serialize-conversation.js";
+import { CHARS_PER_TOKEN } from "./token-estimator.js";
 import { toolNameByMessageIndex } from "./tool-call-pairing.js";
 
 import type { AgentManager } from "../../runtime-types/hosts.js";
@@ -14,8 +15,8 @@ export const DEFAULT_SUMMARIZATION_CONTEXT_WINDOW = 128_000;
 /** Fraction of the context window used as output reserve when the model reports no max output. */
 export const SUMMARIZATION_OUTPUT_RESERVE_FALLBACK_RATIO = 0.12;
 
-/** Approximate characters per token, used to widen the char-truncation backstop. */
-export const SUMMARIZATION_CHARS_PER_TOKEN = 4;
+/** The canonical characters-per-token ratio (see `token-estimator.ts`). */
+const SUMMARIZATION_CHARS_PER_TOKEN = CHARS_PER_TOKEN;
 
 /** Reserve tokens for system prompt, instructions, and model output. */
 export const SUMMARIZATION_OVERHEAD_TOKENS = 8_000;

@@ -24,7 +24,7 @@
 import { z } from "zod";
 
 import { isAbortError } from "../../runtime-types/abort.js";
-import { errorMessage } from "../../utils/errors.js";
+import { errorMessage, toError } from "../../utils/errors.js";
 import { truncateText } from "../../utils/text-truncation.js";
 
 import type { CoreEnvComputer, CoreEnvMouseButton } from "../../env";
@@ -201,7 +201,7 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+      reject(toError(signal.reason, "Aborted"));
       return;
     }
     const timer = setTimeout(() => {
@@ -210,7 +210,7 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     function onAbort() {
       clearTimeout(timer);
-      reject(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
+      reject(toError(signal?.reason, "Aborted"));
     }
     signal?.addEventListener("abort", onAbort, { once: true });
   });

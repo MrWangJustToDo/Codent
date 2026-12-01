@@ -2,8 +2,8 @@
  * lsp_references — find all references to a symbol.
  */
 
-import { errorMessage } from "../../../utils/errors.js";
 import { formatLocation } from "../shared/format.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import {
   POSITION_PROPERTIES,
@@ -43,7 +43,7 @@ export function createReferencesTool(deps: ReferencesToolDeps) {
       const filePath = normalizeLspPath(params.path) ?? "";
 
       const pos = await resolvePosition(deps.manager, filePath, params, { signal: options?.abortSignal });
-      if (pos.error) return { text: pos.error, ok: false, count: 0 };
+      if (pos.error) throw new Error(pos.error);
       const { line, character, resolvedFrom } = pos;
 
       const client = await deps.manager.getClientForFile(filePath).catch(() => null);
@@ -80,8 +80,7 @@ export function createReferencesTool(deps: ReferencesToolDeps) {
         }
         return { text: withResolved(resolvedFrom, resultText), count: locations.length };
       } catch (err) {
-        const msg = errorMessage(err);
-        return { text: `LSP references request failed: ${msg}`, ok: false, count: 0 };
+        throwLspFailure("LSP references request failed", err, options?.abortSignal);
       }
     },
   };

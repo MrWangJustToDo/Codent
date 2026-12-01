@@ -46,5 +46,16 @@ export class UsageHistoryService {
 /** Cross-instance append serialization (one store directory per process). */
 let writeChain: Promise<void> = Promise.resolve();
 
+/**
+ * Await every append queued so far.
+ *
+ * `record` is fire-and-forget (a lost telemetry line must never break a run), but a clean shutdown
+ * of a short-lived process could return before the last records reached disk. Best-effort: a failed
+ * append is already swallowed by `record`, so this only waits.
+ */
+export function flushUsageHistory(): Promise<void> {
+  return writeChain.catch(() => undefined);
+}
+
 /** Shared instance for call sites without a ManagedAgent (side text queries). */
 export const sharedUsageHistory = new UsageHistoryService();

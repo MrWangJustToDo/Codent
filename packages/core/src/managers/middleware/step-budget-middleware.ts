@@ -11,9 +11,11 @@
  * step cap too). It is deliberately:
  *
  * - **subagent-only** — the root turn has its own loop and no forced-summary semantics;
- * - **once per run** — the block is persisted on the channel and identified by its kind, so a
+ * - **once per RUN** — the block is persisted on the channel and identified by its kind, so a
  *   retry that re-runs `onConfig` (and a later call that would recompute different numbers) does
- *   not stack a second copy;
+ *   not stack a second copy. "This run" is scoped by the newest non-synthetic user prompt: a
+ *   channel reused for a SECOND run (an `autoDestroy: false` preview) must warn again, which a
+ *   channel-wide scan could never do;
  * - **after `turn-context`** — both append to the wire tail; the notice must be the newest block,
  *   and it must survive the channel projection (`compaction` runs before this phase and rebuilds
  *   the wire, discarding anything injected ahead of it).
@@ -23,6 +25,7 @@
  * read back by the wire on the next call.
  */
 
+import { isCompactionSummaryUIMessage } from "../../agent/compaction/compaction-summary.js";
 import { injectSyntheticMessages } from "../../agent/turn-context/synthetic-injection.js";
 import {
   TURN_CONTEXT_KINDS,
@@ -108,11 +111,31 @@ export function createStepBudgetMiddleware(deps: StepBudgetMiddlewareDeps): Chat
 
       const channel = deps.getUIChannel();
       if (!channel) return;
-      // Once per run: the block is persisted on the channel, so a retry/re-projection that re-runs
-      // this hook (with a different `used`) must not append a second copy.
-      if (channel.getMessages().some((message) => syntheticKindFromId(message.id) === TURN_CONTEXT_KINDS.stepBudget)) {
-        return;
+      // Once per RUN, not once per channel: the block is persisted on the channel, so a
+      // retry/re-projection that re-runs this hook (with a different `used`) must not append a second
+      // copy — but a channel reused for another run must warn again. The run starts at the newest
+      // GENUINE user message; only a block at or after it belongs to this run.
+      //
+      // A compaction checkpoint is a `user` message too (`[CONVERSATION SUMMARY]`, appended by
+      // `applyCompactionResult`). Treating it as the run start moved the boundary past this run's
+      // notice, so an auto-compaction at 80% made the SAME run inject a second block per checkpoint.
+      const channelMessages = channel.getMessages();
+      let runStart = -1;
+      for (let index = channelMessages.length - 1; index >= 0; index -= 1) {
+        const message = channelMessages[index]!;
+        if (
+          message.role === "user" &&
+          syntheticKindFromId(message.id) === undefined &&
+          !isCompactionSummaryUIMessage(message)
+        ) {
+          runStart = index;
+          break;
+        }
       }
+      const alreadyInjected = channelMessages.some(
+        (message, index) => index > runStart && syntheticKindFromId(message.id) === TURN_CONTEXT_KINDS.stepBudget
+      );
+      if (alreadyInjected) return;
 
       const { messages } = injectSyntheticMessages(
         config.messages as ModelMessage[],

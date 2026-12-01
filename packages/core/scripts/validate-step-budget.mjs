@@ -89,6 +89,44 @@ function harness(options) {
   assert.equal(h.messages().length, 1);
 }
 
+// The notice is once per RUN, not once per channel: a channel reused for another run (an
+// `autoDestroy: false` preview) must warn again, and a block already inside THIS run must not stack.
+{
+  const user = (id, text) => ({ id, role: "user", parts: [{ type: "text", content: text }] });
+  const block = {
+    id: "ctx-step_budget-abc12345",
+    role: "user",
+    parts: [{ type: "text", content: "<step_budget>previous run</step_budget>" }],
+  };
+
+  const secondRun = harness({
+    max: 50,
+    initialMessages: [user("u1", "first"), block, user("u2", "second")],
+  });
+  const injected = await secondRun.run(39);
+  assert.equal(injected?.messages?.length, 1, "a block from the PREVIOUS run does not satisfy this one");
+  assert.equal(
+    secondRun.messages().filter((m) => syntheticKindFromId(m.id) === TURN_CONTEXT_KINDS.stepBudget).length,
+    2,
+    "the reused channel now holds one block per run"
+  );
+
+  const sameRun = harness({
+    max: 50,
+    initialMessages: [user("u1", "only"), block],
+  });
+  assert.equal(await sameRun.run(39), undefined, "a block already in THIS run is not injected again");
+
+  // A compaction checkpoint is a `user` message too. Counting it as the run start moved the boundary
+  // past this run's notice, so an auto-compaction at 80% re-injected one block per checkpoint.
+  const checkpoint = user("compact-1", "[CONVERSATION SUMMARY]\ncompressed earlier turns");
+  const afterCompaction = harness({
+    max: 50,
+    initialMessages: [user("u1", "only"), block, checkpoint],
+  });
+  assert.equal(await afterCompaction.run(39), undefined, "a checkpoint does not start a new run");
+}
+
 {
   const h = harness({ max: 50, isSubagent: false });
   assert.equal(await h.run(49), undefined, "the root agent has no forced-summary semantics");

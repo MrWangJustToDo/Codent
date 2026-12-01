@@ -2,11 +2,11 @@
  * lsp_completions — get completion suggestions at a position.
  */
 
-import { errorMessage } from "../../../utils/errors.js";
 import { truncateText } from "../../../utils/text-truncation.js";
 import { resolveSymbolPosition } from "../shared/resolve-position.js";
 import { insertDot, shouldSyntheticTrigger, syntheticDotLocks } from "../shared/synthetic-dot.js";
 import { SYNTHETIC_DOT_SETTLE_DELAY_MS } from "../shared/timing.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import { POSITION_PROPERTIES, normalizeLspPath, positionParams, type PositionInput } from "./tool-shared.js";
 
@@ -139,12 +139,12 @@ export function createCompletionsTool(deps: CompletionsToolDeps) {
           character = resolved.character;
           resolvedFrom = `Resolved "${params.query}" → ${resolved.symbolName} at ${line}:${character} [${resolved.source}]`;
         } else {
-          return { text: `Could not find symbol "${params.query}" in ${filePath}`, ok: false, count: 0, total: 0 };
+          throw new Error(`Could not find symbol "${params.query}" in ${filePath}`);
         }
       }
 
       if (line === undefined || character === undefined) {
-        return { text: "Either line/character or query is required.", ok: false, count: 0, total: 0 };
+        throw new Error("Either line/character or query is required.");
       }
 
       const client = await deps.manager.getClientForFile(filePath).catch(() => null);
@@ -278,8 +278,7 @@ export function createCompletionsTool(deps: CompletionsToolDeps) {
 
         return { text, count: resolvedItems.length, total };
       } catch (err) {
-        const msg = errorMessage(err);
-        return { text: `LSP completion request failed: ${msg}`, ok: false, count: 0, total: 0 };
+        throwLspFailure("LSP completion request failed", err, options?.abortSignal);
       }
     },
   };

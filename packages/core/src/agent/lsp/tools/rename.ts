@@ -2,8 +2,8 @@
  * lsp_rename — preview a rename refactoring (returns planned edits, does not apply).
  */
 
-import { errorMessage } from "../../../utils/errors.js";
 import { fileUriToPath } from "../shared/format.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import {
   POSITION_PROPERTIES,
@@ -83,7 +83,7 @@ export function createRenameTool(deps: RenameToolDeps) {
       const filePath = normalizeLspPath(params.path) ?? "";
 
       const pos = await resolvePosition(deps.manager, filePath, params, { signal: options?.abortSignal });
-      if (pos.error) return { text: pos.error, ok: false, fileCount: 0, editCount: 0 };
+      if (pos.error) throw new Error(pos.error);
       const { line, character, resolvedFrom } = pos;
 
       const client = await deps.manager.getClientForFile(filePath).catch(() => null);
@@ -126,8 +126,7 @@ export function createRenameTool(deps: RenameToolDeps) {
 
         return { text, fileCount, editCount };
       } catch (err) {
-        const msg = errorMessage(err);
-        return { text: `LSP rename request failed: ${msg}`, ok: false, fileCount: 0, editCount: 0 };
+        throwLspFailure("LSP rename request failed", err, options?.abortSignal);
       }
     },
   };

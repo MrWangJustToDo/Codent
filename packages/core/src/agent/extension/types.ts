@@ -581,8 +581,12 @@ export interface ExtensionContext {
   logger: {
     info: (msg: string) => void;
     /**
-     * Diagnostic-level row. Same sink as `info`, filtered by `AGENT_LOG_LEVEL` — the level a
-     * per-turn, per-candidate decision belongs at (kept for diagnosis, not part of the timeline).
+     * Diagnostic-level row. Same sink as `info`, filtered by `AGENT_LOG_LEVEL`.
+     *
+     * A RECURRING per-turn decision is usually not worth a row here: the Event→Log policy table owns
+     * what the timeline records, and a second writer for the same fact is how the two disagree (the
+     * memory selection line was removed for exactly this). Use it for one-off diagnostics whose fact
+     * has no event.
      */
     debug: (msg: string) => void;
     warn: (msg: string) => void;

@@ -1,7 +1,7 @@
 import { utf8ByteLength } from "../../utils/bytes.js";
 import { truncateText } from "../../utils/text-truncation.js";
 
-import { redactSecrets } from "./redaction.js";
+import { boundForRedaction, redactSecrets } from "./redaction.js";
 
 import type { AgentEvent } from "../agent-event-bus";
 
@@ -49,8 +49,7 @@ const KEEP_STRING_MAX_CHARS = 120;
  * is the only pattern with a dedicated "unterminated" fallback.
  */
 export function redactedPreview(text: string, maxChars: number): string {
-  const scan = text.length > maxChars * 16 ? text.slice(0, maxChars * 16) : text;
-  return truncateText(redactSecrets(scan), maxChars);
+  return truncateText(redactSecrets(boundForRedaction(text, maxChars * 16)), maxChars);
 }
 /** Upper bound for an entry's human-readable message (the `data` previews are bounded separately). */
 export const MAX_LOG_MESSAGE_CHARS = 400;
@@ -73,8 +72,14 @@ function asText(value: unknown): string {
   }
 }
 
-/** How much raw text is scanned for redaction before the preview cut (bounded, not O(payload)). */
-const REDACTION_SCAN_CHARS = PREVIEW_MAX_CHARS * 16;
+/**
+ * How much raw text is scanned for redaction before the preview cut (bounded, not O(payload)).
+ *
+ * Deliberately SMALLER than the seam's window (`REDACTION_SCAN_CHARS` in `redaction.ts`, 6400): a
+ * preview keeps 200 characters, so 3200 is already far past the cut. Both call the same
+ * `boundForRedaction` helper; only the window differs.
+ */
+const PREVIEW_REDACTION_SCAN_CHARS = PREVIEW_MAX_CHARS * 16;
 
 /** Summarize any value into `<key>Bytes` + `<key>Preview` (≤200 chars). */
 function summarizeEntry(out: Record<string, unknown>, key: string, value: unknown): void {
@@ -82,8 +87,7 @@ function summarizeEntry(out: Record<string, unknown>, key: string, value: unknow
   // Redact BEFORE truncating: cutting first can leave a secret's prefix too short for the pattern
   // (a key split at 200 chars was no longer recognizable) and ship it to disk. Only a bounded prefix
   // is scanned — the rest is discarded by the cut anyway.
-  const scan = raw.length > REDACTION_SCAN_CHARS ? raw.slice(0, REDACTION_SCAN_CHARS) : raw;
-  const text = redactSecrets(scan);
+  const text = redactSecrets(boundForRedaction(raw, PREVIEW_REDACTION_SCAN_CHARS));
   out[`${key}Bytes`] = utf8ByteLength(raw);
   out[`${key}Preview`] = text.length > PREVIEW_MAX_CHARS ? text.slice(0, PREVIEW_MAX_CHARS) : text;
 }

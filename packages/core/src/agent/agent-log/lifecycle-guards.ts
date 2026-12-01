@@ -115,6 +115,8 @@ export function flushExtensionExitFlushesSync(): void {
 interface ProcessLike {
   on(event: string, listener: (...args: unknown[]) => void): void;
   exit(code?: number): void;
+  /** Optional: used to step aside when a host installed its own signal handler. */
+  listenerCount?(event: string): number;
 }
 
 let guardsInstalled = false;
@@ -130,6 +132,13 @@ let guardsInstalled = false;
  *   exist when no handler is registered.
  * - `exit`: flush synchronously (the only hook that can still write on a hard
  *   `process.exit`).
+ * - `SIGINT` / `SIGTERM`: flush synchronously, then terminate with the conventional code
+ *   (130 / 143) — but ONLY when no other listener is installed. Node does not run `exit`
+ *   handlers when a signal kills the process, so a container `SIGTERM` used to drop the last
+ *   buffered LOG batch and any extension exit flush. (The async chains — session persistence and
+ *   the usage write — are awaited by `CodentAgent.dispose`, which a signal path does not run.) A
+ *   host that handles the signal itself keeps the decision: the flush still happens, the exit is
+ *   its call.
  *
  * Idempotent, and a no-op in runtimes without a `process` (browser hosts).
  * Hosts that run the agent in-process (CLI / server) should call it
@@ -142,6 +151,16 @@ export function installAgentLogProcessGuards(): void {
   guardsInstalled = true;
 
   let handlingFatal = false;
+  // A signal handler flushes and then `process.exit()` re-enters through `exit`; a fatal error does
+  // the same. Extension exit flushes are arbitrary host code with no "at most once" contract, so a
+  // non-idempotent one (save/rename state) would run twice. Guard the TERMINATION paths only — a
+  // host's own explicit `flushExtensionExitFlushesSync()` call is not this flag's business.
+  let terminationFlushed = false;
+  const flushOnceForTermination = (): void => {
+    if (terminationFlushed) return;
+    terminationFlushed = true;
+    flushExtensionExitFlushesSync();
+  };
 
   const handleFatal = (kind: string, reason: unknown): void => {
     if (handlingFatal) return;
@@ -162,17 +181,38 @@ export function installAgentLogProcessGuards(): void {
       // sink's finalizer inside the same call, then a last drain for logs the log extension does
       // not own. The previous order drained the logs BEFORE user flushes ran, so anything an exit
       // flush logged was left in the buffer.
-      flushExtensionExitFlushesSync();
+      flushOnceForTermination();
       flushActiveAgentLogsSync();
     } finally {
       proc.exit(1);
     }
   };
 
+  const handleSignal = (signal: string, code: number): void => {
+    try {
+      flushOnceForTermination();
+      flushActiveAgentLogsSync();
+    } catch {
+      // Non-fatal: a failing flush must not change how the signal is handled.
+    }
+    // `listenerCount` includes this handler, so >1 means someone else owns the shutdown (their
+    // cleanup, their exit code) — we already flushed and must not pre-empt them.
+    const total = proc.listenerCount?.(signal);
+    // Unknown count: assume a host owns the signal and only flush. Reproducing the default exit here
+    // would be guessing on a runtime we cannot inspect.
+    if (total === undefined) return;
+    if (total > 1) return;
+    // No other listener: reproduce the default termination (128 + signal number).
+    proc.exit(code);
+  };
+  proc.on("SIGINT", () => handleSignal("SIGINT", 130));
+  proc.on("SIGTERM", () => handleSignal("SIGTERM", 143));
   proc.on("uncaughtException", (err) => handleFatal("uncaughtException", err));
   proc.on("unhandledRejection", (reason) => handleFatal("unhandledRejection", reason));
   proc.on("exit", () => {
-    flushExtensionExitFlushesSync();
+    // After a signal/fatal path this is already done; the flag keeps a non-idempotent extension
+    // exit flush from running twice.
+    flushOnceForTermination();
     flushActiveAgentLogsSync();
   });
 }

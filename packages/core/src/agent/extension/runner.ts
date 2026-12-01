@@ -899,13 +899,24 @@ export class ExtensionRunner {
       );
       // A teardown during activation (disable / destroyAll) revokes the lease; the activation must
       // not resurrect the instance afterwards.
-      if (!this.isContextLive(context)) {
+      //
+      // `isContextLive` alone is NOT enough: the disable path flushes BEFORE it revokes the lease
+      // (flush is documented to receive a usable context) and records the revoke markers before that
+      // await. An activation resolving inside that window would otherwise mark the instance active
+      // and publish "enabled again" for a disable already in progress.
+      const revokedElsewhere = this.revokedIncarnations.has(context) || this.revoking.has(instance.api.id);
+      if (!this.isContextLive(context) || revokedElsewhere) {
         // Only while this context still owns the instance: a newer incarnation may already own it,
         // and rolling that one back would leave an instance that reports `active` with no tools.
         // `destroyExtension` / the revoke branch ran `deactivate` BEFORE this promise resolved, so
         // anything the tail of `activate` acquired after the revoke has no other owner: release it
         // here (teardown is idempotent by contract) and drop artifacts that landed on the race.
-        if (instance.context === context) await this.teardownIncarnation(instance);
+        //
+        // Exception: a revoke IN PROGRESS owns the teardown (it is between its flush and its
+        // `contexts.delete`). Starting one here would run `deactivate()` beside that flush.
+        if (instance.context === context && !this.revoking.has(instance.api.id)) {
+          await this.teardownIncarnation(instance);
+        }
         return { kind: "revoked" };
       }
       const activationResult = activation as ExtensionActivation | undefined | null;
@@ -957,9 +968,9 @@ export class ExtensionRunner {
         // An external revoke already ran (or is running) its OWN flush → teardown → deactivate
         // sequence. Flushing again here would run the extension's flush CONCURRENTLY with that one:
         // the teardown join only covers the teardown pass, not the flush before it, and a flush is
-        // not contractually re-entrant. `revoking` is consulted too because the revoke path sets it
-        // BEFORE its own `flushExtension` await and only records `revokedIncarnations` after it —
-        // that window was exactly the concurrent-flush case this guard exists for.
+        // not contractually re-entrant. Both markers are recorded BEFORE the revoke path's
+        // `flushExtension` await (`revoking` first, then `revokedIncarnations`), so this guard also
+        // covers the window where that flush is still running.
         //
         // This is keyed by extension id, not by incarnation: it can only be "another incarnation"
         // when a re-enable starts while this catch is still unwinding, and the `activating` marker
@@ -1036,6 +1047,56 @@ export class ExtensionRunner {
     // failing flush is reported and the sequence continues (the extension still gets deactivated).
     await this.flushExtension(instance);
     await this.teardownIncarnation(instance, instance.context, hooks);
+  }
+
+  /**
+   * Publish a disable transition: flip the state, write the notice, clear the previous fault, and
+   * tell the host + panel.
+   *
+   * The ONE implementation, shared by the normal disable (through `onRevoked`) and the
+   * hung-activation revoke branch. That is the point: publishing is what withdraws this turn's
+   * section snapshot, so it must happen after the lease is revoked and every dispatch surface is
+   * gone, but BEFORE the extension's own `deactivate()` is awaited (a slow `shutdownAll()` left the
+   * model reading a section that still advertised unregistered tools). Keeping two copies is how
+   * the revoke branch drifted to publishing after the teardown.
+   *
+   * Identity-guarded: a re-enable that completed while the old teardown was still finishing owns
+   * the instance now, and must not be flipped to `inactive` by an older pass.
+   */
+  private announceDisabled(
+    instance: ExtensionInstance,
+    incarnation: ExtensionContext | undefined,
+    notice: string,
+    disabledSectionNames?: readonly string[]
+  ): void {
+    if (instance.context !== incarnation) return;
+    // Flip the state BEFORE the notification: `notifyStateChanged` reads `instance.state`, so a
+    // panel refresh emitted while it still said `active` would report the extension as enabled —
+    // the same stale row the callback exists to withdraw.
+    instance.state = "inactive";
+    instance.inactiveReason = undefined;
+    // Drop any previous status/retraction rows first: an enabled-again notice from an earlier cycle
+    // must not sit beside this disable's notice under a different named section.
+    this.turnContextSections.clearNotices(instance.api.id);
+    this.turnContextSections.setDisabledNotice(instance.api.id, notice);
+    // Only replace the list when this disable actually captured sections. A second disable whose
+    // provider is already gone (an `error` instance, or a residual artifact) would otherwise reset
+    // it to `[]`, and the next enable could no longer retract the per-section notices already
+    // written into the model's history. `normalizeSections` already ran, so this does not depend on
+    // the producer.
+    if (disabledSectionNames) instance.disabledSections = [...disabledSectionNames];
+    // A disabled instance is not a broken one: keeping the previous activation's error made the
+    // management panel read "inactive + failed to activate (…)" forever, as if the state were
+    // current. A teardown failure is reported through the returned message and the bus event.
+    // Cleared BEFORE the notification: a subscriber that reads `instance.error` on the disable frame
+    // would otherwise see the previous activation's fault and keep it until the next change.
+    instance.error = undefined;
+    this.runHostCallback(
+      "onExtensionDisabled",
+      () => this.options.onExtensionDisabled?.(instance.api.id, notice),
+      instance.api.id
+    );
+    this.notifyStateChanged(instance.api.id);
   }
 
   /**
@@ -1158,12 +1219,15 @@ export class ExtensionRunner {
    * Run an extension's registered flush phase, reporting a failure as `agent:extension-error`
    * with phase `flush` rather than letting it skip the remaining teardown phases.
    */
-  private async flushExtension(instance: ExtensionInstance): Promise<void> {
+  private async flushExtension(
+    instance: ExtensionInstance,
+    context = this.contexts.get(instance.api.id)
+  ): Promise<void> {
     const flush = instance.registrations.flush;
     if (!flush) return;
     try {
       await withCallbackTimeout(
-        Promise.resolve(flush(this.contexts.get(instance.api.id))),
+        Promise.resolve(flush(context)),
         `extension "${instance.api.id}" flush`,
         this.callbackTimeoutMs
       );
@@ -1322,20 +1386,32 @@ export class ExtensionRunner {
         if (instance) {
           this.revoking.add(id);
           try {
-            // Flush while the context and its registration are still reachable: the activation may
-            // continue in the background, and `unregisterInstanceArtifacts` clears `flush` below.
-            // Best-effort — a hung activation may still be holding whatever it has not handed over.
-            await this.flushExtension(instance);
-            // Revoke the lease FIRST, then run teardown ourselves. Waiting for the in-flight
-            // `activate` to resolve is not enough: it can observe the still-live context, mark the
-            // instance active, and never call `deactivate()` (its resources then leak), while a
-            // hung activation never resolves and leaves nobody to run the teardown at all.
+            // Capture the incarnation before any await: every write below is identity-checked
+            // against it, and the flush / notice producer need the context of the activation being
+            // revoked.
+            const incarnation = instance.context;
+            // Fence the in-flight activation BEFORE anything awaits. It consults both markers when
+            // it resolves, so it cannot mark the instance active and publish "enabled again" while
+            // this disable is still flushing — and its catch must not relabel this disable as an
+            // activation failure.
+            this.revokedIncarnations.add(incarnation);
+            // Flush while the lease is STILL LIVE: `flush(ctx)` is documented to receive a usable
+            // context. Revoking first made this path's flush semantically different from the normal
+            // disable's, and the activation it unblocks could start `deactivate()` beside it.
+            // Best-effort — a hung activation may still hold whatever it has not handed over.
+            await this.flushExtension(instance, incarnation);
+            // Revoke the lease, then run teardown ourselves. Waiting for the in-flight `activate` to
+            // resolve is not enough: it could otherwise never call `deactivate()` (its resources
+            // then leak), and a hung activation never resolves at all.
             this.contexts.delete(id);
-            // Record the external revoke before the awaits below: the in-flight activation's catch
-            // must not relabel this disable as a failed activation.
-            this.revokedIncarnations.add(instance.context);
+            const revokedNotice = `Extension "${instance.api.name ?? id}" is disabled — its tools and commands are unavailable.`;
             try {
-              await this.teardownIncarnation(instance);
+              // Publish the disable through the SAME seam as the normal path, so it happens after
+              // the dispatch surfaces are gone but BEFORE `deactivate()` is awaited. The two copies
+              // this replaces only agreed by accident, and the revoke copy published last.
+              await this.teardownIncarnation(instance, incarnation, {
+                onRevoked: () => this.announceDisabled(instance, incarnation, revokedNotice),
+              });
             } catch (error) {
               // The lease is already revoked and the extension inert; a failing host callback must
               // not strand the `activating` marker (which would make every later enable answer
@@ -1357,23 +1433,6 @@ export class ExtensionRunner {
             // `finally` is identity-checked, so dropping the entry here lets a re-enable start now
             // without the old call later deleting the new call's token.
             this.pendingToggles.delete(id);
-            // The normal disable path captures a custom `disabledContent` from the provider before
-            // destroying it. That would await the very extension being revoked (a hung activation
-            // can hold the provider), so this path uses the generic notice — but it must still tell
-            // the model why the tools vanished, like every other disable.
-            const revokedNotice = `Extension "${instance.api.name ?? id}" is disabled — its tools and commands are unavailable.`;
-            this.turnContextSections.setDisabledNotice(instance.api.id, revokedNotice);
-            // Contained, and announced: this path is the ONLY way to disable an extension whose
-            // activation never settles, so a throwing host callback must not make it unreachable —
-            // and the state DID change, so the panel/snapshot must hear about it. The normal disable
-            // path owns both through `runHostCallback` + `notifyStateChanged`; this branch bypassed
-            // them and, once the dispatch site stopped emitting, left the list stale.
-            this.runHostCallback(
-              "onExtensionDisabled",
-              () => this.options.onExtensionDisabled?.(instance.api.id, revokedNotice),
-              instance.api.id
-            );
-            this.notifyStateChanged(instance.api.id);
             return { ok: true, message: `Extension "${id}" disabled; its activation was revoked` };
           } finally {
             this.revoking.delete(id);
@@ -1470,7 +1529,17 @@ export class ExtensionRunner {
       if (outcome.kind === "inactive") {
         // Enabled, ran `activate`, and reported that it produced nothing. `ok: false` is honest: the
         // toggle did not make a feature available, and the message is the extension's own reason.
-        // The disabled notice is left in place — there are no tools to advertise as returned.
+        //
+        // The rollback unregistered the provider and `activateInstance` cleared the previous notices
+        // when activation STARTED, so "leave the disabled notice in place" described a notice that
+        // no longer existed. Tell the model why the tools are still gone: a silent absence is what
+        // `disabledContent` exists to prevent. Runtime enable only — a load-time `inactive` is
+        // handled by `loadExtension`, which deliberately writes no notice for a session that never
+        // had the extension.
+        this.turnContextSections.setDisabledNotice(
+          instance.api.id,
+          `Extension "${instance.api.name ?? id}" is loaded but inactive: ${outcome.reason} — its tools and commands are unavailable.`
+        );
         this.notifyStateChanged(instance.api.id);
         return { ok: false, message: `Extension "${id}" is loaded but inactive: ${outcome.reason}` };
       }
@@ -1576,35 +1645,12 @@ export class ExtensionRunner {
     // in exactly the cases the fallback exists for — the branch was unreachable.
     let published = false;
     const publishDisabledTransition = (): void => {
-      // A re-enable that completed while the old teardown was still finishing owns the instance.
-      if (instance.context !== incarnation) return;
-      // Flip the state BEFORE the notification: `notifyStateChanged` reads `instance.state`, so a
-      // panel refresh emitted while it still said `active` would report the extension as enabled —
-      // the same stale row the callback exists to withdraw.
-      instance.state = "inactive";
-      instance.inactiveReason = undefined;
-      // Drop any previous status/retraction rows first: an enabled-again notice from an earlier
-      // cycle must not sit beside this disable's notice under a different named section.
-      this.turnContextSections.clearNotices(instance.api.id);
-      this.turnContextSections.setDisabledNotice(instance.api.id, genericNotice);
-      // Only replace the list when this disable actually captured sections. A second disable whose
-      // provider is already gone (an `error` instance, or a residual artifact) would otherwise reset
-      // it to `[]`, and the next enable could no longer retract the per-section notices already
-      // written into the model's history. `normalizeSections` already ran, so this does not depend
-      // on the producer.
-      if (disabledSections) instance.disabledSections = [...disabledSections.keys()];
-      // A disabled instance is not a broken one: keeping the previous activation's error made the
-      // management panel read "inactive + failed to activate (…)" forever, as if the state were
-      // current. A teardown failure is reported through the returned message and the bus event.
-      // Cleared BEFORE the notification: a subscriber that reads `instance.error` on the disable
-      // frame would otherwise see the previous activation's fault and keep it until the next change.
-      instance.error = undefined;
-      this.runHostCallback(
-        "onExtensionDisabled",
-        () => this.options.onExtensionDisabled?.(instance.api.id, genericNotice),
-        instance.api.id
+      this.announceDisabled(
+        instance,
+        incarnation,
+        genericNotice,
+        disabledSections ? [...disabledSections.keys()] : undefined
       );
-      this.notifyStateChanged(instance.api.id);
       published = true;
     };
     let teardownError: unknown;
@@ -1621,12 +1667,13 @@ export class ExtensionRunner {
         error: errorMessage(error),
       });
     }
-    // The fallback covers the two ways the hook can be missed: a teardown that threw before it got
-    // there (a throwing flush, an unreadable host, a throwing `onRevoked`), and a hook that threw
-    // itself (`published` is only set after the publish succeeds). A JOINT teardown is NOT one of
-    // them — the join branch runs the joiner's own hooks. Publishing twice is harmless (the identity
-    // guard plus an idempotent notice/notification); `published` makes sure this is a fallback, not
-    // a second announcement.
+    // The fallback covers the ways the hook can be missed: a teardown that threw before it got there
+    // (a throwing flush, an unreadable host, a throwing `onRevoked`) and a hook that threw itself.
+    // `published` is set once `announceDisabled` returns — INCLUDING the identity-guard early return,
+    // which is deliberate: a newer incarnation owns the instance, so publishing again here would
+    // describe the wrong one. A JOINT teardown is NOT a miss — the join branch runs the joiner's own
+    // hooks. Publishing twice is harmless (identity guard + idempotent notice/notification); the flag
+    // makes this a fallback, not a second announcement.
     if (!published) {
       try {
         publishDisabledTransition();

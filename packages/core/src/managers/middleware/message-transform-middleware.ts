@@ -2,9 +2,15 @@
  * Extension message-transform middleware — the wire seam for
  * `ExtensionContext.registerMessageTransformer`.
  *
- * Placement contract: this middleware MUST run immediately after `compaction`
- * (same `context-transform` phase, adjacent in `CANONICAL_MIDDLEWARE_ORDER`), and
+ * Placement contract: this middleware MUST run after BOTH `compaction` and
+ * `tool-compact` (`context-transform` phase, adjacent in `CANONICAL_MIDDLEWARE_ORDER`), and
  * **only** consumes the messages it receives via `config.messages`.
+ *
+ * `tool-compact` is not optional here: it re-projects every tool result through the tool's own
+ * `toModelOutput`, so a transformer that ran between `compaction` and `tool-compact` had its
+ * rewrite of a tool message replaced on the same call (a media→text transform was even
+ * re-materialized back into an image). The middle position looks "immediately after compaction"
+ * and is wrong; `validate:middleware-order` asserts `transform == toolCompact + 1`.
  *
  * Why placement is the whole design here: `compaction` is channel-anchored — it
  * rebuilds the wire from `channel.getMessages()` and ignores whatever the incoming

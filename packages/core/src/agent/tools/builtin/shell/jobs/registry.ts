@@ -278,10 +278,10 @@ export class CommandJobRegistry {
   }
 
   /**
-   * Load the owning session's records. A `running` record means the process died: trust a terminal
-   * footer if the log has one (the crash landed after finish, before the record update), otherwise
-   * mark it failed/interrupted and close the log. Completed records stay queryable and, when not yet
-   * notified, are picked up by {@link collectCompleted}.
+   * Load the owning session's records. A `running` record means the session ended while the job ran:
+   * trust its terminal footer if present, otherwise mark it `killed` with the shared session-end
+   * reason — not `failed`, which made the model diagnose a crash that never happened. Completed
+   * records stay queryable and, when not yet notified, are picked up by {@link collectCompleted}.
    */
   private async restore(): Promise<void> {
     const owner = this.ownerSessionId;
@@ -342,7 +342,7 @@ export class CommandJobRegistry {
     return {
       id: persisted.jobId,
       command: persisted.command,
-      status: persisted.status === "running" ? "failed" : persisted.status,
+      status: persisted.status === "running" ? "killed" : persisted.status, // fallback; restore() owns the verdict
       stdout: persisted.stdoutTail,
       stderr: persisted.stderrTail,
       stdoutReadOffset: 0,

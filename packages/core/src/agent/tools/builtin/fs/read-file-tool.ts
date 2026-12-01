@@ -5,6 +5,8 @@ import { formatByteSize } from "../../../../utils/byte-size.js";
 import { utf8ByteLength } from "../../../../utils/bytes.js";
 import { compareCodeUnits } from "../../../../utils/code-unit-order.js";
 import { readTextPieces } from "../../../../utils/read-text-pieces.js";
+import { truncateText } from "../../../../utils/text-truncation.js";
+import { charUnitsForTokens, estimateCharUnits, charUnitsPrefixLength } from "../../../compaction/token-estimator.js";
 import { defaultMimeForPartType } from "../../../media/types.js";
 import { defineServerTool } from "../../runtime/define-tool.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
@@ -36,9 +38,6 @@ const { MAX_RESULT_CONTENT_CHARS, MAX_LINE_CHARS, MAX_FILE_READ_BYTES, MAX_IMAGE
 
 /** Default line limit when not specified */
 const DEFAULT_LINE_LIMIT = 2000;
-
-/** Characters per token for budget estimation */
-const CHARS_PER_TOKEN = 4;
 
 // ============================================================================
 // Output Schema
@@ -346,16 +345,28 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
 
           const extracted = await extractPdfText(buffer);
           let extractedText = extracted?.text;
-          if (extractedText && extractedText.length > MAX_RESULT_CONTENT_CHARS) {
-            extractedText =
-              extractedText.slice(0, MAX_RESULT_CONTENT_CHARS) + "\n...[PDF text truncated for context limit]";
+          if (extractedText) {
+            // `truncateText` reserves the marker from the budget and never splits a surrogate pair.
+            // The hand-rolled `slice + marker` this replaces was exactly what
+            // `validate-no-inline-char-truncation` exists to catch (its marker is a newline-prefixed
+            // string with a suffix, so the guard's closing-quote anchor never saw it).
+            extractedText = truncateText(extractedText, MAX_RESULT_CONTENT_CHARS, {
+              marker: "\n...[PDF text truncated for context limit]",
+            });
           }
           if (extractedText) {
             const remainingTokens = getRemainingTokenBudget();
-            const remainingChars = remainingTokens * CHARS_PER_TOKEN;
-            if (remainingChars > 0 && extractedText.length > remainingChars) {
-              extractedText =
-                extractedText.slice(0, remainingChars) + "\n...[PDF text truncated: context budget limit reached]";
+            // Char UNITS, not UTF-16 length: the estimator charges a CJK character a full token, so
+            // comparing `String.length` against `tokens * 4` over-sent by 4x for non-ASCII content.
+            const marker = "\n...[PDF text truncated: context budget limit reached]";
+            const budget = charUnitsForTokens(remainingTokens) - estimateCharUnits(marker);
+            if (budget <= 0) {
+              // Same exhausted state as the text path. Throwing would also drop the document part
+              // (the only thing an Anthropic-style provider reads here), so omit the extract instead
+              // of returning a marker with no content.
+              extractedText = undefined;
+            } else if (budget < estimateCharUnits(extractedText)) {
+              extractedText = extractedText.slice(0, charUnitsPrefixLength(extractedText, budget)) + marker;
             }
           }
 
@@ -458,15 +469,17 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
 
         // The static window cap is already applied by the scan; this is the per-turn context budget.
         const remainingTokens = getRemainingTokenBudget();
-        const remainingChars = remainingTokens * CHARS_PER_TOKEN;
-        if (remainingChars <= 0) {
+        const marker = "\n...[content truncated: context budget limit reached]";
+        const budget = charUnitsForTokens(remainingTokens) - estimateCharUnits(marker);
+        // `budget <= 0` is the same exhausted state as `remainingTokens <= 0`: the marker alone does
+        // not fit, and slicing to it returned a result that was nothing but the truncation notice.
+        if (remainingTokens <= 0 || budget <= 0) {
           throw new Error(
             `Context budget exhausted. Cannot read more files this turn. The file has ${totalLines} lines — try reading it in a subsequent turn or use offset/limit for a smaller range.`
           );
         }
-        if (selectedContent.length > remainingChars) {
-          selectedContent =
-            selectedContent.slice(0, remainingChars) + "\n...[content truncated: context budget limit reached]";
+        if (estimateCharUnits(selectedContent) > budget) {
+          selectedContent = selectedContent.slice(0, charUnitsPrefixLength(selectedContent, budget)) + marker;
           contentTruncated = true;
         }
 

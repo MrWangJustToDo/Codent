@@ -37,6 +37,8 @@ export interface ModelFacetHost {
     options?: { emitChange?: boolean }
   ): void;
   getCompactionConfig(): CompactionConfig | null;
+  /** Re-emit the L1 state snapshot (`agent:state`), signature-deduped. */
+  refreshState(): void;
   emitEvent(type: "model:change", payload: Record<string, unknown>): void;
   emitDiagnostic(
     area: "model",
@@ -225,6 +227,12 @@ export class ModelFacet {
       });
     }
     this.syncCompactionBudget();
+    // `agent:state` carries `modelInfo` / `reasoningEffort`, and a remote reducer updates
+    // `modelInfo` ONLY from that frame. The restore path happened to call
+    // `refreshState()` right after, so a host calling `refreshModelMetadata()` (or `setModelInfo`)
+    // on its own updated the local snapshot while push subscribers never heard about it.
+    // Signature-deduped, so the restore path's extra call is free.
+    this.host.refreshState();
   }
 
   /** Clamp the persisted compaction budget to the model actually configured. */

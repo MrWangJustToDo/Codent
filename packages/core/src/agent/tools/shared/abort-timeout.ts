@@ -13,6 +13,7 @@
 
 import { ExecutionError } from "../../../env/types.js";
 import { abortError, TOOL_CANCELLED_MESSAGE } from "../../../runtime-types/abort.js";
+import { toError } from "../../../utils/errors.js";
 
 export function createTimeoutAbort(options: { timeoutMs: number; signal?: AbortSignal }): {
   controller: AbortController;
@@ -70,11 +71,6 @@ export async function withTimeoutAbort<T>(
   const { controller, cleanup } = createTimeoutAbort(options);
   const runSignal = options.signal;
 
-  // Rejections must be `Error`s (typed across boundaries); production cancels carry a
-  // bare string reason (`managed.abort("user-cancelled")`), which must not leak as one.
-  const asError = (reason: unknown, fallback: string): Error =>
-    reason instanceof Error ? reason : new Error(typeof reason === "string" && reason ? reason : fallback);
-
   // A cancel must stay recognizable after it crosses the tool boundary. The reason string is
   // `"user-cancelled"` (an internal token), and the resulting `{ error }` is later classified by
   // `isAbortError`, which has only the message left — a plain `Error("user-cancelled")` reads as a
@@ -94,7 +90,7 @@ export async function withTimeoutAbort<T>(
     if (options.timeoutMessage && reason instanceof ExecutionError && reason.code === "timeout") {
       return new ExecutionError("timeout", options.timeoutMessage);
     }
-    return asError(reason, "aborted");
+    return toError(reason, "aborted");
   };
 
   try {

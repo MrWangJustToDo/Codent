@@ -2,8 +2,8 @@
  * lsp_symbols — list symbols in a file or search workspace symbols.
  */
 
-import { errorMessage } from "../../../utils/errors.js";
 import { fileUriToPath } from "../shared/format.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import { normalizeLspPath, truncateHead } from "./tool-shared.js";
 
@@ -80,10 +80,9 @@ export function createSymbolsTool(deps: SymbolsToolDeps) {
       const query = params.query;
 
       if (!filePath && query === undefined) {
-        return {
-          text: "Please provide either 'path' for file symbols or 'query' for workspace symbol search.",
-          count: 0,
-        };
+        // An input error, thrown like `lsp_completions`' analogous case. Returning a result made the
+        // same class of mistake render as a successful row in one tool and an error row in the other.
+        throw new Error("Please provide either 'path' for file symbols or 'query' for workspace symbol search.");
       }
 
       // Document symbols
@@ -113,8 +112,7 @@ export function createSymbolsTool(deps: SymbolsToolDeps) {
             if (trunc.truncated) text += `\n\n[Truncated: showing ${trunc.outputLines} of ${trunc.totalLines} lines]`;
             return { text, count: lines.length };
           } catch (err) {
-            const msg = errorMessage(err);
-            return { text: `LSP document symbols request failed: ${msg}`, ok: false, count: 0 };
+            throwLspFailure("LSP document symbols request failed", err, options?.abortSignal);
           }
         }
 
@@ -153,8 +151,7 @@ export function createSymbolsTool(deps: SymbolsToolDeps) {
             if (trunc.truncated) text += `\n\n[Truncated: showing ${trunc.outputLines} of ${trunc.totalLines} lines]`;
             return { text, count: result.length };
           } catch (err) {
-            const msg = errorMessage(err);
-            return { text: `LSP workspace symbols request failed: ${msg}`, ok: false, count: 0 };
+            throwLspFailure("LSP workspace symbols request failed", err, options?.abortSignal);
           }
         }
       }

@@ -14,6 +14,7 @@
  * enforced invariant of the manager.
  */
 
+import { flushUsageHistory } from "../agent/usage/usage-history-service.js";
 import { createLocalAgentSessionHost } from "../agent-session/local-agent-session-host.js";
 import { clearCoreEnv, peekCoreEnv } from "../env";
 import { AgentManager } from "../managers/agent-manager.js";
@@ -423,6 +424,23 @@ export class CodentAgent {
       } catch (error) {
         firstError ??= error;
       }
+    }
+
+    // Usage appends are fire-and-forget — a lost telemetry line must never break a run — so a clean
+    // shutdown could return before the last records reached disk. Wait here, BEFORE the env (and its
+    // fs) is released; a failed append was already swallowed by `record`.
+    try {
+      await Promise.race([
+        flushUsageHistory(),
+        // A remote `appendFile` that never settles must not hold `dispose()` open after every other
+        // teardown stage has finished. Bounded and unref'd, so it cannot keep the process alive.
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          (timer as { unref?: () => void }).unref?.();
+        }),
+      ]);
+    } catch {
+      // Best-effort: never turn a telemetry flush into a teardown failure.
     }
 
     if (this.ownsRuntime && this.runtime.ownsEnv) {

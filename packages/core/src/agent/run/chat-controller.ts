@@ -611,13 +611,7 @@ export class AgentChatController {
     // conversation's queued input ahead of a gated tool result and starts a second pump.
     if (this.isPumpLive() || hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) return;
     if (!this.hasQueuedMessages()) return;
-    const drained = this.drainSteerIntoChannel() || this.drainFollowUpIntoChannel();
-    if (drained) {
-      // The drain already recorded the queued `prompt:submit` row; the pump it starts must not
-      // record the same message a second time as a "user" prompt.
-      this.managed.markNextPreparePromptRowsEmitted();
-      void this.enqueueRunOnce();
-    }
+    if (this.drainQueuedInputIntoChannel()) void this.enqueueRunOnce();
   }
 
   /**
@@ -1059,6 +1053,21 @@ export class AgentChatController {
   }
 
   /**
+   * Release queued input into the channel, recording its `prompt:submit` rows exactly once.
+   *
+   * Returns whether anything moved. The drain writes one row per released message itself, and
+   * `prepareForRun` would write a second "user" row for the same message (the drained message IS the
+   * last user text), so `markNextPreparePromptRowsEmitted` must travel WITH the drain — never be
+   * separate. Three hand-paired copies is how one call site eventually forgets and silently
+   * duplicates a prompt row.
+   */
+  private drainQueuedInputIntoChannel(): boolean {
+    if (!this.drainSteerIntoChannel() && !this.drainFollowUpIntoChannel()) return false;
+    this.managed.markNextPreparePromptRowsEmitted();
+    return true;
+  }
+
+  /**
    * Record each released queued message as a prompt.
    *
    * The drain appends to the transcript directly (no `send`), so the run lifecycle's
@@ -1223,12 +1232,8 @@ export class AgentChatController {
           // question nobody asked, and only phase 1 drained the queue — one wasted call per chain.
           // Mirror `prepareContinuationPhase`'s policy (steer wins; follow-up only when no steer)
           // without marking a continuation: the turn now has a real prompt.
-          const steered = this.drainSteerIntoChannel();
-          if (!steered) this.drainFollowUpIntoChannel();
+          this.drainQueuedInputIntoChannel();
           this.managed.clearPrepareAsNewTurn();
-          // The drain wrote one `prompt:submit` row per released message; `prepareForRun` must not
-          // write a second "user" row for the same text (it would count one prompt twice).
-          this.managed.markNextPreparePromptRowsEmitted();
           currentMessages = this.channel.getMessages();
         } else if (options.startsNewTurn) {
           // Set at the last moment: a pump that stops on a pending interaction never reaches its
@@ -1361,12 +1366,7 @@ export class AgentChatController {
         // its queue instead. Deliver each message once; if the next run fails too the queue is already
         // empty, so this cannot loop.
         if (outcomeKind === "error" && !hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) {
-          if (this.drainSteerIntoChannel() || this.drainFollowUpIntoChannel()) {
-            // The drain wrote the queued `prompt:submit` row(s); the resumed pump must not write a
-            // second "user" row for the same message. (The drain persists the user message itself.)
-            this.managed.markNextPreparePromptRowsEmitted();
-            void this.enqueueRunOnce();
-          }
+          if (this.drainQueuedInputIntoChannel()) void this.enqueueRunOnce();
         }
       }
     } catch (error) {

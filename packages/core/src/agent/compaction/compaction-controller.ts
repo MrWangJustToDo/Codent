@@ -202,6 +202,10 @@ export class CompactionController {
   /** Terminal outcome: emit the completion/failure line and restore the status this lease took. */
   finish(lease: CompactionLease, outcome: CompactionOutcome): boolean {
     if (!this.isCurrent(lease)) return false;
+    // Captured before the await-free body clears `this.active`: the fallback below may have to
+    // restore without a lease, and `restoreStatusFor` needs the lease's `previousStatus`.
+    const previousStatus = this.active!.previousStatus;
+    let failure: unknown;
     try {
       if (outcome.status === "completed") {
         // A successful compaction of ANY kind invalidates the retry floor a failed auto attempt armed
@@ -241,15 +245,26 @@ export class CompactionController {
           });
         }
       }
-      this.restoreStatus(lease.kind, outcome);
+      this.restoreStatusFor(lease.kind, previousStatus, outcome);
+    } catch (error) {
+      failure = error;
     } finally {
       // The lease must never outlive the workflow. EVERY host writer in this method can throw:
-      // `restoreStatus` calls `transition` / `setStatus` / `setError`, and the outcome events resolve
+      // the restore calls `transition` / `setStatus` / `setError`, and the outcome events resolve
       // through the bus (observer throws are contained there, but `resolveMeta` and the sink are not
       // observer calls). Leaving `active` set strands the phase on a finished workflow — `isRunning()`
       // stays true, so `/compact` is refused and the queue drain never runs. Same rule the retry floor
       // already follows in `begin`.
       this.active = null;
+    }
+    if (failure !== undefined) {
+      // Dropping the lease removed the only owner that could publish `compaction-end`, and the
+      // throw may have happened BEFORE the restore (the outcome event resolves through the bus).
+      // Without this fallback a throwing sink wedged `run: "compacting"` with `active === null`,
+      // which rejects every later `prepare` / `compaction-start` — the exact shape this class
+      // exists to prevent. Best-effort: the original error is what the caller must see.
+      this.forceEndCompaction();
+      throw failure;
     }
     return true;
   }
@@ -262,11 +277,21 @@ export class CompactionController {
    */
   release(lease: CompactionLease): void {
     if (!this.isCurrent(lease)) return;
+    const previousStatus = this.active!.previousStatus;
+    let failure: unknown;
     try {
-      this.restoreStatus(lease.kind);
+      this.restoreStatusFor(lease.kind, previousStatus);
+    } catch (error) {
+      failure = error;
     } finally {
       // See `finish`: a throwing host writer must not strand the lease on a finished workflow.
       this.active = null;
+    }
+    if (failure !== undefined) {
+      // The producer is releasing from a `finally`, so nobody else can restore the phase. See
+      // `finish` for why the fallback cannot depend on the lease surviving.
+      this.forceEndCompaction();
+      throw failure;
     }
   }
 
@@ -438,8 +463,32 @@ export class CompactionController {
     controller?.abort(reason);
   }
 
-  private restoreStatus(kind: CompactionKind, outcome?: CompactionOutcome): void {
-    this.restoreStatusFor(kind, this.active?.previousStatus, outcome);
+  /**
+   * Best-effort terminal restore when the owning writer threw after the lease was dropped.
+   *
+   * `finish` / `release` clear `this.active` in a `finally` so a throwing host writer cannot strand
+   * the lease; that also removes the only owner that could publish `compaction-end`. This runs only
+   * in the catch path and only while the run axis still says `compacting`, so it can never overwrite
+   * a phase another owner moved on from. Swallows its own failure: the caller rethrows the original.
+   *
+   * It guarantees the WEDGE is cleared, not the normal restore's repair: the manual-after-failure
+   * path clears the old fault (`reset`), and this fallback only publishes `compaction-end`. That path
+   * is unreachable from a host that provides `transition`; the difference is documented so a future
+   * reader does not treat them as interchangeable.
+   */
+  private forceEndCompaction(): void {
+    try {
+      const state = this.deps.getAgentState?.();
+      const wedged = state ? state.run === "compacting" : this.deps.getStatus() === "compacting";
+      if (!wedged) return;
+      if (this.deps.transition) {
+        this.deps.transition({ type: "compaction-end" });
+        return;
+      }
+      this.deps.setStatus("idle", "compaction-end");
+    } catch {
+      // Nothing left to publish on: the host writer is itself the failure.
+    }
   }
 
   private restoreStatusFor(kind: CompactionKind, previous: AgentStatus | undefined, outcome?: CompactionOutcome): void {

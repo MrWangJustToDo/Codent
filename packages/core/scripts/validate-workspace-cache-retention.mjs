@@ -152,6 +152,34 @@ const staleAge = (maxAgeMs) => maxAgeMs + 60_000;
 }
 
 // ---------------------------------------------------------------------------
+// 2b. A stale-mtime log whose record still says `running` is EXEMPT
+//
+// A background command that printed nothing for a day is alive; deleting its log made a later append
+// recreate the file with no header and no history while the notification still pointed at it.
+// ---------------------------------------------------------------------------
+{
+  resetWorkspaceCacheSweeps();
+  const present = async (rel) =>
+    fs.promises
+      .access(abs(rel))
+      .then(() => true)
+      .catch(() => false);
+
+  const runningLog = await writeAged(`${COMMAND_JOB_CACHE_DIR}/job_live.log`, staleAge(MAX_JOB_LOG_AGE_MS));
+  await fs.promises.writeFile(abs(`${COMMAND_JOB_CACHE_DIR}/job_live.json`), JSON.stringify({ status: "running" }));
+  const finishedLog = await writeAged(`${COMMAND_JOB_CACHE_DIR}/job_done.log`, staleAge(MAX_JOB_LOG_AGE_MS));
+  await fs.promises.writeFile(abs(`${COMMAND_JOB_CACHE_DIR}/job_done.json`), JSON.stringify({ status: "exited" }));
+  const orphanLog = await writeAged(`${COMMAND_JOB_CACHE_DIR}/job_orphan.log`, staleAge(MAX_JOB_LOG_AGE_MS));
+
+  const result = await sweepWorkspaceCaches(env, { force: true });
+  assert.equal(result.byKind.jobLog, 2, `only the non-live logs are collected, got ${JSON.stringify(result.byKind)}`);
+  assert.equal(await present(runningLog), true, "a running job's log survives the age sweep");
+  assert.equal(await present(finishedLog), false, "a finished job's stale log is collected");
+  assert.equal(await present(orphanLog), false, "a log with no record is collected");
+  console.log("a running job's log is exempt from the age sweep — ok");
+}
+
+// ---------------------------------------------------------------------------
 // 3. The targeted functions share the shared sweep's guard
 //
 // If `sweepStaleToolOutput` kept its own "already swept" flag, it would be a second policy that

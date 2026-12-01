@@ -2,7 +2,7 @@
  * lsp_hover — type info and docs at a position.
  */
 
-import { errorMessage } from "../../../utils/errors.js";
+import { throwLspFailure } from "../shared/tool-output.js";
 
 import { POSITION_PROPERTIES, normalizeLspPath, positionParams, resolvePosition, withResolved } from "./tool-shared.js";
 
@@ -52,7 +52,7 @@ export function createHoverTool(deps: HoverToolDeps) {
       const filePath = normalizeLspPath(params.path) ?? "";
 
       const pos = await resolvePosition(deps.manager, filePath, params, { signal: options?.abortSignal });
-      if (pos.error) return { text: pos.error, ok: false, hasResult: false };
+      if (pos.error) throw new Error(pos.error);
       const { line, character, resolvedFrom } = pos;
 
       const client = await deps.manager.getClientForFile(filePath).catch(() => null);
@@ -74,8 +74,7 @@ export function createHoverTool(deps: HoverToolDeps) {
           }
           return { text: withResolved(resolvedFrom, formatHoverContent(hover)), hasResult: true };
         } catch (err) {
-          const msg = errorMessage(err);
-          return { text: `LSP hover request failed: ${msg}`, ok: false, hasResult: false };
+          throwLspFailure("LSP hover request failed", err, options?.abortSignal);
         }
       }
 

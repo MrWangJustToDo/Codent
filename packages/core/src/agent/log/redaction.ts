@@ -7,7 +7,7 @@
  * costs a few characters, a false negative leaks a credential.
  */
 
-import { truncateText } from "../../utils/text-truncation.js";
+import { sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
 
 const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   // Private keys first: they span lines and would otherwise be partly consumed by later rules.
@@ -59,6 +59,28 @@ export function redactSecrets(text: string): string {
   return out;
 }
 
+/**
+ * How much text ONE redaction pass scans, regardless of the field it is redacting.
+ *
+ * Redaction must run BEFORE the output cut (a key split at the cut is no longer recognizable), but
+ * thirteen patterns over an unbounded provider body run on the agent's own synchronous path:
+ * `ctx.logger.info(<2 MB body>)` would pay for the whole string to keep 400 characters. The window
+ * is far past every output cut below, so the property that matters — seeing the secret whole — is
+ * preserved. Shared by `message`, `data`, `tags` and the payload previews so no field can quietly
+ * grow an unbounded scan; callers that keep less text pass a smaller window (`payload.ts` uses 3200
+ * for a 200-char preview).
+ */
+const REDACTION_SCAN_CHARS = 6_400;
+
+/** Bound a value for the redaction pass WITHOUT cutting it to its final display size. */
+export function boundForRedaction(text: string, scanChars = REDACTION_SCAN_CHARS): string {
+  if (text.length <= scanChars) return text;
+  // `sliceAtCodePoint`, not a bare `slice`: a cut between the halves of an astral character leaves a
+  // lone surrogate in the JSONL line. The window is now shared by every text field, so this is the
+  // single place that has to get it right.
+  return `${sliceAtCodePoint(text, scanChars)} [truncated]`;
+}
+
 function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY.test(key) || SENSITIVE_KEY_SUFFIX.test(key);
 }
@@ -87,9 +109,11 @@ interface LogDataBudget {
  * Redact strings recursively in log `data`.
  *
  * Objects keep their shape (a reader can see that a field existed) but a sensitive key's value is
- * replaced wholesale. Depth, array length, key count and total characters are all bounded: `data`
- * is not routed through the bridge's `summarizePayload`, so a specialized handler (or a host's
- * direct write) could otherwise persist an arbitrarily large JSONL line.
+ * replaced wholesale. Depth, array length, key count, total characters AND the per-string scan are
+ * all bounded: `data` is not routed through the bridge's `summarizePayload`, so a specialized handler
+ * (or a host's direct write) could otherwise persist an arbitrarily large JSONL line — and pay for
+ * thirteen regexes over it on the synchronous path. The scan window is larger than the output cut,
+ * so a secret split at the cut is still seen first (see {@link boundForRedaction}).
  */
 export function redactLogValue(
   value: unknown,
@@ -101,7 +125,7 @@ export function redactLogValue(
   if (budget.remaining <= 0 || budget.nodes <= 0) return "[redacted-budget]";
   budget.nodes -= 1;
   if (typeof value === "string") {
-    const text = truncateText(redactSecrets(value), MAX_LOG_DATA_STRING);
+    const text = truncateText(redactSecrets(boundForRedaction(value)), MAX_LOG_DATA_STRING);
     budget.remaining -= text.length;
     return text;
   }

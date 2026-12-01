@@ -243,6 +243,14 @@ const ALLOWED_EDGES = {
   "runtime → models": { mode: "type-only", reason: "CodentAgentOptions carries a ModelStyle" },
   "runtime → managers": { mode: "allow", reason: "owns the AgentManager" },
   "runtime → agent-session": { mode: "allow", reason: "owns / creates the AgentSessionHost" },
+  // `dispose()` awaits the process-global usage write chain before releasing the env (and its fs),
+  // so the last telemetry records of a short-lived process are not lost. The module is a leaf: it
+  // imports only its own IO layer (`usage-store`), so no module cycle is introduced.
+  "runtime → agent": {
+    mode: "allow",
+    reason: "dispose() flushes the global usage history before the workspace fs is released",
+    onlyTargets: ["usage/usage-history-service"],
+  },
   "managers → runtime": { mode: "type-only", reason: "ManagedAgent / manager name the owning AgentRuntime" },
 
   // models (config + metadata) and provider (the LLM connection plane) are a coupled pair:

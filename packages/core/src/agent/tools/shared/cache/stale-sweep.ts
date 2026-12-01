@@ -43,6 +43,14 @@ export interface StaleFileSweepSpec {
    * (`agent.log.1` vs `agent.log`). Defaults to {@link suffix}.
    */
   match?: (name: string) => boolean;
+  /**
+   * Skip a file that is still live even though its mtime is old (cross-process liveness).
+   *
+   * The age is the only signal the walk has, so an artifact that can be alive while silent — a
+   * background job that printed nothing for a day — needs a side-channel. Returning true keeps the
+   * file for this pass; it is re-considered on the next one.
+   */
+  keepFile?: (env: ResolvedCoreEnv, path: string) => Promise<boolean>;
   /** Entries whose mtime is older than this are removed. */
   maxAgeMs: number;
   /**
@@ -122,6 +130,7 @@ export function createStaleFileSweeper(spec: StaleFileSweepSpec): StaleFileSweep
               try {
                 const stat = await fs.stat(path);
                 if (now - stat.mtime.getTime() <= spec.maxAgeMs) continue;
+                if (spec.keepFile && (await spec.keepFile(env, path))) continue;
                 await fs.remove(path);
                 count++;
               } catch {
@@ -148,6 +157,7 @@ export function createStaleFileSweeper(spec: StaleFileSweepSpec): StaleFileSweep
                 try {
                   const stat = await fs.stat(path);
                   if (now - stat.mtime.getTime() <= spec.maxAgeMs) continue;
+                  if (spec.keepFile && (await spec.keepFile(env, path))) continue;
                   await fs.remove(path);
                   removed++;
                 } catch {

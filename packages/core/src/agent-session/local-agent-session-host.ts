@@ -275,8 +275,13 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
    * (transcript, runner, tool registry, log sink) for the life of the process.
    */
   private pruneDanglingSessions(): void {
-    for (const id of [...this.sessions.keys()]) {
-      if (!this.manager.getAgent(id)) this.sessions.delete(id);
+    for (const [id, entry] of [...this.sessions.entries()]) {
+      if (this.manager.getAgent(id)) continue;
+      this.sessions.delete(id);
+      // Same teardown as `destroy`: dropping the cache entry alone leaves the handle's bus
+      // subscription and every subscriber disposer alive, pinning the destroyed agent's object
+      // graph until the caller happens to GC the handle.
+      void entry.close?.().catch(() => undefined);
     }
   }
 

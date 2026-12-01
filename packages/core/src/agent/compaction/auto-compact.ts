@@ -36,9 +36,8 @@ import {
   resolveSummarizationBudget,
   splitMessagesByTokenBudget,
   SUMMARIZATION_OVERHEAD_TOKENS,
-  SUMMARIZATION_CHARS_PER_TOKEN,
 } from "./summarization-budget.js";
-import { estimateTokens } from "./token-estimator.js";
+import { CHARS_PER_TOKEN, estimateTokens } from "./token-estimator.js";
 
 import type { CompactionTodoItem } from "./compaction-prompt.js";
 import type { CompactionConfig, CompactionResult } from "./types.js";
@@ -290,7 +289,7 @@ export async function summarizeConversation(
   // so it reported every merge as fitting and the truncation then dropped all but the first 8000
   // characters — the partials were paid for and thrown away, leaving a checkpoint that covered only
   // the first segment.
-  const mergeMaxChars = Math.max(1, compressBudget) * SUMMARIZATION_CHARS_PER_TOKEN;
+  const mergeMaxChars = Math.max(1, compressBudget) * CHARS_PER_TOKEN;
   const mergeSummaries = async (summaries: string[], depth = 0): Promise<string> => {
     // Split only while a split can make PROGRESS. Two summaries have no smaller split, and
     // `mergeSummaries([left, right])` would re-enter with the same count and — whenever the
@@ -339,7 +338,7 @@ async function summarizeConversationBatch(
       systemPrompt: COMPACTION_SYSTEM_PROMPT,
       tools: {},
       maxIterations: 1,
-      maxOutputLength: maxOutputTokens * SUMMARIZATION_CHARS_PER_TOKEN,
+      maxOutputLength: maxOutputTokens * CHARS_PER_TOKEN,
       autoDestroy: true,
       aggregateUsageToParent: true,
       description: "compaction",

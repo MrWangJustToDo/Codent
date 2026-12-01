@@ -22,13 +22,14 @@ import assert from "node:assert/strict";
 
 import { prepareManagedAgentForRun } from "../dist/dev.mjs";
 
-function fakeHost({ continuation, currentRunId }) {
+function fakeHost({ continuation, currentRunId, parentId }) {
   const events = [];
   const state = { currentRunId, retryResets: 0, streamStartedAt: 1_000 };
   const host = {
     id: "agent-run-scope",
-    // A child host keeps the prompt-row branch out of this test (it is a different concern).
-    parentId: "parent-1",
+    // Root by default: a child's run id is minted by its spawner (`run-subagent`), which section
+    // 1b covers explicitly.
+    parentId,
     run: {
       setupAbortController: () => () => {},
       resetMaxOutputTokensOverride: () => {},
@@ -73,6 +74,21 @@ const emptyMessages = [];
   assert.equal(typeof state.currentRunId, "string", "a new turn mints a run id");
   assert.notEqual(state.currentRunId, "previous-run", "and it is a new id, not the previous turn's");
   assert.equal(state.retryResets, 1, "the run-scoped compaction budget resets at the run boundary");
+}
+
+// ---------------------------------------------------------------------------
+// 1b. A CHILD keeps the run id its spawner assigned
+//
+// `run-subagent` sets it before `runAgentOnce` and stamps `subagent:created` / `started` with it.
+// Minting a second id here re-scoped every later row of the same child run, leaving those two rows
+// unjoinable in the log.
+// ---------------------------------------------------------------------------
+{
+  const { host, state } = fakeHost({ continuation: false, currentRunId: "spawned-run", parentId: "parent-1" });
+  await prepareManagedAgentForRun(host, { messages: emptyMessages });
+
+  assert.equal(state.currentRunId, "spawned-run", "a child does not re-mint the run id its spawner assigned");
+  assert.equal(state.retryResets, 1, "the run-scoped budget still resets at the child's run boundary");
 }
 
 // ---------------------------------------------------------------------------

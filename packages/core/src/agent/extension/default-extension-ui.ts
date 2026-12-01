@@ -112,11 +112,19 @@ export class DefaultExtensionUI implements ExtensionUI {
   /**
    * Subscribe to one `extension:ui` notification type via the bus (facade over `extension:ui`
    * events; kept so `ctx.ui.subscribe` keeps its shape).
+   *
+   * Delivery is scoped to THIS bus node (`scopeId`). The bus up-flows a child's events to its
+   * parent scope, so without the check an extension loaded on the parent would receive UI events
+   * published by a subagent's extensions — the same cross-instance leak the jobs/memory extensions
+   * filter out by hand on their own `observe` handlers.
    */
   subscribe<T = unknown>(type: string, handler: (data: T) => void): () => void {
     if (!this.bus) return () => {};
+    const scopeId = this.bus.scopeId;
     return this.bus.on("extension:ui", (event) => {
-      if (event.payload.type === type) handler(event.payload as T);
+      if (event.payload.type !== type) return;
+      if (event.agentId !== scopeId) return;
+      handler(event.payload as T);
     });
   }
 

@@ -3,28 +3,12 @@ import { createSequentialIdGenerator } from "../../utils/generate-id.js";
 import { truncateText } from "../../utils/text-truncation.js";
 import { createJsonlFileSink } from "../log/jsonl-file-sink.js";
 import { MAX_LOG_MESSAGE_CHARS, MAX_LOG_STACK_CHARS } from "../log/payload.js";
-import { redactLogValue, redactSecrets } from "../log/redaction.js";
+import { redactLogValue, redactSecrets, boundForRedaction } from "../log/redaction.js";
 
 import { registerActiveAgentLog, unregisterActiveAgentLog } from "./lifecycle-guards.js";
 import { configuredLogLevel } from "./log-level-env.js";
 
 import type { AgentLogFileSinkOptions, LogCategory, LogEntry, LogLevel, LogScope } from "./types.js";
-
-/**
- * How much text is scanned for redaction before the message cut.
- *
- * Redaction must see the secret BEFORE truncation (a key split at 400 chars no longer matches), but
- * scanning an unbounded provider body with thirteen patterns runs on the agent's own synchronous
- * path: `ctx.logger.info(<2 MB body>)` paid for the whole string to keep 400 characters. The window
- * is comfortably wider than the cut, so the property that matters is preserved; the payload
- * summarizer (`REDACTION_SCAN_CHARS`) already bounds its scan the same way.
- */
-const MESSAGE_REDACTION_SCAN_CHARS = MAX_LOG_MESSAGE_CHARS * 16;
-
-function boundForRedaction(text: string): string {
-  if (text.length <= MESSAGE_REDACTION_SCAN_CHARS) return text;
-  return `${text.slice(0, MESSAGE_REDACTION_SCAN_CHARS)} [truncated]`;
-}
 
 // ============================================================================
 // Log ID Generator
@@ -263,13 +247,17 @@ export class AgentLog {
 
       // The one builder every writer passes through: redact direct writers too, not just the bridge.
       if (options?.data) entry.data = redactLogValue(options.data) as Record<string, unknown>;
-      if (options?.tags) entry.tags = options.tags.map((tag) => truncateText(redactSecrets(tag), 200));
+      if (options?.tags)
+        entry.tags = options.tags.map((tag) => truncateText(redactSecrets(boundForRedaction(tag)), 200));
       if (options?.event) entry.event = options.event;
       if (options?.run) entry.run = options.run;
       if (options?.sessionId) entry.sessionId = options.sessionId;
       if (options?.error) {
         entry.error = {
-          name: options.error.name,
+          // Redacted AND bounded: `name` is caller-supplied on the specialized path and was the one
+          // text field with no cap at all, so a host could write an unbounded header (and, unlike
+          // message/stack, an unmasked one).
+          name: truncateText(redactSecrets(boundForRedaction(options.error.name)), 200),
           // Bound at the ONE builder every writer passes through. The bridge had this, but the
           // specialized handlers (`compaction:*-error`, `session:diagnostic`, the subagent mirror)
           // wrote the provider's raw body here unmodified, so one failed summary produced a
@@ -280,7 +268,7 @@ export class AgentLog {
           stack:
             options.error.stack === undefined
               ? undefined
-              : truncateText(redactSecrets(options.error.stack), MAX_LOG_STACK_CHARS),
+              : truncateText(redactSecrets(boundForRedaction(options.error.stack)), MAX_LOG_STACK_CHARS),
         };
       }
 

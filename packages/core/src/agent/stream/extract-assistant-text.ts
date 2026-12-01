@@ -4,13 +4,11 @@
 
 import { BEGIN_SUMMARY_TOOL_NAME } from "../subagent/begin-summary-tool.js";
 
+import { isToolPart } from "./message-parts.js";
+
 import type { UIMessage } from "@tanstack/ai";
 
 type MessagePart = UIMessage["parts"][number];
-
-function isToolPart(part: MessagePart): boolean {
-  return part.type === "tool-call" || part.type === "tool-result";
-}
 
 /**
  * Text/thinking readers in one parameterized pair.

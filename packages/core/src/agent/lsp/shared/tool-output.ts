@@ -1,4 +1,6 @@
+import { isAbortError } from "../../../runtime-types/abort.js";
 import { headDisplayLines } from "../../../utils/display-lines.js";
+import { errorMessage } from "../../../utils/errors.js";
 
 import type { ModelToolContent, ToModelOutputContext } from "../../tools/runtime/contract.js";
 
@@ -25,4 +27,25 @@ export function lspTextToDisplay(output: unknown): string | undefined {
   const text = (output as { text?: unknown } | undefined)?.text;
   if (typeof text !== "string" || text.trim().length === 0) return undefined;
   return headDisplayLines(text, LSP_DISPLAY_LINES);
+}
+
+/**
+ * Turn an LSP failure into a thrown tool error.
+ *
+ * These tools used to RETURN `{ ok: false, text }`. `computeToolDisplay` blanks a failure before it
+ * consults the tool's own `present.text` renderer (the rule that stops a failed `write_file` from
+ * summarizing as "saved"), and `formatToolOutput` has no case for `lsp_*` / tree-sitter names — so
+ * the message reached the model (through `toModelOutput`) and never the transcript. Every other
+ * failing built-in throws; this makes these agree with them, which puts the reason on the error row.
+ *
+ * A failure that is really the tool's ANSWER stays a result: "no hover information", "starting —
+ * retry shortly" and "no LSP server configured" describe the workspace, not a broken call, and a red
+ * error row would send the user to investigate nothing. Only request/compile/position failures throw.
+ *
+ * An abort is rethrown untouched: `isAbortError` must still classify a cancelled call as cancelled
+ * instead of painting it as a failure.
+ */
+export function throwLspFailure(prefix: string, error: unknown, signal?: AbortSignal): never {
+  if (isAbortError(error, signal)) throw error;
+  throw new Error(`${prefix}: ${errorMessage(error)}`);
 }

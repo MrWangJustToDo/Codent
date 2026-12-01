@@ -11,6 +11,7 @@
  * pi-lsp-extension.
  */
 
+import { toError, type LspConnection, type LspRequestOptions, type LspServerConfig } from "@codent/core";
 import { spawn, type ChildProcess } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
@@ -21,7 +22,6 @@ import {
   type MessageConnection,
 } from "vscode-languageserver-protocol/node";
 
-import type { LspConnection, LspRequestOptions, LspServerConfig } from "@codent/core";
 import type {
   InitializeParams,
   InitializeResult,
@@ -300,7 +300,7 @@ class NodeLspConnection implements LspConnection {
         // Prefer the caller's reason, so `isAbortError(error, signal)` classifies this as the run's
         // cancellation rather than a server failure.
         const reason: unknown = signal?.reason;
-        finish(() => reject(reason instanceof Error ? reason : new Error(`LSP request "${method}" was cancelled`)));
+        finish(() => reject(toError(reason, `LSP request "${method}" was cancelled`)));
       };
 
       if (signal?.aborted) {

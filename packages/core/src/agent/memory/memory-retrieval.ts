@@ -461,13 +461,12 @@ export async function findRelevantMemories(
     });
   }
 
-  const names = results.map((r) => r.filename).join(", ");
-  // Debug, not info: the per-turn selection decision is deliberate noise (`memory:prefetch`'s own
-  // policy handler keeps `selected` silent), and writing the same fact again through `ctx.logger`
-  // made the policy table a second, disagreeing decision-maker.
-  logger?.debug?.(
-    `Loaded ${results.length} relevant memories (${totalBytes} bytes, method: ${selectionMethod})${names ? `: ${names}` : ""}`
-  );
+  // The per-turn SUCCESS summary is deliberately NOT logged here. `memory:prefetch`'s policy handler
+  // keeps `selected` silent (it is not actionable per entry), and the event already carries the
+  // count/filenames/bytes this line repeated. Writing it again through `ctx.logger` made the policy
+  // table a second, disagreeing decision-maker — and "debug" is not an exemption: the default level
+  // IS debug, so the line landed on disk while the event did not. The fallback/warn lines above are
+  // decisions, not summaries, and stay.
 
   return results;
 }

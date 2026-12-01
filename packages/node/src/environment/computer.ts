@@ -26,7 +26,7 @@
  * - Linux: needs X11. Wayland reports a screen but refuses injection, so `getScreenSize()` is the
  *   probe that decides presence here too.
  */
-import { errorMessage, truncateText } from "@codent/core";
+import { errorMessage, toError, truncateText } from "@codent/core";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
@@ -373,7 +373,7 @@ const MAX_BLOCKING_TYPE_CHARS = Math.floor(MAX_BLOCKING_TYPE_MS / TYPE_CHAR_GAP_
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+      reject(toError(signal.reason, "Aborted"));
       return;
     }
     const timer = setTimeout(() => {
@@ -382,7 +382,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     function onAbort() {
       clearTimeout(timer);
-      reject(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
+      reject(toError(signal?.reason, "Aborted"));
     }
     signal?.addEventListener("abort", onAbort, { once: true });
   });

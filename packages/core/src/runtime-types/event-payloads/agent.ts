@@ -34,10 +34,15 @@ export type AgentEventPayloads = {
    */
   "turn:start": { turnIndex: number; chatMaxIterations: number };
   /**
-   * One model turn finished (a model request plus the tool calls it issued).
+   * One model turn finished normally (a model request plus the tool calls it issued).
    *
-   * Completes the `turnIndex` its own `turn:start` opened (run-scoped). An aborted turn is not
-   * reported as finished.
+   * Completes the `turnIndex` its own `turn:start` opened (run-scoped).
+   *
+   * Deliberately NOT emitted for a turn that ends without `RUN_FINISHED`: a user abort AND a
+   * stream/provider failure both leave the turn unclosed. "Closed" means the engine reported a
+   * normal end, and the terminal fact for the run is `agent:stop` (with `outcome`), which is
+   * emitted on every branch. A consumer that counts turns must therefore count `turn:start`, not
+   * pair start/end, and read `agent:stop` for how the run actually ended.
    */
   "turn:end": { turnIndex: number; finishReason: string | null; toolCalls: number };
   /**
