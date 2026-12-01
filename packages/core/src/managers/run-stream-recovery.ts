@@ -196,9 +196,6 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
   // Strip the capability state of any previous turn before the first wire build, so
   // a strip armed by an earlier run cannot leak into this one.
   options.managed.run.resetWireOverride();
-  // A previous recovery may have ended the run (exhausted budgets) with the flag still set; a new
-  // run's first attempt owns its terminal hooks again. Cleared per attempt below as well.
-  options.managed.run.clearAttemptRecovering();
   // Arm the pre-send capability strip for this run. The drop set is applied by the
   // `wire-recovery` middleware on every wire build — see `armCapabilityStrip`.
   // The messages are passed so the strip is only *reported* when this run actually carries a
