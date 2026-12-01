@@ -78,6 +78,7 @@
     "validate:agent-state-recovery": "pnpm run build && node scripts/validate-agent-state-recovery.mjs",
     "validate:compaction-restore-fallback": "pnpm run build && node scripts/validate-compaction-restore-fallback.mjs",
     "validate:token-char-units": "pnpm run build && node scripts/validate-token-char-units.mjs",
+    "validate:usage-flush": "pnpm run build && node scripts/validate-usage-flush.mjs",
     "validate:agent-run-finalization": "pnpm run build && node scripts/validate-agent-run-finalization.mjs",
     "validate:managed-agent-accessors": "pnpm run build && node scripts/validate-managed-agent-accessors.mjs",
     "validate:accessor-convention": "node scripts/validate-accessor-convention.mjs",

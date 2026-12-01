@@ -24,7 +24,7 @@
 
 import assert from "node:assert/strict";
 
-import { createReadFileTool, defaultPath } from "../dist/dev.mjs";
+import { UsageTracker, charUnitsForTokens, createReadFileTool, defaultPath, estimateCharUnits } from "../dist/dev.mjs";
 
 const MB = 1024 * 1024;
 
@@ -435,6 +435,52 @@ const read = (env, input) => tool.execute(input, { toolCallId: "t", context: { c
     assert.equal(log.resizeCalls, 0, "an image within budget is not resized");
   }
   console.log("ok  oversized declared image dimensions are refused before any decode");
+}
+
+// ---------------------------------------------------------------------------
+// (8) The per-turn budget is in ESTIMATOR char units
+// ---------------------------------------------------------------------------
+// This branch used to multiply tokens by 4 and compare against `String.length`, i.e. four times the
+// context budget for CJK (the estimator charges a non-ASCII character a whole token). The tool is
+// driven with a real `UsageTracker` so the budget arithmetic is the production one.
+{
+  const usageFor = (used) => {
+    const usage = new UsageTracker();
+    usage.setTokenLimit(1000);
+    usage.setWindowUsage({ inputTokens: used, outputTokens: 0 });
+    return usage;
+  };
+  const execute = (tool, env, input) => tool.execute(input, { toolCallId: "t", context: { coreEnv: env } });
+
+  // 900 used of 1000 → 80 tokens remain → 320 units → 80 CJK characters, minus the marker's units.
+  const marker = "\n...[content truncated: context budget limit reached]";
+  const expectedChars = Math.floor((charUnitsForTokens(80) - estimateCharUnits(marker)) / 4);
+  const cjk = "你".repeat(1000);
+  {
+    const { env } = makeEnv({ content: cjk });
+    const out = await execute(createReadFileTool({ usage: usageFor(900) }), env, { path: "cjk.txt" });
+    assert.equal(out.type, "text");
+    assert.equal(out.truncated, true, "a 1000-character CJK file exceeds an ~80-token budget");
+    const kept = out.content.slice(0, out.content.indexOf(marker));
+    const text = kept.replace(/^\d+: /gm, "").replace(/\n/g, "");
+    assert.equal(
+      text.length,
+      expectedChars,
+      `kept ${text.length} chars, expected ${expectedChars}: the budget is in char UNITS (a 4x over-send keeps ~4x)`
+    );
+  }
+
+  // One token left (floor(1 × 0.8) = 0) is the exhausted state: the marker alone does not fit, and
+  // returning only the notice is worse than telling the caller the budget is gone.
+  {
+    const { env } = makeEnv({ content: cjk });
+    await assert.rejects(
+      () => execute(createReadFileTool({ usage: usageFor(999) }), env, { path: "cjk.txt" }),
+      /Context budget exhausted/,
+      "a budget that cannot fit the marker throws instead of returning marker-only content"
+    );
+  }
+  console.log("ok  the per-turn budget is in estimator char units");
 }
 
 console.log("read-file-size validation passed");
