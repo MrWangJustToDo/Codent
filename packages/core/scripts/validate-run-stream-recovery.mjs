@@ -188,19 +188,15 @@ function makeRunCoordinatorStub() {
   // Recovery marks an attempt as "being replaced" before it stops the stream, so TanStack's
   // terminal hook (1.4.1+: onAbort for a stop at RUN_FINISHED, onError for one at RUN_ERROR) does
   // not settle an attempt the run continues. Cleared when the next attempt starts.
-  let recovering = false;
   let recoveringMarks = 0;
   let recoveringClears = 0;
   return {
     markAttemptRecovering() {
-      recovering = true;
       recoveringMarks += 1;
     },
     clearAttemptRecovering() {
-      recovering = false;
       recoveringClears += 1;
     },
-    isAttemptRecovering: () => recovering,
     getRecoveringMarks: () => recoveringMarks,
     getRecoveringClears: () => recoveringClears,
     resetWireOverride() {

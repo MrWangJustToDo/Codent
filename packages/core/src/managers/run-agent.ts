@@ -133,13 +133,15 @@ export function buildAgentRunner(
   const systemPrompt = deps.getSystemPrompt();
   const emitEvent = createEmitTelemetryFn(managed);
   const midIterationMax = config.maxIterations ?? DEFAULT_AGENT_MAX_ITERATIONS;
+  // One closure for the one question the settling middlewares ask (see `attemptRecovering`).
+  const isAttemptRecovering = (): boolean => run.isAttemptRecovering();
 
   const middleware = sortMiddlewaresByPhase(
     [
       createStatusMiddleware({
         status: statusController,
         getRunToken: () => run.getRunToken(),
-        isAttemptRecovering: () => run.isAttemptRecovering(),
+        isAttemptRecovering,
         onApprovalRequested: (approvalId, toolCallId) => {
           approvals.upsert({ id: approvalId, toolCallId, status: "pending" });
         },
@@ -153,7 +155,7 @@ export function buildAgentRunner(
       createLifecycleMiddleware({
         usage: usage,
         getPricing: () => usage.getPricing(),
-        isAttemptRecovering: () => run.isAttemptRecovering(),
+        isAttemptRecovering,
         // Per-user-turn identity: a retried attempt keeps the same id, so `firstOutput` is not
         // reported twice when the engine is re-entered.
         getRunToken: () => deps.getCurrentRunId?.() ?? null,

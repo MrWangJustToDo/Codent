@@ -55,7 +55,6 @@ try {
         setWireDropPartTypes() {},
         markAttemptRecovering() {},
         clearAttemptRecovering() {},
-        isAttemptRecovering: () => false,
       },
     },
     manager: {},
