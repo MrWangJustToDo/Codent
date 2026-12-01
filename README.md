@@ -318,7 +318,7 @@ Runtime data (sessions, memory, plans, …) is written to `./.agents/` in the di
 ### From source
 
 #### Prerequisites
-- Node.js 24+, pnpm 9+
+- Node.js 24+, pnpm 11+
 
 ```bash
 git clone https://github.com/MrWangJustToDo/Codent.git

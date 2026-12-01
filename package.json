@@ -18,7 +18,7 @@
   "homepage": "https://github.com/MrWangJustToDo/Codent#readme",
   "engines": {
     "node": ">=24",
-    "pnpm": ">=9"
+    "pnpm": ">=11"
   },
   "type": "module",
   "scripts": {
