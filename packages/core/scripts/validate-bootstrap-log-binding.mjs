@@ -18,6 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { AgentLog } from "../dist/dev.mjs";
 import { AgentManager, createLocalAgentSessionHost, registerCoreEnv } from "../dist/index.mjs";
 
 import { TEMP_RM_OPTIONS } from "./helpers/temp-cleanup.mjs";
@@ -183,6 +184,28 @@ assert.equal(
 // an unresolved id after teardown must simply produce nothing rather than throw.
 await host.destroy(created.session.id);
 assert.equal(manager.getConstructionLogCount(), 0, "teardown leaves no construction binding");
+
+// ----------------------------------------------------------------------------
+// A build that exceeded the dispose wait still holds its construction log.
+// `logExtension.dispose()` detaches every shared sink, so dispose must flush those
+// logs first — `constructionLogs.clear()` alone dropped the bootstrap
+// diagnostics the pending buffer exists for.
+// ----------------------------------------------------------------------------
+{
+  const log = new AgentLog();
+  const detach = log.attachFileSink({ dir: ".agents/logs", filename: "agent.log", flushIntervalMs: 10_000 });
+  manager.bindConstructionLog("hung-build", log);
+  log.info("system", "buffered-by-a-hung-build");
+  await manager.dispose();
+  const content = await fs.promises.readFile(path.join(rootPath, ".agents/logs/agent.log"), "utf-8");
+  assert.match(
+    content,
+    /buffered-by-a-hung-build/,
+    "a timed-out build's buffered log is flushed before the shared sink is detached"
+  );
+  log.close();
+  detach();
+}
 
 console.log("bootstrap-log-binding validation passed");
 console.log("  pre-registration failures on disk:", activationFailures.length);

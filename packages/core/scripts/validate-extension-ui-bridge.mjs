@@ -75,6 +75,25 @@ await waitFor(
 );
 assert.equal(pushes, 2, "owner frames coalesce per throttle window instead of emitting per event");
 
+// `ctx.ui.subscribe` is the extension-facing facet and must apply the same scope filter. The bus
+// up-flows a child's `extension:ui`, so an unfiltered parent subscription would receive a subagent
+// extension's notices — the cross-instance leak the jobs/memory observers filter out by hand.
+{
+  const owner = bridge.wrap("ext-ui-owner");
+  const seen = [];
+  const off = owner.subscribe("notify", (payload) => seen.push(payload));
+
+  child.emit("extension:ui", { type: "notify", message: "from-child", level: "info" });
+  assert.equal(seen.length, 0, "a child's extension:ui must not reach a parent extension subscription");
+
+  parent.emit("extension:ui", { type: "notify", message: "own", level: "info" });
+  assert.equal(seen.length, 1, "the owner's own notify still delivers");
+
+  off();
+  parent.emit("extension:ui", { type: "notify", message: "after-off", level: "info" });
+  assert.equal(seen.length, 1, "the disposer stops delivery");
+}
+
 // Disposed: a late owner frame must not resurrect the push loop.
 bridge.dispose();
 parent.emit("agent:state", { status: "idle" });

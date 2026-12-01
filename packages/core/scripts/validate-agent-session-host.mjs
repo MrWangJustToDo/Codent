@@ -537,6 +537,24 @@ assert.ok(
   assert.ok(realManager.getAgent(realId), "real host create registers a real ManagedAgent");
   assert.equal((await realHost.list()).length, 1, "real host lists the live agent");
   assert.equal(realHost.connect(realId)?.id, realId, "real host connects the live session");
+
+  // A session switch destroys the conversation's subagents OUTSIDE this host, so a cached child
+  // session can outlive its agent. The next `connect` must prune it AND close the handle: dropping
+  // only the map entry left the handle's bus subscription and every subscriber disposer alive,
+  // pinning the destroyed agent's object graph.
+  const childAgent = await realManager.spawnSubagent(realId, { name: "prune-child" });
+  const childSession = realHost.connect(childAgent.id);
+  assert.ok(childSession, "the child session is cached by connect");
+  let closed = 0;
+  const originalClose = childSession.close;
+  childSession.close = async () => {
+    closed += 1;
+    await originalClose?.call(childSession);
+  };
+  realManager.destroyAgent(childAgent.id);
+  realHost.connect(realId); // pruneDanglingSessions runs first
+  assert.equal(closed, 1, "pruning a dangling session closes its handle (releasing its bus subscription)");
+
   await realHost.destroy(realId);
   assert.equal((await realHost.list()).length, 0, "real host destroy removes the agent");
 
