@@ -246,6 +246,8 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
       retryStrategy = result.strategy;
     };
 
+    // Each attempt owns its terminal hooks until this loop decides to replace it.
+    options.managed.run.clearAttemptRecovering();
     const stream = options.run(messages);
     assertAsyncIterable<StreamChunk>(stream, "AgentRunner.run");
 
@@ -273,6 +275,10 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
           const runError = runErrorFromChunk(chunk);
           lastErrorMessage = runError.message;
           const result = await attemptErrorRecovery(options, runError, multimodalStripAttempted, recoveryAttempts);
+          // Breaking here makes TanStack run a terminal hook for the attempt (1.4.1+: `onError` for
+          // a stop at RUN_ERROR). This attempt is being replaced (a retry) or reported by us below
+          // (a terminal error), so the hook must not become the run's verdict.
+          options.managed.run.markAttemptRecovering();
           if (result) {
             applyRecovery(result);
             break;
@@ -286,6 +292,9 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
           const finishReason = (chunk as { finishReason?: string }).finishReason;
           if (finishReason === "length") {
             truncationDetected = true;
+            // Same guard as RUN_ERROR: `handleMaxTokensTruncation` decides the continuation AFTER
+            // this stop, and the stop itself must not settle the run as aborted.
+            options.managed.run.markAttemptRecovering();
             break;
           }
         }

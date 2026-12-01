@@ -53,6 +53,8 @@ try {
       run: {
         resetWireOverride() {},
         setWireDropPartTypes() {},
+        markAttemptRecovering() {},
+        clearAttemptRecovering() {},
       },
     },
     manager: {},

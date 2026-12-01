@@ -61,8 +61,8 @@
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "^0.0.75",
     "@codent/core": "workspace:*",
-    "@tanstack/ai-code-mode": "^1.1.1",
-    "@tanstack/ai-mcp": "^1.2.0",
+    "@tanstack/ai-code-mode": "^1.1.4",
+    "@tanstack/ai-mcp": "^1.3.3",
     "mime-types": "^3.0.2",
     "tree-sitter-wasms": "^0.1.13",
     "vscode-languageserver-protocol": "^3.18.4",

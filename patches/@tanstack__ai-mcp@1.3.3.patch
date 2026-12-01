@@ -1,8 +1,6 @@
-diff --git a/dist/esm/client.js b/dist/esm/client.js
-index c49cac3eca4998e20fd48c481f2053bc457cce92..7fd3789aea214a374063037579f9d922b86eebae 100644
 --- a/dist/esm/client.js
 +++ b/dist/esm/client.js
-@@ -293,7 +293,7 @@ function applyToolFilter(listed, toolFilter, supportsTasks) {
+@@ -299,7 +299,7 @@
  }
  async function createMCPClient(options) {
  	if ("server" in options) return directMCPClient(options.server);
@@ -11,11 +9,9 @@ index c49cac3eca4998e20fd48c481f2053bc457cce92..7fd3789aea214a374063037579f9d922
  }
  /**
  * Connects a client to a transport. The harness passes `onElicit` to answer
-diff --git a/dist/esm/types.d.ts b/dist/esm/types.d.ts
-index 88f8bf948d32850bb1a4900d8f8ff4f8c6415ecb..6d67317ed15aa9fbe5c413c10df1cf32a1d51023 100644
 --- a/dist/esm/types.d.ts
 +++ b/dist/esm/types.d.ts
-@@ -85,6 +85,17 @@ export interface ServerDescriptor {
+@@ -85,6 +85,17 @@
  export type AutomaticDescriptor = ServerDescriptor;
  export interface MCPClientOptions {
      transport: TransportInput;

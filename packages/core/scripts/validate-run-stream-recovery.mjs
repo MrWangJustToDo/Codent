@@ -11,8 +11,11 @@ import {
   armCapabilityStrip,
   extractRetryAfterSeconds,
   isTransientRetryableError,
+  createStatusMiddleware,
+  createLifecycleMiddleware,
   retryDelayMs,
   runStreamWithRecovery,
+  UsageTracker,
   tryCapabilitySanitizeRetry,
 } from "../dist/dev.mjs";
 
@@ -120,9 +123,10 @@ async function* sentinelThenOk() {
   yield { type: "RUN_FINISHED", finishReason: "stop" };
 }
 
+const sentinelRun = makeRunCoordinatorStub();
 const sentinelManaged = {
   parentId: "sub-agent",
-  run: makeRunCoordinatorStub(),
+  run: sentinelRun,
   usage: null,
   emitDiagnostic() {},
   getUI: () => undefined,
@@ -143,6 +147,14 @@ for await (const chunk of runStreamWithRecovery({
 
 assert.equal(sentinelAttempts, 2, "the connection sentinel triggered a retry rather than ending the run");
 assert.deepEqual(sentinelOut, ["TEXT_MESSAGE_CONTENT", "RUN_FINISHED"], "the retried stream is forwarded");
+assert.ok(
+  sentinelRun.getRecoveringMarks() >= 1,
+  "the replaced attempt is marked before the loop stops it (its terminal hook must not settle the run)"
+);
+assert.ok(
+  sentinelRun.getRecoveringClears() >= 2,
+  "the mark is cleared for each attempt (first + retry), so the retry's own hooks are live"
+);
 
 // --- 429 retries then succeeds (subagent-shaped managed; short Retry-After) ---
 
@@ -173,7 +185,20 @@ function makeRunCoordinatorStub() {
   let drop = null;
   let continuation = false;
   let everArmed = false;
+  // Recovery marks an attempt as "being replaced" before it stops the stream, so TanStack's
+  // terminal hook (1.4.1+: onAbort for a stop at RUN_FINISHED, onError for one at RUN_ERROR) does
+  // not settle an attempt the run continues. Cleared when the next attempt starts.
+  let recoveringMarks = 0;
+  let recoveringClears = 0;
   return {
+    markAttemptRecovering() {
+      recoveringMarks += 1;
+    },
+    clearAttemptRecovering() {
+      recoveringClears += 1;
+    },
+    getRecoveringMarks: () => recoveringMarks,
+    getRecoveringClears: () => recoveringClears,
     resetWireOverride() {
       drop = null;
       continuation = false;
@@ -678,6 +703,10 @@ assert.ok(abortElapsed < 1000, `abort returns promptly, took ${abortElapsed}ms`)
   // then one final stream reveals the budget is exhausted (that one arms nothing).
   // The loop can only learn the budget is exhausted by running the next stream, so
   // exactly one more model call happens than "useful" budget units.
+  assert.ok(
+    truncationRun.getRecoveringMarks() >= 1,
+    "a length stop is marked too: the continuation must not settle the run as aborted"
+  );
   assert.equal(escalations.length, 1, "max_tokens is escalated exactly once");
   assert.equal(truncationAttempts, 5, "1 escalation + 3 continuations + 1 exhaust probe");
   assert.equal(truncationRetries.length, 4, "the escalation plus 3 continuations are reported");
@@ -773,5 +802,66 @@ for await (const chunk of runStreamWithRecovery({
   void chunk;
 }
 assert.equal(preAttempts, 0, "no stream starts when the signal is already aborted");
+
+// --- the status middleware stands down for a replaced attempt -----------------
+//
+// The recovery loop stops the stream itself on RUN_ERROR / length. TanStack >= 1.4.1 runs a
+// terminal hook for that stop; the flag is what keeps an attempt the run retries from settling it
+// as aborted/error. This is the middleware half of that contract (the loop half is asserted above).
+{
+  const make = (recovering) => {
+    const calls = [];
+    const middleware = createStatusMiddleware({
+      status: {
+        onRunStart: () => calls.push("start"),
+        onStreamChunk: () => {},
+        onRunFinish: () => calls.push("finish"),
+        onRunAbort: () => calls.push("abort"),
+        onRunError: () => calls.push("error"),
+        syncApprovals: () => {},
+      },
+      getRunToken: () => null,
+      isAttemptRecovering: () => recovering,
+    });
+    const ctx = {};
+    middleware.onStart(ctx);
+    middleware.onAbort(ctx);
+    middleware.onError(ctx, { error: new Error("boom") });
+    middleware.onFinish(ctx, { finishReason: "length" });
+    return calls;
+  };
+
+  const replaced = make(true);
+  assert.ok(
+    !replaced.includes("abort") && !replaced.includes("error") && !replaced.includes("finish"),
+    "an attempt being retried/continued must not settle the run's status (onAbort/onError/onFinish)"
+  );
+  const live = make(false);
+  assert.ok(
+    live.includes("abort") && live.includes("error") && live.includes("finish"),
+    "a genuinely stopped attempt still settles (the guard is not over-tightened)"
+  );
+}
+
+// The same flag keeps `llm:response` (ONE request per row) off the replaced attempt: 1.4.0 emitted
+// no row for a break, and the continuation reports its own call.
+{
+  const make = (recovering) => {
+    const events = [];
+    const middleware = createLifecycleMiddleware({
+      usage: new UsageTracker(),
+      getPricing: () => null,
+      emitEvent: (type) => events.push(type),
+      isAttemptRecovering: () => recovering,
+    });
+    const ctx = { model: "fake-model", iteration: 0, messages: [], toolNames: [] };
+    middleware.onStart(ctx);
+    middleware.onIteration(ctx, { iteration: 0 });
+    middleware.onFinish(ctx, { finishReason: "length" });
+    return events;
+  };
+  assert.ok(!make(true).includes("llm:response"), "a replaced attempt emits no llm:response row");
+  assert.ok(make(false).includes("llm:response"), "a normal finish still does");
+}
 
 console.log("run-stream-recovery validation passed");

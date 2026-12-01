@@ -232,8 +232,8 @@ check("sampling requests state that this runtime cannot answer them", () => {
 
 console.log("dependency patch");
 
-// Upstream still calls `connectTransport(options)` without the elicit handler (measured on 1.0.0
-// and 1.2.0), so without the patch every assertion above would describe an option the client
+// Upstream still calls `connectTransport(options)` without the elicit handler (measured on 1.0.0,
+// 1.2.0 and 1.3.3), so without the patch every assertion above would describe an option the client
 // ignores. A reinstall that drops the patch is silent (`pnpm install` restores the published
 // file), which is exactly why it is asserted here instead of trusted.
 const aiMcpPackage = JSON.parse(

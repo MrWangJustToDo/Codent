@@ -32,6 +32,15 @@ export interface StatusMiddlewareDeps {
    * user cancel).
    */
   getRunToken?: () => RunToken | null;
+  /**
+   * Whether the attempt that just stopped is being retried/continued.
+   *
+   * The recovery loop stops the stream itself on `RUN_ERROR` / `finishReason: "length"`; TanStack
+   * ≥ 1.4.1 then runs a terminal hook for that stop (`onError` at `RUN_ERROR`, `onFinish` at
+   * `RUN_FINISHED`), which would settle an attempt the run is about to replace. The guard keeps the
+   * terminal status owned by the pump.
+   */
+  isAttemptRecovering?: () => boolean;
 }
 
 export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddleware<ToolRunContext> {
@@ -48,6 +57,14 @@ export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddlewa
     const token = streamRuns.get(ctx);
     return token !== undefined && !token.isCurrent;
   };
+  /**
+   * Whether this attempt may write the run's terminal status.
+   *
+   * Two independent reasons it may not: the stream was superseded by a newer run
+   * (`isSuperseded`), or this attempt is being replaced by a retry/continuation
+   * (`isAttemptRecovering`). Every terminal hook asks this one question.
+   */
+  const maySettle = (ctx: unknown): boolean => !isSuperseded(ctx) && deps.isAttemptRecovering?.() !== true;
 
   return defineMiddleware("observe", {
     name: "status",
@@ -65,15 +82,17 @@ export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddlewa
       return deps.status.onStreamChunk(chunk);
     },
     onFinish: (ctx, info) => {
-      if (isSuperseded(ctx)) return;
+      // A `length` stop is followed by our max_tokens continuation; settling `finished` here ended
+      // the run before that continuation (1.4.0 ran no hook on the break, so this restores parity).
+      if (!maySettle(ctx)) return;
       deps.status.onRunFinish(info.finishReason);
     },
     onAbort: (ctx) => {
-      if (isSuperseded(ctx)) return;
+      if (!maySettle(ctx)) return;
       deps.status.onRunAbort();
     },
     onError: (ctx, info) => {
-      if (isSuperseded(ctx)) return;
+      if (!maySettle(ctx)) return;
       const message = errorMessage(info.error);
       deps.status.onRunError(message);
     },
