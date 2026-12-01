@@ -38,6 +38,7 @@ import {
 } from "../dist/dev.mjs";
 
 import { TEMP_RM_OPTIONS } from "./helpers/temp-cleanup.mjs";
+import { SKIP_MARKER } from "./process-count.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -445,7 +446,17 @@ registerCoreEnv(createFsEnv(rootPath));
 // Node does not run `exit` handlers when a signal kills the process, so a container `SIGTERM` used
 // to drop the last buffered batch. The guard flushes and exits 143 only when nobody else listens;
 // a host handler registered before the guards keeps the exit code (and still gets the flush).
-{
+//
+// Windows cannot deliver the signal this section is built on: "Sending `SIGINT`, `SIGTERM`, and
+// `SIGKILL` will cause the unconditional termination of the target process" (Node's process docs),
+// so neither the guard nor a host handler runs — the child dies with exit code 1 and nothing is
+// flushed. The property is POSIX-only, so this section reports a skip there instead of asserting
+// it: a green run would claim a flush on a platform that has no signals to flush on.
+if (process.platform === "win32") {
+  console.log(
+    `${SKIP_MARKER} section 12 needs SIGTERM delivery, which win32 does not have — Node terminates the process instead`
+  );
+} else {
   const child = path.resolve("scripts/helpers/signal-wiring-child.mjs");
   const run = (mode) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), `ext-signal-${mode}-`));
