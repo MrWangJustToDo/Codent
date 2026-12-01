@@ -131,6 +131,30 @@ const SCENARIOS = {
   },
 
   /**
+   * A `CodentAgent`-only host never registers the ambient CoreEnv. Disk caching is skipped, but the
+   * network plane must still work: requiring the registry made every lookup throw inside a
+   * `try/catch`, which also skipped the fetch — the whole catalog came back empty and the host
+   * silently lost context windows, capabilities and pricing.
+   */
+  "no-ambient-env-fetches": async () => {
+    const { clearCoreEnv, fetchModelsDev } = await import("../dist/dev.mjs");
+    clearCoreEnv();
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return Response.json(PAYLOAD_NET);
+    };
+    try {
+      const data = await fetchModelsDev();
+      assert.ok("net-model" in data.source.models, "no ambient env must still fetch metadata");
+      assert.equal(calls, 1, "the platform fetch is the only source when no env is registered");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  },
+
+  /**
    * Boundary coverage for the extended TTL. A 1-minute-old cache passes under BOTH the old 24h
    * and the new 3-day window, so without this scenario the TTL bump is untestable — reverting it
    * would leave every other assertion green.

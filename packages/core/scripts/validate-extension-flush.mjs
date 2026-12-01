@@ -21,7 +21,7 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -437,6 +437,48 @@ registerCoreEnv(createFsEnv(rootPath));
   content = fs.readFileSync(file, "utf-8");
   assert.ok(!content.includes("after-all-detach"), "a detached seam no longer writes");
   console.log("11. shared workspace sink is ref-counted: ok");
+}
+
+// ---------------------------------------------------------------------------
+// 12. A SIGTERM flushes the log seam — and defers to a host handler when one exists
+// ---------------------------------------------------------------------------
+// Node does not run `exit` handlers when a signal kills the process, so a container `SIGTERM` used
+// to drop the last buffered batch. The guard flushes and exits 143 only when nobody else listens;
+// a host handler registered before the guards keeps the exit code (and still gets the flush).
+{
+  const child = path.resolve("scripts/helpers/signal-wiring-child.mjs");
+  const run = (mode) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `ext-signal-${mode}-`));
+    const logDir = path.join(root, ".agents/logs");
+    const result = spawnSync(process.execPath, [child, root, logDir, mode], {
+      cwd: path.resolve("."),
+      encoding: "utf-8",
+      timeout: 20_000,
+    });
+    return { result, logDir };
+  };
+
+  const guarded = run("counter");
+  assert.equal(
+    guarded.result.signal,
+    null,
+    `the guard must exit with a code, not die by the signal itself (${guarded.result.stderr})`
+  );
+  assert.equal(guarded.result.status, 143, `SIGTERM without a host handler exits 143, got ${guarded.result.status}`);
+  const guardedFile = path.join(guarded.logDir, "agent.log");
+  assert.ok(fs.existsSync(guardedFile), "the signal path must flush the buffered entry to disk");
+  assert.match(fs.readFileSync(guardedFile, "utf-8"), /written-before-sigterm/);
+
+  const hosted = run("host");
+  assert.equal(hosted.result.status, 7, "a host handler registered before the guard owns the exit code");
+  assert.ok(fs.existsSync(path.join(hosted.logDir, "host-handled")), "the host handler ran");
+  const hostedFile = path.join(hosted.logDir, "agent.log");
+  assert.match(
+    fs.readFileSync(hostedFile, "utf-8"),
+    /written-before-sigterm/,
+    "the guard still flushes before stepping aside"
+  );
+  console.log("12. a SIGTERM flushes the log seam and defers to a host handler: ok");
 }
 
 console.log("\nextension-flush validation passed");

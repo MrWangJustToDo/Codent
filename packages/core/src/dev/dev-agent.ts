@@ -202,7 +202,13 @@ export {
   splitMessagesByTokenBudget,
 } from "../agent/compaction/summarization-budget.js";
 export { measureSerializedConversationChars } from "../agent/compaction/serialize-conversation.js";
-export { estimateMessageTokens, estimateTokens } from "../agent/compaction/token-estimator.js";
+export {
+  charUnitsForTokens,
+  charUnitsPrefixLength,
+  estimateCharUnits,
+  estimateMessageTokens,
+  estimateTokens,
+} from "../agent/compaction/token-estimator.js";
 export { summarizeGitStatus } from "../agent/turn-context/env-context.js";
 export { buildSkillsIndexContent, SKILL_INDEX_MAX_BYTES, SKILL_INDEX_MAX_LINES } from "../agent/skills/extension.js";
 export { DEFAULT_MAX_SESSION_MEMORY_BYTES } from "../agent/memory/types.js";

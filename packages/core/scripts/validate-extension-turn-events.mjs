@@ -31,6 +31,24 @@ function drive(runToken = "turn-1") {
   return { events, middleware, ctx, of, beginTurn };
 }
 
+// ── 0. a failed turn is NOT closed ───────────────────────────────────────────
+// `turn:end` means a NORMAL end. A stream/provider failure leaves the turn unclosed on purpose:
+// the run's terminal fact is `agent:stop` (with `outcome`), which fires on every branch. Pairing
+// start/end would count an errored turn as finished.
+{
+  const { middleware, ctx, of, beginTurn } = drive();
+  middleware.onStart(ctx);
+  beginTurn(0);
+  middleware.onChunk(ctx, { type: "TEXT_MESSAGE_START", messageId: "msg-err" });
+  middleware.onChunk(ctx, { type: "TEXT_MESSAGE_CONTENT", delta: "partial" });
+  middleware.onChunk(ctx, { type: "RUN_ERROR", error: "provider exploded" });
+  assert.equal(of("turn:start").length, 1);
+  assert.equal(of("turn:end").length, 0, "a RUN_ERROR must not emit turn:end");
+  assert.equal(of("message:end").length, 0, "…nor a message:end");
+  middleware.onFinish(ctx, { finishReason: "error" });
+  assert.equal(of("turn:end").length, 0, "onFinish does not close it either");
+}
+
 // ── 1. one text turn: a start, one message bracket, one end ─────────────────
 {
   const { middleware, ctx, of, beginTurn } = drive();

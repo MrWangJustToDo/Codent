@@ -455,4 +455,25 @@ registerCoreEnv({
   assert.equal(agent.getStatus(), "compacting", "the lease-owning writer still works");
 }
 
+// ---------------------------------------------------------------------------
+// 7. `getL1State` payloads are detached from the live axes
+// ---------------------------------------------------------------------------
+// The payload is broadcast to every observer, and the status machine mutates its axes object in
+// place. A handler writing `payload.state.run = …` must not be able to edit the agent's state machine
+// (or the next observer's reading).
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "l1-isolation", model: "test-model" });
+
+  const first = agent.getL1State();
+  const second = agent.getL1State();
+  assert.notEqual(first.state, second.state, "each call returns a fresh axes object");
+
+  first.state.run = "sentinel-run";
+  first.state.outcome = "sentinel-outcome";
+  const after = agent.getL1State();
+  assert.notEqual(after.state.run, "sentinel-run", "mutating the payload's axes must not reach the agent");
+  assert.notEqual(after.state.outcome, "sentinel-outcome", "…nor its outcome");
+}
+
 console.log("managed-agent-state validation passed");
