@@ -57,6 +57,14 @@ export function applyCompactionResult(
   // by stable id, appends at the tail, and emits the same channel write path.
   appendChannelMessages(channel, [summaryUI]);
   usage.resetWindow();
+  // Seed the window with the post-compact fill. The NEXT model call reports its own reading, but a
+  // turn that ends before that call (Esc, an immediate stream failure, `/compact` persisting right
+  // away) would persist `contextTokens: 0`, and resume treats falsy as "nothing to restore" — the
+  // footer reads 0% and auto-compaction cannot fire until a response lands. Doing it HERE gives the
+  // auto and manual paths one owner instead of the manual one alone (the auto path had the bug).
+  if (result.tokensAfter > 0) {
+    usage.setWindowUsage({ inputTokens: result.tokensAfter, outputTokens: 0, totalTokens: result.tokensAfter });
+  }
 
   // Orphan cleanup must use post-append chronology (summary at end changes the wire window).
   const chronologic = convertMessagesToModelMessages(channel.getMessages());

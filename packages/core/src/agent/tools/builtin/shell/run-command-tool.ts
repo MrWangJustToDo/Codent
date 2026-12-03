@@ -8,6 +8,7 @@ import { isToolCallPart } from "../../../stream/message-parts.js";
 import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
+import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
 import { runCommandOutputSchema } from "../../shared/schemas.js";
 
 import { OutputAccumulator } from "./jobs/output-accumulator.js";
@@ -438,9 +439,15 @@ export const createRunCommandTool = (options?: { subagentSafe?: boolean; context
       const stdoutResult = await maybeCacheOutput(coreEnv, stdoutFull, `${toolCallId}-stdout`, {
         // Only the accumulator's own text is a bounded view; the host's buffers are the whole output.
         truncated: !result.stdout && stdoutSnapshot.truncated,
+        // The host's buffers are unbounded, so the ceiling must survive a failed spill. Keep the
+        // tail: that is where a command's error lives.
+        maxContentChars: OUTPUT_LIMITS.MAX_CONTENT_CHARS,
+        fromEnd: true,
       });
       const stderrResult = await maybeCacheOutput(coreEnv, stderrFull, `${toolCallId}-stderr`, {
         truncated: !result.stderr && stderrSnapshot.truncated,
+        maxContentChars: OUTPUT_LIMITS.MAX_CONTENT_CHARS,
+        fromEnd: true,
       });
 
       const cachedOutputPath = stdoutResult.cachedOutputPath ?? stderrResult.cachedOutputPath ?? null;

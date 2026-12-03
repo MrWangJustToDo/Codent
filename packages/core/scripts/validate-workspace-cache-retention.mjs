@@ -168,13 +168,25 @@ const staleAge = (maxAgeMs) => maxAgeMs + 60_000;
   const runningLog = await writeAged(`${COMMAND_JOB_CACHE_DIR}/job_live.log`, staleAge(MAX_JOB_LOG_AGE_MS));
   await fs.promises.writeFile(abs(`${COMMAND_JOB_CACHE_DIR}/job_live.json`), JSON.stringify({ status: "running" }));
   const finishedLog = await writeAged(`${COMMAND_JOB_CACHE_DIR}/job_done.log`, staleAge(MAX_JOB_LOG_AGE_MS));
-  await fs.promises.writeFile(abs(`${COMMAND_JOB_CACHE_DIR}/job_done.json`), JSON.stringify({ status: "exited" }));
+  await fs.promises.writeFile(
+    abs(`${COMMAND_JOB_CACHE_DIR}/job_done.json`),
+    JSON.stringify({ status: "exited", notified: true })
+  );
+  // Terminal but NOT delivered: the completion about to be handed to the model points at this log,
+  // so it is pinned exactly like a live one (the restore path rewrites `running` → `killed` and then
+  // sweeps in the same tick).
+  const pendingLog = await writeAged(`${COMMAND_JOB_CACHE_DIR}/job_pending.log`, staleAge(MAX_JOB_LOG_AGE_MS));
+  await fs.promises.writeFile(
+    abs(`${COMMAND_JOB_CACHE_DIR}/job_pending.json`),
+    JSON.stringify({ status: "killed", notified: false })
+  );
   const orphanLog = await writeAged(`${COMMAND_JOB_CACHE_DIR}/job_orphan.log`, staleAge(MAX_JOB_LOG_AGE_MS));
 
   const result = await sweepWorkspaceCaches(env, { force: true });
   assert.equal(result.byKind.jobLog, 2, `only the non-live logs are collected, got ${JSON.stringify(result.byKind)}`);
   assert.equal(await present(runningLog), true, "a running job's log survives the age sweep");
-  assert.equal(await present(finishedLog), false, "a finished job's stale log is collected");
+  assert.equal(await present(finishedLog), false, "a delivered finished job's stale log is collected");
+  assert.equal(await present(pendingLog), true, "an undelivered finished job's log is pinned");
   assert.equal(await present(orphanLog), false, "a log with no record is collected");
   console.log("a running job's log is exempt from the age sweep — ok");
 }

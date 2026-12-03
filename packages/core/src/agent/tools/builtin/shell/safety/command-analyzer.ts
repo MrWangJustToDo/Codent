@@ -527,7 +527,7 @@ export async function analyzeCommand(command: string, ctx: CommandAnalysisContex
       // for a reported `bash`.
       const substitutionsCovered = !hasCommandSubstitution(command) || parsed.length > 1;
       if ((parsed.length > 0 || shellKind === "bash") && substitutionsCovered) {
-        return analyzeParsedCommands(parsed, command, ctx);
+        return await analyzeParsedCommands(parsed, command, ctx);
       }
     } else if (shellKind === "bash") {
       // A grammar exists for this shell but the command did not parse. There is no token view
@@ -540,17 +540,14 @@ export async function analyzeCommand(command: string, ctx: CommandAnalysisContex
   // the tables, and say so in the report.
   const tokens = tokenizeCommandString(command);
   const fallbackCommands: ParsedCommand[] = tokens.map((parts) => ({ tokens: parts, source: parts.join(" ") }));
-  return {
-    ...analyzeParsedCommands(fallbackCommands, command, ctx, {
-      // The tokenizer strips redirections, so `cmd.source` no longer carries them. Detect them
-      // on the original string instead — but per segment, so a `>` that belongs to a different
-      // command (or to PowerShell syntax) is not attributed to a read-only one.
-      globalWriteRedirection: hasWriteRedirectionAcrossCommands(command),
-      globalBackground: isBackgroundCommand(command, command),
-    }),
-    ok: false,
-    grammarUnavailable: true,
-  };
+  const fallbackReport = await analyzeParsedCommands(fallbackCommands, command, ctx, {
+    // The tokenizer strips redirections, so `cmd.source` no longer carries them. Detect them
+    // on the original string instead — but per segment, so a `>` that belongs to a different
+    // command (or to PowerShell syntax) is not attributed to a read-only one.
+    globalWriteRedirection: hasWriteRedirectionAcrossCommands(command),
+    globalBackground: isBackgroundCommand(command, command),
+  });
+  return { ...fallbackReport, ok: false, grammarUnavailable: true };
 }
 
 /**
@@ -561,15 +558,56 @@ export async function analyzeCommand(command: string, ctx: CommandAnalysisContex
  *
  * `overrides` exists only for the fallback, whose input has had redirections tokenized away.
  */
-function analyzeParsedCommands(
+/**
+ * Resolve a symlink chain before containment is judged, when the host can.
+ *
+ * The lexical check cannot see that `./leak -> /etc/shadow`; the search tools already take this
+ * step for exactly that reason (`search-command.ts`), and the shell path axis was the one place
+ * still judging the *name*.
+ *
+ * `escaped` is the important half. The node server's `fs.realpath` runs its OWN containment gate
+ * and throws `permission_denied` when the REAL target is outside the root — treating that error as
+ * "cannot resolve, keep the lexical answer" would hand back exactly the in-root name that hides the
+ * escape. Only a missing target (a write target) is benign; everything else is fail-closed.
+ */
+interface RealPathVerdict {
+  path: string;
+  /** The host refused the path because its real target leaves the workspace — never trust it. */
+  escaped: boolean;
+}
+
+async function realPathOf(ctx: CommandAnalysisContext, candidate: string): Promise<RealPathVerdict> {
+  const fs = ctx.coreEnv?.fs;
+  if (!fs?.realpath) return { path: candidate, escaped: false };
+  try {
+    // Call through `fs`: a host may implement `realpath` as a method, and a destructured reference
+    // would lose its `this` (throwing a TypeError, which the catch would then read as an escape).
+    return { path: ctx.path.normalize(await fs.realpath(candidate)), escaped: false };
+  } catch (error) {
+    const code = (error as { code?: unknown } | null | undefined)?.code;
+    // A path that does not exist yet cannot contain a link to follow (and a write target is
+    // legitimately absent). Every other failure is treated as an escape.
+    if (code === "not_found" || code === "ENOENT") return { path: candidate, escaped: false };
+    return { path: candidate, escaped: true };
+  }
+}
+
+type ResolvedCandidate =
+  | { unresolvable: true; rawArg: string }
+  | { unresolvable: false; rawArg: string; resolvedPath: string; external: boolean };
+
+async function analyzeParsedCommands(
   parsed: ParsedCommand[],
   originalCommand: string,
   ctx: CommandAnalysisContext,
   overrides: { globalWriteRedirection?: boolean; globalBackground?: boolean } = {}
-): CommandSafetyReport {
+): Promise<CommandSafetyReport> {
   const commands: CommandAnalysis[] = [];
   let anyExternalDir = false;
   let anyWriteOp = false;
+  // Root once per report: a project root reached through a symlink must compare in the same
+  // namespace as the resolved operands, or every in-root path reads as external.
+  const realRoot = (await realPathOf(ctx, ctx.rootPath)).path;
 
   for (const cmd of parsed) {
     const name = canonicalizeCommandName(commandName(cmd.tokens));
@@ -588,21 +626,38 @@ function analyzeParsedCommands(
       // node, and the fallback tokenizer strips it from `cmd.source` as well. Charging a sibling
       // command with it can only ask more often, never less.
       const candidates = Array.from(new Set([...pathArgs(cmd.tokens), ...readRedirectionTargets(originalCommand)]));
-      for (const rawArg of candidates) {
-        const expanded = expandArg(rawArg, ctx);
-        const globbed = globPrefix(expanded);
-        if (isDynamicArg(rawArg) || expanded.includes("$") || expanded === "" || globbed === undefined) {
-          // Unresolvable path (variables/globs) — conservative: treat as external.
-          fileOps.push({ op: name, arg: rawArg, resolvedPath: "", external: true, unresolvable: true });
+      // Resolved in parallel: on a remote CoreEnv each `realpath` is an HTTP round-trip, and a
+      // command with N operands used to wait for N sequential RPCs on the approval path.
+      const resolved: ResolvedCandidate[] = await Promise.all(
+        candidates.map(async (rawArg): Promise<ResolvedCandidate> => {
+          const expanded = expandArg(rawArg, ctx);
+          const globbed = globPrefix(expanded);
+          if (isDynamicArg(rawArg) || expanded.includes("$") || expanded === "" || globbed === undefined) {
+            // Unresolvable path (variables/globs) — conservative: treat as external.
+            return { unresolvable: true, rawArg };
+          }
+          const resolvedPath = ctx.path.isAbsolute(globbed)
+            ? ctx.path.normalize(globbed)
+            : ctx.path.resolve(ctx.cwd, globbed);
+          // Judge the REAL target, not the name: an absolute symlink committed in the repo
+          // (`leak -> /etc/shadow`) is lexical-inside and would otherwise auto-approve its read.
+          const real = await realPathOf(ctx, resolvedPath);
+          return {
+            unresolvable: false,
+            rawArg,
+            resolvedPath,
+            external: real.escaped || !containsPath(realRoot, real.path, ctx.path),
+          };
+        })
+      );
+      for (const op of resolved) {
+        if (op.unresolvable) {
+          fileOps.push({ op: name, arg: op.rawArg, resolvedPath: "", external: true, unresolvable: true });
           anyExternalDir = true;
           continue;
         }
-        const resolved = ctx.path.isAbsolute(globbed)
-          ? ctx.path.normalize(globbed)
-          : ctx.path.resolve(ctx.cwd, globbed);
-        const external = !containsPath(ctx.rootPath, resolved, ctx.path);
-        fileOps.push({ op: name, arg: rawArg, resolvedPath: resolved, external });
-        if (external) anyExternalDir = true;
+        fileOps.push({ op: name, arg: op.rawArg, resolvedPath: op.resolvedPath, external: op.external });
+        if (op.external) anyExternalDir = true;
       }
     }
 

@@ -9,8 +9,9 @@ import { isBareToolErrorResult } from "../../../../runtime-types/tool-error.js";
 import { interruptedToolMessage, isInterruptedToolOutput } from "../../../../runtime-types/tool-truncation.js";
 import { formatByteSize } from "../../../../utils/byte-size.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
-import { AGENT_CACHE_DIR } from "../../../../utils/workspace-paths.js";
 import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
+import { isToolOutputCacheHint } from "../../shared/cache/tool-output-cache.js";
+import { grepMatchRows } from "../../shared/grep-matches.js";
 import { getBuiltinToolPresentation } from "../builtin.js";
 
 import { splitStreamingLines } from "./lines.js";
@@ -34,21 +35,9 @@ import type { ToolPresentationResolver } from "../types.js";
 // Helpers
 // ============================================================================
 
-/** The cache path as a regex fragment — the hint lines are produced from the same constant. */
-const CACHE_DIR_PATTERN = AGENT_CACHE_DIR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-const CACHE_HINT_PATTERNS = [
-  new RegExp(`^Full output saved to:\\s*${CACHE_DIR_PATTERN}/`),
-  new RegExp(`^Output saved to:\\s*${CACHE_DIR_PATTERN}/`),
-  new RegExp(`^Output for this page saved to:\\s*${CACHE_DIR_PATTERN}/`),
-  new RegExp(`^Use read_file with path="${CACHE_DIR_PATTERN}/`),
-  /^\.\.\.\s*\(\d+\s+lines?\s+omitted\)\s*\.\.\.$/,
-  /^\.\.\.\s*\(\d+\s+chars?\s+omitted\)\s*\.\.\.$/,
-];
-
 /** Strip LLM-directed cache hint lines from tool output for user display. */
 function stripCacheHintLines(lines: string[]): string[] {
-  return lines.filter((line) => !CACHE_HINT_PATTERNS.some((pattern) => pattern.test(line)));
+  return lines.filter((line) => !isToolOutputCacheHint(line));
 }
 
 // ============================================================================
@@ -211,10 +200,8 @@ function formatGlobOutput(output: GlobOutput): string {
 }
 
 function formatGrepOutput(output: GrepOutput): string {
-  // Context rows surround a hit; they are not hits. Counting them reported "7 matches" for one hit
-  // with `context: 3`, and the model-facing projection already filters `kind !== "context"`, so the
-  // two readers disagreed about the same result.
-  const hits = (output.matches ?? []).filter((match) => match.kind !== "context");
+  // Context rows surround a hit; they are not hits (see `grep-matches.ts`, the one rule).
+  const hits = grepMatchRows(output.matches ?? []);
   // See {@link formatGlobOutput}: a cancelled search reports a cancel, and only when it has nothing
   // to show — a stopped `grep` certainly is not a `grep` that found nothing.
   if (output.cancelled === true && hits.length === 0) return TOOL_CANCELLED_MESSAGE;
@@ -250,8 +237,13 @@ function formatAskUserOutput(output: {
   multiSelect?: boolean;
   selected?: string[];
   draft?: string;
+  cancelled?: boolean;
 }): string {
-  const { answer, hasOptions, multiSelect, selected, draft } = output;
+  const { answer, hasOptions, multiSelect, selected, draft, cancelled } = output;
+  // A cancelled question is a terminal ANSWER ("the user declined"), not an empty result: returning
+  // "" left the row showing just the question label, indistinguishable from one still awaiting an
+  // answer.
+  if (cancelled) return "Question cancelled";
   if (!answer && !(selected && selected.length > 0)) return "";
 
   const lines: string[] = [];

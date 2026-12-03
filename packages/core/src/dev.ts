@@ -127,6 +127,9 @@ export { LANGUAGE_TO_GRAMMAR } from "./agent/tree-sitter/parser-manager.js";
 // `ExtensionRunner` / `createLifecycleMiddleware` / `createAgentEventBus` are already re-exported by
 // the dev modules above; only the extension-runtime additions live here.
 export { BUILTIN_EXTENSION_ORDER } from "./agent/dispatch-order.js";
+// The built-in origin marker: validators must be able to build a REAL built-in (the equal-order
+// tie-break is set from this marker, never from the numeric order).
+export { isBuiltinExtension, markBuiltinExtension } from "./agent/extension/builtin-origin.js";
 export { completeExtensionQuery } from "./managers/extension-completion.js";
 export { ExtensionLlmError } from "./agent/extension/extension-llm-error.js";
 export { copyModelMessages } from "./utils/model-messages.js";

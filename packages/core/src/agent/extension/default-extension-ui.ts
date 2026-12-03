@@ -136,6 +136,12 @@ export class DefaultExtensionUI implements ExtensionUI {
    */
   render(surface: string, key: string, payload: ExtensionRenderPayload | null, ownerId?: string): void {
     try {
+      // Slot identity is `surface \0 key` and `clearOwner` recovers the pair by splitting on NUL,
+      // so a NUL inside either part made the removal target a DIFFERENT slot than the one written:
+      // the owner map was cleared but the content stayed on screen, unowned and unclearable.
+      if (!surface || !key || surface.includes("\u0000") || key.includes("\u0000")) {
+        throw new TypeError("extension UI slot identity must be non-empty and must not contain NUL");
+      }
       const next = normalizePayload(payload);
       const id = slotId(surface, key);
       // Ownership follows the LAST publish, and that includes a publish whose content is identical

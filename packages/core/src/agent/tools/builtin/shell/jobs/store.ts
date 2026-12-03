@@ -16,6 +16,8 @@
 import { writeFileAtomic } from "../../../../../utils/atomic-write.js";
 import { COMMAND_JOB_CACHE_DIR, sweepWorkspaceCache } from "../../../shared/cache/workspace-cache.js";
 
+import { jobLogPath } from "./output-log.js";
+
 import type { CommandJobStatus } from "./registry.js";
 import type { ResolvedCoreEnv } from "../../../../../env";
 
@@ -66,12 +68,18 @@ export async function readCommandJobRecords(
     const records: PersistedCommandJob[] = [];
     for (const entry of entries) {
       if (!entry.name.endsWith(".json")) continue;
+      // The FILE NAME is the identity. A record's `jobId` is used to build a path for deletion
+      // (`removeCommandJobRecord`) and its `logPath` is appended to, so a crafted record could
+      // otherwise point either at another workspace file. Requiring the two to agree means
+      // neither can escape the cache directory; `recordId` is a bare entry name with no separator.
+      const recordId = entry.name.slice(0, -".json".length);
       try {
         const text = await fs.readFile(`${COMMAND_JOB_CACHE_DIR}/${entry.name}`);
         const parsed = JSON.parse(text) as Partial<PersistedCommandJob>;
         if (
           parsed.version !== COMMAND_JOB_RECORD_VERSION ||
           typeof parsed.jobId !== "string" ||
+          parsed.jobId !== recordId ||
           typeof parsed.command !== "string" ||
           typeof parsed.status !== "string" ||
           parsed.ownerSessionId !== ownerSessionId
@@ -89,7 +97,8 @@ export async function readCommandJobRecords(
           endedAt: typeof parsed.endedAt === "number" ? parsed.endedAt : null,
           ownerSessionId: parsed.ownerSessionId,
           ...(typeof parsed.pid === "number" ? { pid: parsed.pid } : {}),
-          logPath: typeof parsed.logPath === "string" ? parsed.logPath : null,
+          logPath:
+            typeof parsed.logPath === "string" && parsed.logPath === jobLogPath(recordId) ? parsed.logPath : null,
           stdoutTail: typeof parsed.stdoutTail === "string" ? parsed.stdoutTail : "",
           stderrTail: typeof parsed.stderrTail === "string" ? parsed.stderrTail : "",
           notified: parsed.notified === true,

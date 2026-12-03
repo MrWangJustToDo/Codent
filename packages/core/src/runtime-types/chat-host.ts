@@ -64,6 +64,8 @@ export interface AgentChatHost {
   setPendingApprovalCount(count: number): void;
   setClientToolWaiting: (active: boolean) => "applied" | "switching" | "compacting" | "destroyed";
   setPendingWakeCause(cause: BackgroundWakeCause): void;
+  /** Read and clear the pending wake cause (one reader). */
+  takePendingWakeCause?(): BackgroundWakeCause | undefined;
   isSessionSwitching(): boolean;
   /** Set by `ManagedAgent.markDestroyed`; late async continuations must not start work. */
   isDestroyed(): boolean;

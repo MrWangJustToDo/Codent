@@ -454,7 +454,10 @@ export class RemoteSessionClient implements AgentSession {
   }
 
   subscribe(handler: AgentSessionSubscriber, options?: AgentSessionSubscribeOptions): () => void {
-    const channels = options?.channels && options.channels.length > 0 ? new Set<string>(options.channels) : null;
+    // An EXPLICIT list is honoured even when empty (same rule as `LocalAgentSession`): `[]` means
+    // "no channel frames", and omission is what selects every channel. Reading `length > 0` here
+    // made a local-only subscriber receive everything once it ran over the remote host.
+    const channels = options?.channels !== undefined ? new Set<string>(options.channels) : null;
     const entry: RemoteSubscriberEntry = {
       handler,
       channels,

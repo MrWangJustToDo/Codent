@@ -84,6 +84,11 @@ export function createCompactionMiddleware(deps: CompactionMiddlewareDeps): Chat
       const runAbortSignal = managed?.run.currentAbortController?.signal;
 
       const alreadyCompacted = isLatestDurableMessageCompactionSummary(channel.getMessages());
+      // Subagents do NOT compact — product decision, not an omission. A worker is bounded (50
+      // iterations, read-only tools) and its whole value is a fresh context; introducing a
+      // summarizer inside it would spawn a second model call whose output the parent cannot audit.
+      // An overflow there is reported through the terminal flags (`incomplete`), which the parent
+      // judges — that is the designed outcome, not a silent gap.
       if (!isSubagent && !alreadyCompacted && deps.shouldTriggerAutoCompact(llmMessages)) {
         const fillBefore = deps.getUsage().getContextFillTokens() ?? 0;
         const retryFloor = deps.compactions.getAutoRetryFloor();

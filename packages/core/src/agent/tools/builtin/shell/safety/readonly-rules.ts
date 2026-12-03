@@ -237,6 +237,36 @@ const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-C", "--git-dir"
 const GIT_EXEC_OPTIONS: ReadonlySet<string> = new Set(["-c", "--config-env", "--exec-path"]);
 
 /**
+ * SUBCOMMAND-level options that also make git execute a program.
+ *
+ * `gitSubcommand` can only inspect the global position, so these were the other half of the
+ * same hole: `git diff --ext-diff` runs `diff.external` / `GIT_EXTERNAL_DIFF`, `git log
+ * --textconv` runs a configured textconv driver, `git cat-file --filters` runs the smudge
+ * filter, and `git grep -O<prog>` runs an arbitrary pager. Whether the helper is attacker
+ * controlled depends on the repository's config, so these are refused rather than reasoned about
+ * per subcommand — a read-only classification must not depend on `.git/config`.
+ */
+const GIT_SUBCOMMAND_EXEC_OPTIONS: ReadonlySet<string> = new Set([
+  "--ext-diff",
+  "--textconv",
+  "--filters",
+  "--open-files-in-pager",
+  "--pager",
+  "--upload-pack",
+  "--receive-pack",
+  "--exec",
+]);
+
+/** `-O<prog>` attaches its value, so the short form needs a prefix test. */
+function isGitSubcommandExecOption(token: string): boolean {
+  if (GIT_SUBCOMMAND_EXEC_OPTIONS.has(token)) return true;
+  if (token.startsWith("--open-files-in-pager=") || token.startsWith("--pager=")) return true;
+  if (token.startsWith("--upload-pack=") || token.startsWith("--receive-pack=")) return true;
+  if (token.startsWith("--exec=") || token.startsWith("--textconv=")) return true;
+  return token.startsWith("-O");
+}
+
+/**
  * Split git's tokens into its subcommand and that subcommand's own arguments.
  *
  * Global options are skipped so `git -C dir log` resolves to `log` rather than to `-C`, and so
@@ -274,6 +304,10 @@ function gitReadOnly(tokens: string[]): boolean {
   const split = gitSubcommand(tokens);
   if (!split) return false;
   const { sub, args } = split;
+
+  // An exec option is disqualifying for EVERY subcommand (see GIT_SUBCOMMAND_EXEC_OPTIONS):
+  // the read-only set below only knows about file writes (`--output`).
+  if (args.some(isGitSubcommandExecOption)) return false;
 
   if (GIT_READONLY_SUBCOMMANDS.has(sub)) return !args.some(writesGitFile);
 

@@ -194,12 +194,15 @@ export class AgentStatusController {
 
   onRunStart(): void {
     this.deps.setFinishReason?.(null);
+    // Clear BEFORE the aborted/compacting early-return: those statuses still begin a new run, and
+    // leaving the previous run's message here made the next `running` carry a stale failure (the
+    // text has one owner, the run coordinator, and only a new run may clear it).
+    this.deps.setError("");
     const status = this.deps.getStatus();
     if (status === "aborted" || status === "compacting") return;
     if (!isParkedStatus(status)) {
       this.dispatch({ type: "prepare" });
     }
-    this.deps.setError("");
   }
 
   onStreamChunk(chunk: StreamChunk): StreamChunk {

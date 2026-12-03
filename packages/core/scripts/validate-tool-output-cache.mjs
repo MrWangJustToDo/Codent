@@ -182,7 +182,11 @@ const STALE_AGE = TOOL_OUTPUT_MAX_AGE_MS + 60_000;
 // ---------------------------------------------------------------------------
 {
   const small = await maybeCacheOutput(getEnv(), "small\n", "call_small-grep");
-  assert.deepEqual(small, { content: "small\n", cachedOutputPath: null }, "below threshold → no cache, no path");
+  assert.deepEqual(
+    small,
+    { content: "small\n", cachedOutputPath: null, truncated: false },
+    "below threshold → no cache, no path, not truncated"
+  );
   {
     const entries = await getEnv().fs.readdir(TOOL_OUTPUT_CACHE_DIR);
     assert.equal(
@@ -365,6 +369,39 @@ const STALE_AGE = TOOL_OUTPUT_MAX_AGE_MS + 60_000;
   assert.equal(await exists(fresh), true, "a candidate younger than the grace period survives the compaction pass");
   assert.equal(await exists(stale), false, "an old candidate is still collected (the pass is not dead code)");
   console.log("compaction reference GC OK (grace period keeps fresh evidence)");
+}
+
+// ---------------------------------------------------------------------------
+// 4b. The size ceiling survives a FAILED spill
+//
+// The cache is a display optimization, but the ceiling is not: before `maxContentChars` was
+// enforced inside `maybeCacheOutput`, the degraded path returned the whole body (a read-only
+// workspace handed `webfetch` / `run_command` output straight to the model).
+// ---------------------------------------------------------------------------
+{
+  const base = createMockEnv(rootPath);
+  const failingEnv = {
+    ...base,
+    fs: {
+      ...base.fs,
+      writeFile: async () => {
+        throw new Error("read-only workspace");
+      },
+    },
+  };
+  // Distinguishable head/tail so `fromEnd` is actually asserted, not just the length.
+  const body = `HEAD-${"h".repeat(CACHE_THRESHOLD * 2)}-TAIL-END`;
+  const bounded = await maybeCacheOutput(failingEnv, body, "call_fail-stdout", {
+    maxContentChars: 1000,
+    fromEnd: true,
+  });
+  assert.equal(bounded.cachedOutputPath, null, "a failed spill advertises no path");
+  assert.equal(bounded.truncated, true, "…but the cut is still reported");
+  assert.ok(bounded.content.length <= 1200, "the whole body is not handed back");
+  assert.ok(bounded.content.includes("truncated"), "the model is told it was cut");
+  assert.ok(bounded.content.endsWith("TAIL-END"), "`fromEnd` keeps the tail, where a failure lives");
+  assert.equal(bounded.content.includes("HEAD-"), false, "and the head is what was dropped");
+  console.log("failed-spill ceiling OK (bounded preview, no path)");
 }
 
 // ---------------------------------------------------------------------------

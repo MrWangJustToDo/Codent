@@ -293,6 +293,16 @@ export class AgentBootstrap {
 
   private async loadExtensions(report: BootstrapReport): Promise<void> {
     const { managed, config, env, rootPath, manager } = this.deps;
+    /**
+     * True only while this startup load is running.
+     *
+     * The `agent:extension-state` row is suppressed for startup (it duplicates
+     * `session:bootstrap-summary`). Deriving that from "the agent is not registered yet" was a
+     * proxy that also matched TEARDOWN — `destroy()` removes the registry entry synchronously
+     * while deactivation still emits — so the one row that explains "why an extension disappeared
+     * at shutdown" was dropped. A phase flag cannot drift like that.
+     */
+    let startupLoading = true;
     const publishTools = (): void => {
       managed.publishToolPresentationCatalog();
     };
@@ -335,9 +345,10 @@ export class AgentBootstrap {
           enabled: info.enabled,
           state: info.state,
           ...(info.inactiveReason ? { reason: info.inactiveReason } : {}),
-          // Before registration the startup load's rows duplicate `session:bootstrap-summary`; the
-          // policy drops them, keeping the timeline row for runtime transitions only.
-          ...(manager.getAgent?.(managed.id) ? {} : { bootstrap: true }),
+          // Startup load is already in `session:bootstrap-summary`; the policy drops these rows and
+          // keeps the timeline row for runtime transitions. The flag (not "registered yet") is what
+          // keeps a teardown-time transition from being misclassified as startup.
+          ...(startupLoading ? { bootstrap: true } : {}),
         });
       },
       cwd: rootPath,
@@ -596,6 +607,8 @@ export class AgentBootstrap {
         this.extensionError("config", errorMessage(err), "codent-computer-use");
       }
     }
+    // Startup is over: every later state change is a runtime transition and must reach the timeline.
+    startupLoading = false;
   }
 
   /** The one aggregated bootstrap row: how many extensions were attempted, live and failed. */

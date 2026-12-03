@@ -44,6 +44,7 @@ import {
   createSkillsExtension,
   ExtensionRunner,
   ManagedAgent,
+  markBuiltinExtension,
 } from "../dist/dev.mjs";
 
 // ============================================================================
@@ -497,5 +498,44 @@ for (const [label, factory] of [
   assert.equal(api?.order, BUILTIN_EXTENSION_ORDER, `${label}: the built-in declares the baseline order`);
 }
 console.log("15. built-ins declare the baseline order — ok");
+
+// ============================================================================
+// 15b. Equal order: the USER extension beats the built-in (the tie-break)
+// ============================================================================
+//
+// Built-ins load LAST, so a pure `(order, loadSequence)` sort made them the highest rank at equal
+// `order` — they won the same-named tool and got the last word in a chain, the exact inverse of the
+// baseline rule. The discriminator is the origin marker, not the number: the shipped
+// `write-extension` skill teaches `order: -100`, so this is the shape a user actually writes.
+{
+  const { runner, managed } = makeRunner("agent_builtin_tiebreak");
+  const seen = [];
+  const ext = (id, marker) => ({
+    id,
+    name: id,
+    version: "1.0.0",
+    order: BUILTIN_EXTENSION_ORDER,
+    activate(ctx) {
+      ctx.registerInterceptor("tool:before:probe", () => {
+        seen.push(id);
+        return undefined;
+      });
+      ctx.registerTool({
+        name: "tie_tool",
+        description: marker,
+        inputSchema: { type: "object", properties: {} },
+        execute: async () => ({}),
+      });
+    },
+  });
+
+  await runner.loadExtension(ext("user", "TOOL-user")); // loaded FIRST (lower sequence)
+  await runner.loadExtension(markBuiltinExtension(ext("builtin", "TOOL-builtin"))); // loaded LAST
+
+  assert.equal(managed.tools.tie_tool.description, "TOOL-user", "equal order: the user extension keeps the name");
+  await fireProbe(runner);
+  assert.deepEqual(seen, ["builtin", "user"], "…and the user extension gets the last word in a chain");
+  console.log("15b. equal order keeps the user extension ahead of a built-in — ok");
+}
 
 console.log("\nextension-order validation passed");

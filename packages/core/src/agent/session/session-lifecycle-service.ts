@@ -9,6 +9,7 @@
 import { errorMessage } from "../../utils/errors.js";
 import { isCallbackTimeoutError, withCallbackTimeout } from "../extension/callback-timeout.js";
 
+import { flushLeavingTranscript as flushTranscript } from "./session-flush.js";
 import { isRestoreReadFailure, markRestoreReadFailure } from "./session-restore.js";
 import {
   attachQueuedInput,
@@ -53,6 +54,8 @@ export class SessionLifecycleService {
    * "not switching" and write into the session being left.
    */
   private pendingSwitches = 0;
+  /** Verdict of the last `unloadCurrent` flush; see `flushLeavingTranscript`. */
+  private lastLeavingFlushLanded = true;
 
   constructor(private readonly rt: SessionRuntime) {}
 
@@ -378,9 +381,9 @@ export class SessionLifecycleService {
       [
         "session new store cache",
         () => {
-          // A long-lived process `/resume`s through many sessions; the store's per-id fingerprints
-          // (a second copy of the transcript) for the departure would otherwise live until exit.
-          if (current?.id && current.id !== next.id) {
+          // Drop the departure's transcript fingerprints (a second copy of the transcript) unless
+          // its final write did not land — then they are the only evidence it still differs.
+          if (current?.id && current.id !== next.id && this.lastLeavingFlushLanded) {
             (store as (typeof store & { clearCache?: (id: string) => void }) | null)?.clearCache?.(current.id);
           }
         },
@@ -436,7 +439,7 @@ export class SessionLifecycleService {
     const queued = this.stop(reason);
     try {
       await this.rt.transcript.awaitPersistIdle();
-      await this.flushLeavingTranscript();
+      this.lastLeavingFlushLanded = await this.flushLeavingTranscript();
     } catch (error) {
       // Both steps are documented as non-throwing, but a host/fake that does throw must not cost the
       // user their queued input: `stop()` already cleared it, and the caller recovers it from the
@@ -446,35 +449,9 @@ export class SessionLifecycleService {
     return queued;
   }
 
-  /**
-   * Force the leaving transcript onto disk before the switch replaces it.
-   *
-   * `awaitPersistIdle` only drains writes that were already ENQUEUED: an idle agent queues nothing,
-   * and a write that failed earlier is not re-queued. The channel can therefore be ahead of disk,
-   * and this is the last moment that tail can be written — after adoption the tracker belongs to the
-   * target and the leaving id is gone.
-   *
-   * Uses `maybeSave` rather than a forced write: the tracker is marked only on a SUCCESSFUL write,
-   * so this doubles as the dirty check — a failed earlier write still differs and lands, while a
-   * transcript the drain just wrote is skipped instead of paying a second full dehydrate.
-   */
-  private async flushLeavingTranscript(): Promise<void> {
-    const messages = this.rt.transcript.getTranscriptMessages?.();
-    if (!messages || messages.length === 0) return;
-    try {
-      const landed = await this.rt.transcript.sessionPersistence.maybeSave(messages, "session-switch");
-      if (landed === false) {
-        // A refusal here is the one thing the flush exists to catch: silence would leave the tail
-        // unpersisted with only a debug-level `session:persist{written:false}` behind it.
-        this.warnSidecar("failed to persist the leaving session before switching", {
-          error: "the final transcript write was refused or failed",
-        });
-      }
-    } catch (error) {
-      // Best-effort: a disk failure must not abort the switch (the write's own error path already
-      // reports it). What must not happen is the SWITCH being why the tail is lost.
-      this.warnSidecar("failed to persist the leaving session before switching", { error: errorMessage(error) });
-    }
+  /** The departure's final write — see `session-flush.ts` for the contract. */
+  private flushLeavingTranscript(): Promise<boolean> {
+    return flushTranscript(this.rt.transcript, (message, data) => this.warnSidecar(message, data));
   }
 
   /**
@@ -606,8 +583,22 @@ export class SessionLifecycleService {
       this.runTransition(async () => {
         const prepared = await prepare();
         if (!prepared.ok) return prepared;
-        const session = await this.resumeInner(prepared.sessionId, reason);
-        return { ok: true as const, session };
+        try {
+          const session = await this.resumeInner(prepared.sessionId, reason);
+          return { ok: true as const, session };
+        } catch (error) {
+          // `prepare` already WROTE the branch's session file. A failed adoption must not leave a
+          // conversation the user never received — it would show up in `/resume` as a phantom.
+          // Skip the delete when the target was adopted (a post-commit failure keeps the switch).
+          if (this.rt.transcript.getSessionData()?.id !== prepared.sessionId) {
+            try {
+              await this.rt.transcript.getSessionStore()?.delete?.(prepared.sessionId);
+            } catch {
+              // Best-effort: the original failure is what the caller must see.
+            }
+          }
+          throw error;
+        }
       })
     ).finally(() => {
       // Same post-transaction lifecycle as `resume()`, including the failure path: the reset may
@@ -709,11 +700,13 @@ export class SessionLifecycleService {
           () => {
             // One recorded row carries both ids; the file itself never moves on a switch.
             this.rt.transcript.emitSessionSwitch(leavingId, sessionId, leavingMessageCount, reason);
-            // The departure is no longer active; drop its transcript fingerprints (the next
-            // `/resume` reloads and re-primes them).
-            (this.rt.transcript.getSessionStore() as { clearCache?: (id: string) => void } | undefined)?.clearCache?.(
-              leavingId
-            );
+            // Drop the departure's fingerprints (a later `/resume` re-primes them) unless its final
+            // write did not land — then they are the only evidence the tail still differs.
+            if (this.lastLeavingFlushLanded) {
+              (this.rt.transcript.getSessionStore() as { clearCache?: (id: string) => void } | undefined)?.clearCache?.(
+                leavingId
+              );
+            }
           },
         ]);
       }

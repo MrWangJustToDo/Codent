@@ -39,7 +39,10 @@ function now(): number {
 }
 
 function resolveChannels(options?: AgentSessionSubscribeOptions): Set<AgentSessionChannel> {
-  if (options?.channels && options.channels.length > 0) {
+  // An EXPLICIT list is honoured even when empty: `channels: []` means "do not deliver any
+  // channel frame" (a host that only dispatches), and the old `length > 0` test silently turned
+  // that into "subscribe to everything". Omitting the option is what selects the default set.
+  if (options?.channels !== undefined) {
     return new Set(options.channels);
   }
   return new Set(DEFAULT_AGENT_SESSION_CHANNELS);

@@ -63,6 +63,15 @@ export interface CommandJobLogWriter {
   /** Stop buffering and delete the file (job eviction / teardown). */
   remove(): Promise<void>;
   /**
+   * Stop buffering and unregister the process-exit flush WITHOUT deleting the file.
+   *
+   * The teardown path for a job whose kill FAILED: the process may still be alive, so its record
+   * and log are the only way to find it later — `remove()` would delete that evidence, while
+   * leaving the writer registered leaked its exit-flush closure, buffer and fs binding for the
+   * life of the process (the registry holding it is dropped at the same moment).
+   */
+  release(): Promise<void>;
+  /**
    * Synchronous best-effort flush for the process-exit path (there is no `await` there).
    *
    * A background job's log is the only evidence a hard exit left behind, and "no footer means the
@@ -189,6 +198,18 @@ class FileJobLogWriter implements CommandJobLogWriter {
     // recreate the file right after removal.
     await this.chain.catch(() => {});
     await removeJobLog(this.path, this.env);
+  }
+
+  /** Stop without deleting the file — see {@link CommandJobLogWriter.release}. */
+  async release(): Promise<void> {
+    if (this.stopped) return;
+    this.clearTimer();
+    // Land the buffer first: the log is the only record of a job whose kill failed.
+    await this.flush().catch(() => undefined);
+    this.exitFlushDisposer?.();
+    this.exitFlushDisposer = undefined;
+    this.stopped = true;
+    this.pending = [];
   }
 
   /**

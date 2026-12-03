@@ -364,7 +364,12 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
       ...(retryAfterSeconds != null ? { retryAfterSeconds } : {}),
       startedAt: Date.now(),
     });
-    clearRetryOnNextChunk = !truncationDetected;
+    // A recovered stream hides its retry state on the first non-error chunk — for BOTH kinds.
+    // Max-tokens continuation used to keep the row surfaced until the turn reached a terminal
+    // status, so a long continuation showed "Retrying … n/max" while the model was already
+    // writing. The continuation PROMPT is a separate concern and is still disarmed only on
+    // `RUN_FINISHED` (a stream that dies mid-answer must re-send it).
+    clearRetryOnNextChunk = true;
 
     await abortableDelay(delay, options.signal);
     // Cancelled during backoff — do not issue the (doomed) retry stream, and do

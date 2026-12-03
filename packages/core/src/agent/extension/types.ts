@@ -450,6 +450,10 @@ export interface ExtensionContext {
    *
    * Not a process-environment snapshot (handing every extension the host's whole environment would
    * be a capability no extension declared) — read `coreEnv.getEnv()` for the workspace environment.
+   *
+   * Empty for a DISK-loaded extension (`.agents/extension/*.mjs`): the loader has no config file to
+   * attach, and only a `config.extensions` factory supplies `env`. Read your own file through
+   * `coreEnv.fs` if a disk extension needs settings.
    */
   env: Record<string, string>;
   /** Working directory (rootPath) of the agent session. */

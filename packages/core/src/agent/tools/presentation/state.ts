@@ -1,4 +1,4 @@
-import { isAbortError, isCancelledOutputMarker, TOOL_CANCELLED_MESSAGE } from "../../../runtime-types/abort.js";
+import { isAbortMessage, isCancelledOutputMarker, TOOL_CANCELLED_MESSAGE } from "../../../runtime-types/abort.js";
 import { isExtensionDeniedOutput } from "../../../runtime-types/tool-denial.js";
 import { isInterruptedToolOutput } from "../../../runtime-types/tool-truncation.js";
 
@@ -47,17 +47,19 @@ export function isImagePart(part: { type?: string } | null | undefined): part is
  * catches that and settles the same part as `{ error: message }`, which carries no marker and
  * OVERWRITES the synthetic one. Reading only the marker then showed a red ✗ for a run the user
  * stopped. So an `output-error` body that is itself an abort also reads as cancelled: the abort
- * reach the tool as an error is exactly what `isAbortError` recognizes, whatever shape it took
- * (a rejected fetch, an `ExecutionError(\"aborted\")`, an extension rethrowing the signal's
- * reason). No signal is passed — this only ever sees the error's shape.
+ * reach the tool as an error is exactly what `isAbortMessage` recognizes, whatever shape it took
+ * (a rejected fetch, an `ExecutionError("aborted")`, an extension rethrowing the signal's
+ * reason). No signal is passed — this only ever sees the error's text.
  */
 export function isCancelledToolCall(part: ToolCallPart | { output?: unknown }): boolean {
   if (isCancelledOutputMarker(part?.output)) return true;
   const output = part?.output as { error?: unknown } | undefined;
   if (typeof output?.error !== "string") return false;
   // A tool that rethrows the shared cancel message has no marker and no abort-shaped name; the
-  // message itself is the only trace left after the framework wrapped it as `{ error }`.
-  return output.error === TOOL_CANCELLED_MESSAGE || isAbortError(new Error(output.error));
+  // message itself is the only trace left after the framework wrapped it as `{ error }`. Matched
+  // against the WHOLE message (`isAbortMessage`), never as a bare word: an ordinary failure that
+  // merely mentions a path like `abort.ts` used to be read as a cancel.
+  return output.error === TOOL_CANCELLED_MESSAGE || isAbortMessage(output.error);
 }
 
 export function getUiToolState(part: ToolCallPart): UiToolState {

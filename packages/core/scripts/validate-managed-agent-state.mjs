@@ -1,8 +1,8 @@
 /**
- * Regression gate for two `ManagedAgent` state bugs found in the core review.
+ * Regression gate for `ManagedAgent` state-writer bugs found in the core review.
  *
- * Both are silent-wrong-behavior bugs (no crash, no error) — the kind only a direct
- * assertion catches:
+ * All are silent-wrong-behavior bugs (no crash, no error) — the kind only a direct assertion
+ * catches:
  *
  * 1. **Switching to a model with no metadata resets the capability gate (P0-5).**
  *    `setModel` only called `usage.setCapabilities` inside `if (next.modelInfo)`. With
@@ -13,6 +13,12 @@
  * 2. **A failed restore is a no-op (P0-3, revised).** The target is READ before
  *    `unloadCurrent`, so an unknown id never stops the run that is still on screen.
  *    (The stop → swap order for a real restore lives in `validate-session-switch-safety`.)
+ * 3. **`waiting` / `awaiting_user` are axes, not rebuilt projections (6b).** Clearing a wait must
+ *    return to a real idle instead of leaving a phantom `running` with no pump.
+ * 4. **`compacting` requires a claimed lease (6).** The event name alone is host-supplied.
+ * 5. **A new run clears the prior error before the aborted/compacting early-return (6c).**
+ * 6. **Parked beats stale-token in the queue decision (8).** Input typed while an aborted pump
+ *    unwinds must queue behind the unanswered interaction, not sit in the transcript.
  *
  * Run: pnpm --filter @codent/core run validate-managed-agent-state
  */
@@ -450,9 +456,63 @@ registerCoreEnv({
   agent.setStatus("compacting");
   assert.notEqual(agent.getStatus(), "compacting", "a bare `compacting` write is refused (no lease could end it)");
 
+  // The EVENT NAME alone is not a lease either: it is host-supplied, and a phase published without
+  // an owner is the same un-stickable state.
+  agent.setStatus("compacting", "compaction-start");
+  assert.notEqual(agent.getStatus(), "compacting", "the event name alone does not claim the phase");
+
   // The sanctioned writer: the controller already claimed the lease before publishing the phase.
+  const lease = agent.compactions.begin("auto");
+  assert.ok(lease, "the compaction controller claims a lease");
   agent.setStatus("compacting", "compaction-start");
   assert.equal(agent.getStatus(), "compacting", "the lease-owning writer still works");
+}
+
+// ---------------------------------------------------------------------------
+// 6b. `waiting` / `awaiting_user` are AXES, not rebuilt projections
+//
+// `deriveAgentState("waiting")` produces `busy/streaming/wait:approval`; clearing the wait with
+// `resume` then left `streaming` behind — a phantom `running` with no pump (Esc, `/compact` and the
+// background wake all refused it) that no other writer could repair.
+// ---------------------------------------------------------------------------
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "wait-axes", model: "test-model" });
+
+  agent.setStatus("waiting");
+  assert.equal(agent.getStatus(), "waiting", "an approval wait projects as `waiting`");
+  assert.equal(agent.getAgentState().run, "idle", "the wait does not fabricate a streaming run");
+  agent.statusController.syncApprovals([]);
+  assert.equal(agent.getStatus(), "idle", "clearing the wait returns to idle, not a phantom running");
+  assert.equal(agent.getAgentState().run, "idle", "…with no leftover run phase");
+
+  agent.setStatus("awaiting_user");
+  assert.equal(agent.getStatus(), "awaiting_user", "a question wait projects as `awaiting_user`");
+  assert.equal(agent.getAgentState().wait, "question", "the wait is on the axis");
+  assert.equal(agent.getAgentState().run, "idle", "and it does not invent a run either");
+  agent.transitionStatus({ type: "resume" });
+  assert.equal(agent.getStatus(), "idle", "clearing a question wait is also a clean idle");
+}
+
+// ---------------------------------------------------------------------------
+// 6c. A new run clears the previous run's error even on the aborted path
+//
+// `onRunStart` early-returns for `aborted`/`compacting`, and the clear used to sit AFTER that
+// return — so a run that failed and was then aborted entered the next turn carrying the old text.
+// ---------------------------------------------------------------------------
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "run-start-error", model: "test-model" });
+
+  agent.setError("boom");
+  agent.transitionStatus({ type: "prepare" });
+  agent.transitionStatus({ type: "interrupt" });
+  assert.equal(agent.getStatus(), "aborted");
+  assert.equal(agent.getError(), "boom", "the failure text lives on the run coordinator");
+
+  agent.statusController.onRunStart();
+  assert.equal(agent.getError(), "", "a new run clears it even when the previous status was aborted");
+  assert.equal(agent.getStatus(), "aborted", "…without rewriting the verdict");
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +534,96 @@ registerCoreEnv({
   const after = agent.getL1State();
   assert.notEqual(after.state.run, "sentinel-run", "mutating the payload's axes must not reach the agent");
   assert.notEqual(after.state.outcome, "sentinel-outcome", "…nor its outcome");
+}
+
+// ---------------------------------------------------------------------------
+// 8. Input typed while an aborted pump unwinds still queues behind a parked run
+//
+// The stale-token shortcut used to sit BEFORE the parked check: a message sent in that window
+// bypassed the queue, opened a pump that immediately broke on the pending interaction, and sat
+// unanswered in the transcript. Pin the order through the public send path.
+// ---------------------------------------------------------------------------
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "defer-order", model: "test-model" });
+  const chat = agent.getChatController() ?? agent.initChat(manager);
+  assert.ok(chat, "the agent has a chat controller");
+
+  // A parked approval wait (no transcript backing is needed, unlike an `ask_user` question).
+  agent.transitionStatus({ type: "pause", wait: "approval" });
+  assert.equal(agent.getStatus(), "waiting");
+
+  // The abort window: the pump's token is already invalid while `pumpDepth` is back to 0.
+  chat.currentToken = { isCurrent: false };
+
+  // `awaitTurn: false` keeps a regression from hanging the validator: the unfixed path would start
+  // a pump and resolve "sent", which is exactly the assertion below.
+  const outcome = await chat.sendMessage("typed during the abort window", { awaitTurn: false });
+  assert.equal(outcome, "queued", "a parked run queues the message instead of starting a turn");
+  assert.equal(chat.getQueuedMessages().steer.length, 1, "the queue holds it");
+  const transcript = agent.getUI().getMessages();
+  assert.equal(
+    transcript.some((message) => message.role === "user" && JSON.stringify(message.content).includes("abort window")),
+    false,
+    "…and it never enters the transcript before the question is answered"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 9. `stop()` on a QUEUED background wake cancels it without inventing a turn
+//
+// A queued pump has opened no turn. The abort path used to emit `agent:stop {aborted}` with no
+// `turn:start` behind it, flip an idle agent to `aborted`, and invalidate a wake the user never
+// saw (the wake signature was already recorded, so that completion was never re-armed).
+// ---------------------------------------------------------------------------
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "stop-queued-wake", model: "test-model" });
+  const chat = agent.getChatController() ?? agent.initChat(manager);
+  const stops = [];
+  agent.getEventBus().on("agent:stop", (event) => stops.push(event.payload));
+
+  // Queue the wake without letting it start: the run chain schedules it on a microtask.
+  agent.setPendingWakeCause("job");
+  void chat.enqueueRunOnce({ startsNewTurn: true });
+  assert.equal(agent.getStatus(), "idle", "the queued wake has not opened a turn yet");
+  assert.equal(chat.runPending(), true, "a pump is queued");
+
+  chat.stop();
+
+  assert.equal(stops.length, 0, "no `agent:stop` without a `turn:start`");
+  assert.equal(agent.getStatus(), "idle", "…and no fabricated `aborted` verdict");
+  // Let the queued callback run: the cancelled epoch must make it a no-op.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(agent.getStatus(), "idle", "the cancelled wake never starts a turn");
+  assert.equal(agent.getUI().getMessages().length, 0, "and writes nothing to the transcript");
+}
+
+// ---------------------------------------------------------------------------
+// 9b. A stale wake CAUSE must not make a queued USER pump look promptless
+//
+// A cause outlives its wake when the wake pump merged queued user input (that path never consumes
+// it). Keying the cancel decision on the cause would then silently drop a later user-prompt pump:
+// no `agent:stop`, no epoch-visible abort, the message left in the transcript. The discriminator is
+// the pump's own intent (`pendingStartsNewTurn`), so the abort path must still run here.
+// ---------------------------------------------------------------------------
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "stop-user-pump-stale-cause", model: "test-model" });
+  const chat = agent.getChatController() ?? agent.initChat(manager);
+  const stops = [];
+  agent.getEventBus().on("agent:stop", (event) => stops.push(event.payload));
+
+  agent.setPendingWakeCause("job"); // stale label: no wake pump was scheduled
+  void chat.enqueueRunOnce(); // a prompt pump — NOT `startsNewTurn`
+  assert.equal(chat.runPending(), true, "a pump is queued");
+
+  chat.stop();
+
+  // A fresh agent has no active turn to settle (status stays `idle`); the discriminator is that the
+  // ABORT path ran at all — the quiet wake-cancel would emit nothing.
+  assert.equal(stops.length, 1, "a queued user pump still takes the abort path");
+  assert.equal(chat.runPending(), false, "…and the queued pump is invalidated");
 }
 
 console.log("managed-agent-state validation passed");

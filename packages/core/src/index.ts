@@ -98,7 +98,7 @@ export type { QueueMode } from "./agent/queue/pending-message-queue.js";
 // Serializable agent state types (Session-safe)
 // ============================================================================
 
-export type { TokenUsage } from "./agent/compaction";
+export type { TokenUsage } from "./runtime-types/token-usage";
 export type { LogEntry, LogCategory, LogLevel } from "./agent/agent-log";
 export { installAgentLogProcessGuards } from "./agent/agent-log";
 export type { TodoItem, TodoStatus, TodoPriority } from "./agent/todo";

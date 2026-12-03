@@ -340,6 +340,9 @@ export class TaskPreforkCoordinator {
     this.abortAll();
     this.abortDetached();
     const waiters = this.serialWaiters.splice(0);
+    // Labels describe tasks of the conversation being left; the next session must not inherit a
+    // queued `description` it will never run.
+    this.queuedDescriptions.clear();
     // The slots those waiters were queued for belong to the conversation being left. Bump the
     // generation too: a run from that conversation is still unwinding, and its release must not
     // decrement the counter the next session is already filling.

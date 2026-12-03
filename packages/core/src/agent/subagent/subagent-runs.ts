@@ -267,6 +267,10 @@ export class SubagentRuns {
     this.epoch += 1;
     this.phases.clear();
     this.background.clear();
+    // Drop the facade binding with the rows it describes. A source that keeps the old sink can
+    // still publish into a facade the switch has already closed; the epoch would contain the
+    // effect, but reset should mean "no link", not "a link the guard ignores".
+    this.changeSink = null;
     // Discard the eager seats of the run being left, then end the background ones. Idempotent: the
     // switch transaction already aborts the run (which discards seats). The serial waiters are
     // included because they are NOT registered seats: they would otherwise outlive the switch.

@@ -1161,16 +1161,37 @@ export class ManagedAgent {
    */
   setStatus(status: AgentStatus, event?: AgentStateEventType): void {
     if (this.destroyed) return;
+    // A wait is an AXIS, not a rebuildable projection. `deriveAgentState("waiting")` produces
+    // `busy/streaming/wait:approval`, and the `resume` that clears the wait leaves `streaming`
+    // behind — a phantom `running` with no pump (Esc, `/compact` and background wake all refuse
+    // it). Routing through the transition keeps the axes legal and makes the clear a real
+    // `resume`.
+    // A pending QUESTION keeps precedence — the same rule `syncApprovals` / `reconcileFromUIMessages`
+    // apply. Without this guard a late approval write replaced the question the user is looking at;
+    // the question guard below then refuses it with its diagnostic, as it did before this branch.
+    if (status === "waiting" && this.agentState.wait !== "question") {
+      if (this.agentState.wait !== "approval") this.transitionStatus({ type: "pause", wait: "approval" });
+      return;
+    }
+    if (status === "awaiting_user") {
+      if (this.agentState.wait !== "question") this.transitionStatus({ type: "pause", wait: "question" });
+      return;
+    }
     // `compacting` is a LEASE state, not a projection a legacy writer may invent. The phase is
     // ended only by the lease owner (`finish` / `release` / `cancel`), and every recovery path is
     // lease-preconditioned — `begin()` supersedes only when an active lease exists, `stop()` has no
     // run to interrupt, and `isParkedStatus("compacting")` is false. A write that named the phase
     // without a claim therefore produced an agent nothing could un-stick except `/new` / `/resume`.
-    // `compaction-start` is the one sanctioned writer: the controller has already taken the lease.
-    if (status === "compacting" && event !== "compaction-start") {
+    // `compaction-start` is the one sanctioned writer, and it must still find the claimed lease:
+    // the event name alone is host-supplied.
+    if (status === "compacting" && (event !== "compaction-start" || !this.compactions.isRunning())) {
       this.emitDiagnostic("session", "Ignored a status write outside the compaction lease", {
         level: "warn",
-        data: { status, event: event ?? null, reason: "compacting requires a claimed lease" },
+        data: {
+          status,
+          event: event ?? null,
+          reason: "compacting requires a claimed lease",
+        },
       });
       return;
     }
@@ -1196,7 +1217,8 @@ export class ManagedAgent {
     // `deriveAgentState` cannot express "verdict + pending question". Applying the outcome through
     // the state machine preserves both; rebuilding the axes would either drop the prompt (plain
     // run/idle write) or lose the verdict (the old guard refused the whole write).
-    if (this.agentState.wait === "question" && status !== "awaiting_user") {
+    // (`awaiting_user` is already handled above, so no exclusion is needed here.)
+    if (this.agentState.wait === "question") {
       if (status === "error") {
         this.transitionStatus({ type: "fail", error: this.getError() });
         return;
@@ -1759,22 +1781,9 @@ export class ManagedAgent {
     dispatchAgentTelemetry(this, type, payload, envelope);
 
     // Any `subagent:*` transition can change a child row, which is what the retained `subagents`
-    // summary carries. Refresh here, at the ONE place these events are dispatched, rather than at
-    // each call site — per-site publishing is how the list ended up with no channel at all:
-    // `subagent:created` / `:destroyed` each had to remember, and neither did.
-    //
-    // The event is dispatched by the CHILD, but the rows describe the PARENT's children, so resolve
-    // the parent and refresh its scope. A root agent emitting its own event refreshes itself.
-    // A discarded seat moves work between seats without changing the snapshot; a QUEUE change does
-    // change it (the summary now carries `queued`), so `subagent:queue` is deliberately NOT excluded.
-    // That event does not reach this hook anyway when emitted by the prefork middleware (that path
-    // dispatches onto the bus directly), which is why the middleware republishes the snapshot itself.
-    // Every other `subagent:*` refreshes, so a NEW event type is covered by default rather than
-    // silently leaving rows stale.
-    if (type.startsWith("subagent:") && !NON_ROW_SUBAGENT_EVENTS.has(type)) {
-      const parent = this.parentId ? this.manager?.getAgent(this.parentId) : this;
-      parent?.refreshSubagents();
-    }
+    // summary carries — that refresh lives in `dispatchEvent` (the ONE dispatch point every
+    // telemetry path reaches), not here: `deps.emitEvent` is the bound telemetry fn, which
+    // bypassed this method entirely and left the middleware to patch the snapshot by hand.
   }
 
   /**
@@ -1831,6 +1840,20 @@ export class ManagedAgent {
         ...(event.sessionId !== undefined ? { sessionId: event.sessionId } : {}),
         ...(event.runId !== undefined ? { runId: event.runId } : {}),
       });
+      // Any `subagent:*` transition can change a child row, which is what the retained `subagents`
+      // summary carries. This is the ONE dispatch point every telemetry path reaches — the bound
+      // `deps.emitEvent` (`createEmitTelemetryFn`) and `ManagedAgent.emitEvent` both land here,
+      // so a middleware cannot publish a subagent transition that updates the channel but not the
+      // snapshot. The prefork middleware used to re-publish by hand for exactly that reason.
+      //
+      // The event is emitted by the CHILD but the rows describe the PARENT's children, so resolve
+      // the parent and refresh its scope; a root agent refreshes itself. `subagent:prefork-discarded`
+      // moves work between seats without changing the snapshot. Every OTHER `subagent:*` refreshes,
+      // so a new event type is covered by default instead of silently leaving rows stale.
+      if (event.type.startsWith("subagent:") && !NON_ROW_SUBAGENT_EVENTS.has(event.type)) {
+        const parent = this.parentId ? this.manager?.getAgent(this.parentId) : this;
+        parent?.refreshSubagents();
+      }
     };
   }
 

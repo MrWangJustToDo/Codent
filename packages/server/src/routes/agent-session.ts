@@ -580,9 +580,9 @@ export const agentSessionRoutes = new Hono()
     const channelsParam = c.req.query("channels");
     // `?channels=` is untrusted URL text; narrow it to the protocol's channel names (core's
     // list, not a copy). An unknown name is rejected rather than dropped: dropping it would
-    // narrow to an empty list, and core reads an empty list as "use the defaults" — i.e. the
-    // client would silently receive *every* channel it did not ask for. Previously an unknown
-    // name was passed through and matched nothing, so the client silently got no events at all.
+    // narrow the set, and a client that asked for one typo'd name would then receive the frames it
+    // did NOT ask for (or, with the current empty-list semantics, nothing at all) instead of an
+    // error it can act on.
     let channels: AgentSessionChannel[] | undefined;
     if (channelsParam) {
       const { AGENT_SESSION_CHANNELS } = await loadCore();
@@ -591,8 +591,9 @@ export const agentSessionRoutes = new Hono()
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      // `?channels=,` parses to an empty list. Core reads `[]` as "use every default channel",
-      // which is the opposite of a caller that named no channel, so reject it explicitly.
+      // `?channels=,` parses to an empty list. A subscription to NOTHING cannot be expressed over
+      // this SSE route (the stream would carry no frames), so reject it explicitly instead of
+      // opening a connection that can never deliver anything.
       if (requested.length === 0) {
         return c.json({ error: true, message: "channels must name at least one channel" }, 400);
       }

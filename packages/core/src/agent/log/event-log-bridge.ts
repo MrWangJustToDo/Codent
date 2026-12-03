@@ -10,6 +10,7 @@ import { MAX_LOG_MESSAGE_CHARS, readEventPayload as p, redactedPreview, summariz
 
 import type { AgentEvent, AgentEventBus, AgentEventType } from "../agent-event-bus";
 import type { AgentLog } from "../agent-log/agent-log.js";
+import type { LogLevel } from "../agent-log/types.js";
 
 export type { EventLogRule } from "./event-log-rules.js";
 
@@ -44,15 +45,31 @@ function resolveRule(type: AgentEventType, policy?: EventLogPolicy): EventLogRul
   return rule === SPECIALIZED_EVENT_LOG ? undefined : rule;
 }
 
-function writeLog(log: AgentLog, rule: EventLogRule, event: AgentEvent, message: string): void {
-  const payload = p(event);
+/**
+ * The level a rule writes at, with the one shared downgrade.
+ *
+ * Exported to the call site so the `isLevelEnabled` test can run BEFORE `formatMessage`: at
+ * `AGENT_LOG_LEVEL=info` a debug row used to pay its formatter (and, for pump events, its array
+ * walks) before the seam dropped it.
+ */
+function ruleLevel(rule: EventLogRule, event: AgentEvent): LogLevel {
+  const configured = typeof rule.level === "function" ? rule.level(event) : rule.level;
   // A `cancelled` payload is not a fault: it must not go through the error path (that attaches the
   // payload's text as a synthesized exception — for a cancelled subagent that text is partial
   // narration). The level drops to `warn` for the same reason `agent:tool-error` does: a cancel is
   // not a failure, and `AGENT_LOG_LEVEL=error` used to keep cancels while hiding tool cancels.
+  return configured === "error" && p(event).cancelled === true ? "warn" : configured;
+}
+
+/** Whether this sink would drop the rule's row — checked before any formatting work. */
+function isRuleLevelHidden(log: AgentLog, rule: EventLogRule, event: AgentEvent): boolean {
+  return log.isLevelEnabled?.(ruleLevel(rule, event)) === false;
+}
+
+function writeLog(log: AgentLog, rule: EventLogRule, event: AgentEvent, message: string): void {
+  const payload = p(event);
   const cancelled = payload.cancelled === true;
-  const configured = typeof rule.level === "function" ? rule.level(event) : rule.level;
-  const level = configured === "error" && cancelled ? "warn" : configured;
+  const level = ruleLevel(rule, event);
   // Filter BEFORE summarizing: `summarizePayload` stringifies arbitrary tool input/output (up to
   // 50 KB each), and the seam dropped the result afterwards. Raising AGENT_LOG_LEVEL is exactly
   // when that work should not happen. Optional-call: a duck-typed sink used by validators/embedded
@@ -144,6 +161,8 @@ export function bridgeTelemetryToAgentLog(
     // rule means "use this".
     if (override === false) return;
     if (override) {
+      // Level before formatting: a sink that cannot take this row must not pay the formatter.
+      if (isRuleLevelHidden(log, override, event)) return;
       writeLog(log, override, event, override.formatMessage(event));
       return;
     }
@@ -158,6 +177,7 @@ export function bridgeTelemetryToAgentLog(
 
     const rule = resolveRule(event.type, policy);
     if (!rule) return;
+    if (isRuleLevelHidden(log, rule, event)) return;
 
     writeLog(log, rule, event, rule.formatMessage(event));
   });

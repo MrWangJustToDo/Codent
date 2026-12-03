@@ -7,7 +7,7 @@
 
 import type { AgentRetryStrategy } from "../agent-retry.js";
 import type { AgentStateEventType } from "../agent-state.js";
-import type { RunFinalizeReason } from "../agent-status.js";
+import type { AgentStatus, RunFinalizeReason } from "../agent-status.js";
 import type { SessionJobSummary } from "../session-payloads.js";
 
 export type AgentEventPayloads = {
@@ -103,11 +103,20 @@ export type AgentEventPayloads = {
     stack?: string;
   };
   "agent:stop": {
-    /** How the run ended. Historically named `reason`, which read like a cause (see `cause`). */
-    outcome?: string;
+    /**
+     * How the run ended.
+     *
+     * `RunFinalizeReason`, not `string`: this is the same three-value verdict `turn:summary`
+     * reports, and a bare string let a writer invent a fourth spelling (or a typo) that no
+     * consumer could distinguish from the real ones.
+     */
+    outcome?: RunFinalizeReason;
     /**
      * Why the turn stopped: the abort reason that reached the run (`user-cancelled`,
      * `session-switch`, `session-new`, `agentDestroyed`, …). Absent on a normal finish.
+     *
+     * NOT the last event of the run: `turn:summary` is emitted after it (same finalizer), so a
+     * consumer that treats this as the closing row loses the summary that follows.
      */
     cause?: string;
   };
@@ -117,8 +126,9 @@ export type AgentEventPayloads = {
    * suppressed, so this is a fact about the state machine, not a line per flip.
    */
   "agent:status": {
-    from: string;
-    to: string;
+    /** The wire enum, not `string`: the state machine already owns the closed set. */
+    from: AgentStatus;
+    to: AgentStatus;
     /** The transition event that produced it (the closed state-machine vocabulary). */
     event?: AgentStateEventType;
     /** The wait the transition established, when it is a pause. */

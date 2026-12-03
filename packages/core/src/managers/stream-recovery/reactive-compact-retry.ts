@@ -30,7 +30,9 @@ async function finalizeReactiveCompactRetry(managed: ManagedAgent): Promise<bool
 
 /**
  * Attempt emergency compaction when the model rejects the request as too long.
- * Subagents (parentId set) never retry via this path.
+ * Subagents (parentId set) never compact — product decision: a worker reports an overflow as an
+ * `incomplete` result and the parent decides, rather than spawning a summarizer the parent cannot
+ * audit. See the same note in `compaction-middleware`.
  */
 export async function tryReactiveCompactRetry(
   managed: ManagedAgent,

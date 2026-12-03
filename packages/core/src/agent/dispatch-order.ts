@@ -43,6 +43,17 @@ export interface DispatchRank {
   order: number;
   /** Load sequence: lower means loaded earlier. The tie-break within an equal `order`. */
   seq: number;
+  /**
+   * Core-shipped origin (see `agent/extension/builtin-origin.ts`).
+   *
+   * Only consulted when `order` is EQUAL, and it is what keeps the documented tie-break true:
+   * built-ins load last, so without this a user extension declaring the same `order` as
+   * `BUILTIN_EXTENSION_ORDER` (the value the shipped `write-extension` skill teaches) lost every
+   * resolution surface to the built-in it meant to replace. Origin is not order — a third-party
+   * extension that declares `-100` is still a user extension, and this field is set from the
+   * API marker, never from the number.
+   */
+  builtin?: boolean;
 }
 
 /**
@@ -57,7 +68,15 @@ export function resolveExtensionOrder(raw: unknown): number {
 
 /** Order the sequence by declared order, then by load sequence. Lower runs earlier. */
 export function compareDispatchRank(a: DispatchRank, b: DispatchRank): number {
-  return a.order - b.order || a.seq - b.seq;
+  const byOrder = a.order - b.order;
+  if (byOrder !== 0) return byOrder;
+  // Equal declared order: a USER extension outranks a built-in. Built-ins load LAST, so a pure
+  // sequence tie-break made them the highest rank — they won same-named tools/commands and got the
+  // last word in chains, the exact inverse of what `BUILTIN_EXTENSION_ORDER` is documented to do.
+  const aBuiltin = a.builtin === true;
+  const bBuiltin = b.builtin === true;
+  if (aBuiltin !== bBuiltin) return aBuiltin ? -1 : 1;
+  return a.seq - b.seq;
 }
 
 /**

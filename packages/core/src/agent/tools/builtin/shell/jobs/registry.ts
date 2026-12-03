@@ -813,21 +813,15 @@ export class CommandJobRegistry {
         return job !== undefined && job.status !== "running" && !this.notifiedJobIds.has(id);
       })
     );
-    // Best-effort teardown: one rejected kill/log cleanup must not leave every other
-    // job registered (and the reset path must still finish its bookkeeping).
-    //
-    // Each kill is bounded INDIVIDUALLY: the outer switch/teardown already has a budget, and an
-    // unbounded `allSettled` here meant a kill that never returned skipped the bookkeeping below —
-    // the whole registry (and every job's output) stayed reachable for the life of the process,
-    // accumulating one per timed-out session switch.
+    // Best-effort teardown, each kill bounded INDIVIDUALLY: an unbounded `allSettled` let one
+    // never-returning kill skip the bookkeeping below, keeping the whole registry reachable for the
+    // life of the process (one leak per timed-out switch).
     const kills = await Promise.allSettled(
       ids.map((id) => withCallbackTimeout(this.kill(id), `kill ${id}`, KILL_TIMEOUT_MS))
     );
-    // A rejected (or timed-out) kill means a REAL process is still out there. Its record (which
-    // carries the pid) and its log are the only way to find or stop it later, so they must survive:
-    // deleting them made the orphan unrecoverable — gone from `liveRegistries`, gone from disk,
-    // absent from the next resume. The log keeps no output past this point (in-memory appends stop
-    // when the registry is dropped), so what survives is the record plus the log's last bytes.
+    // A failed kill means a REAL process may still be out there, so its record (with the pid) and
+    // log must survive — deleting them made the orphan unrecoverable. The WRITER is released anyway
+    // (dropped from `logs`), or its exit-flush closure and buffer leak per orphan.
     const killFailed = new Set<string>();
     kills.forEach((result, index) => {
       if (result.status === "rejected") killFailed.add(ids[index]!);
@@ -838,6 +832,12 @@ export class CommandJobRegistry {
     }
     const disposable = ids.filter((id) => !preserve.has(id) && !killFailed.has(id));
     await Promise.allSettled(disposable.map((id) => this.disposeLog(id)));
+    await Promise.allSettled(
+      [...killFailed].map(async (id) => {
+        await this.logs.get(id)?.release();
+        this.logs.delete(id);
+      })
+    );
     await Promise.allSettled(disposable.map((id) => this.removeRecord(id)));
     liveRegistries.delete(this);
     if (ids.length > 0) this.notifyChange();

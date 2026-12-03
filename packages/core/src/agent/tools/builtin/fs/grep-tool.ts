@@ -4,6 +4,7 @@ import { isAbortError } from "../../../../runtime-types/abort.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
+import { grepMatchRows } from "../../shared/grep-matches.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
 import { grepOutputSchema } from "../../shared/schemas.js";
 import { withDuration } from "../../shared/tool-result.js";
@@ -317,7 +318,7 @@ export const createGrepTool = () => {
 
         // Drop any match with an invalid line number (NaN serializes to null in JSON).
         const validMatches = withoutZeroCounts.filter((m) => Number.isFinite(m.lineNumber));
-        const actualMatches = validMatches.filter((match) => match.kind !== "context");
+        const actualMatches = grepMatchRows(validMatches);
         const selectedMatches = actualMatches.slice(skip, skip + take);
         let paginatedMatches = selectedMatches;
         if (mode === "content" && contextLines > 0 && selectedMatches.length > 0) {
@@ -393,7 +394,7 @@ export const createGrepTool = () => {
       }
       const matches = output.matches ?? [];
       // Context rows are additional display lines; `limit`/`offset` count only real matches.
-      const actualMatches = matches.filter((m) => m.kind !== "context");
+      const actualMatches = grepMatchRows(matches);
       const isFilesMode =
         actualMatches.length > 0 && actualMatches.every((m) => m.lineNumber === 0 && m.content === "");
       const body = output.content

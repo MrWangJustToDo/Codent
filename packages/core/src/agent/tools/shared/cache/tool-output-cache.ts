@@ -37,6 +37,9 @@
  * Both are non-fatal by contract: a failed delete never fails the tool call.
  */
 
+import { AGENT_CACHE_DIR } from "../../../../utils/workspace-paths.js";
+import { truncateToolOutput } from "../output-limits.js";
+
 import {
   resetWorkspaceCacheSweeps,
   sweepWorkspaceCache,
@@ -137,6 +140,28 @@ function noteLine(
     : `Full output saved to: ${cachedPath} (${size})`;
 }
 
+/** The cache directory as a regex fragment (escaped once). */
+const CACHE_DIR_PATTERN = AGENT_CACHE_DIR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * The hint lines this module WRITES, for the layer that hides them from the user.
+ *
+ * One definition: `buildCachedPreview` produces these strings and the display formatter strips
+ * them, and when each kept its own copy a reworded note leaked `Full output saved to: …` into the
+ * transcript while the stripper's regex still matched the old wording.
+ */
+const CACHE_HINT_PATTERNS: readonly RegExp[] = [
+  new RegExp(`^(?:Full output|Output|Output for this page) saved to:\\s*${CACHE_DIR_PATTERN}/`),
+  new RegExp(`^Use read_file with path="${CACHE_DIR_PATTERN}/`),
+  /^\.\.\.\s*\(\d+\s+lines?\s+omitted\)\s*\.\.\.$/,
+  /^\.\.\.\s*\(\d+\s+chars?\s+omitted\)\s*\.\.\.$/,
+];
+
+/** Whether a line is a model-directed cache hint (see {@link buildCachedPreview}). */
+export function isToolOutputCacheHint(line: string): boolean {
+  return CACHE_HINT_PATTERNS.some((pattern) => pattern.test(line));
+}
+
 /**
  * Build a preview string from large content with a reference to the cached file.
  */
@@ -228,6 +253,13 @@ export function shouldCache(content: string): boolean {
  * that stops at the same place. When the caller's own text is already a bounded view (a cancelled
  * command's accumulator tail), say so with `truncated: true` so the note stops promising a full
  * copy; when only a page is written (grep/glob/session-read), pass `pageOnly: true`.
+ *
+ * **The size ceiling is this function's, not the caller's.** A caller with an unbounded body
+ * (`webfetch`, `run_command`) passes `maxContentChars`, and a result with no cached file is cut to
+ * that budget (plus the short `truncateToolOutput` marker) — including when the spill FAILS, which
+ * is the one path where the content used to come back whole (`fromEnd` for output whose tail is
+ * the useful part). That keeps "the cache is a display optimization" from also meaning "and the
+ * size limit disappears".
  */
 export async function maybeCacheOutput(
   env: ResolvedCoreEnv,
@@ -238,6 +270,14 @@ export async function maybeCacheOutput(
     tailLines?: number;
     truncated?: boolean;
     pageOnly?: boolean;
+    /**
+     * Ceiling on the returned `content`. Applied ONLY when there is no cached file (the spill was
+     * skipped or failed): a successful spill returns a preview built by `buildCachedPreview`, whose
+     * size is already bounded and whose note points at the full text.
+     */
+    maxContentChars?: number;
+    /** Keep the TAIL when `maxContentChars` cuts (command output: errors live at the end). */
+    fromEnd?: boolean;
     /**
      * Re-throw a failed spill instead of degrading to the uncached content.
      *
@@ -250,9 +290,9 @@ export async function maybeCacheOutput(
      */
     failClosed?: boolean;
   }
-): Promise<{ content: string; cachedOutputPath: string | null }> {
+): Promise<{ content: string; cachedOutputPath: string | null; truncated: boolean }> {
   if (!shouldCache(content)) {
-    return { content, cachedOutputPath: null };
+    return { ...boundUncached(content, opts), cachedOutputPath: null };
   }
 
   // The cache is a display optimization, never part of a tool's result contract. A read-only
@@ -264,10 +304,25 @@ export async function maybeCacheOutput(
     cachedPath = await cacheToolOutput(env, content, id);
   } catch (error) {
     if (opts?.failClosed) throw error;
-    return { content, cachedOutputPath: null };
+    return { ...boundUncached(content, opts), cachedOutputPath: null };
   }
   const preview = buildCachedPreview(content, cachedPath, opts);
-  return { content: preview, cachedOutputPath: cachedPath };
+  return { content: preview, cachedOutputPath: cachedPath, truncated: true };
+}
+
+/**
+ * The size ceiling for content that has no cached copy to point at.
+ *
+ * `truncateToolOutput` (not a bare slice) so the model is told the result was cut and by how much;
+ * `fromEnd` keeps the tail, which is where a command's failure lives.
+ */
+function boundUncached(
+  content: string,
+  opts?: { maxContentChars?: number; fromEnd?: boolean }
+): { content: string; truncated: boolean } {
+  const max = opts?.maxContentChars;
+  if (max === undefined || content.length <= max) return { content, truncated: false };
+  return { content: truncateToolOutput(content, max, opts?.fromEnd === true).text, truncated: true };
 }
 
 /**

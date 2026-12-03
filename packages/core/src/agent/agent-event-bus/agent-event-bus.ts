@@ -375,6 +375,10 @@ export class DefaultAgentEventBus implements AgentEventBus {
         reportContained(() => this.reporter({ pattern: type, event: type, scopeId: node.id, error, kind: "observer" }))
       );
       if (!deliverToWildcards) continue;
+      // `session:messages` emits per stream delta and walks agent → root; allocating a snapshot
+      // array for a node with no wildcard listener (the agent node in every session) was pure
+      // garbage on the hottest emit path. One root wildcard (the log bridge) keeps this non-empty.
+      if (node.wildcards.size === 0) continue;
       for (const { listener } of [...node.wildcards]) {
         try {
           // A wildcard listener typed `void` may still be async (`agentManager.on("*", …)` is a

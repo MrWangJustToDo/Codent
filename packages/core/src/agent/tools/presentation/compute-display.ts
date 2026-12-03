@@ -11,6 +11,7 @@ import {
   interruptedToolMessage,
   isInterruptedToolOutput,
 } from "../../../runtime-types/tool-truncation.js";
+import { isBuiltinToolName } from "../catalog/tool-names.js";
 
 import { getBuiltinToolPresentation } from "./builtin.js";
 
@@ -96,8 +97,18 @@ export function computeToolDisplay(
   // A tool that caught its OWN abort is the exception: it carries `success: false` plus a real
   // result (`run_command` includes the stdout produced before the stop). Blanking it here made
   // the cross-process display lose output the local formatter still showed.
+  //
+  // An EXTENSION tool is the second exception, for a different reason: its `present.text` is its
+  // ONLY cross-process result channel (a host that reads `part.display` never runs the tool's
+  // renderer, and the built-in formatter is keyed by NAME so a host must not use it here). Dropping
+  // the payload left every extension failure showing "Tool error" with an empty body — the one
+  // place the reason was written was the renderer we had just skipped. Built-ins keep the old rule:
+  // their success-shaped text would describe a failure as a success, and their local formatter
+  // already renders the failure properly.
   const carriesCancelMarker = isCancelledOutputMarker(output);
-  if (isErrorOutput(output) && !carriesCancelMarker) return undefined;
+  if (isErrorOutput(output) && !carriesCancelMarker && (isBareToolErrorResult(output) || isBuiltinToolName(name))) {
+    return undefined;
+  }
 
   const present = safe(() => resolvePresentation(name));
   // Only the SYNTHETIC framework payload is replaced wholesale: it carries no output at all (the

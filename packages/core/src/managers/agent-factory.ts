@@ -155,6 +155,8 @@ export async function buildManagedAgent({
     let bootstrapReport: BootstrapReport | undefined;
 
     if (!parentId) {
+      // Roots only: subagents deliberately run without a compaction config (product decision —
+      // see `compaction-middleware`).
       const compactionInput = { ...compaction };
       if (!compactionInput?.tokenThreshold && resolvedModelInfo?.contextWindow) {
         // NOTE: MAX_THRESHOLD caps the compaction trigger threshold, NOT the model's context window.

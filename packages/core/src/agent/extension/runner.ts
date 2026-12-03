@@ -215,6 +215,16 @@ export class ExtensionRunner {
    */
   private readonly revoking = new Set<string>();
   /**
+   * The completion of an in-flight revoke, keyed by id.
+   *
+   * The activation it fences may resolve AFTER the revoke has already run `deactivate()` (the
+   * tail can acquire an LSP/MCP manager after that point). Settling that activation used to skip
+   * its own teardown because `revoking` was still set, so whatever the tail acquired had no owner.
+   * Waiting for this promise lets the late activation run one more (idempotent) teardown once the
+   * revoke's own teardown is complete — never beside its flush.
+   */
+  private readonly revokeInFlight = new Map<string, Promise<void>>();
+  /**
    * Per-name tool/command registrations, with owner and rank.
    *
    * Resolution is one rule: the highest dispatch rank owns the name, so disabling an owner restores
@@ -808,7 +818,13 @@ export class ExtensionRunner {
     // Assign the load sequence once, at load; re-enable reuses the stored rank so an extension
     // returns to its position instead of moving to the end (see `ranks`).
     if (!this.ranks.has(api.id)) {
-      this.ranks.set(api.id, { order: resolveExtensionOrder(api.order), seq: this.loadSequence++ });
+      this.ranks.set(api.id, {
+        order: resolveExtensionOrder(api.order),
+        seq: this.loadSequence++,
+        // Origin travels with the rank so an equal `order` cannot let a built-in outrank the user
+        // extension that declared the same value (see `compareDispatchRank`).
+        ...(isBuiltinExtension(api) ? { builtin: true } : {}),
+      });
     }
     const ctx = this.createContext(api, config, registrations);
 
@@ -912,9 +928,14 @@ export class ExtensionRunner {
         // anything the tail of `activate` acquired after the revoke has no other owner: release it
         // here (teardown is idempotent by contract) and drop artifacts that landed on the race.
         //
-        // Exception: a revoke IN PROGRESS owns the teardown (it is between its flush and its
-        // `contexts.delete`). Starting one here would run `deactivate()` beside that flush.
-        if (instance.context === context && !this.revoking.has(instance.api.id)) {
+        // A revoke IN PROGRESS owns the teardown (it is between its flush and its
+        // `contexts.delete`), so teardown must not run beside that flush. Wait for it to finish,
+        // then run the second teardown — the tail's resources were acquired after the revoke's
+        // `deactivate()` returned. Skipping this was the leak: the tail kept an LSP/MCP manager
+        // alive with no owner, and the instance could be re-enabled in between.
+        const pendingRevoke = this.revokeInFlight.get(instance.api.id);
+        if (pendingRevoke) await pendingRevoke.catch(() => undefined);
+        if (instance.context === context) {
           await this.teardownIncarnation(instance);
         }
         return { kind: "revoked" };
@@ -1385,6 +1406,13 @@ export class ExtensionRunner {
         const instance = this.extensions.find((e) => e.api.id === id);
         if (instance) {
           this.revoking.add(id);
+          // Resolved in the `finally` below. Registered before the first await so an activation
+          // that settles during the flush can find it and wait rather than skip its teardown.
+          let releaseRevoke!: () => void;
+          const revokeGate = new Promise<void>((resolve) => {
+            releaseRevoke = resolve;
+          });
+          this.revokeInFlight.set(id, revokeGate);
           try {
             // Capture the incarnation before any await: every write below is identity-checked
             // against it, and the flush / notice producer need the context of the activation being
@@ -1402,8 +1430,11 @@ export class ExtensionRunner {
             await this.flushExtension(instance, incarnation);
             // Revoke the lease, then run teardown ourselves. Waiting for the in-flight `activate` to
             // resolve is not enough: it could otherwise never call `deactivate()` (its resources
-            // then leak), and a hung activation never resolves at all.
-            this.contexts.delete(id);
+            // then leak), and a hung activation never resolves at all. Identity-checked: a
+            // duplicate `loadExtension` can install a NEW incarnation during the flush above, and
+            // deleting unconditionally revoked that one's lease (instance says `active`, every
+            // registration refused, nothing left to clean it up).
+            if (this.contexts.get(id) === incarnation) this.contexts.delete(id);
             const revokedNotice = `Extension "${instance.api.name ?? id}" is disabled — its tools and commands are unavailable.`;
             try {
               // Publish the disable through the SAME seam as the normal path, so it happens after
@@ -1436,6 +1467,12 @@ export class ExtensionRunner {
             return { ok: true, message: `Extension "${id}" disabled; its activation was revoked` };
           } finally {
             this.revoking.delete(id);
+            // Identity-checked by the promise itself: a later revoke for the same id must not have
+            // its gate released (and removed) by this one's unwind.
+            if (this.revokeInFlight.get(id) === revokeGate) {
+              this.revokeInFlight.delete(id);
+              releaseRevoke();
+            }
           }
         }
       }

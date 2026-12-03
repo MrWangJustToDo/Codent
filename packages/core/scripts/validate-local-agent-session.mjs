@@ -15,6 +15,7 @@ import {
   TodoManager,
   UsageTracker,
   createAgentEventBus,
+  createEmitTelemetryFn,
   createLocalAgentSession,
   getTaskPreforkCoordinator,
   readLocalAgentSessionSnapshot,
@@ -277,11 +278,12 @@ assert.ok(channels.includes("jobs"), "session:jobs must reach its channel, not f
 // The pre-fork queue reaches the `subagents` CHANNEL, not only a later retained replay.
 //
 // `subagent:queue` is emitted by the prefork middleware through `createEmitTelemetryFn(managed)`,
-// which dispatches straight onto the bus — it does NOT pass through `ManagedAgent.emitEvent`, so that
-// method's `subagent:*` refresh hook never runs. The middleware therefore republishes the snapshot
-// itself. This pins both halves: `readSubagents()` carries the queue, `refreshSubagents()` publishes
-// it, and the middleware still calls it. Without that call a subscribed host kept showing a waiting
-// task as started — the retained value is pull-only, so only a NEW subscriber would see the queue.
+// which dispatches straight onto `ManagedAgent.dispatchEvent` — the ONE point whose `subagent:*`
+// hook republishes the retained snapshot. The assertion below drives that SAME funnel (not
+// `emitEvent`), so putting the hook back in `emitEvent` makes this frame disappear and the test
+// fail. `readSubagents()` carrying the queue and `refreshSubagents()` publishing it are pinned
+// separately; without the hook a subscribed host kept showing a waiting task as started, because
+// the retained value is pull-only.
 // ----------------------------------------------------------------------------
 {
   const rootPath = await fs.promises.mkdtemp(path.join(os.tmpdir(), "local-session-queue-"));
@@ -361,21 +363,18 @@ assert.ok(channels.includes("jobs"), "session:jobs must reach its channel, not f
     "…carrying the queue, which is what a host renders"
   );
 
-  // The publisher half that cannot be driven from here: the middleware's dispatch path bypasses the
-  // agent hook, so it MUST republish. Source-level because reaching it needs a full streaming turn.
-  const middlewareSrc = fs.readFileSync(
-    new URL("../src/managers/middleware/task-prefork-middleware.ts", import.meta.url),
-    "utf8"
+  // The publisher half: a `subagent:*` transition republishes the retained snapshot at the ONE
+  // dispatch point (`ManagedAgent.dispatchEvent`), so the middleware's bound telemetry fn refreshes
+  // the row without a per-site call. The funnel matters: `createEmitTelemetryFn` is what the
+  // middleware actually holds, and it is the path that used to bypass the hook.
+  coordinator.start("task-c", () => {}, blockingRun);
+  frames.length = 0;
+  createEmitTelemetryFn(queuedAgent)("subagent:queue", { queued: coordinator.queueSnapshot() });
+  assert.equal(frames.length, 1, "a subagent:* event republishes the snapshot without a per-site call");
+  assert.ok(
+    frames[0].queued.some((entry) => entry.toolCallId === "task-c"),
+    "the republished snapshot carries the new queue"
   );
-  const emitQueueStart = middlewareSrc.indexOf("const emitQueue = (): void => {");
-  assert.ok(emitQueueStart >= 0, "the queue publisher was not found — did it move?");
-  const emitQueueBody = middlewareSrc.slice(emitQueueStart, middlewareSrc.indexOf("\n  };", emitQueueStart));
-  // Order matters, not just presence: publishing the snapshot BEFORE the event would leave the
-  // subscriber's frame describing the previous queue (the event handler has not run yet).
-  const emitAt = emitQueueBody.indexOf('"subagent:queue"');
-  const refreshAt = emitQueueBody.indexOf("managed.refreshSubagents();");
-  assert.ok(emitAt >= 0, "emitQueue publishes the queue event");
-  assert.ok(refreshAt > emitAt, "emitQueue republishes the `subagents` snapshot AFTER the event it announces");
 
   for (const release of releases) release({ aborted: false, summary: "done" });
   await queueManager.dispose?.();
@@ -698,6 +697,33 @@ assert.ok(withSubs.subagents[0].usage);
   shadowManager.destroyAgent(withShadow.id);
   offManager.destroyAgent(withoutBuiltins.id);
   await fs.promises.rm(rootPath, TEMP_RM_OPTIONS);
+}
+
+// ----------------------------------------------------------------------------
+// An EXPLICIT empty channel list subscribes to nothing; omitting it keeps the defaults.
+// (`length > 0` used to turn `[]` into "every channel", the opposite of what a caller meant.)
+// ----------------------------------------------------------------------------
+{
+  const bus = createAgentEventBus("empty-channels");
+  const fake = createFake("empty-channels", undefined, { bus });
+  const session = createLocalAgentSession({ managed: fake, manager: null });
+
+  const quiet = [];
+  const unsubscribeQuiet = session.subscribe((event) => quiet.push(event), { channels: [] });
+  bus.emit("agent:stop", { outcome: "finished" });
+  assert.equal(quiet.length, 0, "`channels: []` delivers no channel frames");
+
+  const all = [];
+  const unsubscribeAll = session.subscribe((event) => all.push(event));
+  bus.emit("agent:stop", { outcome: "finished" });
+  assert.ok(all.length > 0, "omitting `channels` keeps the default set");
+  assert.ok(
+    all.some((event) => event.channel === "lifecycle"),
+    "…and the lifecycle channel is part of it"
+  );
+
+  unsubscribeQuiet();
+  unsubscribeAll();
 }
 
 console.log("local-agent-session validation passed");

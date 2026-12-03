@@ -316,4 +316,57 @@ for (const command of MUTATING_COMMANDS) {
   assert.equal(typeof mainAgent.jobId, "string", "…and gets a job id back");
 }
 
+// ---------------------------------------------------------------------------
+// Symlink containment — the REAL target decides, and a host that REFUSES the path is the signal
+//
+// The node server's `fs.realpath` runs its own containment gate and throws `permission_denied`
+// when the real target is outside the root. Treating that as "cannot resolve, keep the lexical
+// answer" handed back the in-root name and hid the escape (the fix would have been a no-op on the
+// one host it targets).
+// ---------------------------------------------------------------------------
+{
+  const base = getEnv();
+  const escapingEnv = {
+    ...base,
+    fs: {
+      ...base.fs,
+      realpath: async (filePath) => {
+        const abs = filePath.startsWith("/") ? filePath : `${ROOT}/${filePath}`;
+        if (abs.endsWith("/leak")) {
+          const error = new Error(`Path traversal blocked: "${filePath}" resolves outside workspace root`);
+          error.code = "permission_denied";
+          throw error;
+        }
+        if (abs.endsWith("/ghost.md")) {
+          const error = new Error("ENOENT: no such file or directory");
+          error.code = "ENOENT";
+          throw error;
+        }
+        return abs;
+      },
+    },
+  };
+  const escapingCtx = await createAnalysisContext(escapingEnv);
+
+  const escaping = await analyzeCommand("cat leak", escapingCtx);
+  const leakOp = escaping.commands[0]?.fileOps.find((op) => op.arg === "leak");
+  assert.equal(leakOp?.external, true, "a link whose real target leaves the root is external");
+  assert.notEqual(
+    evaluateCommandApproval(escaping, { agentKind: "root" }).action,
+    "allow",
+    "…so reading it asks instead of auto-approving"
+  );
+
+  const inside = await analyzeCommand("cat notes.md", escapingCtx);
+  assert.equal(inside.commands[0]?.fileOps[0]?.external, false, "an in-root path stays inside");
+  assert.equal(evaluateCommandApproval(inside, { agentKind: "root" }).action, "allow", "…and stays read-only");
+
+  const missing = await analyzeCommand("cat ghost.md", escapingCtx);
+  assert.equal(
+    missing.commands[0]?.fileOps[0]?.external,
+    false,
+    "a missing target (ENOENT) keeps the lexical answer — a write target may not exist yet"
+  );
+}
+
 console.log("validate:safe-command OK");

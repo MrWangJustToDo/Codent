@@ -408,7 +408,10 @@ const view = ctx.ui.getContext();                             // model/status/us
 
 \`\`\`js
 ctx.cwd                    // workspace root path (string)
-ctx.env                    // this extension's config map (ExtensionConfig.config strings)
+ctx.env                    // this extension's config map (ExtensionConfig.config strings;
+                           //   EMPTY for a disk-loaded .agents/extension file — read your own file
+                           //   through ctx.coreEnv.fs, or ship the extension via config.extensions
+                           //   to declare env)
 ctx.coreEnv.rootPath       // same root, via the runtime abstraction
 await ctx.coreEnv.fs.readFile("notes.md")
 await ctx.coreEnv.runCommand("git", ["status"])   // or the command API the host provides

@@ -352,14 +352,8 @@ export async function runManualCompact(
 
     const tokensBefore = result.tokensBefore ?? tokensBeforeEstimate;
     const tokensAfter = result.tokensAfter;
-    // `applyCompactionResult` resets the window because the NEXT model call reports its own fill.
-    // A manual `/compact` has no next call and persists immediately, so the session on disk said
-    // `contextTokens: 0`; resume treats falsy as "nothing to restore", and auto-compaction could
-    // not fire until the first response — a resumed session could then overflow into reactive
-    // compaction. Seed the window with the post-compact fill before persisting.
-    if (tokensAfter > 0) {
-      host.usage.setWindowUsage({ inputTokens: tokensAfter, outputTokens: 0, totalTokens: tokensAfter });
-    }
+    // The post-compact window seed is owned by `applyCompactionResult` (shared with the auto path,
+    // which had persisted `contextTokens: 0` when a turn ended before its next model call).
     host.resetSystemPrompt();
     host.persistSession();
     host.maybeSaveSessionUIMessages(channel.getMessages(), "force");

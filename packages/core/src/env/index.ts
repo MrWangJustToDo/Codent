@@ -713,6 +713,12 @@ export function registerCoreEnv(env: CoreEnv): void {
  * Clear the registered CoreEnv, preventing stale references after disconnect.
  * After calling this, {@link getEnv} will throw until a new env is registered.
  * Also best-effort kills any background command jobs.
+ *
+ * This is the REGISTRY, not the env's own lifecycle: it drops the reference and runs the
+ * process-scoped teardown hooks, but it does NOT call `env.destroy()` — connections, sandboxes
+ * and native handles belong to whoever created the env. `CodentAgent.dispose` does both (clear,
+ * then destroy) only when it OWNS the env (`ownsRuntime && runtime.ownsEnv`), so a host that only
+ * clears leaks those resources.
  */
 export function clearCoreEnv(): void {
   // Pass the env being cleared: process-scoped hooks (background job registries) must only reap the

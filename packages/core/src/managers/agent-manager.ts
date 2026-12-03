@@ -368,7 +368,10 @@ export class AgentManager {
       // next stage detaches every shared sink, and `constructionLogs.clear()` would then drop the
       // buffered bootstrap diagnostics with no record — exactly the entries the pending buffer
       // exists for. Flush first; best-effort, like every other teardown write.
-      for (const log of this.constructionLogs.values()) {
+      //
+      // `teardownLogs` is included for the same reason: `settleTeardowns` is BOUNDED, so a step that
+      // timed out may still be finishing and its last rows are the ones explaining the shutdown.
+      for (const log of [...this.constructionLogs.values(), ...this.teardownLogs.values()]) {
         try {
           log.flushSync();
           await log.flush();

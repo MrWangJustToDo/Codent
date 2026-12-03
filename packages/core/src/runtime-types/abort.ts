@@ -33,6 +33,28 @@ export function isAbortError(err: unknown, signal?: AbortSignal | null): boolean
 }
 
 /**
+ * The abort statements a wrapped error carries as plain TEXT (no name, no code left).
+ *
+ * Anchored to the WHOLE message on purpose. A substring test over every tool error turned ordinary
+ * failures into cancels: `File not found: …/abort.ts` and `File already exists: abort.md` both
+ * matched `\babort\b`, so a real failure rendered as a neutral "cancelled" row (no error count, a
+ * non-failing ACP status). Only a message that IS the abort qualifies.
+ */
+const ABORT_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /^abort(?:ed)?$/i,
+  /^(?:the |this )?(?:operation|request|signal) (?:was )?aborted\.?$/i,
+  /^signal is aborted without reason$/i,
+  /^(?:the )?user (?:cancelled|aborted)(?: (?:the|a|this) (?:run|request|operation))?\.?$/i,
+  /^(?:command|execution|tool call|run) aborted\.?$/i,
+];
+
+/** Whether a message-only error is the abort (see {@link ABORT_MESSAGE_PATTERNS}). */
+export function isAbortMessage(message: string): boolean {
+  const trimmed = message.trim();
+  return ABORT_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/**
  * Combine independent cancellation sources into one signal.
  *
  * A request can have more than one owner that may cancel it: the run that asked (its own

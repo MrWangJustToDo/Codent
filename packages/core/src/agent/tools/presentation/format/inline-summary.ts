@@ -2,6 +2,7 @@ import { isExtensionDeniedOutput } from "../../../../runtime-types/tool-denial.j
 import { isBareToolErrorResult } from "../../../../runtime-types/tool-error.js";
 import { TRUNCATED_TOOL_CALL_SUMMARY, isInterruptedToolOutput } from "../../../../runtime-types/tool-truncation.js";
 import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
+import { countGrepMatches } from "../../shared/grep-matches.js";
 import { isCancelledToolCall } from "../state.js";
 
 import type { ToolCallPart } from "@tanstack/ai";
@@ -38,8 +39,8 @@ export function getInlineSummary(part: ToolCallPart, toolName: string): string |
   // otherwise render as a clean finish with an `(error)` body.
   // A refusal (plan mode / an extension) is not a result to summarize — and it must be checked
   // BEFORE the cancel predicate. `formatToolOutput` and `computeToolDisplay` already short-circuit it
-  // here too, but `isCancelledToolCall` also matches an `error` text containing "aborted", so a
-  // refusal whose reason mentions an abort rendered as "cancelled" in the header while the body said
+  // here too, but `isCancelledToolCall` still reads a message-only abort, so a refusal whose reason
+  // IS an abort statement would otherwise render as "cancelled" in the header while the body said
   // "Denied: …". The explicit marker wins over the text heuristic.
   if (isExtensionDeniedOutput(output)) return "denied";
 
@@ -76,8 +77,8 @@ export function getInlineSummary(part: ToolCallPart, toolName: string): string |
       const matches = output.matches as Array<{ kind?: string }> | undefined;
       if (!matches) return null;
       // Context rows are display-only; counting them made a single hit with `context: 3` read as
-      // "7 matches" (and disagreed with the model-facing projection, which filters them).
-      const hits = matches.filter((match) => match.kind !== "context").length;
+      // "7 matches" (see `grep-matches.ts`, the one rule).
+      const hits = countGrepMatches(matches);
       return hits === 0 ? "no matches" : `${hits} match${hits !== 1 ? "es" : ""}`;
     }
     case BUILTIN_TOOL_NAMES.glob: {

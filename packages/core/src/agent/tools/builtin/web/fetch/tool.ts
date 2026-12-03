@@ -299,10 +299,14 @@ Usage notes:
           let truncated = false;
 
           if (content.length > MAX_CONTENT_CHARS) {
-            const cached = await maybeCacheOutput(coreEnv, content, `${toolCallId}-webfetch`);
+            // The ceiling is enforced by the cache module, including when the spill fails — do not
+            // re-bound here (see `maybeCacheOutput`'s `maxContentChars`).
+            const cached = await maybeCacheOutput(coreEnv, content, `${toolCallId}-webfetch`, {
+              maxContentChars: MAX_CONTENT_CHARS,
+            });
             content = cached.content;
             cachedOutputPath = cached.cachedOutputPath;
-            truncated = cachedOutputPath !== null;
+            truncated = cached.truncated;
           }
 
           return {

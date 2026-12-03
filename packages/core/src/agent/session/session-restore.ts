@@ -356,8 +356,10 @@ export async function restoreManagedSession(
   host.getApprovals().restore(approvals);
 
   // Hydrate UI channel when present; hosts also apply uiMessages via resume APIs.
-  // Bump the UI generation first so a run that started on the session being left
-  // cannot append its late chunks to the restored transcript.
+  // The old run is fenced by the unload half (its token is invalidated) AND by the lease's
+  // generation bump at commit/adopt — NOT by a bump here: `advanceSessionGeneration` belongs to
+  // the lease (`onCommit` / `onAdopt`), and a second bump at this point would split the boundary
+  // that "one commit = one advance" is built on.
   if (host.getUI) {
     const ui = host.getUI();
     ui?.setMessages(uiMessages);

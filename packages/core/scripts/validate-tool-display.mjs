@@ -95,6 +95,34 @@ assert.equal(
   "a failed command carries no payload either (its failure line is host-computable)"
 );
 
+// An EXTENSION tool's `present.text` is its ONLY cross-process result channel: a `{ok:false}` /
+// `{success:false}` failure must still render it. Built-ins keep the error path, because their
+// success-shaped renderers would describe a failure as a success ("updated"/"saved").
+{
+  const extPresentation = {
+    category: "edits",
+    text: (output) => `failed: ${output.reason}`,
+    summary: () => "tool failed",
+  };
+  const extensionFailure = core.computeToolDisplay(
+    "ext_echo",
+    { ok: false, reason: "disk full" },
+    undefined,
+    () => extPresentation
+  );
+  assert.equal(extensionFailure?.text, "failed: disk full", "an extension failure keeps its own renderer");
+  assert.equal(
+    core.computeToolDisplay("edit_file", { ok: false, reason: "disk full" }, undefined, () => extPresentation),
+    undefined,
+    "a built-in failure stays on the error path (no success-shaped text)"
+  );
+  assert.equal(
+    core.computeToolDisplay("ext_echo", { error: "boom" }, undefined, () => extPresentation),
+    undefined,
+    "the framework's bare `{error}` body has nothing to render, extension or not"
+  );
+}
+
 const listFile = core.computeToolDisplay("list_file", { count: 3, entries: [{ name: "a.ts", type: "file" }] });
 assert.equal(listFile?.summary, "3 entries", `list_file summary (${listFile?.summary})`);
 
@@ -429,6 +457,35 @@ for (const output of [
     "and the marker is recognizable to the settlement/presentation layers"
   );
   assert.equal(core.isCancelledToolCall({ output: truncated }), false, "a truncated row is not a user cancellation");
+
+  // Cancellation is decided by the WHOLE message, not by the word "abort": a real failure that
+  // merely names a path like `abort.ts` must stay a failure (the old bare-word regex rendered it as
+  // a neutral cancel — no error count, a non-failing ACP status).
+  assert.equal(
+    core.isCancelledToolCall({ output: { error: "Command aborted" } }),
+    true,
+    "an abort statement is a cancel"
+  );
+  assert.equal(
+    core.isCancelledToolCall({ output: { error: "The operation was aborted" } }),
+    true,
+    "…including the platform spelling"
+  );
+  assert.equal(
+    core.isCancelledToolCall({ output: { error: "File not found: /tmp/abort.ts" } }),
+    false,
+    "a path that merely contains the word is a failure"
+  );
+  assert.equal(
+    core.isCancelledToolCall({ output: { error: "File already exists: abort.md" } }),
+    false,
+    "…and so is any other message that is not itself an abort"
+  );
+  assert.equal(
+    core.isCancelledToolCall({ output: { error: "aborted due to timeout" } }),
+    false,
+    "a timeout that says 'aborted' is still a timeout"
+  );
   assert.deepEqual(
     core.computeToolDisplay("todo", truncated),
     { text: dev.TRUNCATED_TOOL_CALL_MESSAGE, summary: dev.TRUNCATED_TOOL_CALL_SUMMARY },
