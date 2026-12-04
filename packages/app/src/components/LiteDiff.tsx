@@ -3,19 +3,18 @@ import { memo, useMemo } from "react";
 
 import { BG, COLORS } from "../theme/colors.js";
 import { syntaxColorForClasses } from "../theme/syntax-colors.js";
-import { highlightLines, langForPath } from "../utils/lite-diff-highlight.js";
+import { highlightDiffRows, langForPath } from "../utils/lite-diff-highlight.js";
 import { createLiteDiff, LITE_DIFF_MAX_LINES, type LiteDiffRow } from "../utils/lite-diff.js";
-
-import type { LiteDiffSegment } from "../utils/lite-diff-highlight.js";
 
 /**
  * Cheap diff renderer for message-view previews.
  *
  * Unlike {@link FileDiffContent} (full `@git-diff-view` Split/Unified views for
  * the interactive workspace), this renders only the changed hunks of a unified
- * patch with hunk-region highlight (adjacent rows share one tokenizer pass,
- * so multi-line constructs stay colored correctly) and a FIFO segment cache —
- * O(hunk) instead of O(file), and free on re-render when content is unchanged.
+ * patch with per-side tokenization (removed rows against the old file, added rows
+ * against the new, each with a bounded pre-roll, so multi-line constructs stay
+ * colored correctly) and a FIFO segment cache — O(hunk) instead of O(file), and
+ * free on re-render when content is unchanged.
  */
 export type LiteDiffProps = {
   oldPath: string;
@@ -65,29 +64,13 @@ export const LiteDiff = memo(function LiteDiff({
 
   const rows = result.rows;
 
-  // Highlight whole hunk regions (runs of adjacent rows, split at gap markers)
-  // so the tokenizer sees cross-line context, then split back to per-row
-  // segments for rendering.
-  const segmentsByRow = useMemo(() => {
-    const perRow: Array<LiteDiffSegment[] | undefined> = new Array(rows.length).fill(undefined);
-    if (!lang) return perRow;
-    let start = 0;
-    const flush = (endExclusive: number) => {
-      const segs = highlightLines(
-        rows.slice(start, endExclusive).map((r) => r.text),
-        lang
-      );
-      for (let i = 0; i < segs.length; i++) perRow[start + i] = segs[i];
-    };
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i].type === "gap") {
-        if (i > start) flush(i);
-        start = i + 1;
-      }
-    }
-    if (rows.length > start) flush(rows.length);
-    return perRow;
-  }, [rows, lang]);
+  // Highlight each side against its own file (with a bounded pre-roll of the lines
+  // above the hunk), so block comments and friends keep their classes without a
+  // whole-file tokenize and without the old version's text coloring the new one.
+  const segmentsByRow = useMemo(
+    () => highlightDiffRows(rows, paddedOld, paddedNew, lang),
+    [rows, paddedOld, paddedNew, lang]
+  );
   const maxOld = rows.reduce((acc, r) => Math.max(acc, r.oldLine ?? 0), 0);
   const maxNew = rows.reduce((acc, r) => Math.max(acc, r.newLine ?? 0), 0);
   const numWidth = Math.max(1, String(Math.max(maxOld, maxNew)).length);

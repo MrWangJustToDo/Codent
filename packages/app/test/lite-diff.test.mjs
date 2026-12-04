@@ -1,5 +1,6 @@
 /**
- * Validates LiteDiff pure helpers (patch parsing, hunk collapse, truncation).
+ * Validates LiteDiff pure helpers (patch parsing, hunk collapse, truncation,
+ * side-aware syntax highlighting).
  *
  * Run: node packages/app/test/lite-diff.test.mjs
  */
@@ -7,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const { createLiteDiff, parsePatchRows, LITE_DIFF_MAX_LINES } = await import("../dist/utils/lite-diff.mjs");
-const { highlightLines } = await import("../dist/utils/lite-diff-highlight.mjs");
+const { highlightLines, highlightDiffRows } = await import("../dist/utils/lite-diff-highlight.mjs");
 
 const oldFile = ["a", "b", "c", "d", "e", "f", "g", "h"].join("\n");
 const newFile = ["a", "b", "c", "D", "e", "f", "g", "X", "Y"].join("\n");
@@ -203,4 +204,129 @@ const newFile = ["a", "b", "c", "D", "e", "f", "g", "X", "Y"].join("\n");
       ["context", "ctx2", 4, 4],
     ]
   );
+}
+
+// ============================================================================
+// Side-aware diff highlighting (highlightDiffRows)
+// ============================================================================
+
+const joinLines = (lines) => lines.join("\n");
+
+/** Classes of the row matching `type` + `text` (fixtures keep both unique). */
+const classesFor = (rows, segs, type, text) => {
+  const idx = rows.findIndex((row) => row.type === type && row.text === text);
+  assert.ok(
+    idx >= 0,
+    `row ${type} ${JSON.stringify(text)} missing: ${rows.map((r) => `${r.type}:${r.text}`).join(" | ")}`
+  );
+  return (segs[idx] ?? []).flatMap((segment) => segment.classes ?? []);
+};
+
+// Both sides used to share one tokenizer pass with the +/- markers stripped, so a
+// `/*` removed on the old side swallowed the added lines after it: an added
+// `const x = 2;` rendered as a comment. Each side is now tokenized separately, and
+// context rows take the new side (post-edit truth).
+{
+  const oldFile = joinLines(["/*", " * doc", " */", "const x = 1;"]);
+  const newFile = joinLines(["const x = 2;", " * doc", " */", "const x = 3;"]);
+  const { rows } = createLiteDiff(oldFile, newFile, { maxLines: Infinity });
+  const segs = highlightDiffRows(rows, oldFile, newFile, "typescript");
+
+  assert.ok(classesFor(rows, segs, "del", "/*").includes("hljs-comment"), "removed opener is a comment");
+  const addedClasses = classesFor(rows, segs, "add", "const x = 2;");
+  assert.ok(addedClasses.length > 0, "added code is tokenized");
+  assert.ok(
+    !addedClasses.includes("hljs-comment"),
+    `added code inherited the removed comment: ${addedClasses.join(",")}`
+  );
+  // The opener is gone on the new side, so that shared line is no longer a comment.
+  assert.ok(!classesFor(rows, segs, "context", " * doc").includes("hljs-comment"));
+}
+
+// Pre-roll: LiteDiff keeps 1 line of context, so a region normally starts *inside* a
+// block comment. The same side's preceding lines are fed to the tokenizer (and then
+// dropped), which is what keeps the comment body colored.
+{
+  const oldFile = joinLines([
+    "function a() {",
+    "  /*",
+    "   * alpha",
+    "   * beta",
+    "   * old note",
+    "   * tail",
+    "   */",
+    "  return 1;",
+    "}",
+  ]);
+  const newFile = oldFile.replace("   * old note", "   * new note");
+  const { rows } = createLiteDiff(oldFile, newFile, { maxLines: Infinity });
+  const segs = highlightDiffRows(rows, oldFile, newFile, "typescript");
+
+  for (const text of ["   * beta", "   * old note", "   * new note", "   * tail"]) {
+    assert.ok(
+      classesFor(rows, segs, rows.find((r) => r.text === text).type, text).includes("hljs-comment"),
+      `${JSON.stringify(text)} stays inside the comment`
+    );
+  }
+}
+
+// The pre-roll is bounded on purpose: a construct opened far above the hunk stays
+// unseen (no color) instead of paying a whole-file tokenize. The full renderer
+// (`@git-diff-view`) is the one that tokenizes entire files.
+{
+  const lines = Array.from({ length: 300 }, (_, i) => (i === 0 ? "/*" : ` * line${i}`));
+  lines.push(" */");
+  const modified = [...lines];
+  modified[250] = " * changed";
+  const oldFile = joinLines(lines);
+  const newFile = joinLines(modified);
+  const { rows } = createLiteDiff(oldFile, newFile, { maxLines: Infinity });
+  const segs = highlightDiffRows(rows, oldFile, newFile, "typescript");
+
+  const addedClasses = classesFor(rows, segs, "add", " * changed");
+  assert.ok(
+    !addedClasses.includes("hljs-comment"),
+    `pre-roll must stay bounded (added 190 lines of context?): ${addedClasses.join(",")}`
+  );
+}
+
+// Whole-file addition: only the new side exists, and a comment still spans rows.
+{
+  const newFile = joinLines(["/* start", " * body", " */", "const a = 1;"]);
+  const { rows, columns } = createLiteDiff("", newFile, { maxLines: Infinity });
+  assert.equal(columns, "add");
+  const segs = highlightDiffRows(rows, "", newFile, "typescript");
+  assert.ok(classesFor(rows, segs, "add", " * body").includes("hljs-comment"), "comment body spans rows");
+}
+
+// Round-trip: pre-roll slicing must not shift, drop or duplicate a row's characters.
+{
+  const oldFile = joinLines([
+    "const head = 1;",
+    "/*",
+    " * keep",
+    " * drop me",
+    " */",
+    "const tail = oldTail;",
+    "function gone() {}",
+  ]);
+  const newFile = joinLines(["const head = 1;", "/*", " * keep", " */", "const tail = newTail;"]);
+  const { rows } = createLiteDiff(oldFile, newFile, { maxLines: Infinity });
+  const segs = highlightDiffRows(rows, oldFile, newFile, "typescript");
+
+  assert.equal(segs.length, rows.length);
+  rows.forEach((row, i) => {
+    assert.ok(Array.isArray(segs[i]), `row ${i} (${row.type}) is highlighted`);
+    assert.equal(segs[i].map((segment) => segment.text).join(""), row.text, `row ${i} (${row.type}) round-trips`);
+  });
+}
+
+// Degradation: no language ⇒ no segments, same shape as the row list.
+{
+  const { rows } = createLiteDiff("a\nb", "a\nc", { maxLines: Infinity });
+  assert.deepEqual(
+    highlightDiffRows(rows, "a\nb", "a\nc", undefined),
+    rows.map(() => undefined)
+  );
+  assert.deepEqual(highlightDiffRows([], "a", "a", "typescript"), []);
 }

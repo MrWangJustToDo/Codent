@@ -2,16 +2,21 @@
  * Syntax highlighting for LiteDiff, backed by the same lowlight engine that
  * powers `@git-diff-view` (so token classes stay consistent).
  *
- * Strategy (borrowed from gemini-cli's CodeColorizer, plus two improvements):
- *  - highlight whole hunk regions (adjacent diff lines) in one tokenizer pass,
- *    so multi-line constructs (template literals, block comments, JSX blocks)
- *    stay colored correctly — then split the AST back into per-line segments,
+ * Strategy (borrowed from gemini-cli's CodeColorizer, plus three improvements):
+ *  - highlight whole hunk regions in one tokenizer pass, so multi-line constructs
+ *    (template literals, block comments, JSX blocks) stay colored correctly — then
+ *    split the AST back into per-line segments,
+ *  - {@link highlightDiffRows} tokenizes each side of a diff region *separately*
+ *    (`del` against the old file, `add` against the new one) and prefixes it with
+ *    a bounded pre-roll of preceding same-side lines, so the tokenizer both knows
+ *    the construct a hunk opens inside and never sees the other version's text,
  *  - FIFO-cache results by `lang\0text` so repeated renders are free,
  *  - unregistered languages fall back to plain text.
  */
 
 import { highlighter } from "@git-diff-view/lowlight";
 
+import type { LiteDiffRow } from "./lite-diff.js";
 import type { DiffAST } from "@git-diff-view/lowlight";
 
 /** Minimal hast node shapes (avoids a direct @types/hast dependency). */
@@ -42,6 +47,17 @@ const MAX_HIGHLIGHT_CACHE_ENTRIES = 1024;
 const MAX_HIGHLIGHT_LINE_LENGTH = 500;
 /** Skip region highlighting for extremely long regions (joined hunk text). */
 const MAX_HIGHLIGHT_REGION_LENGTH = 4000;
+/**
+ * Same-side lines above a hunk that are fed to the tokenizer but never rendered.
+ *
+ * `createLiteDiff` keeps 1 line of context, so a region usually starts *inside* the
+ * construct it belongs to (a block comment's body, a template literal, a JSX block)
+ * and the tokenizer has no state for it. A pre-roll restoring a few preceding lines
+ * is what makes those rows keep their `hljs-comment` class.
+ */
+const PREROLL_LINES = 60;
+/** Char budget for the pre-roll, so a hunk under a huge literal block stays cheap. */
+const PREROLL_CHARS = 8000;
 
 const EXT_TO_LANG: Record<string, string> = {
   js: "javascript",
@@ -196,6 +212,15 @@ function splitRegionSegments(joined: string, lang: string, lineCount: number): A
   return perLine;
 }
 
+export interface HighlightLinesOptions {
+  /**
+   * Regions up to this many characters are tokenized in one pass; longer ones fall
+   * back to per-line highlighting. {@link highlightDiffRows} raises it, because its
+   * pre-roll makes a region inherently larger than a bare hunk.
+   */
+  maxChars?: number;
+}
+
 /**
  * Highlight a run of adjacent diff lines (a hunk region) in one pass, then
  * split the result back into per-line segments. Gives the tokenizer cross-line
@@ -203,16 +228,21 @@ function splitRegionSegments(joined: string, lang: string, lineCount: number): A
  * {@link highlightLine} when the language is missing, the region is too large,
  * or region splitting cannot be aligned safely.
  */
-export function highlightLines(texts: string[], lang: string | undefined): Array<LiteDiffSegment[] | undefined> {
+export function highlightLines(
+  texts: string[],
+  lang: string | undefined,
+  options: HighlightLinesOptions = {}
+): Array<LiteDiffSegment[] | undefined> {
   if (!lang || texts.length === 0) return texts.map(() => undefined);
 
+  const maxChars = options.maxChars ?? MAX_HIGHLIGHT_REGION_LENGTH;
   const joined = texts.join("\n");
-  const key = `${lang}\0r\0${joined}`;
+  const key = `${lang}\0r\0${maxChars}\0${joined}`;
   const cached = cache.get(key);
   if (cached) return cached as Array<LiteDiffSegment[] | undefined>;
 
   let perLine: Array<LiteDiffSegment[] | undefined>;
-  if (texts.some((t) => t.includes("\n")) || joined.length > MAX_HIGHLIGHT_REGION_LENGTH) {
+  if (texts.some((t) => t.includes("\n")) || joined.length > maxChars) {
     // Degraded input or huge region: no cross-line context.
     perLine = texts.map((t) => highlightLine(t, lang));
   } else {
@@ -221,4 +251,94 @@ export function highlightLines(texts: string[], lang: string | undefined): Array
 
   cacheResult(key, perLine);
   return perLine;
+}
+
+/**
+ * Highlight diff rows one side at a time: `del` rows are tokenized against the **old**
+ * file, `add` rows against the **new** file, and `context` rows take the new side (the
+ * post-edit truth, as every diff viewer does). Regions split at `gap` markers.
+ *
+ * Two rules are what make multi-line constructs readable:
+ *  - never one pass over old+new text together. The row markers are stripped by
+ *    `parsePatchRows`, so a `/*` opened on a removed line used to swallow the added
+ *    lines that followed it — an added `const x = 2;` rendered as a comment.
+ *  - each side's region is prefixed with a bounded pre-roll of that side's preceding
+ *    file lines, so a construct opened above the hunk is still known to the tokenizer.
+ *    The pre-roll segments are dropped; only the region's own rows are returned.
+ *
+ * The pre-roll keeps the cost proportional to the hunk rather than the file (a
+ * 3800-line file costs the same as a 200-line one), which is why this does not
+ * tokenize whole files the way the full `@git-diff-view` renderer does.
+ */
+export function highlightDiffRows(
+  rows: LiteDiffRow[],
+  oldFile: string,
+  newFile: string,
+  lang: string | undefined
+): Array<LiteDiffSegment[] | undefined> {
+  const perRow: Array<LiteDiffSegment[] | undefined> = new Array(rows.length).fill(undefined);
+  if (!lang || rows.length === 0) return perRow;
+
+  const oldLines = oldFile.split("\n");
+  const newLines = newFile.split("\n");
+
+  let start = 0;
+  for (let i = 0; i <= rows.length; i++) {
+    if (i === rows.length || rows[i].type === "gap") {
+      if (i > start) {
+        // Old side first, new side second: a context row belongs to both and the new
+        // side (the line as it exists after the edit) wins.
+        highlightSide(rows, start, i, oldLines, (row) => row.oldLine, "add", lang, perRow);
+        highlightSide(rows, start, i, newLines, (row) => row.newLine, "del", lang, perRow);
+      }
+      start = i + 1;
+    }
+  }
+
+  return perRow;
+}
+
+/** Tokenize one side of `rows[start, end)` (with pre-roll) and write the segments back. */
+function highlightSide(
+  rows: LiteDiffRow[],
+  start: number,
+  end: number,
+  lines: string[],
+  lineOf: (row: LiteDiffRow) => number | undefined,
+  skip: LiteDiffRow["type"],
+  lang: string,
+  perRow: Array<LiteDiffSegment[] | undefined>
+): void {
+  const indexes: number[] = [];
+  for (let i = start; i < end; i++) if (rows[i].type !== skip) indexes.push(i);
+  if (indexes.length === 0) return;
+
+  const texts = indexes.map((i) => rows[i].text);
+  const regionChars = texts.reduce((total, text) => total + text.length + 1, 0);
+  // A region already past the per-region budget cannot afford a pre-roll: let
+  // `highlightLines` degrade it to per-line instead of tokenizing a huge slice.
+  const pre = regionChars > MAX_HIGHLIGHT_REGION_LENGTH ? [] : preRoll(lines, lineOf(rows[indexes[0]]));
+  const segs = highlightLines([...pre, ...texts], lang, {
+    maxChars: PREROLL_CHARS + MAX_HIGHLIGHT_REGION_LENGTH,
+  });
+
+  for (let k = 0; k < indexes.length; k++) perRow[indexes[k]] = segs[pre.length + k];
+}
+
+/** The same side's lines immediately above `firstLine` (1-based), bounded by lines and chars. */
+function preRoll(lines: string[], firstLine: number | undefined): string[] {
+  if (!firstLine || firstLine <= 1) return [];
+  const first = firstLine - 1; // 0-based index of the region's first line
+  if (first > lines.length) return [];
+
+  let start = Math.max(0, first - PREROLL_LINES);
+  let chars = 0;
+  for (let i = first - 1; i >= start; i--) {
+    chars += lines[i].length + 1;
+    if (chars > PREROLL_CHARS) {
+      start = i + 1;
+      break;
+    }
+  }
+  return lines.slice(start, first);
 }
