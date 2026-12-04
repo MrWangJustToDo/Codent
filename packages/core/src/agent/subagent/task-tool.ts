@@ -157,13 +157,14 @@ Parallelism: independent tasks SHOULD be emitted together as multiple tool calls
 in the same message — they run concurrently and the results arrive as one batch.
 Only sequence tasks when one depends on another's findings.
 
-Background (run_in_background: true): use it for work you do not need in order to answer this
-turn — a long exploration, or a task whose result only matters once it lands. The call returns a
-handle immediately, and when the subagent finishes its summary is pushed back to you as a
-completion notification (an idle session is woken for it; the task row in the transcript is updated
-with the result at the same time). Do NOT poll: there is no get/kill tool for a task, and a
-background task ends with its session. Runs beyond the concurrency cap queue and start as slots
-free.
+Background (run_in_background: true): use it only for work you do not need in order to answer this
+turn — a long exploration, or a task whose result only matters once it lands. If you need the
+summary to continue this turn, run it blocking instead; never start a background task and then
+sleep or poll for it. The call returns a handle immediately, and when the subagent finishes its
+summary is pushed back to you as a completion notification (an idle session is woken for it; the
+task row in the transcript is updated with the result at the same time). Do NOT poll: there is no
+get/kill tool for a task, and a background task ends with its session. Runs beyond the concurrency
+cap queue and start as slots free.
 
 Keep each task narrow: one question, or one file set, per call. The subagent has a fixed step
 budget, and a broad audit can exhaust it before it summarizes — you then get a flagged partial

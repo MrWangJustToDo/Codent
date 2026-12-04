@@ -63,17 +63,11 @@ export function buildPlanModeExecutingPrompt(planMarkdown: string | null, planFi
 }
 
 /** Short user steer when `/mode execute` starts a run. */
-export function buildPlanExecuteSteerMessage(planMarkdown: string | null, planFilePath?: string | null): string {
-  const header = [
-    "Build the approved plan step-by-step (you are now in building phase). Start by reading the plan's Key files. Update todos as you go — Verification is seeded as a single `[verify]` todo; run all its checks and mark it when they pass. Do not expand scope without asking. In retro, report Verification pass/fail with evidence before finishing.",
-  ];
-  if (planFilePath?.trim()) {
-    header.push(`Plan file: \`${planFilePath.trim()}\``);
-  }
-  if (planMarkdown?.trim()) {
-    return [...header, "", planMarkdown.trim()].join("\n");
-  }
-  return header.join("\n");
+export function buildPlanExecuteSteerMessage(_planMarkdown: string | null, _planFilePath?: string | null): string {
+  // The plan text and the execution rules live in the `phase="executing"` turn-context block,
+  // which is re-injected after compaction. Repeating them here put the full plan on the wire
+  // twice (this user message + the synthetic block) for the rest of the session.
+  return "Build the approved plan step-by-step. Follow the plan-mode instructions in context, and do not expand scope without asking the user.";
 }
 
 /** Optional prompt fragment for `ready` (still read-only until execute). */

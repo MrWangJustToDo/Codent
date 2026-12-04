@@ -40,6 +40,10 @@ registerCoreEnv({
   // say so — a main agent that issues one call per turn pays a round trip for each.
   assert.match(prompt, /Parallel tool calls/);
   assert.match(prompt, /issue them together in one turn/);
+  // Background work: the prompt must not merely say "you may end the turn" — a model that runs a
+  // foreground sleep keeps the pump live and delays the very completion notification it waits for.
+  assert.match(prompt, /Never run a foreground sleep/);
+  assert.match(prompt, /end the turn instead/);
 }
 
 {

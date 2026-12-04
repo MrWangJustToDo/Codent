@@ -21,6 +21,7 @@ export const createGetCommandOutputTool = ({ context }: { context?: AgentToolCon
       // `background-middleware` and an idle session is woken for it. Saying only "each call
       // returns the delta" invited a model to sit here re-polling a job it would be told about.
       "Use it on demand; you do not need to poll to wait for the job to finish — its completion is pushed back to you. " +
+      "A foreground sleep is just a poll loop that also keeps the turn live and defers that completion. " +
       "The job's full log is returned as cachedOutputPath — read it with read_file for output that already scrolled past.",
     inputSchema: z.object({
       jobId: z.string().describe("The jobId returned by a background run_command."),

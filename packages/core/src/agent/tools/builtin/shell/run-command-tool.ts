@@ -250,6 +250,8 @@ export const createRunCommandTool = (options?: { subagentSafe?: boolean; context
             : "When true, start the command in the background and return a jobId immediately. " +
                 "A finished job is pushed back to you as a notification (an idle session is woken for it), so " +
                 "don't poll to wait — end the turn and report what you started. " +
+                "If you need the result to continue THIS turn, run it in the foreground with a sufficient timeout instead; " +
+                "never follow a background start with a foreground sleep or poll loop — keeping the turn live defers the completion notification. " +
                 "Poll on demand with get_command_output for intermediate output, and stop it with kill_command " +
                 `(both lazy — discover them via ${DISCOVERY_TOOL_NAME} first). ` +
                 "The job's output is also appended to a durable log file returned as cachedOutputPath — read it with read_file " +

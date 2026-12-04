@@ -479,8 +479,9 @@ function makeCapturingAdapter() {
   // The default system prompt is the other place the model learns this, and its length cap is
   // asserted in `validate:default-prompt` — here only the sentence, so the two cannot disagree.
   const prompt = await buildDefaultSystemPrompt("test-platform");
-  assert.match(prompt, /completion is pushed to you/, "the default prompt states the push contract");
-  assert.match(prompt, /instead of polling to wait/, "…and tells the model not to wait by polling");
+  assert.match(prompt, /pushed back to you/, "the default prompt states the push contract");
+  assert.match(prompt, /end the turn instead/, "…and tells the model not to wait in the turn");
+  assert.match(prompt, /Never run a foreground sleep/, "…and explicitly forbids sleep/poll waiting");
 }
 
 // ============================================================================

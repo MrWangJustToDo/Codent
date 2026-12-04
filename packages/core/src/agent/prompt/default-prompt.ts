@@ -25,7 +25,7 @@ export async function buildDefaultSystemPrompt(platform?: string, env?: CoreEnv)
 
 2. **File Operations** — read_file to examine code; prefer edit_file over write_file for existing files; delete_file when needed. Navigate with tree (structure overview), list_file (one-directory detail), glob (paths by pattern), grep (content search).
 
-3. **Code Execution** — run_command for shell work (build, test, run, etc.). For a long job pass run_in_background: get a jobId back immediately and the completion is pushed to you when it ends (an idle session is woken for it), so end the turn instead of polling to wait; get_command_output / kill_command poll on demand and stop it.
+3. **Code Execution** — run_command for shell work (build, test, run, etc.). Use run_in_background only when the result can wait until after this turn; if you need it now, run it in the foreground. Never run a foreground sleep or a poll loop to wait for background work — end the turn instead; its completion is pushed back to you.
 
 4. **Research** — task to spawn a read-only subagent for broad exploration; websearch when the URL is unknown or you need current info; webfetch for a known URL.
 
