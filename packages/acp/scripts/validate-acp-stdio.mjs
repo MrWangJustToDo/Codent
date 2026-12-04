@@ -54,6 +54,17 @@ const ENTRIES = [
   { label: "codent acp (cli)", path: new URL("../../cli/dist/index.mjs", import.meta.url), args: ["acp"] },
 ];
 
+// The suite runs against the build already on disk (the runner's contract), and these cells spawn that
+// build. A missing entry is a build that has not run — say so once, instead of letting eight process
+// verdicts report it as an exit/drain defect on a binary that does not exist.
+const missingEntries = ENTRIES.map((entry) => fileURLToPath(entry.path)).filter((path) => !existsSync(path));
+if (missingEntries.length > 0) {
+  console.log(
+    `[validator-skip] build the entries first (pnpm build:cli, pnpm --filter @codent/acp build): missing ${missingEntries.join(", ")}`
+  );
+  finish(0);
+}
+
 const ENVS = [
   { label: "local", args: [], clientFs: false },
   // Per-session runtime built from the client's fs. The client advertises BOTH capabilities and then
@@ -151,17 +162,35 @@ async function runCell(entry, env, mode) {
       check(`${label}: creation does not depend on the client`, clientFs.length === 0, { clientFs });
     }
 
-    const exited = new Promise((resolve) => child.on("exit", (code) => resolve(code)));
+    /**
+     * The verdict keeps the **signal**, not just the code.
+     *
+     * A child killed outright exits with `code: null`, which is also what a runner's OOM kill looks
+     * like — and the report used to print the code alone, so a killed child read as an unexplained
+     * "exits cleanly" failure while the lock it left behind read as a drain defect. Those are one
+     * cause with one symptom, and it is not the drain: no teardown ran, so no lock could be dropped.
+     */
+    const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
     if (mode === "eof") child.stdin.end();
     else child.kill("SIGTERM");
     // A drain regression must report as a failure, not as a validator that never finishes.
-    const code = await Promise.race([
+    const outcome = await Promise.race([
       exited,
       new Promise((resolve) => setTimeout(() => resolve("timeout"), EXIT_TIMEOUT_MS)),
     ]);
-    check(`${label}: exits instead of hanging`, code !== "timeout", { code, stderr: stderr.slice(0, 600) });
-    check(`${label}: exits cleanly`, code === 0, { code });
-    check(`${label}: released the lock`, locks().length === 0, { locks: locks() });
+    const signal = typeof outcome === "object" ? outcome.signal : null;
+    check(`${label}: exits instead of hanging`, outcome !== "timeout", { outcome, stderr: stderr.slice(0, 600) });
+    check(`${label}: exits cleanly`, outcome?.code === 0, {
+      outcome,
+      stderr: stderr.slice(0, 600),
+      ...(signal
+        ? { hint: `killed by ${signal}: no shutdown handler ran, so the lock below is a symptom, not a second defect` }
+        : {}),
+    });
+    check(`${label}: released the lock`, locks().length === 0, {
+      locks: locks(),
+      ...(signal ? { note: `the child was killed by ${signal}; teardown never had a chance to run` } : {}),
+    });
   } catch (error) {
     check(`${label}: ran to a verdict`, false, {
       error: error instanceof Error ? error.message : String(error),
