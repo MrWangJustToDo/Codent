@@ -14,11 +14,47 @@
 import { useInput } from "ink";
 
 import { useInputScope } from "../../context/input-scope-context.js";
+import { createMouseReportFilter } from "../../utils/mouse-report-filter.js";
 
 import type { InputSurface } from "../../context/input-scope-context.js";
 import type { Key } from "ink";
 
 export type InputHandler = (input: string, key: Key) => void;
+
+/** One filter for the process: stdin is one stream, and a report can be split across any read. */
+const mouseReports = createMouseReportFilter();
+
+/**
+ * Wrap a handler so a mouse report never reaches it.
+ *
+ * The renderer has no mouse parser, so a report arrives as *text* (with the `ESC` stripped) and a
+ * surface that types its input — the chat box — inserted it into the prompt as `[<64;37;19M`. This
+ * happened on the way OUT of the panel: the mode switch is a write, and a tick the terminal had
+ * already queued arrived after it. Recognition is by shape, so no time window is needed and every
+ * surface is covered by one rule instead of each handler remembering to ignore text it did not
+ * expect. A report split across two reads is finished off by the filter's one read of state
+ * (`mouse-report-filter.ts`).
+ */
+function withoutMouseReports(handler: InputHandler): InputHandler {
+  return (input, key) => {
+    if (mouseReports.drop(input)) return;
+    handler(input, key);
+  };
+}
+
+/** Options a surface passes to {@link useSurfaceInput}. */
+export interface SurfaceInputOptions {
+  /** Sub-surface gate: `false` skips the subscription entirely. */
+  when?: boolean;
+  /**
+   * Receive mouse reports instead of having them dropped.
+   *
+   * Exactly one surface wants them: the workspace browser decodes the wheel (the tree ignores it, the
+   * preview scrolls). Everything else — above all the chat's input box — must never see the text of
+   * a click.
+   */
+  acceptsMouseReports?: boolean;
+}
 
 /**
  * The activation rule, kept pure so it can be asserted without a terminal.
@@ -42,9 +78,11 @@ export function isSurfaceActive(scope: InputSurface | null, surface: InputSurfac
  * // Workspace panel: the file tree stops handling keys while quick open is up.
  * useWorkspacePanelInput(handler, { when: !quickOpen });
  */
-export function useSurfaceInput(surface: InputSurface, handler: InputHandler, options?: { when?: boolean }): void {
+export function useSurfaceInput(surface: InputSurface, handler: InputHandler, options?: SurfaceInputOptions): void {
   const scope = useInputScope();
-  useInput(handler, { isActive: isSurfaceActive(scope, surface, options?.when) });
+  useInput(options?.acceptsMouseReports ? handler : withoutMouseReports(handler), {
+    isActive: isSurfaceActive(scope, surface, options?.when),
+  });
 }
 
 /**
@@ -59,5 +97,5 @@ export function useSurfaceInput(surface: InputSurface, handler: InputHandler, op
  * broadcast means both would run. It is kept in this module so `useInput` still has one call site.
  */
 export function useUnscopedInput(handler: InputHandler): void {
-  useInput(handler, { isActive: true });
+  useInput(withoutMouseReports(handler), { isActive: true });
 }

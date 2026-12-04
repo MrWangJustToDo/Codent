@@ -16,11 +16,17 @@
 import assert from "node:assert/strict";
 
 import {
+  claimSgrMouse,
   claimWheelAsArrows,
+  disableSgrMouse,
   disableWheelAsArrows,
+  enableSgrMouse,
   enableWheelAsArrows,
   isAlternateScreenActive,
+  isSgrMouseEnabled,
   isWheelAsArrowsEnabled,
+  mouseModeReleaseSequence,
+  resetSgrMouse,
   resetWheelAsArrows,
   setAlternateScreenActive,
   wheelModeReleaseSequence,
@@ -165,6 +171,103 @@ withProcess({ env: {} }, () => {
     disableWheelAsArrows();
   });
   assert.deepEqual(written, [], "a non-TTY stdout gets no escape sequence");
+}
+
+// ============================================================================
+// SGR mouse reporting — what the focused tree claims
+// ============================================================================
+// Both halves of the mode in one write, encoding before tracking on the way out: leaving 1000 on
+// with 1006 off would hand the next program legacy 6-byte reports.
+{
+  const { written, process: shim } = recordingProcess();
+  resetSgrMouse();
+  withProcess(shim, () => enableSgrMouse());
+  assert.deepEqual(written, ["\x1b[?1000h\x1b[?1006h"], "claims press/release tracking in SGR encoding");
+  assert.equal(isSgrMouseEnabled(), true);
+}
+
+{
+  const { written, process: shim } = recordingProcess();
+  resetSgrMouse();
+  withProcess(shim, () => {
+    enableSgrMouse();
+    enableSgrMouse();
+    disableSgrMouse();
+    disableSgrMouse();
+  });
+  assert.deepEqual(
+    written,
+    ["\x1b[?1000h\x1b[?1006h", "\x1b[?1006l\x1b[?1000l"],
+    "one claim, one release whatever the render count did"
+  );
+  assert.equal(isSgrMouseEnabled(), false, "ownership is released with the write");
+}
+
+// A release with nothing claimed writes nothing: a tracking mode somebody else enabled (a tmux pane
+// shared with a program that wants mouse) is theirs to switch off.
+{
+  const { written, process: shim } = recordingProcess();
+  resetSgrMouse();
+  withProcess(shim, () => disableSgrMouse());
+  assert.deepEqual(written, [], "restore, never override");
+}
+
+// The pair, so the tree cannot claim the mode without giving it back.
+{
+  const { written, process: shim } = recordingProcess();
+  resetSgrMouse();
+  withProcess(shim, () => {
+    const release = claimSgrMouse();
+    assert.equal(isSgrMouseEnabled(), true, "claim enables");
+    release();
+  });
+  assert.equal(isSgrMouseEnabled(), false, "release disables");
+  assert.deepEqual(written, ["\x1b[?1000h\x1b[?1006h", "\x1b[?1006l\x1b[?1000l"]);
+}
+
+// The process-exit restore has to hand this one back too, or the user's next program inherits it.
+{
+  const { process: shim } = recordingProcess();
+  resetSgrMouse();
+  withProcess(shim, () => {
+    assert.equal(mouseModeReleaseSequence(), "", "nothing claimed ⇒ no bytes at exit");
+    enableSgrMouse();
+    assert.equal(mouseModeReleaseSequence(), "\x1b[?1006l\x1b[?1000l", "claimed ⇒ exit hands it back");
+    disableSgrMouse();
+    assert.equal(mouseModeReleaseSequence(), "", "released ⇒ nothing left to hand back");
+  });
+}
+
+// Same guards as 1007: the kill switch and a browser host.
+{
+  const { written, process: shim } = recordingProcess({ MY_AGENT_DISABLE_MOUSE: "true" });
+  resetSgrMouse();
+  withProcess(shim, () => {
+    enableSgrMouse();
+    assert.equal(isSgrMouseEnabled(), false, "MY_AGENT_DISABLE_MOUSE keeps our hands off the mouse");
+  });
+  assert.deepEqual(written, []);
+}
+
+withProcess(undefined, () => {
+  assert.doesNotThrow(enableSgrMouse, "a host without `process` must not crash on the tree's claim");
+  assert.equal(isSgrMouseEnabled(), false, "…and never owns the mode");
+});
+
+// The two modes are independent: the preview gives the mouse back while 1007 keeps the wheel
+// translated to arrows, so the tree's release must not touch the panel's mode.
+{
+  const { process: shim } = recordingProcess();
+  resetSgrMouse();
+  resetWheelAsArrows();
+  withProcess(shim, () => {
+    enableWheelAsArrows();
+    enableSgrMouse();
+    disableSgrMouse();
+    assert.equal(isWheelAsArrowsEnabled(), true, "releasing the mouse leaves 1007 alone");
+    disableWheelAsArrows();
+    assert.equal(isSgrMouseEnabled(), false);
+  });
 }
 
 // The owner mark the host reads on exit to decide where the summary can be printed.

@@ -33,6 +33,8 @@ import {
   useSize,
   useWorkspaceInfo,
   isAlternateScreenActive,
+  mouseModeReleaseSequence,
+  resetSgrMouse,
   resetWheelAsArrows,
   wheelModeReleaseSequence,
   beginRuntimeSuspend,
@@ -652,7 +654,9 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
   // sequence; the sequences are idempotent, and they matter when the workspace panel owns the
   // alternate screen at exit. The wheel mode is handed back only if the panel claimed it — this
   // used to write `1007h`, i.e. arm the very mode the panel was supposed to give up, which left a
-  // terminal that started with it off holding it on afterwards.
+  // terminal that started with it off holding it on afterwards. The mouse-reporting mode the focused
+  // tree claims rides in the same write: leaving 1000/1006 on would hand the user a terminal that
+  // reports clicks into whatever they run next.
   process.once("exit", () => {
     if (!process.stdout.isTTY) return;
     // The explicit exit path already released the renderer and parked the cursor below the frame;
@@ -660,9 +664,10 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     // ever writes.
     if (terminalRestored) return;
     try {
-      process.stdout.write(`${wheelModeReleaseSequence()}\x1b[?1049l\x1b[?25h`);
+      process.stdout.write(`${wheelModeReleaseSequence()}${mouseModeReleaseSequence()}\x1b[?1049l\x1b[?25h`);
       // Nothing is left to hand back after this write.
       resetWheelAsArrows();
+      resetSgrMouse();
     } catch {
       // stdout already closed
     }

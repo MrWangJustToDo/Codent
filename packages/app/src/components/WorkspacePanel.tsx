@@ -2,7 +2,7 @@ import { useApp } from "ink";
 import { useEffect } from "react";
 
 import { useWorkspacePanel } from "../hooks/use-workspace-panel.js";
-import { claimWheelAsArrows, setAlternateScreenActive } from "../utils/alternate-screen.js";
+import { claimSgrMouse, claimWheelAsArrows, setAlternateScreenActive } from "../utils/alternate-screen.js";
 import { isExitSequence } from "../utils/exit-sequence.js";
 import { isRuntimeSuspended } from "../utils/runtime-suspend.js";
 
@@ -21,16 +21,31 @@ export const WorkspacePanel = () => {
   // A failure here is not fatal — without the switch the panel still renders (it did before),
   // it just shares the scrollback — so no error handling wraps the toggle.
   //
-  // The wheel rides along: inside the alternate screen the terminal can translate it into the Up/Down
-  // keys the browser already handles (tree cursor / preview scroll), which is the whole scrolling
-  // story here — no mouse protocol, and native click-drag selection keeps working. `claimWheelAsArrows`
-  // hands back a release rather than leaving two calls to keep in sync: a switch that is only half
-  // wired (enable with no disable) is exactly the bug this replaced.
+  // The wheel rides along in two halves.
+  //
+  // While this panel owns the screen it claims mouse reporting (1000 + 1006), so a wheel notch and a
+  // click arrive as explicit events instead of keys — one shape the app can recognise. That is what
+  // makes "the tree never scrolls" true: with the arrow translation alone a slow notch is an
+  // isolated Up/Down byte, indistinguishable from a key press. The panel decodes those reports
+  // itself (`WorkspaceFileMode`), and the input layer drops them everywhere else.
+  //
+  // xterm's alternate-scroll translation (1007) is kept as the fallback for a terminal that takes
+  // neither tracking mode — and it is inert while tracking is on, because xterm prefers the mouse
+  // report. Both are handed back through one release each, because a switch that is only half wired
+  // is exactly the bug this replaced.
+  //
+  // Per-pane switching was the first attempt and put the modes on a timer with the focus change: the
+  // terminal kept processing wheel input across the switch, so scrolling "continued a little" after
+  // the user moved focus back to the preview. One claim for the panel's lifetime has no such edge.
   useEffect(() => {
     setOptions({ isAlternateBufferEnabled: true });
     setAlternateScreenActive(true);
+    const releaseMouse = claimSgrMouse();
     const releaseWheel = claimWheelAsArrows();
     return () => {
+      // Stop reporting first: the wheel translation then takes over for whatever is left, which the
+      // release below quarantines.
+      releaseMouse();
       // Give the wheel mode back before anything can bail out of this cleanup: the tail of the last
       // gesture is still in the pipe, and the release opens the window that swallows it
       // (`wheel-settle.ts`). A plain stdout write, so it is safe on the handoff path below — the

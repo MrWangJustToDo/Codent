@@ -158,6 +158,10 @@ export const ENTRIES = [
   // frames), so they are asserted directly instead of through a copy of their conditions.
   "src/utils/alternate-screen.ts",
   "src/utils/wheel-settle.ts",
+  // Emitted for `test/mouse-report.test.mjs`: the recogniser is a pure input-shape predicate, and the
+  // shapes are the whole point — the renderer hands them over as text.
+  "src/utils/mouse-report.ts",
+  "src/utils/mouse-report-filter.ts",
   // Emitted for `test/theme-palettes.test.mjs`: the theme store is what applies a palette, so a
   // switch is asserted through `setTheme` rather than by calling `applyColorPalette` directly —
   // the point of the test is that consumers repaint, which needs the real store.
