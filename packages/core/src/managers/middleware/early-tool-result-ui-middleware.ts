@@ -68,7 +68,7 @@ function attachToolDisplay(
     // declared none (see `ManagedAgent.getToolPresentation`).
     (name) =>
       channel.resolveToolPresentation ? channel.resolveToolPresentation(name) : getBuiltinToolPresentation(name),
-    (name) => channel.canRenderWithBuiltin(name)
+    (name) => channel.canRenderWithBuiltin?.(name) ?? true
   );
   if (display) channel.attachToolDisplay(toolCallId, display);
 }

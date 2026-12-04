@@ -28,7 +28,7 @@ export function armCapabilityStrip(managed: ManagedAgent, messages?: Array<UIMes
   // after a rejection, and a reactive compact that follows re-arms this function; replacing the set
   // with the declared capabilities put the media back on the retry, while the one-shot flag
   // (`multimodalStripAttempted`) refused to widen it again. The union keeps the retry possible.
-  const existing = managed.run.getWireDropPartTypes();
+  const existing = managed.run.getWireDropPartTypes?.();
   const drop = new Set(declared);
   if (existing) for (const type of existing) drop.add(type);
   if (drop.size === 0) {
