@@ -11,7 +11,7 @@ const { registerCoreEnv } = await import(new URL("../../core/dist/index.mjs", im
 const env = { rootPath: "/repo" };
 registerCoreEnv(env);
 
-const { buildDiffTreeItems, changedFileJumpTarget, orderedChangedFiles } =
+const { buildDiffTreeItems, changedFileJumpTarget, defaultDiffSelection, orderedChangedFiles } =
   await import("../dist/utils/workspace-diff-tree.mjs");
 
 const status = (entries) => new Map(entries);
@@ -311,6 +311,47 @@ const names = (items) => items.map((i) => `${i.name}${i.type === "directory" ? "
   assert.equal(changedFileJumpTarget(env, single, "/repo", "/repo/only.ts", 1), null);
   // A stale selection (path no longer changed) restarts the walk from the top.
   assert.equal(changedFileJumpTarget(env, map, "/repo", "/repo/gone.ts", 1)?.target, target);
+}
+
+// Default selection on the way INTO the diff view.
+//
+// A file with no changes has no diff and no row in the changed-files tree, so the pane used to open
+// on an empty document while the highlight sat on an unrelated row. The rule: the selection is kept
+// when it is a changed file, and the FIRST changed file (tree display order — the top of the list the
+// user is looking at) is selected otherwise.
+{
+  const map = status([
+    ["src/a.ts", "M"],
+    ["src/b.ts", "M"],
+    ["a/b/c/d/deep.ts", "M"],
+  ]);
+  // Already represented: nothing to do, the pane shows its diff.
+  assert.equal(defaultDiffSelection(env, map, "/repo", "/repo/src/b.ts"), null);
+  // Nothing selected yet (`open()`): take the first changed file, in display order.
+  assert.deepEqual(defaultDiffSelection(env, map, "/repo", null), {
+    target: "/repo/a/b/c/d/deep.ts",
+    revealKeys: ["a", "a/b/c/d"],
+  });
+  // An unchanged (or stale) selection: same default, and the chain comes back even though the
+  // collapse hides the row — the reveal must not be read off the rendered rows.
+  assert.deepEqual(defaultDiffSelection(env, map, "/repo", "/repo/README.md"), {
+    target: "/repo/a/b/c/d/deep.ts",
+    revealKeys: ["a", "a/b/c/d"],
+  });
+  // The reported chain is real: with nothing collapsed the default target has a row.
+  assert.ok(
+    buildDiffTreeItems(env, map, "/repo", new Set()).some((r) => r.path === "/repo/a/b/c/d/deep.ts"),
+    "the default target is a row of the uncollapsed tree"
+  );
+  // No changes at all: nothing to select (the pane keeps its "(no changes)" state).
+  assert.equal(defaultDiffSelection(env, new Map(), "/repo", "/repo/src/a.ts"), null);
+  assert.equal(defaultDiffSelection(env, map, "", "/repo/src/a.ts"), null, "no root path yet");
+  // A file that is already the first changed one: still a real answer (it may be under a collapsed
+  // directory, and the reveal is what makes it visible).
+  assert.deepEqual(defaultDiffSelection(env, status([["gone.ts", "M"]]), "/repo", "/repo/src/a.ts"), {
+    target: "/repo/gone.ts",
+    revealKeys: [],
+  });
 }
 
 console.log("workspace-diff-tree validation passed");

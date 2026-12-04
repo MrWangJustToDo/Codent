@@ -228,12 +228,45 @@ export function changedFileJumpTarget(
   else next = cur < 0 ? changed.length - 1 : cur - 1 < 0 ? changed.length - 1 : cur - 1;
   const target = changed[next]!;
   if (target === selectedPath) return null;
-  // Built with NOTHING collapsed on purpose: a collapsed ancestor removes the
-  // target's own row, so the row could not report its own ancestors. Reading the
-  // chain off the rendered rows is the trap a first fix fell into (dead code for
-  // exactly this case, while every pure formatter test still passed).
+  return { target, revealKeys: revealChainFor(env, gitStatus, rootPath, target) };
+}
+
+/**
+ * The directory keys a changed file needs expanded before it has a row of its own.
+ *
+ * Built with NOTHING collapsed on purpose: a collapsed ancestor removes the target's own row, so the
+ * row could not report its own ancestors. Reading the chain off the rendered rows is the trap a first
+ * fix fell into (dead code for exactly this case, while every pure formatter test still passed).
+ */
+function revealChainFor(env: CoreEnv, gitStatus: Map<string, string>, rootPath: string, target: string): string[] {
   const row = buildDiffTreeItems(env, gitStatus, rootPath, new Set()).find(
     (item) => item.type === "file" && item.path === target
   );
-  return { target, revealKeys: row?.ancestorKeys ?? [] };
+  return row?.ancestorKeys ?? [];
+}
+
+/**
+ * What the diff view selects when the current selection has nothing to show there.
+ *
+ * A file with no changes has no diff and no row in the changed-files tree, so switching to the diff
+ * view left the pane on an empty document while the highlight sat on an unrelated row. The rule: if
+ * the selection is not one of the changed files, the FIRST changed file is the default — in tree
+ * display order, so it matches the top of the list the user is looking at (and it is the same order
+ * `[` / `]` walks).
+ *
+ * @returns the path to select plus the directory keys to expand for it, or `null` when there is
+ *   nothing to do (no changed files, or the selection is already represented).
+ */
+export function defaultDiffSelection(
+  env: CoreEnv,
+  gitStatus: Map<string, string>,
+  rootPath: string,
+  selectedPath: string | null
+): { target: string; revealKeys: string[] } | null {
+  const changed = orderedChangedFiles(env, gitStatus, rootPath);
+  if (changed.length === 0) return null;
+  // Represented already: its diff is what the pane shows, so leave the selection alone.
+  if (selectedPath && changed.includes(selectedPath)) return null;
+  const target = changed[0]!;
+  return { target, revealKeys: revealChainFor(env, gitStatus, rootPath, target) };
 }

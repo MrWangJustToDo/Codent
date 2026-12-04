@@ -14,7 +14,7 @@ import { isImagePath } from "../utils/file-icons.js";
 import { workspacePanelHint } from "../utils/keyboard-labels.js";
 import { isIncompleteMouseReport, isMouseReport, parseMouseReports, wheelDirection } from "../utils/mouse-report.js";
 import { clearWorkspaceDiffStatsCache } from "../utils/workspace-diff-stats.js";
-import { changedFileJumpTarget } from "../utils/workspace-diff-tree.js";
+import { changedFileJumpTarget, defaultDiffSelection } from "../utils/workspace-diff-tree.js";
 import { computeDirStatuses } from "../utils/workspace-dir-status.js";
 import { clearWorkspaceFileListCache } from "../utils/workspace-file-search.js";
 import { clearWorkspaceDiffCache } from "../utils/workspace-git-diff.js";
@@ -449,6 +449,20 @@ export const WorkspaceFileMode = () => {
   const handleGlobalKey = useCallback(
     (inputChar: string, key: Key): boolean => {
       if (key.tab) {
+        // Switching INTO the diff view: a selected file that has no changes has nothing to show
+        // there, and no row in the changed-files tree either — so the pane used to open on an empty
+        // diff while the highlight sat on an unrelated row. Select the first changed file instead.
+        //
+        // Applied in the same handler as the mode switch (both are store writes, so they land in one
+        // render): the tree, the highlight and the pane change together, with no effect to be a frame
+        // behind. `focus: false` keeps the keyboard where the user left it.
+        if (!isDiffMode) {
+          const fallback = defaultDiffSelection(env, gitStatus, rootPath, selectedPath);
+          if (fallback) {
+            revealDiffDirs(fallback.revealKeys);
+            selectFile(fallback.target, { focus: false });
+          }
+        }
         toggleMode();
         return true;
       }
@@ -500,6 +514,13 @@ export const WorkspaceFileMode = () => {
       cursorIndex,
       mode,
       openSelectedInEditor,
+      isDiffMode,
+      env,
+      gitStatus,
+      rootPath,
+      selectedPath,
+      revealDiffDirs,
+      selectFile,
     ]
   );
 

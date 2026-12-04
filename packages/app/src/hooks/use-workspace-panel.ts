@@ -109,9 +109,16 @@ export const useWorkspacePanel = createState(
         const cursor = (((state.quickOpen.cursor + delta) % count) + count) % count;
         state.quickOpen = { ...state.quickOpen, cursor };
       },
-      selectFile: (path: string) => {
+      /**
+       * Select a file for the content pane.
+       *
+       * `focus: false` is for a selection the *panel* makes rather than the user — the diff view's
+       * default (see `defaultDiffSelection`), which must not pull the keyboard out of the tree the
+       * user is browsing just because the pane now has a file in it.
+       */
+      selectFile: (path: string, options?: { focus?: boolean }) => {
         state.selectedPath = path;
-        state.paneFocus = "preview";
+        if (options?.focus !== false) state.paneFocus = "preview";
         // A viewport belongs to the picture being looked at, not to the panel: the next file starts
         // fitted and centred, and publishes its own geometry once it renders.
         state.imageZoom = 1;
