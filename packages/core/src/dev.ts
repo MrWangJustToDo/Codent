@@ -180,6 +180,7 @@ export {
   SessionLock,
   SessionLockController,
   SessionLockedError,
+  throwIfLockedByAnotherProcess,
 } from "./agent/persistence/session-lock.js";
 export { prepareManagedAgentForRun } from "./agent/run/run-lifecycle.js";
 export { sessionLockPath } from "./agent/persistence/types.js";

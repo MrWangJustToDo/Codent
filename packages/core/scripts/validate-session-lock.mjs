@@ -14,11 +14,14 @@
  * 6. One runtime holds one session at a time: acquiring another id releases the previous.
  * 7. Contenders elect one winner before the canonical file exists: an earlier foreign ticket beats
  *    a later one even when no lock file has been written yet.
+ * 8. A fresh lock whose HOLDER PROCESS is gone is free at once (a host that exited without draining
+ *    leaves exactly that), while a remote env — which cannot inspect the pid it reads — still refuses.
  *
  * Run: pnpm --filter @codent/core run validate:session-lock
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -39,12 +42,22 @@ import {
   SessionLockController,
   SessionLockedError,
   sessionLockPath,
+  throwIfLockedByAnotherProcess,
 } from "../dist/dev.mjs";
 
 import { TEMP_RM_OPTIONS } from "./helpers/temp-cleanup.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "codent-lock-"));
 const lockPath = (id) => join(root, sessionLockPath(id));
+
+/**
+ * A pid that definitely belonged to a process that has exited.
+ *
+ * The lock treats a dead holder as stale, so a fabricated id would make the test depend on whether
+ * that number happens to be in use. `spawnSync` hands back the pid of a child that is already gone;
+ * the fallback sits above the usual `pid_max` so it cannot name a live process either.
+ */
+const deadPid = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" }).pid ?? 4_194_305;
 
 /** A `ResolvedCoreEnv`-shaped object whose fs is the real one, rooted at the temp dir. */
 function fakeEnv(base) {
@@ -78,8 +91,13 @@ function fakeEnv(base) {
 
 const env = fakeEnv(root);
 
-/** Write a lock file exactly as another PROCESS would have left it. */
-function writeForeignLock(id, { instance = "other-instance", ageMs = 0, agent = "main", raw } = {}) {
+/**
+ * Write a lock file exactly as another PROCESS would have left it.
+ *
+ * The default pid is our own on purpose: a foreign INSTANCE whose process still exists. A dead pid is
+ * a different case (`stale`), so the "live holder refuses" assertions must not accidentally use one.
+ */
+function writeForeignLock(id, { instance = "other-instance", ageMs = 0, agent = "main", pid = process.pid, raw } = {}) {
   mkdirSync(dirname(lockPath(id)), { recursive: true });
   writeFileSync(
     lockPath(id),
@@ -87,7 +105,7 @@ function writeForeignLock(id, { instance = "other-instance", ageMs = 0, agent = 
       JSON.stringify({
         owner: `${instance}:${agent}`,
         instance,
-        pid: 999_999,
+        pid,
         since: Date.now() - ageMs,
       })
   );
@@ -351,6 +369,45 @@ assert.throws(() => sessionLockPath("../escape"), /Invalid session id/, "the loc
   assert.equal(await tracked.reacquireLost(env), true, "recovery re-acquires a free lock");
   assert.equal(tracked.hasLost("ses-lost"), false, "and writes are allowed again");
   await tracked.releaseAll();
+}
+
+// ---------------------------------------------------------------------------
+// 8. A fresh lock whose HOLDER PROCESS is gone is free — the shape an undrained exit leaves
+// ---------------------------------------------------------------------------
+{
+  // The mtime is fresh but the process that beat it is dead: a host killed between ticks, a container
+  // stopped, or (before this rule) any ACP process that exited without tearing its sessions down.
+  writeForeignLock("ses-dead-holder", { instance: "killed-process", pid: deadPid });
+  await assert.doesNotReject(
+    () => throwIfLockedByAnotherProcess(env, "ses-dead-holder"),
+    "a dead holder does not block a delete"
+  );
+  const next = new SessionLock(env, "after-death");
+  assert.deepEqual(
+    await next.acquire("ses-dead-holder"),
+    { ok: true },
+    "a dead holder's fresh lock is adopted at once instead of after the TTL"
+  );
+  next.dispose();
+  rmSync(lockPath("ses-dead-holder"), { force: true });
+
+  // A REMOTE env must NOT probe the pid: the file lives on the server while `pid` is the CLIENT's, so
+  // a local probe would declare a live holder dead and let two writers share one log.
+  writeForeignLock("ses-remote-pid", { instance: "server-holder", pid: deadPid });
+  const remoteEnv = { ...env, remote: true };
+  await assert.rejects(
+    () => throwIfLockedByAnotherProcess(remoteEnv, "ses-remote-pid"),
+    (error) => error instanceof SessionLockedError,
+    "a remote env refuses a lock it cannot inspect"
+  );
+  const remoteContender = new SessionLock(remoteEnv, "remote-client");
+  assert.equal(
+    (await remoteContender.acquire("ses-remote-pid")).ok,
+    false,
+    "and a remote env does not adopt it either"
+  );
+  remoteContender.dispose();
+  rmSync(lockPath("ses-remote-pid"), { force: true });
 }
 
 rmSync(root, TEMP_RM_OPTIONS);

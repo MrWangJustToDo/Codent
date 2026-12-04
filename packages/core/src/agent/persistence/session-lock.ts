@@ -120,6 +120,36 @@ function isSameProcessRecord(held: SessionLockRecord): boolean {
   return typeof held.pid === "number" && typeof process !== "undefined" && held.pid === process.pid;
 }
 
+/**
+ * Whether the recorded holder can still be running.
+ *
+ * A fresh mtime proves the last BEAT was recent, never that the beater still exists: a process killed
+ * between ticks (SIGKILL, a container stop, a host that exits without draining) leaves both signals
+ * behind and blocks the id for the whole TTL. Probing the pid turns that into "free, now".
+ *
+ * Only ESRCH ("no such process") proves death. EPERM means "exists, but not mine" and counts as
+ * alive, so a reused pid errs toward the conservative side — the TTL still bounds that case.
+ *
+ * Assumes the sidecar sits on a filesystem owned by a host in THIS process's pid namespace, which is
+ * what a local CoreEnv means. Two shapes stay permissive because the pid would be evidence about a
+ * different process: `env.remote` (the file lives on a server, so `pid` is the CLIENT's) and an absent
+ * pid (older build). A workspace bind-mounted across containers is the one shape this cannot detect;
+ * there the holder's own heartbeat notices the disagreement within one period (`onLost`) and stops
+ * writing, and the TTL remains the outer bound.
+ */
+function isHolderProcessAlive(env: ResolvedCoreEnv, record: SessionLockRecord): boolean {
+  if (record.pid === undefined) return true;
+  if (env.remote === true) return true;
+  const proc = (globalThis as { process?: { kill?: (pid: number, signal?: number) => boolean } }).process;
+  if (!proc || typeof proc.kill !== "function") return true;
+  try {
+    proc.kill(record.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code !== "ESRCH";
+  }
+}
+
 /** One reading of a lock file. The staleness rule (mtime vs TTL) lives here only. */
 type FreshLock = { state: "absent" } | { state: "unreadable" } | { state: "held"; record: SessionLockRecord };
 
@@ -151,7 +181,11 @@ async function readFreshLock(env: ResolvedCoreEnv, sessionId: string): Promise<F
   }
   const record = parseLock(text);
   // A truncated file is a crashed writer, not a holder (same rule as `inspect`).
-  return record ? { state: "held", record } : { state: "absent" };
+  if (!record) return { state: "absent" };
+  // A fresh heartbeat from a process that no longer exists is exactly what a killed host leaves —
+  // the shape every ACP exit produced before the host drained its sessions.
+  if (!isHolderProcessAlive(env, record)) return { state: "absent" };
+  return { state: "held", record };
 }
 
 /**
