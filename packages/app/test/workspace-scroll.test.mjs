@@ -13,10 +13,13 @@ import {
   createWheelGestureGuard,
   CURSOR_SCROLL_BURST_MS,
   ensureIndexVisible,
+  holdCursorIndex,
   PREVIEW_SCROLL_CONTINUOUS_STEP,
   PREVIEW_SCROLL_STEP,
   SCROLL_BURST_INTERVAL_MS,
   SCROLL_DISCRETE_GAP_MS,
+  resolveCursorIndex,
+  TREE_SCROLL_MARGIN,
   visibleWindow,
   WHEEL_GESTURE_BURST_MS,
   WHEEL_GESTURE_COMMIT_MS,
@@ -26,6 +29,41 @@ import {
 assert.equal(ensureIndexVisible(0, 0, 5, 10), 0);
 assert.equal(ensureIndexVisible(6, 0, 5, 10), 2);
 assert.equal(ensureIndexVisible(3, 2, 5, 10), 2);
+
+// `margin` is the tree's comfort knob: the window slides while the cursor is still rows away from
+// the edge, so the next rows are already drawn when the user reaches them. A margin of 3 means the
+// window starts following when the cursor is **two** rows from the edge and settles it three in.
+assert.equal(TREE_SCROLL_MARGIN, 3, "the window slides two rows before the edge");
+// Bottom: a 10-row window over 40 rows. The edge rule waited until row 10; row 7 (three rows from
+// the bottom edge) still fits, and row 8 does not — the window moves then, not at the edge.
+assert.equal(ensureIndexVisible(7, 0, 10, 40, TREE_SCROLL_MARGIN), 7 - 10 + 1 + TREE_SCROLL_MARGIN);
+assert.equal(ensureIndexVisible(6, 0, 10, 40, TREE_SCROLL_MARGIN), 0, "three rows of context is still context");
+// Top: the same rule mirrored, scrolling back up.
+assert.equal(ensureIndexVisible(12, 10, 10, 40, TREE_SCROLL_MARGIN), 12 - TREE_SCROLL_MARGIN);
+assert.equal(ensureIndexVisible(13, 10, 10, 40, TREE_SCROLL_MARGIN), 10, "no scroll while inside the margin");
+// The margin never pushes the window past the last full one.
+assert.equal(ensureIndexVisible(39, 10, 10, 40, TREE_SCROLL_MARGIN), 30);
+// A pane too short for the margin falls back to the edge rule instead of overlapping pads.
+assert.equal(ensureIndexVisible(2, 0, 3, 10, TREE_SCROLL_MARGIN), 1);
+assert.equal(ensureIndexVisible(5, 0, 1, 10, TREE_SCROLL_MARGIN), 5);
+// Nothing to scroll when the rows fit.
+assert.equal(ensureIndexVisible(3, 0, 10, 10, TREE_SCROLL_MARGIN), 0);
+
+// Walking the tree keeps the cursor inside the window and never scrolls backwards — the invariant a
+// margin could break (an overshoot would bounce the list at the edge).
+for (const [label, step] of [
+  ["down", 1],
+  ["up", -1],
+]) {
+  let scroll = step > 0 ? 0 : 30;
+  const rows = step > 0 ? [...Array(40).keys()] : [...Array(40).keys()].reverse();
+  for (const row of rows) {
+    const next = ensureIndexVisible(row, scroll, 10, 40, TREE_SCROLL_MARGIN);
+    assert.ok(step > 0 ? next >= scroll : next <= scroll, `${label}: window moved the wrong way at row ${row}`);
+    assert.ok(row >= next && row < next + 10, `${label}: row ${row} outside window starting ${next}`);
+    scroll = next;
+  }
+}
 
 assert.equal(clampScrollTop(-3, 20, 5), 0);
 assert.equal(clampScrollTop(99, 20, 5), 15);
@@ -40,22 +78,63 @@ assert.deepEqual(visibleWindow([1, 2, 3], 99, 2), { start: 1, end: 3, slice: [2,
 assert.deepEqual(visibleWindow([1, 2], 5, 10), { start: 0, end: 2, slice: [1, 2] });
 assert.deepEqual(visibleWindow([], 3, 4), { start: 0, end: 0, slice: [] });
 
-// A mode switch swaps the whole row set (full tree ↔ changed files), so the window resets with
-// it: an offset carried over from the full tree landed past the end of the shorter diff list and
-// the pane drew blank.
+// The tree cursor is remembered as a **path**, and the row plus the window are derived from it on
+// render. That is what makes a mode switch safe: preview and diff are different row sets, so a row
+// number means a different file in each — a remembered row would land on the wrong file, and a
+// remembered window offset would land past the end of the usually-shorter changed-files list.
+const previewRows = [{ path: "src/a.ts" }, { path: "src/b.ts" }, { path: "README.md" }];
+// The changed-files tree is a subset, in a different order.
+const diffRows = [{ path: "README.md" }, { path: "src/b.ts" }];
+
+assert.equal(resolveCursorIndex(previewRows, "README.md"), 2);
+assert.equal(resolveCursorIndex(diffRows, "README.md"), 0, "the same path resolves against the current list");
+// A list that cannot answer says so instead of naming row 0: the caller decides what to draw, so the
+// highlight is not thrown to the top of the tree while a row is merely missing (a collapsed ancestor).
+assert.equal(resolveCursorIndex(diffRows, "src/a.ts"), -1, "a path this list lacks has no row");
+assert.equal(resolveCursorIndex(previewRows, null), -1, "no remembered path yet");
+assert.equal(resolveCursorIndex([], "src/b.ts"), -1, "an empty list has no rows to resolve against");
+// The cursor and the selection can disagree (↑/↓ move the cursor without selecting), so both are
+// candidates and the first one this list contains wins.
+assert.equal(resolveCursorIndex(previewRows, "src/a.ts", "README.md"), 0, "the cursor path wins");
+assert.equal(
+  resolveCursorIndex(diffRows, "src/a.ts", "src/b.ts"),
+  1,
+  "the selection answers when the cursor path is absent"
+);
+assert.equal(resolveCursorIndex(diffRows, null, null), -1, "neither remembered");
+
+// What the pane draws once the paths do not resolve: the row it drew last, while that row still
+// exists, and the first row once the list has shrunk past it.
+assert.equal(holdCursorIndex(5, 40, 900), 5, "a resolved row wins");
+assert.equal(holdCursorIndex(-1, 40, 900), 40, "a missing row holds the position it was drawn at");
+assert.equal(holdCursorIndex(-1, 40, 12), 0, "a list that shrank past the row starts at the top");
+assert.equal(holdCursorIndex(-1, 0, 0), 0, "an empty list draws nothing anywhere");
+
+// The row a mode switch lands on is the row the window is derived from, so the selection is on
+// screen on the first frame after the switch — no second pass, no stored offset to reset.
+for (const [label, items, path] of [
+  ["into the diff view", diffRows, "src/b.ts"],
+  ["back into preview", previewRows, "src/b.ts"],
+]) {
+  const index = resolveCursorIndex(items, path);
+  const window = ensureIndexVisible(index, 0, 2, items.length, TREE_SCROLL_MARGIN);
+  assert.ok(index >= window && index < window + 2, `${label}: row ${index} outside window ${window}`);
+}
+
+// A mode switch is *only* a mode switch now: the selection survives it, which is what the path
+// cursor exists for.
 assert.equal(useWorkspacePanel.getReadonlyState().view, "closed");
 const ws = useWorkspacePanel.getActions();
 ws.open();
-ws.setTreeScrollTop(80);
-assert.equal(useWorkspacePanel.getReadonlyState().treeScrollTop, 80);
+ws.selectFile("src/b.ts");
 
 ws.toggleMode();
 assert.equal(useWorkspacePanel.getReadonlyState().mode, "diff");
-assert.equal(useWorkspacePanel.getReadonlyState().treeScrollTop, 0, "toggleMode resets the tree window");
+assert.equal(useWorkspacePanel.getReadonlyState().selectedPath, "src/b.ts", "toggleMode keeps the selection");
 
-ws.setTreeScrollTop(80);
 ws.setMode("preview");
-assert.equal(useWorkspacePanel.getReadonlyState().treeScrollTop, 0, "setMode resets the tree window");
+assert.equal(useWorkspacePanel.getReadonlyState().mode, "preview");
+assert.equal(useWorkspacePanel.getReadonlyState().selectedPath, "src/b.ts", "setMode keeps the selection");
 
 // ============================================================================
 // Wheel input policy (sensitivity + inertia)

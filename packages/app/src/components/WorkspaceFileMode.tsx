@@ -6,37 +6,42 @@ import { useOptionalAdapter } from "../context/adapter-context.js";
 import { useCoreEnv } from "../context/core-env-context.js";
 import { useWorkspacePanelInput } from "../hooks/input";
 import { useEditorHandoff } from "../hooks/use-editor-handoff.js";
-import { useSize } from "../hooks/use-size.js";
 import { useWorkspaceGit } from "../hooks/use-workspace-git.js";
+import { useWorkspaceLayout } from "../hooks/use-workspace-layout.js";
 import { useWorkspacePanel } from "../hooks/use-workspace-panel.js";
 import { COLORS } from "../theme/colors.js";
 import { isImagePath } from "../utils/file-icons.js";
 import { workspacePanelHint } from "../utils/keyboard-labels.js";
+import { isIncompleteMouseReport, isMouseReport, parseMouseReports, wheelDirection } from "../utils/mouse-report.js";
 import { clearWorkspaceDiffStatsCache } from "../utils/workspace-diff-stats.js";
 import { changedFileJumpTarget } from "../utils/workspace-diff-tree.js";
 import { computeDirStatuses } from "../utils/workspace-dir-status.js";
 import { clearWorkspaceFileListCache } from "../utils/workspace-file-search.js";
 import { clearWorkspaceDiffCache } from "../utils/workspace-git-diff.js";
 import { clearGitStatusCache } from "../utils/workspace-git-status.js";
+import { FOOTER_LINES } from "../utils/workspace-layout.js";
 import { workspaceRelativePath } from "../utils/workspace-path.js";
 import { decideReveal } from "../utils/workspace-reveal.js";
 import {
-  clampScrollTop,
   createScrollPacer,
   createScrollStepper,
   createWheelGestureGuard,
   CURSOR_SCROLL_BURST_MS,
   ensureIndexVisible,
+  holdCursorIndex,
   PREVIEW_SCROLL_STEP,
+  resolveCursorIndex,
+  TREE_SCROLL_MARGIN,
   WHEEL_GESTURE_COMMIT_MS,
 } from "../utils/workspace-scroll.js";
 
 import { clearContentCache } from "./FileContent.js";
 import { clearDirCache, FileTree, useDiffFileTree, useFileTree } from "./FileTree.js";
 import { HEADER_LINES, WorkspaceModeHeader } from "./WorkspaceModeHeader.js";
-import { PANE_TITLE_LINES, WorkspacePane } from "./WorkspacePane.js";
+import { WorkspacePane } from "./WorkspacePane.js";
 import { WorkspacePreviewPane } from "./WorkspacePreviewPane.js";
 import { WorkspaceQuickOpen } from "./WorkspaceQuickOpen.js";
+import { WorkspaceSizeGate } from "./WorkspaceSizeGate.js";
 
 import type { EditorTarget } from "../adapter/types.js";
 import type { CodeViewRef, DiffViewRef } from "@git-diff-view/cli";
@@ -45,11 +50,6 @@ import type { Key } from "ink";
 // ============================================================================
 // Constants
 // ============================================================================
-
-const TREE_WIDTH_RATIO = 0.34;
-const MIN_TREE_WIDTH = 28;
-const MIN_PREVIEW_WIDTH = 24;
-const FOOTER_LINES = 1;
 
 // ============================================================================
 // File mode
@@ -65,12 +65,10 @@ export const WorkspaceFileMode = () => {
   const paneFocus = useWorkspacePanel((s) => s.paneFocus);
   const mode = useWorkspacePanel((s) => s.mode);
   const selectedPath = useWorkspacePanel((s) => s.selectedPath);
-  const treeScrollTop = useWorkspacePanel((s) => s.treeScrollTop);
   const quickOpen = useWorkspacePanel((s) => s.quickOpen);
   const imageZoom = useWorkspacePanel((s) => s.imageZoom);
   const screenReader = useIsScreenReaderEnabled();
-  const { close, openQuickOpen, selectFile, setPaneFocus, toggleMode, setTreeScrollTop } =
-    useWorkspacePanel.getActions();
+  const { close, openQuickOpen, selectFile, setPaneFocus, toggleMode } = useWorkspacePanel.getActions();
   const { zoomImage, panImage, resetImageView } = useWorkspacePanel.getActions();
 
   const previewRef = useRef<CodeViewRef>(null);
@@ -135,7 +133,18 @@ export const WorkspaceFileMode = () => {
   }, [paneFocus]);
 
   const [rootPath, setRootPath] = useState("");
-  const [cursorIndex, setCursorIndex] = useState(0);
+  /**
+   * The cursor, remembered by **full path** rather than by row index.
+   *
+   * The two lists (the workspace tree and the changed-files tree) are different row sets, so an index
+   * means a different file in each one — and the store used to reset the window whenever they
+   * swapped, which is why a mode switch could leave the selection off-screen. A path means the same
+   * file in both: the row is re-resolved from the list that is current, and the window follows the
+   * row. No reset, no effect to sequence, nothing to keep in sync.
+   *
+   * `null` means "no choice yet" and resolves to the first row.
+   */
+  const [cursorPath, setCursorPath] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   /** Transient footer message (`[]` with nowhere to go), auto-cleared. */
   const [jumpNotice, setJumpNotice] = useState<string | null>(null);
@@ -157,13 +166,7 @@ export const WorkspaceFileMode = () => {
 
   const { gitStatus, gitRenames, gitInfo, diffStats, statusVersion, refreshGit } = useWorkspaceGit(rootPath);
 
-  const screenWidth = useSize((s) => s.state.screenWidth);
-  const screenHeight = useSize((s) => s.state.screenHeight) || 24;
-
-  const bodyHeight = Math.max(10, screenHeight - HEADER_LINES - FOOTER_LINES);
-  const paneBodyLines = Math.max(4, bodyHeight - PANE_TITLE_LINES - 2);
-  const treeWidth = Math.max(MIN_TREE_WIDTH, Math.floor(screenWidth * TREE_WIDTH_RATIO));
-  const previewWidth = Math.max(MIN_PREVIEW_WIDTH, screenWidth - treeWidth - 2);
+  const { screenWidth, bodyHeight, paneBodyLines, treeWidth, previewWidth } = useWorkspaceLayout();
 
   const isDiffMode = mode === "diff";
 
@@ -196,6 +199,36 @@ export const WorkspaceFileMode = () => {
   const items = isDiffMode ? diffItems : fullItems;
   const handleToggleDir = isDiffMode ? toggleDiffDir : toggleDir;
 
+  // The cursor row, resolved from the remembered paths against the CURRENT list: the cursor's path
+  // first (↑/↓ move it without selecting), then the selection. `-1` means this list contains neither —
+  // a collapsed ancestor hides the row, or a mode switch changed the row set — and the previously
+  // drawn row holds while it still exists. Jumping to the top there reads as the highlight losing the
+  // user's place; the reveal chain brings the row back and the path resolves again.
+  const cursorIndexRef = useRef(0);
+  const cursorIndex = holdCursorIndex(
+    resolveCursorIndex(items, cursorPath, selectedPath),
+    cursorIndexRef.current,
+    items.length
+  );
+  cursorIndexRef.current = cursorIndex;
+
+  // The window follows the cursor, computed **inside the render** from the previously drawn offset.
+  //
+  // Derived rather than stored, because a stored offset needs someone to repair it: a mode switch
+  // resets it, a shrunken list clamps it, a jump has to move it, and each of those was another place
+  // to be a frame behind (that is what made the first Tab miss the selection). Here the only input is
+  // "where was the window", so the frame that draws a row always draws it inside the window.
+  const treeWindowRef = useRef(0);
+  const treeScrollTop = ensureIndexVisible(
+    cursorIndex,
+    treeWindowRef.current,
+    paneBodyLines,
+    items.length,
+    TREE_SCROLL_MARGIN
+  );
+  // Idempotent: the same rows and window give the same offset, so a repeated render is a no-op.
+  treeWindowRef.current = treeScrollTop;
+
   const dirStatuses = useMemo(() => computeDirStatuses(env, gitStatus, rootPath), [env, gitStatus, rootPath]);
 
   const scrollActivePane = useCallback(
@@ -209,14 +242,19 @@ export const WorkspaceFileMode = () => {
     [mode]
   );
 
+  /**
+   * Move the tree cursor to a row of the CURRENT list.
+   *
+   * Sets the path, nothing else: the row is resolved from it on render, and the window is derived
+   * from the row, so "move the cursor" and "keep it visible" are one expression instead of two
+   * writes that can disagree.
+   */
   const moveCursor = useCallback(
     (nextIndex: number) => {
       const clamped = Math.max(0, Math.min(nextIndex, Math.max(0, items.length - 1)));
-      setCursorIndex(clamped);
-      const currentScroll = useWorkspacePanel.getReadonlyState().treeScrollTop;
-      setTreeScrollTop(ensureIndexVisible(clamped, currentScroll, paneBodyLines, items.length));
+      setCursorPath(items[clamped]?.path ?? null);
     },
-    [items.length, paneBodyLines, setTreeScrollTop]
+    [items]
   );
 
   // Jump between files that have git changes (`[` / `]`), wrapping around.
@@ -262,23 +300,6 @@ export const WorkspaceFileMode = () => {
   useEffect(() => {
     setRootPath(env.rootPath);
   }, [env]);
-
-  // A mode switch swaps the whole row set (`fullItems` ↔ `diffItems`), so a row index no longer
-  // names the same file — start the cursor at the top, mirroring `open()`. The store resets the
-  // scroll offset along with the mode.
-  useEffect(() => {
-    setCursorIndex(0);
-  }, [mode]);
-
-  // The tree window must stay inside the row set. Rows shrink without a mode switch (a directory
-  // collapse, a git-status refresh dropping changed files) and the pane grows/shortens on resize —
-  // without this the offset outlives the rows and `FileTree` draws blank space. `clampScrollTop`
-  // is the helper for exactly this and had no caller before.
-  useEffect(() => {
-    setCursorIndex((prev) => Math.min(prev, Math.max(0, items.length - 1)));
-    const currentScroll = useWorkspacePanel.getReadonlyState().treeScrollTop;
-    setTreeScrollTop(clampScrollTop(currentScroll, items.length, paneBodyLines));
-  }, [items.length, paneBodyLines, setTreeScrollTop]);
 
   // A **selection** raises the reveal request; the effect below consumes it.
   //
@@ -336,13 +357,12 @@ export const WorkspaceFileMode = () => {
     alignedSelectionRef.current = selectedPath;
     if (alreadyAligned) return;
 
-    setCursorIndex(action.index);
-    const currentScroll = useWorkspacePanel.getReadonlyState().treeScrollTop;
-    setTreeScrollTop(ensureIndexVisible(action.index, currentScroll, paneBodyLines, items.length));
+    // The selection becomes the cursor's path: the row and the window follow from it on render.
+    setCursorPath(selectedPath);
     // A satisfied request is retired here so the post-expand re-run is a no-op
     // instead of expanding again forever.
     if (pendingReveal === selectedPath) consumePendingReveal(selectedPath!);
-  }, [selectedPath, items, isDiffMode, pendingReveal, consumePendingReveal, paneBodyLines, setTreeScrollTop]);
+  }, [selectedPath, items, isDiffMode, pendingReveal, consumePendingReveal]);
 
   /**
    * Hand the selected file to the host's editor.
@@ -486,17 +506,23 @@ export const WorkspaceFileMode = () => {
   /** Tree-pane navigation (arrows expand/select, enter toggles). */
   const handleTreeKey = useCallback(
     (key: Key) => {
+      // Plain cursor moves. The wheel cannot reach this pane — the panel claims the mouse for its
+      // whole lifetime and only the preview decodes the reports — so ↑/↓ here are keys and nothing
+      // else.
       if (key.upArrow) {
-        if (cursorAdmits()) moveCursor(cursorIndex - 1);
+        moveCursor(cursorIndex - 1);
         return;
       }
       if (key.downArrow) {
-        if (cursorAdmits()) moveCursor(cursorIndex + 1);
+        moveCursor(cursorIndex + 1);
         return;
       }
       if (key.rightArrow) {
-        // ←/→ are the only keys a trackpad's horizontal swipe can produce, so they go through the
-        // gesture guard: a swipe must not expand a directory or move focus between the panes.
+        // A trackpad's horizontal swipe reaches a pane as a stream of ←/→ when the wheel is being
+        // translated (the preview), so these go through the gesture guard: a swipe must not expand a
+        // directory or move focus between the panes. Over the tree the mouse is claimed for real, and
+        // the swipe arrives as an SGR report instead — the guard is what covers the hosts where the
+        // mouse modes are unavailable (`MY_AGENT_DISABLE_MOUSE`, a terminal without 1006).
         guardDiscreteKey(() => {
           const current = items[cursorIndex];
           if (!current) return;
@@ -542,17 +568,7 @@ export const WorkspaceFileMode = () => {
         else selectFile(current.path);
       }
     },
-    [
-      cursorIndex,
-      items,
-      moveCursor,
-      handleToggleDir,
-      selectedPath,
-      selectFile,
-      setPaneFocus,
-      cursorAdmits,
-      guardDiscreteKey,
-    ]
+    [cursorIndex, items, moveCursor, handleToggleDir, selectedPath, selectFile, setPaneFocus, guardDiscreteKey]
   );
 
   /**
@@ -672,59 +688,86 @@ export const WorkspaceFileMode = () => {
 
   useWorkspacePanelInput(
     (inputChar, key) => {
+      // A mouse report is text by the time it reaches us (the renderer has no mouse parser). Decode
+      // it here, where a wheel means something: the CONTENT pane scrolls, and only while it has
+      // focus — the tree never scrolls, so a wheel tick over the tree does nothing at all. Clicks and
+      // releases decode to nothing and are dropped. Every other surface is protected one level up
+      // (they used to land in the chat box after `Esc`).
+      const report = isMouseReport(inputChar) ? parseMouseReports(inputChar) : [];
+      if (report.length > 0) {
+        // One report per notch: a fast spin arrives as several in one read, and the content stepper
+        // paces them exactly as it paced the arrow keys this replaced.
+        for (const one of report) {
+          const direction = wheelDirection(one);
+          const vertical = direction === "up" ? -1 : direction === "down" ? 1 : 0;
+          if (vertical === 0 || paneFocus !== "preview") continue;
+          // A zoomed image pans instead of scrolling, exactly as the arrow keys make it behave.
+          if (imageViewActive && imageZoom > 1) {
+            if (cursorAdmits()) panImage(0, vertical);
+          } else {
+            const rows = contentRows();
+            if (rows > 0) scrollActivePane(vertical === 1 ? "down" : "up", rows);
+          }
+        }
+        return;
+      }
+      if (isIncompleteMouseReport(inputChar)) return;
       if (handleGlobalKey(inputChar, key)) return;
       if (paneFocus === "tree") handleTreeKey(key);
       else if (!handleImageZoomKey(inputChar)) handlePreviewKey(key);
     },
     // The quick-open overlay is the other workspace sub-surface: while it is up it owns the keys.
-    { when: !quickOpen }
+    // This is the one surface that receives mouse reports — its file view decodes the wheel.
+    { when: !quickOpen, acceptsMouseReports: true }
   );
 
   return (
-    <Box flexDirection="column" flexGrow={1} width={screenWidth} height={bodyHeight + HEADER_LINES + FOOTER_LINES}>
-      <WorkspaceModeHeader mode={mode} rootPath={rootPath} gitInfo={gitInfo} diffStats={diffStats} />
+    <WorkspaceSizeGate>
+      <Box flexDirection="column" flexGrow={1} width={screenWidth} height={bodyHeight + HEADER_LINES + FOOTER_LINES}>
+        <WorkspaceModeHeader mode={mode} rootPath={rootPath} gitInfo={gitInfo} diffStats={diffStats} />
 
-      {quickOpen ? (
-        <WorkspaceQuickOpen rootPath={rootPath} width={screenWidth} height={bodyHeight} />
-      ) : (
-        <Box flexDirection="row" flexGrow={1} height={bodyHeight} gap={0}>
-          <WorkspacePane active={paneFocus === "tree"} width={treeWidth} height={bodyHeight}>
-            <FileTree
-              items={items}
-              gitStatus={gitStatus}
-              dirStatuses={dirStatuses}
-              rootPath={rootPath}
-              cursorIndex={cursorIndex}
-              selectedPath={selectedPath}
-              scrollTop={treeScrollTop}
-              visibleCount={paneBodyLines}
-              loading={isDiffMode ? gitStatus.size === 0 && treeLoading : treeLoading}
-              emptyLabel={isDiffMode ? "(no changes)" : undefined}
-              diffStats={diffStats?.files ?? null}
-            />
-          </WorkspacePane>
+        {quickOpen ? (
+          <WorkspaceQuickOpen rootPath={rootPath} width={screenWidth} height={bodyHeight} />
+        ) : (
+          <Box flexDirection="row" flexGrow={1} height={bodyHeight} gap={0}>
+            <WorkspacePane active={paneFocus === "tree"} width={treeWidth} height={bodyHeight}>
+              <FileTree
+                items={items}
+                gitStatus={gitStatus}
+                dirStatuses={dirStatuses}
+                rootPath={rootPath}
+                cursorIndex={cursorIndex}
+                selectedPath={selectedPath}
+                scrollTop={treeScrollTop}
+                visibleCount={paneBodyLines}
+                loading={isDiffMode ? gitStatus.size === 0 && treeLoading : treeLoading}
+                emptyLabel={isDiffMode ? "(no changes)" : undefined}
+                diffStats={diffStats?.files ?? null}
+              />
+            </WorkspacePane>
 
-          <WorkspacePane active={paneFocus === "preview"} width={undefined} height={bodyHeight}>
-            <WorkspacePreviewPane
-              mode={mode}
-              rootPath={rootPath}
-              selectedPath={selectedPath}
-              {...(selectedRenamedFrom !== undefined ? { renamedFrom: selectedRenamedFrom } : {})}
-              refreshToken={refreshToken}
-              width={previewWidth - 2}
-              height={paneBodyLines}
-              previewRef={previewRef}
-              diffRef={diffRef}
-            />
-          </WorkspacePane>
+            <WorkspacePane active={paneFocus === "preview"} width={undefined} height={bodyHeight}>
+              <WorkspacePreviewPane
+                mode={mode}
+                rootPath={rootPath}
+                selectedPath={selectedPath}
+                {...(selectedRenamedFrom !== undefined ? { renamedFrom: selectedRenamedFrom } : {})}
+                refreshToken={refreshToken}
+                width={previewWidth - 2}
+                height={paneBodyLines}
+                previewRef={previewRef}
+                diffRef={diffRef}
+              />
+            </WorkspacePane>
+          </Box>
+        )}
+
+        <Box flexShrink={0} height={FOOTER_LINES} paddingX={1}>
+          <Text color={COLORS.muted} dimColor>
+            {jumpNotice ?? editorNotice ?? workspacePanelHint({ edit: canEdit })}
+          </Text>
         </Box>
-      )}
-
-      <Box flexShrink={0} height={FOOTER_LINES} paddingX={1}>
-        <Text color={COLORS.muted} dimColor>
-          {jumpNotice ?? editorNotice ?? workspacePanelHint({ edit: canEdit })}
-        </Text>
       </Box>
-    </Box>
+    </WorkspaceSizeGate>
   );
 };

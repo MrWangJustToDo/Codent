@@ -1,12 +1,80 @@
-/** Keep `index` visible inside a `[scrollTop, scrollTop + visibleCount)` window. */
-export function ensureIndexVisible(index: number, scrollTop: number, visibleCount: number, totalCount: number): number {
+/**
+ * Rows kept between the file tree's cursor and the pane edge.
+ *
+ * A cursor pane has no "how far" to spend, so its only comfort knob is where the window starts
+ * following. Three rows means the window starts sliding when the cursor is **two** rows from the
+ * edge and settles it three in — so the next rows are already on screen when they are needed,
+ * instead of the list moving only after the cursor reached the last drawn row. A tree shorter than
+ * `2 * margin + 1` rows falls back to the edge rule (see {@link ensureIndexVisible}).
+ */
+export const TREE_SCROLL_MARGIN = 3;
+
+/**
+ * The row the first remembered path that `items` contains occupies, or `-1` when this list contains
+ * none of them.
+ *
+ * The tree cursor is remembered as a **path**, not an index: the workspace tree and the changed-files
+ * tree are different row sets, so an index names a different file in each — which is how a mode
+ * switch used to move the cursor off the file the user was reading. A path resolves against whatever
+ * list is current, and the path is never thrown away when a list does not contain it: switching back
+ * returns to that file.
+ *
+ * Several paths are tried in order because the cursor and the selection can disagree (↑/↓ move the
+ * cursor without selecting) and one of them may be missing from the current row set. `-1` is a real
+ * answer — "this list cannot answer" — so the caller decides what to draw instead of silently being
+ * handed row 0, which would read as the highlight jumping to the top of the tree.
+ */
+export function resolveCursorIndex(
+  items: readonly { path: string }[],
+  ...paths: readonly (string | null | undefined)[]
+): number {
+  for (const path of paths) {
+    if (!path) continue;
+    const index = items.findIndex((item) => item.path === path);
+    if (index >= 0) return index;
+  }
+  return -1;
+}
+
+/**
+ * The row to draw for a cursor whose remembered paths this list does not contain.
+ *
+ * `matchedIndex` is {@link resolveCursorIndex}'s answer. When that is `-1` the list cannot name the
+ * file the user was on, so the previous row is held while it still exists — the row is on screen and
+ * the highlight does not move — and the list starts at the top only when it shrank past it. Either
+ * way the result is a row of this list, so the window derived from it always has something to show.
+ */
+export function holdCursorIndex(matchedIndex: number, previousIndex: number, totalCount: number): number {
+  if (matchedIndex >= 0) return matchedIndex;
+  return previousIndex >= 0 && previousIndex < totalCount ? previousIndex : 0;
+}
+
+/**
+ * Keep `index` visible inside a `[scrollTop, scrollTop + visibleCount)` window.
+ *
+ * `margin` makes the window slide EARLY: with a margin of 3 the list starts moving when the cursor
+ * is two rows away from the edge instead of after it has reached the last drawn row. That is what
+ * keeps upcoming rows on screen while the cursor walks the list — without it the user ran out of
+ * visible context and the pane jumped one row at a time at the very edge.
+ *
+ * The margin can never eat the whole window (halved, so the top and bottom pads do not overlap); a
+ * pane too short for it degrades to the edge rule.
+ */
+export function ensureIndexVisible(
+  index: number,
+  scrollTop: number,
+  visibleCount: number,
+  totalCount: number,
+  margin = 0
+): number {
   if (totalCount <= visibleCount) return 0;
   const maxScroll = Math.max(0, totalCount - visibleCount);
-  if (index < scrollTop) return index;
-  if (index >= scrollTop + visibleCount) {
-    return Math.min(index - visibleCount + 1, maxScroll);
-  }
-  return scrollTop;
+  const pad = Math.max(0, Math.min(margin, Math.floor((visibleCount - 1) / 2)));
+  const top = scrollTop + pad;
+  const bottom = scrollTop + visibleCount - 1 - pad;
+  if (index < top) return Math.max(0, Math.min(index - pad, maxScroll));
+  if (index > bottom) return Math.max(0, Math.min(index - visibleCount + 1 + pad, maxScroll));
+  return clampScrollTop(scrollTop, totalCount, visibleCount);
 }
 
 export function clampScrollTop(scrollTop: number, totalLines: number, visibleLines: number): number {

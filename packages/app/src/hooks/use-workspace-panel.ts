@@ -55,7 +55,6 @@ export const useWorkspacePanel = createState(
     mode: "preview" as WorkspaceMode,
     paneFocus: "tree" as WorkspacePaneFocus,
     selectedPath: null as string | null,
-    treeScrollTop: 0,
     quickOpen: null as WorkspaceQuickOpenState | null,
     /**
      * Image preview viewport: zoom level plus the window's position, both axes in [0, 1].
@@ -76,7 +75,6 @@ export const useWorkspacePanel = createState(
         state.mode = "preview";
         state.selectedPath = null;
         state.paneFocus = "tree";
-        state.treeScrollTop = 0;
         state.quickOpen = null;
         state.imageZoom = 1;
         state.imagePanX = 0.5;
@@ -121,25 +119,26 @@ export const useWorkspacePanel = createState(
         state.imagePanY = 0.5;
         state.imageGeometry = null;
       },
+      /**
+       * Switch the right pane between preview and diff.
+       *
+       * Nothing else to reset: the two row sets differ, but the tree cursor is remembered as a
+       * **path** and the window is derived from the row that path resolves to
+       * (`resolveCursorIndex` + `ensureIndexVisible`), so a mode switch re-resolves both by itself.
+       * A stored offset used to live here and had to be reset with the rows — the reset is what left
+       * the selection off-screen on the way into the diff view.
+       */
       setMode: (mode: WorkspaceMode) => {
-        // Preview and diff list *different* row sets (the full tree vs the changed files), so a
-        // window offset does not carry over: an offset from the full tree lands past the end of
-        // the usually-shorter changed-files list and the pane draws blank. Reset it with the rows.
         state.mode = mode;
-        state.treeScrollTop = 0;
       },
       toggleMode: () => {
         state.mode = state.mode === "preview" ? "diff" : "preview";
-        state.treeScrollTop = 0;
       },
       setPaneFocus: (paneFocus: WorkspacePaneFocus) => {
         state.paneFocus = paneFocus;
       },
       togglePaneFocus: () => {
         state.paneFocus = state.paneFocus === "tree" ? "preview" : "tree";
-      },
-      setTreeScrollTop: (scrollTop: number) => {
-        state.treeScrollTop = Math.max(0, scrollTop);
       },
       /** Publish the geometry the preview just rendered with, so panning can size its step. */
       setImageGeometry: (geometry: WorkspaceImageGeometry) => {
