@@ -40,8 +40,28 @@ import type { AcpAgentOptions } from "./options.js";
 import type { SessionUpdate } from "../wire/types.js";
 import type { AgentApp, AgentConnection, AgentContext, ClientCapabilities } from "@agentclientprotocol/sdk";
 
+/** What a host needs from this package: the app to serve, and the teardown to await before exiting. */
+export interface AcpHost {
+  app: AgentApp;
+  /**
+   * Tear down every open session and report when that is done.
+   *
+   * Closing the transport ends the turns; it does NOT release what a session owns (the disk session
+   * lock, extensions, the per-session env). Only `closeAll` does, and it is async. A host that exits
+   * right after `connection.close()` therefore leaves `<id>.session.lock` on disk with a fresh
+   * heartbeat mtime, and the next process refuses to resume that session until the lock TTL expires.
+   * Await this before `process.exit`.
+   */
+  drain: () => Promise<void>;
+}
+
 /** Create the ACP agent app (handlers registered; call `connect(stream)` to serve). */
 export function createAcpAgent(options: AcpAgentOptions): AgentApp {
+  return createAcpHost(options).app;
+}
+
+/** Create the app together with the teardown an exit path has to await. */
+export function createAcpHost(options: AcpAgentOptions): AcpHost {
   const app = createAgentApp({ name: AGENT_NAME });
   const rootPath = resolveRoot(options.rootPath);
   const version = options.version ?? DEFAULT_VERSION;
@@ -119,19 +139,30 @@ export function createAcpAgent(options: AcpAgentOptions): AgentApp {
     config: createConfigSelectors({ options, emit }),
   };
 
+  // Chained, not memoized: the connection close and an exit path both call this, and the LATER caller
+  // must wait for the drain already in flight — `closeAll` marks a bridge closed before it awaits its
+  // teardown, so a concurrent second call would find nothing to do and return while the first is still
+  // releasing the session (the exit path then leaves early, which is the bug this drain exists to
+  // prevent). Chaining also keeps it correct across a reconnect: a fresh call always covers the
+  // sessions that exist now.
+  let draining: Promise<void> = Promise.resolve();
+  const drain = (): Promise<void> => {
+    draining = draining.then(() => bridges.closeAll()).catch(() => undefined);
+    return draining;
+  };
+
   app.onConnect((conn) => {
     connection = conn;
     // The client is gone: no pending dialog can be answered. Settle them, end the turns and
     // release the per-session runtimes rather than leaving sessions parked on an approval nobody
     // will ever send.
-    void conn.closed.then(() => bridges.closeAll()).catch(() => undefined);
+    void conn.closed.then(drain).catch(() => undefined);
   });
-
   registerHandshake(ctx);
   const sessions = registerSessionRequests(ctx);
   registerSessionFork(ctx, sessions);
   registerConfigOptionRequests(ctx);
   registerPromptTurns(ctx);
 
-  return app;
+  return { app, drain };
 }

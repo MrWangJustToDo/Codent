@@ -231,7 +231,17 @@ const app = createAcpAgent(options);       // register handlers, then `app.conne
 
 `createAcpAgent({ host, defaults, rootPath })` accepts any `AgentSessionHost`, so a host that is
 remote (`--remote-session`) can be served over ACP too. `runAcpAgentStdio(options)` wires the stdio
-transport and returns the live connection (the caller owns process teardown). The rest of the
+transport and returns `{ connection, drain }`.
+
+**Await `drain()` before exiting.** `connection.close()` ends the transport only — each open session
+still owns its disk session lock (`<id>.session.lock`), its extensions and its per-session env, and
+only the session teardown releases them. A host that calls `process.exit` right after `close()` leaves
+the lock on disk with a fresh heartbeat, so the next process refuses that session as "open in another
+process" until the lock TTL expires; both entry points (`codent acp` and `codent-acp`) therefore await
+it, bounded, before leaving. `createAcpHost(options)` is the same app plus that `drain`, for an
+in-process host that needs the same ordering.
+
+The rest of the
 package surface is the mapping helpers (`promptBlocksToContent`, `toolCallInfo`, `mapAcpMcpServers`,
 `createAcpClientEnv`, `paginateSessions`, …), exported so a validator or a sibling host can exercise
 them without a transport.

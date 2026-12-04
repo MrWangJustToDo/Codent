@@ -8,18 +8,31 @@
 
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 
-import { createAcpAgent } from "../agent/app.js";
+import { createAcpHost } from "../agent/app.js";
 
 import type { AcpAgentOptions } from "../agent/options.js";
 import type { AgentConnection } from "@agentclientprotocol/sdk";
 
+/** The live stdio connection plus the teardown its caller must await before exiting. */
+export interface AcpStdioConnection {
+  connection: AgentConnection;
+  /**
+   * Settle every open session (lock release, extensions, per-session env).
+   *
+   * `connection.close()` only ends the transport; a host that exits straight after it leaves the
+   * disk session lock behind with a fresh heartbeat, so the next process cannot resume that session
+   * until the TTL expires.
+   */
+  drain: () => Promise<void>;
+}
+
 /**
  * Serve an ACP agent over stdio. Returns the live connection.
  *
- * The caller (a bin entry) owns process teardown; this only wires the transport.
+ * The caller (a bin entry) owns process teardown: close the transport, `await drain()`, then exit.
  */
-export function runAcpAgentStdio(options: AcpAgentOptions): AgentConnection {
-  const app = createAcpAgent(options);
+export function runAcpAgentStdio(options: AcpAgentOptions): AcpStdioConnection {
+  const { app, drain } = createAcpHost(options);
   const input = new ReadableStream<Uint8Array>({
     start(controller) {
       const onData = (chunk: Buffer): void => {
@@ -53,5 +66,5 @@ export function runAcpAgentStdio(options: AcpAgentOptions): AgentConnection {
     if (error.code === "EPIPE") return;
     process.stderr.write(`[codent-acp] stdout error: ${error.message}\n`);
   });
-  return app.connect(ndJsonStream(output, input));
+  return { connection: app.connect(ndJsonStream(output, input)), drain };
 }

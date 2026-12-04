@@ -9,14 +9,14 @@
  * exercises the mapping helpers without a transport.
  */
 
-export { createAcpAgent } from "./agent/app.js";
+export { createAcpAgent, createAcpHost, type AcpHost } from "./agent/app.js";
 export {
   type AcpAgentOptions,
   type AcpAgentDefaults,
   type AcpClientEnvFactoryContext,
   type AcpSessionRuntime,
 } from "./agent/options.js";
-export { runAcpAgentStdio } from "./transport/stdio.js";
+export { runAcpAgentStdio, type AcpStdioConnection } from "./transport/stdio.js";
 export {
   DEFAULT_SESSION_PAGE_SIZE,
   decodeCursor,

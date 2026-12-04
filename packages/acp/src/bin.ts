@@ -13,6 +13,14 @@ import { runAcpAgentStdio } from "./transport/stdio.js";
 
 const requireFromBin = createRequire(import.meta.url);
 
+/**
+ * How long a shutdown waits for the sessions to settle before leaving anyway.
+ *
+ * Generous for a local teardown (stop the run, drain the writer, drop the lock) and short enough
+ * that a client's kill never turns into a hang on a wedged session.
+ */
+const SHUTDOWN_DRAIN_MS = 2_000;
+
 /** The standalone bin's own package version, reported as `agentInfo.version`. */
 function acpVersion(): string {
   try {
@@ -128,14 +136,22 @@ async function main(): Promise<void> {
     ...(flags.extensionDirs ? { extensionDirs: flags.extensionDirs } : {}),
     ...(flags.mcpConfigPath ? { mcpConfigPath: flags.mcpConfigPath } : {}),
   });
-  const connection = runAcpAgentStdio(options);
+  const { connection, drain } = runAcpAgentStdio(options);
 
-  const shutdown = (): void => {
-    try {
-      connection.close();
-    } catch {
-      // ignore
-    }
+  /**
+   * Leave only after the sessions are torn down.
+   *
+   * `connection.close()` ends the transport; the sessions still own their disk lock, their
+   * extensions and their per-session env, and only `drain()` releases those. Exiting on the
+   * transport close alone left `<id>.session.lock` on disk with a fresh heartbeat mtime, so the next
+   * process (an editor's next launch, or `codent --resume`) refused the session as "open in another
+   * process" for the full TTL — a client closing a tab made that conversation unresumable.
+   */
+  const finish = async (): Promise<void> => {
+    await Promise.race([
+      drain().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_DRAIN_MS).unref?.()),
+    ]);
     // Let the JSON-RPC transport flush its last frame before exiting. `process.exit()` truncates
     // stdout, which a client can see as a dropped final response.
     let exited = false;
@@ -152,6 +168,19 @@ async function main(): Promise<void> {
       exit();
     }
   };
+
+  // A signal, stdin EOF and EPIPE can all land within the same turn: exactly one of them owns the exit.
+  let shuttingDown = false;
+  const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      connection.close();
+    } catch {
+      // ignore
+    }
+    void finish();
+  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   process.stdin.on("end", shutdown);
@@ -162,6 +191,9 @@ async function main(): Promise<void> {
   });
 
   await connection.closed.catch(() => undefined);
+  // The normal path (stdin ended without a signal) reaches here first: drain before returning, so
+  // `main` returning does not race the lock release.
+  await drain().catch(() => undefined);
 }
 
 main().catch((error: unknown) => {

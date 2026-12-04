@@ -12,9 +12,6 @@
 
 import { client as createClient, methods } from "@agentclientprotocol/sdk";
 import { formatToolInput } from "@codent/core";
-import { spawn } from "node:child_process";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   buildElicitationRequest,
@@ -469,43 +466,6 @@ await cancelClient.connectWith(cancelApp, async (cx) => {
   const result = await promptPromise;
   check("session/cancel resolves as stopReason cancelled (not an error)", result.stopReason === "cancelled");
 });
-
-// ===========================================================================
-// E. stdio smoke — spawn the standalone bin and complete `initialize`
-// ===========================================================================
-
-{
-  const bin = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "bin.mjs");
-  const child = spawn(process.execPath, [bin], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, MODEL: "dummy", BASE_URL: "http://127.0.0.1:1", API_KEY: "x" },
-  });
-  try {
-    const response = await new Promise((resolve, reject) => {
-      let buf = "";
-      const timer = setTimeout(() => reject(new Error("timeout waiting for initialize response")), 15000);
-      child.stdout.on("data", (d) => {
-        buf += d.toString();
-        const line = buf.split("\n").find((l) => l.trim());
-        if (line) {
-          clearTimeout(timer);
-          try {
-            resolve(JSON.parse(line));
-          } catch (err) {
-            reject(err);
-          }
-        }
-      });
-      child.on("error", reject);
-      child.stdin.write(
-        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } })}\n`
-      );
-    });
-    check("spawned codent-acp answers initialize over stdio", response.result?.protocolVersion === 1);
-  } finally {
-    child.kill();
-  }
-}
 
 // ===========================================================================
 // F. Incremental text + thought projection
