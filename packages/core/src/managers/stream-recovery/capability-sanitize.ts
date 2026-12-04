@@ -23,7 +23,14 @@ const ALL_MULTIMODAL_PART_TYPES: ReadonlySet<MultimodalPartType> = new Set(MULTI
  * @returns true when a strip was armed (the model lacks at least one modality).
  */
 export function armCapabilityStrip(managed: ManagedAgent, messages?: Array<UIMessage | ModelMessage>): boolean {
-  const drop = unsupportedMultimodalPartTypes(managed.usage ?? null);
+  const declared = unsupportedMultimodalPartTypes(managed.usage ?? null);
+  // Never NARROW an already-widened set. `tryCapabilitySanitizeRetry` drops every multimodal type
+  // after a rejection, and a reactive compact that follows re-arms this function; replacing the set
+  // with the declared capabilities put the media back on the retry, while the one-shot flag
+  // (`multimodalStripAttempted`) refused to widen it again. The union keeps the retry possible.
+  const existing = managed.run.getWireDropPartTypes();
+  const drop = new Set(declared);
+  if (existing) for (const type of existing) drop.add(type);
   if (drop.size === 0) {
     managed.run.setWireDropPartTypes(null);
     return false;

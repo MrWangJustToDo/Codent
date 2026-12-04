@@ -14,6 +14,7 @@
  * matches and rendered content; logs are streamed line by line, so file size is not a search bound.
  */
 
+import { isAbortError } from "../../../../runtime-types/abort.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { isCompactionSummaryUIMessage } from "../../../compaction/compaction-summary.js";
 import {
@@ -100,6 +101,8 @@ export interface SearchHistoryOptions {
   limit: number;
   /** Session to exclude unless `sessionId` explicitly names it. */
   excludeSessionId?: string;
+  /** Stop the scan when the run is cancelled. */
+  signal?: AbortSignal;
 }
 
 export interface SearchHistoryResult {
@@ -236,7 +239,8 @@ export async function readSessionMessageWindow(
   env: ResolvedCoreEnv,
   sessionId: string,
   offset: number,
-  limit: number
+  limit: number,
+  signal?: AbortSignal
 ): Promise<{ messages: SessionMessage[]; total: number }> {
   let path: string;
   try {
@@ -253,7 +257,7 @@ export async function readSessionMessageWindow(
   const end = offset + limit;
 
   try {
-    for await (const line of iterateLogLines(env.fs, path)) {
+    for await (const line of iterateLogLines(env.fs, path, signal)) {
       const message = line.message;
       if (!message) continue;
       let index = indexById.get(message.id);
@@ -269,7 +273,9 @@ export async function readSessionMessageWindow(
         windowMessages.set(index, mergeFoldedMessage(previous, message, line.messageUpdatedAt));
       }
     }
-  } catch {
+  } catch (error) {
+    // The user stopping the read is not an unreadable log.
+    if (isAbortError(error, signal)) throw error;
     // A log that vanished or became unreadable is an empty window rather than a raw IO error.
     return { messages: [], total: 0 };
   }
@@ -351,7 +357,8 @@ async function searchSessionStream(
   query: string,
   roles: readonly string[],
   timeWindow: { since?: number; until?: number },
-  collect: (match: HistoryMatch) => boolean
+  collect: (match: HistoryMatch) => boolean,
+  signal?: AbortSignal
 ): Promise<{ total: number; collected: number; exhausted: boolean }> {
   const path = getJournalPath(sessionId);
   if (!(await env.fs.exists(path))) return { total: 0, collected: 0, exhausted: false };
@@ -364,7 +371,7 @@ async function searchSessionStream(
   let nextIndex = 0;
   let summaryBoundaryIndex = 0;
 
-  for await (const line of iterateLogLines(env.fs, path)) {
+  for await (const line of iterateLogLines(env.fs, path, signal)) {
     const message = line.message;
     if (!message) continue;
     let index = indexById.get(message.id);
@@ -465,7 +472,8 @@ export async function searchHistory(env: ResolvedCoreEnv, options: SearchHistory
         query,
         roles,
         { since: options.since, until: options.until },
-        collect
+        collect,
+        options.signal
       );
       total += found.total;
       // A session with more matches than the candidate cap means the result list is incomplete,
@@ -474,7 +482,9 @@ export async function searchHistory(env: ResolvedCoreEnv, options: SearchHistory
       // The ceiling is global, not per session: once `collect` refused a match, scanning the other
       // ~200 logs can only burn CPU (it used to, because the refusal was ignored here too).
       if (found.exhausted) break;
-    } catch {
+    } catch (error) {
+      // The user stopping the search is not a skipped log.
+      if (isAbortError(error, options.signal)) throw error;
       // A log can vanish or become unreadable between enumeration and read (remote/HTTP, delete
       // race). Skip that session rather than failing the whole search.
       truncated = true;

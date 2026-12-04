@@ -46,7 +46,8 @@ export interface FinalizeSubagentTaskInput {
    */
   loopStopped?: boolean;
   maxIterations: number;
-  maxOutputLength?: number;
+  /** Character budget for the returned summary; `SUBAGENT_NO_TRUNCATE` keeps it whole. */
+  maxOutputLength: number;
   runStartedAt: number;
   /** Caller abort reason (pre-fork parent run); the child's own reason is read as a fallback. */
   abortReason?: unknown;

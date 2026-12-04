@@ -141,7 +141,7 @@ export class ToolApprovalTable {
  * Derive the approval table from UIMessage approval parts.
  *
  * Approval state is not stored separately: the message log is the source of
- * truth and this reconstructs the table on load. `approvalTimes` (toolCallId →
+ * truth and this reconstructs the table on load. `approvalTimes` (approvalId →
  * epoch ms) carries the real decision time recorded in the log; when absent,
  * `now` is used.
  */

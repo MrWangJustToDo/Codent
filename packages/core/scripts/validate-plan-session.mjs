@@ -215,4 +215,45 @@ assert.equal(stuck.shouldAutoApproveTools(), false);
   assert.equal(persists, beforeRestore, "hydrating from disk must not write its own partial state");
 }
 
+// A persisted `todosSeeded:true` is a CLAIM; the live list is the evidence. The approval exemption
+// must not outlive the list it was granted for.
+{
+  const planState = (todosSeeded) => ({
+    phase: "executing",
+    planMarkdown: "## Plan",
+    steps: [{ step: 1, text: "One" }],
+    enabledAt: 1,
+    todosSeeded,
+    preservedExistingTodos: false,
+    planFilePath: null,
+  });
+
+  const empty = new TodoManager();
+  const emptyController = new PlanModeController({ getTodoManager: () => empty });
+  emptyController.restoreState(planState(true));
+  assert.equal(emptyController.getState().todosSeeded, false, "a claim with no live list is not seeded");
+  assert.equal(emptyController.shouldAutoApproveTools(), false, "…and must not auto-approve");
+
+  const unrelated = new TodoManager();
+  unrelated.update([{ content: "Something else", status: "pending", priority: "medium" }], "My list");
+  const unrelatedController = new PlanModeController({ getTodoManager: () => unrelated });
+  unrelatedController.restoreState(planState(true));
+  // Simulate adoption overwriting the binding with the persisted `todoPlanBound:false`.
+  unrelated.restoreTodos(unrelated.getItems(), { planBound: false });
+  unrelatedController.reapplyTodoBinding();
+  assert.equal(unrelated.getSource(), "agent", "an unrelated list is not bound by the claim");
+  assert.equal(unrelatedController.shouldAutoApproveTools(), false);
+  assert.equal(unrelated.isAutoClearEnabled(), true, "no evidence re-opens auto-clear");
+
+  const legacy = new TodoManager();
+  legacy.update([{ content: "One", status: "completed", priority: "medium" }], "Plan");
+  legacy.restoreTodos(legacy.getItems(), { planBound: false });
+  const legacyController = new PlanModeController({ getTodoManager: () => legacy });
+  legacyController.restoreState(planState(true));
+  legacyController.reapplyTodoBinding();
+  assert.equal(legacy.getSource(), "plan", "step-content match repairs the lost legacy binding");
+  assert.equal(legacyController.shouldAutoApproveTools(), true);
+  assert.equal(legacy.isAutoClearEnabled(), false, "a seeded plan keeps auto-clear off");
+}
+
 console.log("validate:plan-session OK");

@@ -112,7 +112,20 @@ const ALLOWED_EDGES = {
   "managers → env": { mode: "allow", reason: "CoreEnv access" },
 
   // agent is the domain layer: it owns tools, compaction, subagents, extensions.
-  "agent → models": { mode: "allow", reason: "token estimation, capability utils, side queries" },
+  "agent → models": {
+    mode: "allow",
+    reason:
+      "token estimation, capability/reasoning types, the prompt-cache boundary constant, and the side-query adapter. Each target is a leaf that does not import agent/.",
+    onlyTargets: [
+      "types",
+      "estimate-image-tokens",
+      "max-tokens-option",
+      "cache/prompt-cache",
+      "adapter/side-text-query",
+      "adapter/adapter-factory",
+      "config/model-connection",
+    ],
+  },
   "agent → runtime-types": { mode: "allow", reason: "shared status + payload types" },
   "agent → utils": { mode: "allow", reason: "ids, emitters" },
   "agent → env": { mode: "allow", reason: "CoreEnv access" },

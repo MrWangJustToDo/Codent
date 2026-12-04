@@ -8,6 +8,8 @@
  * verdict. This ledger is the shared per-call outcome.
  */
 
+import { isInterceptorTimedOut } from "../agent-event-bus";
+
 import type { ExtensionRunner } from "./runner.js";
 import type { ToolBeforeEvent } from "./types.js";
 
@@ -51,7 +53,11 @@ export async function emitToolBeforeHook(
   // `failed` is checked independently of `skip`: the timeout path sets BOTH, and it must still name
   // the failure reason rather than look like a deliberate extension veto.
   const failed = event.handlerError === true;
-  const reason = event.reason ?? (failed ? TOOL_GATE_FAILED_REASON : undefined);
+  // A timed-out handler keeps running after the bus rolled its writes back, so it can write
+  // `event.reason` a second time; reading that would report the extension's own stray text as the
+  // veto. Ignore the field for the whole timed-out chain and name the gate failure.
+  const timedOut = isInterceptorTimedOut(event);
+  const reason = timedOut ? TOOL_GATE_FAILED_REASON : (event.reason ?? (failed ? TOOL_GATE_FAILED_REASON : undefined));
   return {
     skip: event.skip === true || failed,
     ...(reason !== undefined ? { reason } : {}),

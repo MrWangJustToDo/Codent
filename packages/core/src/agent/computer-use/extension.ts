@@ -316,20 +316,94 @@ function isScreenshotContent(parts: ContentPart[]): boolean {
 /**
  * Drop the images from a screenshot result, keeping its text line.
  *
- * Memoized per input message. The transform runs on every model call, and without the memo each
- * call re-decoded every already-elided tool payload (`readParts` → `JSON.parse` of a full
- * JPEG-in-JSON string) and re-encoded it: ~5 MB of parse per call in a 50-screenshot session, plus
- * a second chance to drift the prefix by a byte. The elided form depends only on the message, and
- * the window only ever moves forward — a message cannot become visible again after it was elided —
- * so caching it is safe.
+ * Memoized so the transform does not re-decode every already-elided tool payload (`readParts` →
+ * `JSON.parse` of a full JPEG-in-JSON string) and re-encode it on every model call: ~5 MB of parse
+ * per call in a 50-screenshot session, plus a second chance to drift the prefix by a byte.
+ *
+ * The input message object is NOT a stable key: `message-transform` clones the whole wire
+ * (`cloneModelMessage`) before each transformer, so object identity is fresh every call. The
+ * tool-call id is not a key either: provider ids are request-scoped and reused (`call_0`), and this
+ * cache is process-wide — keying by id alone served an old call's text line to a new call. The key
+ * is id + a 64-bit content hash (+ length), and only the ELIDED message is stored: keeping the
+ * source would pin up to 256 full base64 payloads for the process life.
  */
-const elidedByMessage = new WeakMap<ModelMessage, ModelMessage>();
+const MAX_ELIDED_SCREENSHOTS = 256;
+interface ElidedScreenshot {
+  /** The content the entry was built from; a hit must match it (arrays are compared by identity). */
+  readonly sourceContent: ModelMessage["content"];
+  /** The elided message (small — no images), returned by reference for byte-stable prefixes. */
+  readonly elided: ModelMessage;
+}
+const elidedByScreenshot = new Map<string, ElidedScreenshot>();
+
+/** Two independent 32-bit FNV-style accumulators: a collision needs both to agree. */
+function hashContent(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 16777619);
+    h2 = Math.imul(h2 ^ code, 2246822519);
+  }
+  return `${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+function screenshotMemoKey(message: ModelMessage): string | undefined {
+  if (message.role !== "tool") return undefined;
+  const id = message.toolCallId ?? "";
+  // Non-content fields are part of the identity: a reused `call_0` with the same text but a
+  // different name/error must not borrow the other message's row fields.
+  const meta = `${message.name ?? ""}\u0000${String((message as { error?: unknown }).error ?? "")}`;
+  const content = message.content;
+  if (typeof content === "string") return `${id}\u0000${meta}\u0000s${content.length}\u0000${hashContent(content)}`;
+  if (Array.isArray(content)) {
+    // Only the parts that SURVIVE elision matter (text), plus the shape: hashing image payloads
+    // would re-cost the very parse this cache avoids, and two different screenshots elide to the
+    // same text line anyway.
+    const parts = content as ContentPart[];
+    const signature = parts
+      .map((part) => {
+        if (part?.type === "image") return "i";
+        if (part?.type === "text") return `t${String((part as { content?: unknown }).content ?? "")}`;
+        return `?${String(part?.type)}`;
+      })
+      .join("\u0001");
+    return `${id}\u0000${meta}\u0000a${parts.length}\u0000${hashContent(signature)}`;
+  }
+  return `${id}\u0000${meta}\u0000${typeof content}`;
+}
+
+/** Cheap image-presence probe: avoids re-parsing a string payload that is already elided. */
+function contentHasImage(content: ModelMessage["content"]): boolean {
+  if (Array.isArray(content)) return content.some((part) => part?.type === "image");
+  if (typeof content === "string") {
+    return content.includes('"type":"image"') || content.includes('"type": "image"');
+  }
+  return false;
+}
 
 function stripMessageImages(message: ModelMessage): ModelMessage {
-  const memoized = elidedByMessage.get(message);
-  if (memoized) return memoized;
+  // Already blinded (or not a screenshot shape): return the message ITSELF, preserving identity
+  // and bytes — that is what the prefix cache compares.
+  if (!contentHasImage(message.content)) return message;
+
+  const key = screenshotMemoKey(message);
+  if (key === undefined) return elideMessageImages(message);
+
+  const cached = elidedByScreenshot.get(key);
+  if (cached && cached.sourceContent === message.content) {
+    // Touch for LRU eviction order.
+    elidedByScreenshot.delete(key);
+    elidedByScreenshot.set(key, cached);
+    return cached.elided;
+  }
+
   const elided = elideMessageImages(message);
-  elidedByMessage.set(message, elided);
+  elidedByScreenshot.set(key, { sourceContent: message.content, elided });
+  if (elidedByScreenshot.size > MAX_ELIDED_SCREENSHOTS) {
+    const oldest = elidedByScreenshot.keys().next().value;
+    if (oldest !== undefined) elidedByScreenshot.delete(oldest);
+  }
   return elided;
 }
 

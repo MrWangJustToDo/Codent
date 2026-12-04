@@ -800,8 +800,10 @@ export class ManagedAgent {
         if (store) void store.releaseReservation(sessionId).catch(() => undefined);
       },
       onCommit: () => {
-        // The generation is the lease's boundary: a commit advances it exactly once, including the
-        // bootstrap claim and a new session. `clearMessages` deliberately does not.
+        // A generation bump invalidates anything holding the previous transcript. Both this and
+        // `onAdopt` may bump during one switch (restore adopts, then commits); that is deliberate —
+        // the value is only ever compared for EQUALITY by stale-run guards, never used as a delta
+        // counter, and skipping either bump would let a late writer append to the wrong transcript.
         this.getUI()?.advanceSessionGeneration();
       },
       onAdopt: (_sessionId, uiMessages) => {
@@ -1007,6 +1009,9 @@ export class ManagedAgent {
         getSessionStore: () => this.getSessionStore(),
         awaitPersistIdle: () => this.session.awaitPersistIdle(),
         getTranscriptMessages: () => this.getUI()?.getMessages() ?? [],
+        advanceSessionGeneration: () => {
+          this.getUI()?.advanceSessionGeneration();
+        },
         // Cross-process exclusivity after a commit: `/new` never passes through the restore read,
         // so the session it just created would otherwise stay unlocked while another process could
         // resume it. Idempotent for the restore path (it already holds the id).
@@ -1256,8 +1261,10 @@ export class ManagedAgent {
     const repaired = event === "reset" || event === "teardown" || (event === "compaction-end" && !this.getError());
     // A completed turn's VERDICT is final: a projection rebuild must not rewrite it as a fault or a
     // cancel (the transition path's `interrupt` already refuses). Same shared predicate, so the two
-    // write paths cannot disagree. A write that moves to a NON-terminal axis (`running` for the next
-    // turn, `idle` for a reset) is a new run, not a rewrite, and stays allowed.
+    // write paths cannot disagree. A NON-terminal write (`running` for the next turn) is a new run
+    // and stays allowed after a normal completion; after a settled FAULT (`error`/`aborted`) even a
+    // bare `running`/`idle` carries no outcome, `coerceSettledOutcome` keeps the fault, and the only
+    // escape is `event: "reset"` (the `repaired` escape above).
     const rewritesCompletion =
       isSettledCompletion(this.agentState) && (next.outcome === "error" || next.outcome === "aborted");
     if (!repaired && (rewritesCompletion || coerceSettledOutcome(this.agentState, next.outcome) !== next.outcome)) {
@@ -1808,7 +1815,15 @@ export class ManagedAgent {
     this.usage.setEventBus(bus);
     this.streamHub.setEventBus(bus);
     this.planMode.setEventBus(bus);
-    this.getTodoManager()?.setEventBus(bus);
+    const todoManager = this.getTodoManager();
+    if (todoManager) {
+      todoManager.setEventBus(bus);
+    } else {
+      // A subagent has no TodoManager, but `session:todos` is a retained channel for every session.
+      // Without a provider a default `subscribe()` warns ("declared retained but no provider") and
+      // never receives an initial frame; an empty list is the truthful snapshot.
+      bus.retain("session:todos", () => ({ items: [], title: null }));
+    }
     this.chatController?.setEventBus(bus);
     bus.retain("agent:state", () => this.getL1State());
     bus.retain("session:mode", () => this.readModeProjection());
@@ -3781,8 +3796,9 @@ export class ManagedAgent {
     // release", which every other entry point rejects.
     if (this.destroyed) return;
     ui?.setToolPresentationResolver((name) => this.getToolPresentation(name));
-    // The display fallback is keyed by name; only a core implementation's schema may drive it.
-    ui?.setToolBuiltinResolver((name) => this.toolService.isBuiltinImplementation(name));
+    // The display fallback is keyed by name; only a core implementation (or an unregistered
+    // historical name, "cannot tell") may drive it. One predicate with `AgentSession.isBuiltinTool`.
+    ui?.setToolBuiltinResolver((name) => this.isBuiltinTool(name));
     this.runnerWiring.setUIChannel(ui);
   }
 }

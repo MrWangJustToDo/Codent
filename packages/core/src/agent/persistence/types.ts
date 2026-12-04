@@ -243,7 +243,7 @@ export interface SessionData {
    */
   forkedFrom?: string;
   /**
-   * Derived, non-persisted approval decision timestamps (toolCallId → epoch ms),
+   * Derived, non-persisted approval decision timestamps (approvalId → epoch ms),
    * reconstructed on load by folding the message timestamps. Never serialized
    * into the log's `state` snapshot (see {@link SessionStateFields}).
    */

@@ -8,6 +8,8 @@
 import { errorMessage } from "../../utils/errors.js";
 
 import type { SessionTranscriptPort } from "../../runtime-types/session-runtime.js";
+import type { SessionData } from "../persistence/types.js";
+import type { UIMessage } from "@tanstack/ai";
 
 /**
  * Force the leaving transcript onto disk before the switch replaces it (`awaitPersistIdle` only
@@ -40,4 +42,54 @@ export async function flushLeavingTranscript(
   }
   warn("failed to persist the leaving session before switching", { error: failure });
   return false;
+}
+
+/**
+ * The load half's read, kept beside the flush so the transaction file reads as ordering.
+ *
+ * `beginRestore` enters the claimed target's read/restore phase; `pauseWrites` stops the target's
+ * model/effort setters from writing into the departure; `endSessionRestore` must run even when the
+ * read throws (a failed load is recovered by re-opening the departure).
+ */
+export async function restoreTargetSession(
+  transcript: SessionTranscriptPort,
+  sessionId: string,
+  lease: { beginRestore(): void }
+): Promise<SessionData> {
+  lease.beginRestore();
+  transcript.beginSessionRestore?.();
+  transcript.sessionPersistence.pauseWrites?.();
+  try {
+    return await transcript.sessionPersistence.restore(sessionId);
+  } catch (error) {
+    // No adoption ⇒ the commit never released the pause; release it before recovery.
+    transcript.sessionPersistence.resumeWrites?.();
+    throw error;
+  } finally {
+    transcript.endSessionRestore?.();
+  }
+}
+
+/**
+ * Re-assert the parked interaction state from the LIVE transcript.
+ *
+ * `SessionData.uiMessages` is refreshed only on persist, so a failure before the leaving flush can
+ * leave it behind the channel (the very approval / question the re-assert is for). Best-effort: the
+ * caller still receives the original failure.
+ */
+export function reassertLiveInteraction(
+  transcript: SessionTranscriptPort,
+  sync: ((messages: UIMessage[]) => void) | undefined,
+  fallback?: UIMessage[]
+): void {
+  try {
+    const live = transcript.getSessionData();
+    const transcriptMessages = transcript.getTranscriptMessages?.();
+    const messages =
+      transcriptMessages && transcriptMessages.length > 0 ? transcriptMessages : (live?.uiMessages ?? fallback);
+    if (messages) sync?.(messages);
+    transcript.refreshState();
+  } catch {
+    // Best-effort.
+  }
 }

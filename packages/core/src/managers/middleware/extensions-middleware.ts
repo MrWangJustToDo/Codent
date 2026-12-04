@@ -49,7 +49,7 @@ export interface ExtensionsMiddlewareDeps {
    * below (deferred start, argument-rewrite refusal) belong to the built-in implementation only.
    * Absent in standalone harnesses; those fall back to the static name check.
    */
-  isBuiltinTool?: (toolName: string) => boolean;
+  isIncumbentTool?: (toolName: string) => boolean;
 }
 
 /**
@@ -61,14 +61,14 @@ export interface ExtensionsMiddlewareDeps {
  * rewrite would be silently ignored by the run while the model believes it took effect.
  */
 function canRewriteArgs(deps: ExtensionsMiddlewareDeps, toolName: string): boolean {
-  if (isBuiltinTask(deps, toolName)) return false;
+  if (isIncumbentTask(deps, toolName)) return false;
   return deps.isApprovalGated?.(toolName) !== true;
 }
 
 /** The built-in `task` — not an extension tool that happens to carry the same name. */
-function isBuiltinTask(deps: ExtensionsMiddlewareDeps, toolName: string): boolean {
+function isIncumbentTask(deps: ExtensionsMiddlewareDeps, toolName: string): boolean {
   if (toolName !== BUILTIN_TOOL_NAMES.task) return false;
-  return deps.isBuiltinTool?.(toolName) ?? true;
+  return deps.isIncumbentTool?.(toolName) ?? true;
 }
 
 export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): ChatMiddleware<ToolRunContext> {
@@ -89,7 +89,7 @@ export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): Chat
       // A pre-forked `task` emits its own start when it is admitted (see task-prefork);
       // emitting here too would start the row's clock while a queued run still waits.
       const deferStart =
-        isBuiltinTask(deps, hookCtx.toolName) && deps.isTaskToolStartDeferred?.(hookCtx.toolCallId) === true;
+        isIncumbentTask(deps, hookCtx.toolName) && deps.isTaskToolStartDeferred?.(hookCtx.toolCallId) === true;
       if (!deferStart) {
         deps.emitEvent?.("agent:tool-start", {
           tool_name: hookCtx.toolName,

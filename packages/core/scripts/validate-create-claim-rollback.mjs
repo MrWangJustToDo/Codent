@@ -85,6 +85,21 @@ try {
   );
   assert.equal(manager.getAgents().length, 1, "the refused agent is removed from the registry");
   assert.equal(manager.getAgents()[0].id, first.id);
+
+  // A duplicate id is refused at `agents.register`, AFTER `buildManagedAgent` has already called
+  // `setEventBus` on the LIVE agent's shared scope. `retain()` is one-provider-per-type, so the
+  // failed build replaced the live agent's retained projections with closures over its own
+  // disposed state; the catch must rebind them (and republish state/mode).
+  await assert.rejects(
+    () => manager.createManagedAgent(config, undefined, first.id),
+    /already registered|already exists|duplicate/i,
+    "a duplicate agent id is refused"
+  );
+  assert.equal(manager.getAgents().length, 1, "the refused duplicate is not registered");
+  assert.equal(manager.getAgent(first.id), first, "the live agent is untouched");
+  const retained = manager.of(first.id).retainedValue("agent:state");
+  assert.equal(retained?.name, first.name, "retained state still describes the LIVE agent");
+  assert.notEqual(retained?.state.lifecycle, "destroyed", "the failed build did not leave a destroyed snapshot");
 } finally {
   manager.reset();
   await manager.settleTeardowns();

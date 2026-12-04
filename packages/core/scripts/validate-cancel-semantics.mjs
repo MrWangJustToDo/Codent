@@ -230,6 +230,29 @@ const CATCHER_TOOLS = [
     ],
   },
   {
+    file: "agent/tools/builtin/session/search-tool.ts",
+    name: "session_search",
+    marker: "cancelled",
+    evidence: [
+      [/cancelled: true/, "settles its own abort with `cancelled: true` instead of throwing"],
+      [/isAbortError\(/, "classifies the abort through the shared predicate"],
+      [/signal: abortSignal/, "passes the run's signal into the history scan"],
+    ],
+  },
+  {
+    file: "agent/tools/builtin/session/read-tool.ts",
+    name: "session_read",
+    marker: "cancelled",
+    evidence: [
+      [/cancelled: true/, "settles its own abort with `cancelled: true` instead of throwing"],
+      [/isAbortError\(/, "classifies the abort through the shared predicate"],
+      [
+        /readSessionMessageWindow\(coreEnv, sessionId, start, take, abortSignal\)/,
+        "threads the signal into the window read",
+      ],
+    ],
+  },
+  {
     file: "agent/tools/builtin/web/fetch/tool.ts",
     name: "webfetch",
     marker: "cancelled",
@@ -355,14 +378,6 @@ const NO_MARKER_REASON = {
   ask_user: {
     file: "agent/tools/builtin/interaction/ask-user-tool.ts",
     why: "blocks on the user, not on the run; a cancel is the interaction layer's story",
-  },
-  session_search: {
-    file: "agent/tools/builtin/session/search-tool.ts",
-    why: "read-only history scan; no partial output worth keeping",
-  },
-  session_read: {
-    file: "agent/tools/builtin/session/read-tool.ts",
-    why: "read-only history render; no partial output worth keeping",
   },
   list_skills: {
     file: "agent/skills/extension.ts",
@@ -748,10 +763,14 @@ assert.equal(taskOutputSchema.shape.cancelled, undefined, "task declares ONE mar
   // before that gate: moving either below it would let a cancelled payload reach `eventError`.
   const bridgeSrc = readFileSync(join(SRC, "agent/log/event-log-bridge.ts"), "utf8");
   assert.ok(/const cancelled = payload\.cancelled === true/.test(bridgeSrc), "the cancelled flag is read once");
-  const downgradeAt = bridgeSrc.indexOf('const level = configured === "error" && cancelled ? "warn" : configured;');
+  assert.ok(
+    /return configured === "error" && p\(event\)\.cancelled === true \? "warn" : configured;/.test(bridgeSrc),
+    "the downgrade assignment exists"
+  );
+  const downgradeAt = bridgeSrc.indexOf("const level = ruleLevel(rule, event);");
   const faultGateAt = bridgeSrc.indexOf("const faulted = !cancelled &&");
   const errorBranchAt = bridgeSrc.indexOf("if (faulted)");
-  assert.ok(downgradeAt >= 0, "the downgrade assignment exists");
+  assert.ok(downgradeAt >= 0, "the downgrade is applied at the call site");
   assert.ok(faultGateAt >= 0, "the fault gate excludes a cancelled payload");
   assert.ok(errorBranchAt >= 0, "the error branch exists");
   assert.ok(downgradeAt < errorBranchAt, "the bridge downgrades a cancelled payload BEFORE synthesizing an Error");

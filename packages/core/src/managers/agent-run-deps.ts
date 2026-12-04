@@ -83,11 +83,11 @@ export interface AgentRunDeps {
    * prefork, extension and plan-mode middlewares — name equality alone would treat a shadowing
    * extension tool as the built-in.
    */
-  isBuiltinTool: (toolName: string) => boolean;
+  isIncumbentTool: (toolName: string) => boolean;
   /**
    * Whether the HOST answers this tool (a client tool), by identity rather than name.
    *
-   * Read live for the same reason as `isBuiltinTool`: an extension may shadow `ask_user` between
+   * Read live for the same reason as `isIncumbentTool`: an extension may shadow `ask_user` between
    * turns. The approval-resume middleware uses it to decide whether a held sibling resumes through
    * the tool phase or waits for the host.
    */
@@ -197,7 +197,7 @@ export function buildManagedAgentDeps(managed: ManagedAgent, manager: AgentManag
     isToolNeedsApproval: (toolName) => managed.isToolNeedsApproval(toolName),
     // Identity, not the rendering predicate: these callers must see a shadowing extension as "not
     // the built-in" (and an unregistered name as "not the built-in" too).
-    isBuiltinTool: (toolName) => managed.isIncumbentTool(toolName),
+    isIncumbentTool: (toolName) => managed.isIncumbentTool(toolName),
     isClientTool: (toolName) => managed.isClientTool(toolName),
     getTodoManager: () => managed.getTodoManager(),
     getExtensionRunner: () => managed.getExtensionRunner(),

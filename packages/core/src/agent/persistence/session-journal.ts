@@ -106,12 +106,17 @@ const SESSION_LOG_CHUNK_BYTES = 1024 * 1024;
  * cannot disagree about newline alignment, multi-byte boundaries or EOF. Hosts without the range
  * primitive fall back to one `readFile`; the caller still never keeps all parsed messages.
  */
-export async function* iterateLogLines(fs: CoreEnvFs, path: string): AsyncGenerator<SessionLogLine> {
+export async function* iterateLogLines(
+  fs: CoreEnvFs,
+  path: string,
+  signal?: AbortSignal
+): AsyncGenerator<SessionLogLine> {
   if (!(await fs.exists(path))) return;
 
   if (fs.readFileRange) {
     let pending = "";
     for await (const piece of readTextPieces(fs, path, SESSION_LOG_CHUNK_BYTES)) {
+      signal?.throwIfAborted();
       let start = 0;
       for (;;) {
         const newline = piece.indexOf("\n", start);
@@ -131,7 +136,9 @@ export async function* iterateLogLines(fs: CoreEnvFs, path: string): AsyncGenera
   }
 
   const content = await fs.readFile(path);
+  signal?.throwIfAborted();
   for (const raw of content.split("\n")) {
+    signal?.throwIfAborted();
     const parsed = parseLine(raw);
     if (parsed) yield parsed;
   }
@@ -246,7 +253,7 @@ export interface FoldedSessionLog {
   state: SessionStateFields | null;
   /** Messages folded by id, in first-seen order. */
   uiMessages: UIMessage[];
-  /** toolCallId → time the approval first appeared decided (from the earliest line). */
+  /** approvalId → time the approval first appeared decided (from the earliest line). */
   approvalAt: Record<string, number>;
 }
 

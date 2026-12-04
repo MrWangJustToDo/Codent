@@ -241,8 +241,10 @@ function truncateBody(
 
   if (byteLength(lineCapped) <= maxBytes) return lineCapped;
 
-  // Reserve ~30 bytes for the trailing byte-limit notice inside the budget.
-  return truncateToUtf8Bytes(lineCapped, maxBytes - 30, { byteLength }).text + "\n[truncated: exceeded byte limit]";
+  // Reserve exactly the notice's own bytes inside the budget. A hand-counted "~30" was 33 bytes
+  // with the newline, so the result could exceed `maxBytes` by three.
+  const notice = "\n[truncated: exceeded byte limit]";
+  return truncateToUtf8Bytes(lineCapped, Math.max(0, maxBytes - byteLength(notice)), { byteLength }).text + notice;
 }
 
 // ============================================================================

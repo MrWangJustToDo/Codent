@@ -167,7 +167,7 @@ export class AgentUIChannel {
   }
 
   /** Whether the built-in inline summary may describe this tool (not an extension shadow). */
-  isBuiltinTool(name: string): boolean {
+  canRenderWithBuiltin(name: string): boolean {
     return this.builtinToolResolver?.(name) ?? true;
   }
   private readonly approvalListeners = new Set<ApprovalListener>();
@@ -591,7 +591,11 @@ export class AgentUIChannel {
     // The resolver already falls back to the built-in table for tools the agent was seeded with.
     // A second `?? getBuiltinToolPresentation(name)` here would hand that descriptor to a shadowing
     // extension tool that deliberately declared none — the very case the agent-side resolver stops.
-    const withDisplay = attachMissingToolDisplays(this.getMessages(), (name) => this.resolveToolPresentation(name));
+    const withDisplay = attachMissingToolDisplays(
+      this.getMessages(),
+      (name) => this.resolveToolPresentation(name),
+      (name) => this.canRenderWithBuiltin(name)
+    );
     if (withDisplay) this.processor.setMessages(withDisplay);
     // End of run: everything now materialized becomes historical for the next
     // one (matters when the next stream is fed via processChunk directly).
@@ -790,7 +794,8 @@ export class AgentUIChannel {
  */
 function attachMissingToolDisplays(
   messages: TanStackUIMessage[],
-  resolveToolPresentation: (name: string) => ToolPresentation | undefined = getBuiltinToolPresentation
+  resolveToolPresentation: (name: string) => ToolPresentation | undefined = getBuiltinToolPresentation,
+  canRenderWithBuiltin: (name: string) => boolean = () => true
 ): TanStackUIMessage[] | null {
   return patchToolCallParts(messages, (part) => {
     if (!part.name || part.display) return undefined;
@@ -805,7 +810,7 @@ function attachMissingToolDisplays(
     // for both, so a restored/streaming row shows the same parameters as the approval gate saw.
     const input = parseToolInput(part);
 
-    const display = computeToolDisplay(part.name, part.output, input, resolveToolPresentation);
+    const display = computeToolDisplay(part.name, part.output, input, resolveToolPresentation, canRenderWithBuiltin);
     return display ? { ...part, display } : undefined;
   });
 }

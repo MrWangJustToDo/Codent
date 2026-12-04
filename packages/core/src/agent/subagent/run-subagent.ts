@@ -112,6 +112,12 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
     compactSummaryStream,
   } = config;
 
+  // Required at the type level; a JS/embedded caller can still omit it. Fail before spawning a
+  // child instead of producing a broken summary after the run.
+  if (typeof maxOutputLength !== "number" || Number.isNaN(maxOutputLength) || maxOutputLength < 0) {
+    throw new Error(`runSubagent: maxOutputLength is required (got ${String(maxOutputLength)})`);
+  }
+
   const effectiveProfileId = profileId ?? "explore";
   if (effectiveProfileId === "general") {
     throw new Error("general child profile is not enabled in this change");
@@ -334,7 +340,7 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
       finishReason,
       ...(loopStopped !== undefined ? { loopStopped } : {}),
       maxIterations,
-      ...(maxOutputLength !== undefined ? { maxOutputLength } : {}),
+      maxOutputLength,
       runStartedAt,
       ...(abortSignal?.reason !== undefined ? { abortReason: abortSignal.reason } : {}),
       subagentManaged,

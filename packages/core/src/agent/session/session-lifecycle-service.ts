@@ -9,11 +9,17 @@
 import { errorMessage } from "../../utils/errors.js";
 import { isCallbackTimeoutError, withCallbackTimeout } from "../extension/callback-timeout.js";
 
-import { flushLeavingTranscript as flushTranscript } from "./session-flush.js";
+import {
+  flushLeavingTranscript as flushTranscript,
+  reassertLiveInteraction,
+  restoreTargetSession,
+} from "./session-flush.js";
 import { isRestoreReadFailure, markRestoreReadFailure } from "./session-restore.js";
 import {
   attachQueuedInput,
+  isLeavingFlushFailed,
   isSessionUnloadIncomplete,
+  markLeavingFlushFailed,
   markSessionUnloadIncomplete,
   queuedInputOf,
 } from "./session-unload-failure.js";
@@ -441,10 +447,12 @@ export class SessionLifecycleService {
       await this.rt.transcript.awaitPersistIdle();
       this.lastLeavingFlushLanded = await this.flushLeavingTranscript();
     } catch (error) {
-      // Both steps are documented as non-throwing, but a host/fake that does throw must not cost the
-      // user their queued input: `stop()` already cleared it, and the caller recovers it from the
-      // error (see `session-unload-failure.ts`).
-      throw attachQueuedInput(error, queued);
+      // A throwing host/fake must not cost the user their queued input (`stop()` cleared it), and
+      // the marker tells recovery not to reload the last successful (now stale) disk copy.
+      throw attachQueuedInput(
+        isSessionUnloadIncomplete(error) ? error : markLeavingFlushFailed(error as Error),
+        queued
+      );
     }
     return queued;
   }
@@ -515,16 +523,13 @@ export class SessionLifecycleService {
         // `recoverLeavingSession`; `/new` had no equivalent and left a stopped-looking session with
         // no wait and a discarded queue.
         if (current) {
-          try {
-            // Re-read the channel: `stop()` in the unload half may have denied pending approvals and
-            // rewritten the transcript, so the snapshot taken BEFORE unload can be a superseded
-            // interaction state (it would re-park on an approval that was just answered).
-            const live = this.rt.transcript.getSessionData() ?? current;
-            this.rt.run.syncInteractionStateFromUIMessages?.(live.uiMessages);
-            this.rt.transcript.refreshState();
-          } catch {
-            // Best-effort recovery: the original failure is what the caller must see.
-          }
+          // The LIVE channel, not `SessionData.uiMessages` (refreshed only on persist): `stop()`
+          // may already have answered an approval, and this can fail before the leaving flush.
+          reassertLiveInteraction(
+            this.rt.transcript,
+            this.rt.run.syncInteractionStateFromUIMessages,
+            current.uiMessages
+          );
         }
         // Outside `if (current)`: the queue belongs to the chat controller, not to the departure's
         // session record (a bootstrap stand-in has none), and `stop()` already cleared it.
@@ -616,16 +621,23 @@ export class SessionLifecycleService {
     // plus a "not found" error. Existence is the cheap preflight; a present-but-corrupt log still
     // fails after unload, where `recoverLeavingSession` reopens the departure.
     const store = this.rt.transcript.getSessionStore();
-    if (store && !(await store.exists(sessionId))) {
-      // Tag it as a READ failure: nothing was unloaded or adopted, so the caller must not try to
-      // "recover" by reloading the leaving transcript from disk.
-      throw markRestoreReadFailure(new Error(`Session not found: ${sessionId}`));
+    if (store) {
+      if (!(await store.exists(sessionId))) {
+        // Tag it as a READ failure: nothing was unloaded or adopted, so the caller must not try to
+        // "recover" by reloading the leaving transcript from disk.
+        throw markRestoreReadFailure(new Error(`Session not found: ${sessionId}`));
+      }
+      // The cross-process lock is decidable BEFORE the unload — it is a disk sidecar, not switch
+      // state — so a target another process owns must not cost the user the run on screen. The read
+      // still acquires the lock; this is only the preflight. Optional call: structural hosts (a
+      // validator's fake store) may only implement the methods they exercise.
+      await store.assertUnlocked?.(sessionId);
+    } else if (this.rt.transcript.sessionPersistence.isAvailable?.() === false) {
+      // Real persistence with no store (a subagent): fail before the unload half stops the live
+      // run. A structural double has no `isAvailable` and only implements `restore`, so it stays
+      // supported.
+      throw markRestoreReadFailure(new Error("Session store not available"));
     }
-    // The cross-process lock is decidable BEFORE the unload — it is a disk sidecar, not switch
-    // state — so a target another process owns must not cost the user the run on screen. The read
-    // still acquires the lock; this is only the preflight. Optional call: structural hosts (a
-    // validator's fake store) may only implement the methods they exercise.
-    await store?.assertUnlocked?.(sessionId);
     if (!this.rt.lease.claim(sessionId)) {
       throw new Error(`Session "${sessionId}" is already active in another live session and cannot be resumed here.`);
     }
@@ -648,26 +660,21 @@ export class SessionLifecycleService {
 
       // Restore-time logs belong to the target. A load that never commits re-points the sink at the
       // still-active leaving session in the catch below.
-      this.rt.lease.beginRestore();
-      this.rt.transcript.beginSessionRestore?.();
-      // The target's model/effort are applied to the HOST before adoption; without this the setters
-      // persist them into the leaving session's record (the data is still the departure).
-      // Optional calls: a duck-typed/embedded persistence double may only implement `restore`.
-      this.rt.transcript.sessionPersistence.pauseWrites?.();
       let session: SessionData;
-      try {
-        session = await this.rt.transcript.sessionPersistence.restore(sessionId);
-      } catch (error) {
-        // No adoption ⇒ the commit never released the pause; release it here before recovery.
-        // (On success `adoptRestoredSession` releases exactly this one nesting level.)
-        this.rt.transcript.sessionPersistence.resumeWrites?.();
-        throw error;
-      } finally {
-        this.rt.transcript.endSessionRestore?.();
+      const keepLive = leavingId === sessionId && this.lastLeavingFlushLanded === false && leaving !== undefined;
+      if (keepLive) {
+        // Keep the live data: disk is the last SUCCESSFUL save, so reading it would drop the tail.
+        session = leaving!;
+        // Adoption is also the only `PersistGate.clear()`: a failed earlier resume may have left
+        // writes blocked. (`commit()` is idempotent for the active id, so bump explicitly below.)
+        this.rt.transcript.setSessionData(session);
+        // `commit()` is idempotent for the active id, so the same-id bump (`onAdopt`) never runs.
+        this.rt.transcript.advanceSessionGeneration?.();
+      } else {
+        session = await restoreTargetSession(this.rt.transcript, sessionId, this.rt.lease);
       }
 
-      // COMMITTED: the restore adopted the target last. The lease releases the departure claim and
-      // advances the generation here, exactly once.
+      // COMMITTED: the restore adopted the target last; a real switch advances in `commit()`.
       this.rt.lease.commit();
 
       const steps: Array<[string, () => void | Promise<void>]> = [
@@ -690,7 +697,14 @@ export class SessionLifecycleService {
         // was waiting on approval/ask_user does not come back as idle.
         [
           "session resume interaction state",
-          () => this.rt.run.syncInteractionStateFromUIMessages?.(session.uiMessages),
+          () => {
+            // A keep-live reload did not adopt the disk copy, so its interaction state may be
+            // behind the channel (the unload writes there). Read the live transcript, as recovery
+            // does; the restored path uses the snapshot it just adopted.
+            const transcript = this.rt.transcript.getTranscriptMessages?.();
+            const messages = keepLive && transcript && transcript.length > 0 ? transcript : session.uiMessages;
+            this.rt.run.syncInteractionStateFromUIMessages?.(messages);
+          },
         ],
         ["session resume subagents", () => this.rt.transcript.refreshSubagents?.()],
       ];
@@ -725,16 +739,23 @@ export class SessionLifecycleService {
       // A bootstrap stand-in must be dropped too: it refuses every write by design, so leaving it
       // behind after a failed load would turn one failed resume into a silently unsaved session.
       this.rt.transcript.sessionPersistence.clearRestorePlaceholder();
-      if (this.rt.transcript.getSessionData()?.id !== sessionId) {
+      const stillOnTarget = this.rt.transcript.getSessionData()?.id === sessionId;
+      const sameId = leavingId === sessionId;
+      if (!stillOnTarget) {
         this.rt.lease.abortClaim();
         await this.recoverLeavingSession(leavingId, error);
-        // `recoverLeavingSession` re-reads the transcript from disk; the queue is in-memory only
-        // and is not part of that record, so restore it explicitly. Only on the non-commit path:
-        // a post-commit failure kept the target, and the departure's queue does not belong to it.
-        // A critical unload failure throws before `unloadCurrent` returns, so the snapshot comes
-        // from the error.
-        const restored = queued ?? queuedInputOf(error);
-        if (restored) this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
+      } else if (sameId && (isSessionUnloadIncomplete(error) || isLeavingFlushFailed(error))) {
+        // Same-id reload whose unload failed: the transcript was not replaced, so keep it and
+        // re-assert the LIVE interaction state (the stopped run may have denied an approval).
+        reassertLiveInteraction(this.rt.transcript, this.rt.run.syncInteractionStateFromUIMessages);
+      }
+      // The queue is in-memory only, so recovery cannot restore it. It belongs to the conversation
+      // the user is still on: the departure on a non-commit failure, or the same session on a
+      // same-id reload. A post-commit failure to a DIFFERENT id kept the target and must not
+      // receive the departure's queue.
+      const restored = queued ?? queuedInputOf(error);
+      if (restored && (!stillOnTarget || sameId)) {
+        this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
       }
       throw error;
     }
@@ -769,25 +790,12 @@ export class SessionLifecycleService {
     // A failure after the read may have applied the target's model/mode/UI, so that case still
     // reloads (and the disk record is authoritative because writes were drained before the load).
     if (isRestoreReadFailure(cause)) return;
-    // A critical producer could not be stopped, so it may STILL be writing the live channel, and the
-    // switch did not commit, so the lease generation never moved and that producer cannot see it is
-    // stale. Reloading the disk record here swaps the channel under it, and it finalizes a half turn
-    // into the reloaded transcript. Nothing was adopted either, so the live state already is the
-    // departure's: re-assert the parked interaction state and keep the transcript.
-    if (isSessionUnloadIncomplete(cause)) {
-      try {
-        // The LIVE channel, not `SessionData.uiMessages`: the latter is only refreshed on persist,
-        // and this path throws before the leaving transcript's flush — so the newest part (possibly
-        // the very `ask_user` / approval the re-assert is for) is not in it. An empty channel falls
-        // back to the snapshot rather than clearing the parked state.
-        const live = this.rt.transcript.getSessionData();
-        const transcript = this.rt.transcript.getTranscriptMessages?.();
-        const messages = transcript && transcript.length > 0 ? transcript : live?.uiMessages;
-        if (messages) this.rt.run.syncInteractionStateFromUIMessages?.(messages);
-        this.rt.transcript.refreshState();
-      } catch {
-        // Best-effort: the caller still receives the original failure.
-      }
+    // A critical producer may STILL be writing, and a finished unload whose final write failed
+    // leaves disk one save behind: in both cases reloading would replace the live tail. Re-assert
+    // the parked interaction state and keep the transcript.
+    if (isSessionUnloadIncomplete(cause) || isLeavingFlushFailed(cause)) {
+      // The LIVE channel, not `SessionData.uiMessages` (refreshed only on persist).
+      reassertLiveInteraction(this.rt.transcript, this.rt.run.syncInteractionStateFromUIMessages);
       return;
     }
     try {

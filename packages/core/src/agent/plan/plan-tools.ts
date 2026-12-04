@@ -102,7 +102,7 @@ export function getPlanModeToolBlockReason(
   toolName: string,
   args: unknown,
   resolve = getBuiltinToolPresentation,
-  isBuiltinTool: (name: string) => boolean = isBuiltinToolName
+  isIncumbentTool: (name: string) => boolean = isBuiltinToolName
 ): string | null {
   const availability = modeState?.toolAvailability();
   if (!availability) return null;
@@ -119,7 +119,7 @@ export function getPlanModeToolBlockReason(
     return `Plan mode: "${toolName}" is blocked while planning. Use /mode execute after the plan is ready.`;
   }
 
-  if (isBuiltinTool(toolName) && toolName === BUILTIN_TOOL_NAMES.runCommand) {
+  if (isIncumbentTool(toolName) && toolName === BUILTIN_TOOL_NAMES.runCommand) {
     // run_command itself is NOT blocked here — it goes through the unified
     // needsApproval + command-safety approval rules (read-only auto-approve,
     // write/external paths ask the user y/n). Only background jobs are still

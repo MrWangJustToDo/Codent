@@ -45,11 +45,15 @@ const PRODUCERS = [
   },
   {
     id: "session-generation-producer",
-    re: /\badvanceSessionGeneration\s*\(/,
+    re: /\badvanceSessionGeneration\s*(?:\?\.)?\s*\(/,
     why: "the UI channel owns the transcript generation; only a restore may advance it",
     allowed: new Map([
       ["agent/ui/ui-channel.ts", "owner (stores the counter)"],
       ["managers/managed-agent.ts", "lease commit port (the only place that advances it)"],
+      [
+        "agent/session/session-lifecycle-service.ts",
+        "same-id keep-live restore (commit is idempotent, so onAdopt cannot bump)",
+      ],
     ]),
   },
   {

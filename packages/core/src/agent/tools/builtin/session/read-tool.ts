@@ -11,6 +11,7 @@
 import { z } from "zod";
 
 import { FileError } from "../../../../env/types.js";
+import { isAbortError } from "../../../../runtime-types/abort.js";
 import { headDisplayLines } from "../../../../utils/display-lines.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
@@ -79,6 +80,8 @@ export const sessionReadOutputSchema = z.object({
   returned: z.number().describe("Messages returned in this page."),
   total: z.number().describe("Total messages in the session."),
   hasMore: z.boolean().describe("True when later messages remain; re-call with offset advanced."),
+  /** Present when the USER aborted the run mid-read; `messages` is empty because nothing was scanned. */
+  cancelled: z.boolean().optional().describe("True when the user aborted the run while this read was running."),
   durationMs: z.number().describe("Execution duration in milliseconds."),
   ...toolOutputBaseSchema.shape,
 });
@@ -119,7 +122,7 @@ text ends with the exact \`offset\` to call again — use that number, do not ad
         .describe(`Maximum messages to return. Defaults to ${DEFAULT_LIMIT}.`),
     }),
     outputSchema: sessionReadOutputSchema,
-    execute: async ({ sessionId, offset, limit }, { toolCallId, coreEnv }) => {
+    execute: async ({ sessionId, offset, limit }, { toolCallId, coreEnv, abortSignal }) => {
       return withDuration(async () => {
         const start = offset ?? 0;
         const take = limit ?? DEFAULT_LIMIT;
@@ -127,7 +130,25 @@ text ends with the exact \`offset\` to call again — use that number, do not ad
         // A true windowed read: the log is scanned once for the folded message order (memory is
         // O(unique message ids + this window), not O(file)), and only [start, start+take) is
         // materialized. `offset` therefore does not require folding/rejecting the whole log.
-        const messageWindow = await readSessionMessageWindow(coreEnv, sessionId, start, take);
+        let messageWindow: { messages: SessionMessage[]; total: number };
+        try {
+          messageWindow = await readSessionMessageWindow(coreEnv, sessionId, start, take, abortSignal);
+        } catch (error) {
+          // A stopped scan is not a read failure (same contract as grep/webfetch): settle with the
+          // marker instead of throwing, so the row reads "cancelled" rather than an error.
+          if (!isAbortError(error, abortSignal)) throw error;
+          return {
+            sessionId,
+            messages: [],
+            content: "[Session read cancelled by user.]",
+            offset: start,
+            limit: take,
+            returned: 0,
+            total: 0,
+            hasMore: false,
+            cancelled: true,
+          };
+        }
         if (messageWindow.total === 0 && !(await sessionExists(coreEnv, sessionId))) {
           throw new FileError("not_found", `Session "${sessionId}" has no log on disk`, sessionId);
         }
@@ -172,6 +193,9 @@ text ends with the exact \`offset\` to call again — use that number, do not ad
     },
     toModelOutput({ output }: { toolCallId: string; input: unknown; output: SessionReadOutput }) {
       if (isProjectedModelContent(output)) return output;
+      if (output.cancelled) {
+        return [{ type: "text" as const, content: `[Session read cancelled by user.] ${output.sessionId}` }];
+      }
       return [{ type: "text" as const, content: output.content }];
     },
   });

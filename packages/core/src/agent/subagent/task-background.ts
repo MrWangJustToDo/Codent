@@ -262,7 +262,8 @@ function attachTaskDisplay(
       BUILTIN_TOOL_NAMES.task,
       output,
       input,
-      (name) => channel.resolveToolPresentation?.(name) ?? getBuiltinToolPresentation(name)
+      (name) => channel.resolveToolPresentation?.(name) ?? getBuiltinToolPresentation(name),
+      (name) => channel.canRenderWithBuiltin(name)
     ) ?? {};
   channel.attachToolDisplay(toolCallId, display);
   return display;

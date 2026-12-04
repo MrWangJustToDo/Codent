@@ -248,7 +248,7 @@ export function buildAgentRunner(
         isApprovalGated: (toolName) => deps.isToolNeedsApproval(toolName),
         // Name equality is not identity: an extension may shadow `task`, and the deferred-start /
         // argument-rewrite rules describe the built-in implementation on the original input.
-        isBuiltinTool: (toolName) => deps.isBuiltinTool(toolName),
+        isIncumbentTool: (toolName) => deps.isIncumbentTool(toolName),
         onArgRewriteRefused: (toolName) => {
           emitEvent("session:diagnostic", {
             area: "extension",
@@ -273,7 +273,7 @@ export function buildAgentRunner(
       createPlanModeMiddleware({
         getModeState: () => deps.getModeState(),
         resolveToolPresentation: deps.resolveToolPresentation,
-        isBuiltinTool: (toolName) => deps.isBuiltinTool(toolName),
+        isIncumbentTool: (toolName) => deps.isIncumbentTool(toolName),
       }),
       // Condition + counter reminder: the todo list has gone stale for too many rounds. Reads
       // its round/episode state back from the window (no in-memory schedule).

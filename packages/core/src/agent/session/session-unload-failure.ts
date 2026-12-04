@@ -18,6 +18,12 @@
 import type { QueuedMessagesSnapshot } from "../../runtime-types/session-payloads.js";
 
 export const SESSION_UNLOAD_INCOMPLETE = Symbol.for("@codent/core/session-unload-incomplete");
+/**
+ * The unload completed (no producer is writing) but the departure's final write did not land.
+ * Recovery must still keep the live transcript: reloading from disk would replace the in-memory
+ * tail with the last SUCCESSFUL save, silently dropping the messages whose write just failed.
+ */
+export const SESSION_FLUSH_FAILED = Symbol.for("@codent/core/session-flush-failed");
 const UNLOADED_QUEUE = Symbol.for("@codent/core/unloaded-queue");
 
 /** Tag an unload error whose critical step failed (see the module header). */
@@ -33,6 +39,20 @@ export function isSessionUnloadIncomplete(error: unknown): boolean {
     typeof error === "object" &&
     error !== null &&
     (error as Record<symbol, unknown>)[SESSION_UNLOAD_INCOMPLETE] === true
+  );
+}
+
+/** Tag an unload error whose only failure was the departure's final write. */
+export function markLeavingFlushFailed<T extends Error>(error: T): T {
+  if (typeof error === "object" && error !== null) {
+    Object.defineProperty(error, SESSION_FLUSH_FAILED, { value: true, configurable: true });
+  }
+  return error;
+}
+
+export function isLeavingFlushFailed(error: unknown): boolean {
+  return (
+    typeof error === "object" && error !== null && (error as Record<symbol, unknown>)[SESSION_FLUSH_FAILED] === true
   );
 }
 

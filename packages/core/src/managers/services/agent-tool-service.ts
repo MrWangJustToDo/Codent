@@ -223,10 +223,10 @@ export class AgentToolService {
   /**
    * Whether the live implementation is core's own — the seeded built-in OR a built-in extension's
    * tool (LSP / skills / memory / code-mode / computer-use). This is the RENDERING question; see
-   * {@link AgentToolRegistry.isBuiltinImplementation}.
+   * {@link AgentToolRegistry.isCoreImplementation}.
    */
-  isBuiltinImplementation(name: string): boolean {
-    return this.registry.isBuiltinImplementation(name);
+  isCoreImplementation(name: string): boolean {
+    return this.registry.isCoreImplementation(name);
   }
 
   /**
@@ -241,7 +241,7 @@ export class AgentToolService {
     // name must not inherit its output schema (that is what the incumbent/built-in distinction
     // answers). Built-in extensions register like any other extension, so `isIncumbent` alone
     // dropped the header `summary` for every `lsp_*` / `memory_*` / skills tool.
-    const builtin = this.registry.isBuiltinImplementation(name) ? getBuiltinToolPresentation(name) : undefined;
+    const builtin = this.registry.isCoreImplementation(name) ? getBuiltinToolPresentation(name) : undefined;
     if (!builtin) return declared;
     if (!declared) return builtin;
     // Field-wise merge: the tool's own declaration wins, the built-in table supplies what it does
@@ -260,7 +260,7 @@ export class AgentToolService {
       // extension's tool is core's own, so it must read as `builtin` here too — the app's compact
       // fold and the remote publisher both derive "may a built-in renderer handle this row?" from
       // this field, and answering `extension` made local and remote disagree.
-      origin: this.registry.isBuiltinImplementation(info.name) ? "builtin" : "extension",
+      origin: this.registry.isCoreImplementation(info.name) ? "builtin" : "extension",
     }));
   }
 

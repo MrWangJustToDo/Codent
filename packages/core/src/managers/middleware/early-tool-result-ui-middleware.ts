@@ -67,7 +67,8 @@ function attachToolDisplay(
     // a second fallback here would re-introduce the built-in descriptor for a shadowing tool that
     // declared none (see `ManagedAgent.getToolPresentation`).
     (name) =>
-      channel.resolveToolPresentation ? channel.resolveToolPresentation(name) : getBuiltinToolPresentation(name)
+      channel.resolveToolPresentation ? channel.resolveToolPresentation(name) : getBuiltinToolPresentation(name),
+    (name) => channel.canRenderWithBuiltin(name)
   );
   if (display) channel.attachToolDisplay(toolCallId, display);
 }

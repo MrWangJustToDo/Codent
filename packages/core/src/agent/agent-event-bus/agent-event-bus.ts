@@ -111,6 +111,12 @@ interface InterceptorRewrite {
   modifiedArgs?: unknown;
   modifiedResult?: unknown;
   payloadResult?: unknown;
+  /**
+   * The failure/denial text a hook writes before throwing or timing out. It is part of the rollback
+   * because the bus reports `event.reason` as the cause: a handler's own half-written text would
+   * otherwise be attributed to the interceptor as "it decided to deny".
+   */
+  reason?: unknown;
 }
 
 function readInterceptorRewrite(event: object): InterceptorRewrite {
@@ -118,6 +124,7 @@ function readInterceptorRewrite(event: object): InterceptorRewrite {
     modifiedArgs?: unknown;
     modifiedResult?: unknown;
     payload?: { modifiedResult?: unknown };
+    reason?: unknown;
   };
   let payloadResult: unknown;
   try {
@@ -126,7 +133,12 @@ function readInterceptorRewrite(event: object): InterceptorRewrite {
   } catch {
     payloadResult = undefined;
   }
-  return { modifiedArgs: mutable.modifiedArgs, modifiedResult: mutable.modifiedResult, payloadResult };
+  return {
+    modifiedArgs: mutable.modifiedArgs,
+    modifiedResult: mutable.modifiedResult,
+    payloadResult,
+    reason: mutable.reason,
+  };
 }
 
 function writeInterceptorRewrite(event: object, value: InterceptorRewrite): void {
@@ -134,6 +146,7 @@ function writeInterceptorRewrite(event: object, value: InterceptorRewrite): void
     modifiedArgs?: unknown;
     modifiedResult?: unknown;
     payload?: { modifiedResult?: unknown };
+    reason?: unknown;
   };
   try {
     mutable.modifiedArgs = value.modifiedArgs;
@@ -142,6 +155,11 @@ function writeInterceptorRewrite(event: object, value: InterceptorRewrite): void
   }
   try {
     mutable.modifiedResult = value.modifiedResult;
+  } catch {
+    // See above.
+  }
+  try {
+    mutable.reason = value.reason;
   } catch {
     // See above.
   }
@@ -648,9 +666,17 @@ export class DefaultAgentEventBus implements AgentEventBus {
     const agentId = meta?.agentId ?? node.id;
     // Resolve only what the caller left out: an explicit envelope always wins. `sessionId` is
     // resolved even for a replay (it is the delivering agent's current session); `runId` is not
-    // (see `resolveOwnMeta`).
-    const resolved =
-      meta?.sessionId === undefined || meta?.runId === undefined ? this.resolveMeta?.(agentId) : undefined;
+    // (see `resolveOwnMeta`). Resolution is a host callback, so a throwing resolver must not abort
+    // the emitter (the pump/tool path): degrade to an unstamped envelope and report it as the
+    // observer failure it is.
+    let resolved: { runId?: string; sessionId?: string } | undefined;
+    if (meta?.sessionId === undefined || meta?.runId === undefined) {
+      try {
+        resolved = this.resolveMeta?.(agentId);
+      } catch (error) {
+        reportContained(() => this.reporter({ pattern: type, event: type, scopeId: node.id, error, kind: "observer" }));
+      }
+    }
     const sessionId = meta?.sessionId ?? resolved?.sessionId;
     // `sessionId` and `runId` are one identity: an explicit session that is not the resolved one
     // (a late save for the session a `/resume` just left) must not inherit the CURRENT run. The

@@ -59,7 +59,7 @@ const BUCKET_LABEL: Record<ToolActivityBucket, { one: string; many: string }> = 
 export function shouldKeepToolRow(
   part: ToolCallPart,
   resolve: (name: string) => ToolPresentation | undefined = getBuiltinToolPresentation,
-  isBuiltin: (name: string) => boolean = isBuiltinToolName
+  canRenderWithBuiltin: (name: string) => boolean = isBuiltinToolName
 ): boolean {
   const ui = getUiToolState(part);
   if (
@@ -76,14 +76,14 @@ export function shouldKeepToolRow(
   // `text` is its whole result (and a remote host's descriptor carries `hasText`, not the function,
   // so the name is the only signal there); a built-in's body is what full display is for, and
   // compact folds it like any other output (see `keepsCompactRow`).
-  if ((part as { display?: ToolDisplayPayload }).display?.text && !isBuiltin(part.name)) return true;
+  if ((part as { display?: ToolDisplayPayload }).display?.text && !canRenderWithBuiltin(part.name)) return true;
 
   // Abort / Esc mid-tool: no output yet — never fold away.
   if (part.output === undefined) return true;
 
   // Completed rows that own their compact representation stay visible; errored
   // rows still fold as an error count (the render layer hides them in compact).
-  if (ui === "output-available" && keepsCompactRow(part.name, resolve, isBuiltin)) return true;
+  if (ui === "output-available" && keepsCompactRow(part.name, resolve, canRenderWithBuiltin)) return true;
 
   return false;
 }
@@ -92,9 +92,9 @@ export function shouldKeepToolRow(
 export function shouldFoldToolRow(
   part: ToolCallPart,
   resolve: (name: string) => ToolPresentation | undefined = getBuiltinToolPresentation,
-  isBuiltin: (name: string) => boolean = isBuiltinToolName
+  canRenderWithBuiltin: (name: string) => boolean = isBuiltinToolName
 ): boolean {
-  return !shouldKeepToolRow(part, resolve, isBuiltin);
+  return !shouldKeepToolRow(part, resolve, canRenderWithBuiltin);
 }
 
 /** Errored tool rows fold into the activity summary as an error count. */

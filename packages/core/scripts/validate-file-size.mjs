@@ -42,6 +42,10 @@ const ALLOWLIST = new Map([
     "core/agent/log/event-log-rules.ts",
     "One exhaustive table: every telemetry event's log level/category/formatter plus the projection suppressions. Splitting it would let a new event land without a decision.",
   ],
+  [
+    "core/agent/tools/builtin/shell/jobs/registry.ts",
+    "Background job registry: create/stream/exit/kill, durable record+log IO, restart restore and the reap hook are one state machine over the same per-job maps. The log writer and record store are already separate modules; splitting the lifecycle would scatter the ownership/epoch checks that keep them consistent.",
+  ],
 ]);
 
 const over = [];

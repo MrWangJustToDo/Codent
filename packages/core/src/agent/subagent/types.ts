@@ -22,10 +22,13 @@ import type { ModelMessage } from "@tanstack/ai";
  */
 export const SUBAGENT_DEFAULT_MAX_ITERATIONS = 50;
 
-/** Default maximum characters for output (truncation limit) */
-export const SUBAGENT_DEFAULT_MAX_OUTPUT_LENGTH = 5000;
-
-/** Sentinel max output length meaning "do not truncate" (write the full summary to disk). */
+/**
+ * Sentinel `maxOutputLength` meaning "return the whole summary" (large ones spill to disk).
+ *
+ * The field is required, not defaulted: a worker either wants the full report or declares the
+ * context budget it must fit. A silent 5000 default made the cap look like a general subagent
+ * policy while only compaction ever used it.
+ */
 export const SUBAGENT_NO_TRUNCATE = Infinity;
 
 // ============================================================================
@@ -70,8 +73,8 @@ export interface SubagentConfig {
   tools?: ToolsRecord;
   /** Maximum iterations (default: 50) */
   maxIterations?: number;
-  /** Maximum output length before truncation (default: 5000) */
-  maxOutputLength?: number;
+  /** Maximum output length before truncation; pass {@link SUBAGENT_NO_TRUNCATE} for the full summary. */
+  maxOutputLength: number;
   /** Abort signal */
   abortSignal?: AbortSignal;
   /** Auto-destroy subagent after completion (default: true) */

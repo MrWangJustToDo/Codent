@@ -104,7 +104,7 @@ const metrics = {
     sessionIdGuards: count(/\b(sessionIdAtStart|stillOnStartSession|stillOnSession)\b/g),
     lifecycleEpoch: count(/\badvanceLifecycleEpoch\s*\(/g),
     stalenessCapture: count(/\bcaptureSessionStaleness\s*\(/g),
-    sessionGeneration: count(/\badvanceSessionGeneration\s*\(/g),
+    sessionGeneration: count(/\badvanceSessionGeneration\s*(?:\?\.)?\s*\(/g),
     switchingChecks: count(/\bisSessionSwitching\s*\(/g),
   },
   ownership: {

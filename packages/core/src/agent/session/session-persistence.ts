@@ -30,6 +30,15 @@ export class SessionPersistence {
     return this.host.session.getSessionData();
   }
 
+  /**
+   * Whether a real store is bound. A subagent has none, and `/resume` must fail BEFORE the unload
+   * half stops its live run. Optional from a structural double's perspective (it may only
+   * implement `restore`), so the caller treats an absent method as "cannot tell, allow".
+   */
+  isAvailable(): boolean {
+    return this.host.session.getStore() !== null;
+  }
+
   resetTracker(uiMessages?: UIMessage[]): void {
     this.tracker.reset(uiMessages);
   }

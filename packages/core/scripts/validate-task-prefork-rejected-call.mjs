@@ -82,7 +82,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     id: "parent-refused",
     config: {},
     // The middleware asks the LIVE implementation's identity before discarding a pre-fork.
-    isBuiltinTool: () => true,
+    isIncumbentTool: () => true,
     addPendingAbortController: () => {},
   });
   const settle = (middleware, toolName, toolCallId) =>

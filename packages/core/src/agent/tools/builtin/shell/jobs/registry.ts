@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- Background job registry: create/stream/exit/kill, durable record+log IO, restart restore and the reap hook are one state machine over the same per-job maps. The log writer and record store are already separate modules; splitting the lifecycle would scatter the ownership/epoch checks that keep them consistent. */
 /**
  * Registry for background shell jobs started via CoreEnv.startCommand.
  *
@@ -469,6 +470,10 @@ export class CommandJobRegistry {
   }
 
   create(command: string, toolCallId?: string): CommandJobRecord {
+    // `destroyAll()` removes the registry from the process reap set; a registry that is reused
+    // afterwards (a long-lived agent whose env was cleared) must be tracked again, or its new jobs
+    // would never be reaped by the next teardown.
+    liveRegistries.add(this);
     const id = generateId("job");
     const startedAt = Date.now();
     // A write failure disables logging for this job — stop advertising the path.
@@ -839,7 +844,10 @@ export class CommandJobRegistry {
       })
     );
     await Promise.allSettled(disposable.map((id) => this.removeRecord(id)));
-    liveRegistries.delete(this);
+    // A `create()` that raced this teardown put a job in the map after `ids` was snapshotted;
+    // keep the registry in the reap set for it instead of dropping the only pointer to it.
+    if (this.jobs.size > 0) liveRegistries.add(this);
+    else liveRegistries.delete(this);
     if (ids.length > 0) this.notifyChange();
   }
 

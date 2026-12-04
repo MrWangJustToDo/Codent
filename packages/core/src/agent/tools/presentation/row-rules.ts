@@ -22,16 +22,16 @@ export function keepsCompactRow(
   name: string,
   resolve: (name: string) => ToolPresentation | undefined = getBuiltinToolPresentation,
   /**
-   * Whether the LIVE registration is the seeded built-in.
+   * Whether a built-in-only renderer may handle this name (see `AgentSession.isBuiltinTool`).
    *
    * Defaults to the static name table for callers without a registry. A host passes the session's
    * `isBuiltinTool` so a tool that merely SHADOWS a built-in name is treated as the extension it
    * is — otherwise its `text` (its whole result) is folded away in compact mode.
    */
-  isBuiltin: (name: string) => boolean = isBuiltinToolName
+  canRenderWithBuiltin: (name: string) => boolean = isBuiltinToolName
 ): boolean {
   const present = resolve(name);
   if (present?.keepRow || present?.clientSide) return true;
   // An extension tool's `text` is its only output; a built-in's body is a full-display nicety.
-  return Boolean(present?.text) && !isBuiltin(name);
+  return Boolean(present?.text) && !canRenderWithBuiltin(name);
 }

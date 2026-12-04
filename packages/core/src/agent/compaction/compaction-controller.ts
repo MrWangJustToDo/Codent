@@ -251,10 +251,10 @@ export class CompactionController {
     } finally {
       // The lease must never outlive the workflow. EVERY host writer in this method can throw:
       // the restore calls `transition` / `setStatus` / `setError`, and the outcome events resolve
-      // through the bus (observer throws are contained there, but `resolveMeta` and the sink are not
-      // observer calls). Leaving `active` set strands the phase on a finished workflow — `isRunning()`
-      // stays true, so `/compact` is refused and the queue drain never runs. Same rule the retry floor
-      // already follows in `begin`.
+      // through the bus (observer throws and a throwing `resolveMeta` are contained there; the sink
+      // is not an observer). Leaving `active` set strands the phase on a finished workflow —
+      // `isRunning()` stays true, so `/compact` is refused and the queue drain never runs. Same rule
+      // the retry floor already follows in `begin`.
       this.active = null;
     }
     if (failure !== undefined) {

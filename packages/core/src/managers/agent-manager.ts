@@ -427,6 +427,21 @@ export class AgentManager {
   }
 
   /**
+   * A failed build may have run `setEventBus` on a LIVE agent's shared scope before it was
+   * rejected (duplicate id). `retain()` is one-provider-per-type, so the failed build replaced the
+   * live agent's retained projections; rebind them and republish state/mode (the failed build may
+   * also have pushed teardown frames onto the same bus). Returns false when no live agent owns the
+   * id — the caller then releases the scope this build created.
+   */
+  rebindLiveAgent(agentId: string): boolean {
+    const live = this.agents.get(agentId);
+    if (!live) return false;
+    live.setEventBus(this.of(live.id, live.parentId));
+    live.refreshState();
+    return true;
+  }
+
+  /**
    * Release a scope minted for an agent that never finished construction. Registered
    * agents release their scope through {@link LifecycleCoordinator.destroy}.
    * @internal
@@ -498,6 +513,11 @@ export class AgentManager {
     options: { deferBootstrapEvents?: boolean } = {}
   ): Promise<ManagedAgent> {
     if (this.disposed) throw new Error("AgentManager has been disposed");
+    // Refuse a duplicate id BEFORE building: `buildManagedAgent` calls `setEventBus` on the shared
+    // scope, and `retain()` is one-provider-per-type, so a doomed build would replace the live
+    // agent's retained projections (and emit teardown frames) before `register` rejects it. The
+    // catch still handles the concurrent-create race, where both builds pass this check.
+    if (id && this.agents.has(id)) throw new Error(`Agent id already registered: ${id}`);
     if (parentId) {
       const parent = this.agents.get(parentId);
       if (!parent) throw new Error(`Parent agent not found: ${parentId}`);
@@ -600,7 +620,7 @@ export class AgentManager {
           this.releaseConstructionLog(managed.id, managed.log);
           // The bus scope, by contrast, may be the LIVE agent's (`busScope.of(id)` returns its
           // cached node), so it is only released when this build is not that agent.
-          if (!this.agents.has(managed.id)) this.releaseAgentScope(managed.id);
+          if (!this.rebindLiveAgent(managed.id)) this.releaseAgentScope(managed.id);
         }
       }
       throw error;

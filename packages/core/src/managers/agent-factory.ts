@@ -220,13 +220,12 @@ export async function buildManagedAgent({
     // resources before the manager registers the agent. If a later step fails,
     // no registry/lifecycle owner exists to clean them up.
     await managed.disposeBuiltResources();
-    // A duplicate id means `busScope.of(id)` handed this build the LIVE agent's scope. The
-    // construction/log binding, however, belongs to THIS build — the healthy agent released its own
-    // at registration — so it is released identity-checked; only the scope needs the guard.
+    // A build-time failure with a reused id still shares the LIVE agent's scope. The
+    // construction/log binding belongs to THIS build — the healthy agent released its own at
+    // registration — so it is released identity-checked; only the scope needs the guard. (The
+    // register-time duplicate path is handled by `AgentManager.createManagedAgent`'s catch.)
     manager.releaseConstructionLog(managed.id, managed.log);
-    if (!manager.getAgent?.(managed.id)) {
-      manager.releaseAgentScope(managed.id);
-    }
+    if (!manager.rebindLiveAgent(managed.id)) manager.releaseAgentScope(managed.id);
     throw error;
   }
 }

@@ -121,6 +121,21 @@ assert.equal(
     undefined,
     "the framework's bare `{error}` body has nothing to render, extension or not"
   );
+  // A user extension that SHADOWS a built-in name keeps its own result text: the name alone no
+  // longer proves the built-in formatter owns the row.
+  const shadowed = core.computeToolDisplay(
+    "grep",
+    { ok: false, reason: "shadow failed" },
+    undefined,
+    () => extPresentation,
+    () => false
+  );
+  assert.equal(shadowed?.text, "failed: shadow failed", "a shadowing extension keeps its failure text");
+  assert.equal(
+    core.computeToolDisplay("grep", { ok: false, reason: "x" }, undefined, () => extPresentation),
+    undefined,
+    "without the identity predicate the default keeps the old name-keyed rule"
+  );
 }
 
 const listFile = core.computeToolDisplay("list_file", { count: 3, entries: [{ name: "a.ts", type: "file" }] });

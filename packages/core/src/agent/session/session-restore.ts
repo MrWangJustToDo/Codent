@@ -6,6 +6,7 @@ import { isReasoningEffort, supportedReasoningEfforts } from "../../models/types
 import { errorMessage } from "../../utils/errors.js";
 import { normalizeSessionApprovals } from "../approval/tool-approval-table.js";
 import { SESSION_END_CANCELLED_MESSAGE } from "../jobs/background-work.js";
+import { persistedAutoMode } from "../mode/mode-coordinator.js";
 import { isActivePlanPhase } from "../plan/plan-mode-controller.js";
 import { readPlanFileAtRelativePath } from "../plan/plan-store.js";
 import { settleInterruptedToolCalls, toolSchemaRequiresArguments } from "../stream/incomplete-tool-calls.js";
@@ -109,7 +110,7 @@ export function getSessionPersistInput(host: SessionHost, uiMessages?: TanStackU
     todoManager: host.getTodoManager(),
     planMode: mode.plan,
     // Mutual exclusivity: never persist auto while plan is active.
-    autoMode: mode.planPhase === "off" && mode.auto,
+    autoMode: persistedAutoMode(mode),
     reasoningEffort: host.getReasoningEffort(),
     epoch: host.captureEpoch?.(),
     ...(runId ? { runId } : {}),

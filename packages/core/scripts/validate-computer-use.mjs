@@ -1182,6 +1182,23 @@ function hasImage(message) {
   assert.equal(typeof capped[2].content, "string");
   assert.equal(typeof capped[1].content, "object");
 
+  // A reused provider id (`call_0` is request-scoped) must not serve another call's text.
+  {
+    const message = (text) => ({
+      role: "tool",
+      toolCallId: "call_0",
+      content: [
+        { type: "text", content: `${SCREENSHOT_MARKER} ${text}` },
+        { type: "image", source: { type: "data", value: `payload-${text}`, mimeType: "image/png" } },
+      ],
+    });
+    const first = capScreenshotHistory([message("first")], 0, true)[0];
+    const second = capScreenshotHistory([message("second")], 0, true)[0];
+    assert.ok(JSON.stringify(second).includes("second"), "a reused id keeps its own text line");
+    assert.ok(!JSON.stringify(second).includes("first"), "…and never borrows the previous call's");
+    assert.ok(JSON.stringify(first).includes("first"));
+  }
+
   // Nothing to do ⇒ the very same array (no cache invalidation for a run with no screenshots).
   const fewEnough = [screenshotMessage(1), screenshotMessage(2)];
   assert.equal(capScreenshotHistory(fewEnough, 3, true), fewEnough);

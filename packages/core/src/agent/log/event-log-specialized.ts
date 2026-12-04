@@ -50,31 +50,28 @@ function entry(
  * new category cannot be accepted by the sink but silently downgraded to `hooks` here. */
 const LOG_CATEGORIES: readonly LogCategory[] = logCategorySchema.options as readonly LogCategory[];
 
-/** Last `session:mcp` snapshot written per log, and which LEVELS of it were actually emitted.
+/** `session:mcp` rows already written per log, keyed by `(level,message)`.
  *
  * The event is RETAINED — a snapshot re-published whenever an extension's state changes — but its
  * rule cell is a specialized handler, not `false`. Logging it verbatim therefore wrote the SAME fact
  * once per extension transition (one measured session had 33 identical "No MCP servers configured"
- * rows, seven of them inside 40ms). A snapshot is news only when it changed.
+ * rows, seven of them inside 40ms). A snapshot is news only when a row changed.
  *
- * The memo is level-aware in BOTH directions. Tracking the level at write time alone made a level
- * change re-emit rows that were already written (debug → info duplicated every info row), while
- * consuming the signature before the level check made `AGENT_LOG_LEVEL=warn` swallow the rows for
- * good. Recording the LEVELS actually emitted answers both: a hidden row is retried when it becomes
- * visible, and a visible one is never emitted twice for the same snapshot. */
-const lastMcpSnapshot = new WeakMap<AgentLog, { signature: string; written: Set<LogLevel> }>();
+ * Dedupe is per ROW, not per snapshot signature: resetting the whole set on any change rewrote a
+ * line for every unchanged server when one server connected. The memo is level-aware in BOTH
+ * directions: a row hidden by `AGENT_LOG_LEVEL` is not recorded, so it is written once it becomes
+ * visible, and a visible one is never emitted twice. */
+const lastMcpRows = new WeakMap<AgentLog, Set<string>>();
+
+/** One row's identity. */
+function mcpRowKey(row: { level: LogLevel; message: string }): string {
+  return `${row.level}\u0000${row.message}`;
+}
 
 function logSessionMcp(log: AgentLog, event: AgentEvent): void {
   const configSourceKind = p(event).configSourceKind as McpConfigSourceKind | undefined;
   const configLoadedFrom = p(event).configLoadedFrom as string | undefined;
   const servers = (p(event).servers as McpServerStatus[] | undefined) ?? [];
-  // Order-insensitive: a reconnect repopulates the list through `Promise.allSettled`, so the same
-  // set can arrive in a different order and a positional signature would treat it as news.
-  const signature = JSON.stringify([
-    configSourceKind ?? null,
-    configLoadedFrom ?? null,
-    [...servers].sort((a, b) => a.name.localeCompare(b.name)),
-  ]);
 
   const rows: Array<{ level: LogLevel; message: string }> = [];
   // The source is the answer to "why did my mcp.json not apply?", so a session-options session
@@ -109,19 +106,20 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
     }
   }
 
-  const previous = lastMcpSnapshot.get(log);
-  const written = previous?.signature === signature ? previous.written : new Set<LogLevel>();
-  const pending = rows.filter((row) => log.isLevelEnabled(row.level) && !written.has(row.level));
-  for (const row of pending) {
+  const previous = lastMcpRows.get(log);
+  // Per-row dedupe. A signature change used to reset the whole `written` set, so adding or dropping
+  // one server rewrote a line for every UNCHANGED server; rows are what "news" means here. Keys
+  // whose row is gone from the current snapshot are pruned, so a server that leaves and comes back
+  // logs again.
+  const currentKeys = new Set(rows.map(mcpRowKey));
+  const written = new Set([...(previous ?? [])].filter((key) => currentKeys.has(key)));
+  for (const row of rows) {
+    const key = mcpRowKey(row);
+    if (!log.isLevelEnabled(row.level) || written.has(key)) continue;
     entry(log, event, row.level, "system", row.message);
-    written.add(row.level);
+    written.add(key);
   }
-  // Record even when nothing was written: the signature is what stops a re-published snapshot from
-  // being re-evaluated forever, and `written` is empty in that case, so a later level that reveals a
-  // row still emits it exactly once.
-  if (pending.length > 0 || previous?.signature !== signature) {
-    lastMcpSnapshot.set(log, { signature, written });
-  }
+  lastMcpRows.set(log, written);
 }
 
 function logMemoryPrefetch(log: AgentLog, event: AgentEvent): void {

@@ -62,6 +62,7 @@ function runtime(host) {
       getSessionStore: host.getSessionStore ?? (() => null),
       awaitPersistIdle: host.awaitSessionPersistIdle ?? (async () => {}),
       getTranscriptMessages: host.getTranscriptMessages,
+      advanceSessionGeneration: host.advanceSessionGeneration,
       getChatController: host.getChatController ?? (() => undefined),
       emitSessionNew: host.emitSessionNew ?? (() => {}),
       emitSessionSwitch: host.emitSessionSwitch ?? (() => {}),
@@ -321,6 +322,76 @@ assert.equal(
   };
   await assert.rejects(() => lifecycle.resume("ses_missing_target"), /target session unreadable/);
   assert.deepEqual(resetCalls, [], "a failed restore leaves the current transient state untouched");
+}
+
+// Same-id `/resume` whose leaving flush failed: keep the live transcript (never read the stale
+// disk copy), but still advance the generation and clear the persist gate via adoption.
+{
+  const live = {
+    id: "ses_keep_live",
+    uiMessages: [{ id: "live-message", role: "assistant", parts: [] }],
+    model: "m",
+    modelStyle: "openai",
+  };
+  let restoreEntered = false;
+  let maybeSaveCalls = 0;
+  let generationBumps = 0;
+  let adopted;
+  let synced;
+  const lifecycleHost = {
+    getSessionData: () => live,
+    lease: activeLease("ses_keep_live"),
+    getTranscriptMessages: () => live.uiMessages,
+    advanceSessionGeneration: () => {
+      generationBumps += 1;
+    },
+    setSessionData: (data) => {
+      adopted = data;
+    },
+    syncInteractionStateFromUIMessages: (messages) => {
+      synced = messages;
+    },
+    streamHub: { endAllCommands: () => {}, clearAll: () => {} },
+    mode: { reset: () => {} },
+    approvals: { clear: () => {} },
+    run: { resetRunState: () => {}, resetTurnLifecycle: () => {} },
+    getCompaction: () => ({ resetReactiveCompactRetries: () => {} }),
+    statusController: { resetToIdle: () => {} },
+    clearErrorAndRetry: () => {},
+    clearPendingApprovals: () => {},
+    memory: { resetState: () => {} },
+    usage: { reset: () => {} },
+    resetMediaHydrationMisses: () => {},
+    getTodoManager: () => ({ reset: () => {} }),
+    resetTurnContext: () => {},
+    resetSessionSyncTracker: () => {},
+    resetIterationProgress: () => {},
+    destroyChildAgents: () => {},
+    clearTaskRuns: () => {},
+    resetBackgroundWork: () => {},
+    emitSessionSwitch: () => {},
+    refreshState: () => {},
+    sessionPersistence: {
+      maybeSave: async () => {
+        maybeSaveCalls += 1;
+        return false;
+      },
+      restore: async () => {
+        restoreEntered = true;
+        return live;
+      },
+      clearRestorePlaceholder: () => {},
+      resetTracker: () => {},
+    },
+  };
+  const lifecycle = new SessionLifecycleService(runtime(lifecycleHost));
+  const result = await lifecycle.resume(live.id);
+  assert.equal(result.id, live.id);
+  assert.equal(restoreEntered, false, "a failed flush keeps the live transcript, no disk read");
+  assert.equal(maybeSaveCalls, 2, "the flush retries once, then reports the failed write");
+  assert.equal(generationBumps, 1, "keep-live still advances the generation exactly once");
+  assert.equal(adopted, live, "adoption clears the persist gate");
+  assert.deepEqual(synced, live.uiMessages, "interaction state is replayed from the live channel");
 }
 
 // `newSession` drains the old session and adopts the new id without clearing the old one.

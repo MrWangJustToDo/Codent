@@ -69,6 +69,12 @@ export interface SessionTranscriptPort {
    * flush is best-effort by definition.
    */
   getTranscriptMessages?(): UIMessage[];
+  /**
+   * Advance the transcript generation without replacing the transcript. Used by a same-id reload
+   * that deliberately kept the live copy (a failed flush): `SessionLease.commit` is idempotent for
+   * the active id, so `onAdopt` — the normal same-id bump — never runs.
+   */
+  advanceSessionGeneration?(): void;
   getChatController(): AgentChatController | undefined;
   emitSessionNew(sessionId: string, reason: "session-new"): void;
   emitSessionSwitch(

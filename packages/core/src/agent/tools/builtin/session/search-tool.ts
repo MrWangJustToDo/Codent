@@ -10,6 +10,7 @@
 
 import { z } from "zod";
 
+import { isAbortError } from "../../../../runtime-types/abort.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { toolOutputBaseSchema } from "../../shared/schemas.js";
@@ -17,6 +18,7 @@ import { withDuration } from "../../shared/tool-result.js";
 
 import { DEFAULT_SEARCH_ROLES, searchHistory } from "./reader.js";
 
+import type { SearchHistoryResult } from "./reader.js";
 import type { AgentToolContext } from "../../runtime/tool-context.js";
 
 /** Default number of matches returned. */
@@ -56,6 +58,8 @@ export const sessionSearchOutputSchema = z.object({
   durationMs: z.number().describe("Execution duration in milliseconds."),
   /** The live session excluded by default; persisted so model-output shaping stays agent-local. */
   excludedSessionId: z.string().optional().describe("Session id omitted from this search, when any."),
+  /** Present when the USER aborted the run mid-scan; `matches` is empty because nothing was scanned. */
+  cancelled: z.boolean().optional().describe("True when the user aborted the run while this search was running."),
   ...toolOutputBaseSchema.shape,
 });
 
@@ -73,8 +77,11 @@ const SEARCH_DISPLAY_SNIPPET_CHARS = 120;
  * model got the parsed matches. Same shape as `formatGrepOutput`: a few hits, then a drop count.
  */
 function formatSessionSearchDisplay(output: unknown): string | undefined {
-  const out = output as { query?: unknown; matches?: unknown; total?: unknown } | undefined;
+  const out = output as { query?: unknown; matches?: unknown; total?: unknown; cancelled?: unknown } | undefined;
   if (!out || !Array.isArray(out.matches)) return undefined;
+  // A stopped scan has no matches because nothing was read; the header/row already says
+  // "cancelled", so "No matches" here would contradict it.
+  if (out.cancelled === true) return "Search cancelled by user.";
   const matches = out.matches as SessionSearchOutput["matches"];
   const query = typeof out.query === "string" ? out.query : "";
   if (matches.length === 0) return query ? `No matches for "${query}"` : "No matches";
@@ -137,19 +144,36 @@ The current session is excluded unless you pass its \`sessionId\` explicitly. Fo
         .describe(`Maximum matches to return. Defaults to ${DEFAULT_LIMIT}.`),
     }),
     outputSchema: sessionSearchOutputSchema,
-    execute: async ({ query, sessionId, role, since, until, limit }, { coreEnv }) => {
+    execute: async ({ query, sessionId, role, since, until, limit }, { coreEnv, abortSignal }) => {
       return withDuration(async () => {
         const currentSessionId = context?.getSessionId();
-        const result = await searchHistory(coreEnv, {
-          query,
-          sessionId,
-          role,
-          since,
-          until,
-          limit: limit ?? DEFAULT_LIMIT,
-          // Only the implicit "search everything" case excludes the live session; naming one is explicit intent.
-          excludeSessionId: sessionId ? undefined : currentSessionId,
-        });
+        let result: SearchHistoryResult;
+        try {
+          result = await searchHistory(coreEnv, {
+            query,
+            sessionId,
+            role,
+            since,
+            until,
+            limit: limit ?? DEFAULT_LIMIT,
+            // Only the implicit "search everything" case excludes the live session; naming one is explicit intent.
+            excludeSessionId: sessionId ? undefined : currentSessionId,
+            signal: abortSignal,
+          });
+        } catch (error) {
+          // A stopped scan is not a search failure (same contract as grep/webfetch): settle with the
+          // marker so the row reads "cancelled" and the model does not read `matches: []` as "none".
+          if (!isAbortError(error, abortSignal)) throw error;
+          return {
+            query,
+            matches: [],
+            total: 0,
+            returned: 0,
+            withheld: 0,
+            truncated: false,
+            cancelled: true,
+          };
+        }
 
         return {
           query,
@@ -164,6 +188,10 @@ The current session is excluded unless you pass its \`sessionId\` explicitly. Fo
     },
     toModelOutput({ input, output }: { toolCallId: string; input: unknown; output: SessionSearchOutput }) {
       if (isProjectedModelContent(output)) return output;
+      if (output.cancelled) {
+        // Empty matches means "nothing was scanned", not "nothing matched".
+        return [{ type: "text" as const, content: `[Session search cancelled by user.] ${output.query}` }];
+      }
       if (output.matches.length === 0) {
         const note = output.truncated ? " (results may be incomplete: match/content bound reached)" : "";
         const currentId = output.excludedSessionId;

@@ -551,14 +551,6 @@ export async function analyzeCommand(command: string, ctx: CommandAnalysisContex
 }
 
 /**
- * Classify a list of tokenized commands.
- *
- * Shared by the AST path and the fallback so both apply the identical read-only rule — a
- * second implementation is what would let the fallback drift permissive.
- *
- * `overrides` exists only for the fallback, whose input has had redirections tokenized away.
- */
-/**
  * Resolve a symlink chain before containment is judged, when the host can.
  *
  * The lexical check cannot see that `./leak -> /etc/shadow`; the search tools already take this
@@ -596,6 +588,14 @@ type ResolvedCandidate =
   | { unresolvable: true; rawArg: string }
   | { unresolvable: false; rawArg: string; resolvedPath: string; external: boolean };
 
+/**
+ * Classify a list of parsed commands.
+ *
+ * Shared by the AST path and the fallback so both apply the identical read-only rule — a
+ * second implementation is what would let the fallback drift permissive.
+ *
+ * `overrides` exists only for the fallback, whose input has had redirections tokenized away.
+ */
 async function analyzeParsedCommands(
   parsed: ParsedCommand[],
   originalCommand: string,

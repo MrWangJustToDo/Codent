@@ -137,18 +137,12 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
    * always safe (the tool phase still runs `execute`), while pre-forking the wrong implementation
    * is not.
    */
-  const isLiveBuiltinTask = (): boolean => {
+  const isLiveIncumbentTask = (): boolean => {
     const managed = deps.getManagedAgent();
     if (!managed) return false;
-    // `isIncumbentTool` is the exact predicate. The fallback keeps validator/embedded harnesses
-    // that stub only the older name working (they answer the rendering question, which is what
-    // they intended to stub). A `typeof` test, not `??`: a stub that returns `undefined` must not
-    // silently degrade to the rendering predicate and revive the shadowing bug.
-    const incumbent =
-      typeof managed.isIncumbentTool === "function"
-        ? managed.isIncumbentTool(BUILTIN_TOOL_NAMES.task)
-        : managed.isBuiltinTool(BUILTIN_TOOL_NAMES.task);
-    return incumbent === true;
+    // Identity, never the rendering predicate: an unknown/stubbed identity must NOT pre-fork,
+    // because a pre-fork spends a provider stream on an implementation that may be a shadow.
+    return managed.isIncumbentTool?.(BUILTIN_TOOL_NAMES.task) === true;
   };
 
   return defineMiddleware("tools", {
@@ -180,9 +174,9 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
         // A shadowing extension may legally take the `task` name (the registry only warns). Only
         // the LIVE incumbent should start a subagent: spawning one for the replacement burns a
         // provider stream, emits subagent events, and writes its summary onto a row that never
-        // asked for it. `isBuiltinTool` answers "is the incumbent built-in", which is the only
-        // identity that survives a shadow.
-        if (chunk.toolCallName === BUILTIN_TOOL_NAMES.task && isLiveBuiltinTask()) {
+        // asked for it. `isIncumbentTool` answers "is the seeded built-in still live", which is the
+        // only identity that survives a shadow.
+        if (chunk.toolCallName === BUILTIN_TOOL_NAMES.task && isLiveIncumbentTask()) {
           pendingCalls.set(chunk.toolCallId, { argsText: "" });
         }
         return chunk;

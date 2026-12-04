@@ -91,7 +91,7 @@ export class AgentToolRegistry {
    * built-in descriptor for a shadowed name, which also flipped plan mode's read/write
    * classification.
    */
-  isBuiltinImplementation(name: string): boolean {
+  isCoreImplementation(name: string): boolean {
     const entry = this.resolve(name);
     if (!entry) return false;
     return entry.ownerId === INCUMBENT_TOOL_OWNER || entry.builtin === true;

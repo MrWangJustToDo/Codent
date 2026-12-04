@@ -60,7 +60,15 @@ export function computeToolDisplay(
   name: string,
   output: unknown,
   input?: unknown,
-  resolvePresentation: (name: string) => ReturnType<typeof getBuiltinToolPresentation> = getBuiltinToolPresentation
+  resolvePresentation: (name: string) => ReturnType<typeof getBuiltinToolPresentation> = getBuiltinToolPresentation,
+  /**
+   * Whether a built-in formatter owns this name, i.e. the live implementation is core's own.
+   *
+   * Defaults to `true` (the pre-existing name-keyed behaviour) for callers that cannot tell — a
+   * remote replay, a test. The host passes its exact implementation predicate; an unregistered
+   * name answers false there, which keeps a historical row's own `text` instead of dropping it.
+   */
+  isCoreImplementation: (name: string) => boolean = () => true
 ): ToolDisplayPayload | undefined {
   if (!name) return undefined;
 
@@ -106,11 +114,15 @@ export function computeToolDisplay(
   // their success-shaped text would describe a failure as a success, and their local formatter
   // already renders the failure properly.
   const carriesCancelMarker = isCancelledOutputMarker(output);
-  if (isErrorOutput(output) && !carriesCancelMarker && (isBareToolErrorResult(output) || isBuiltinToolName(name))) {
+  const present = safe(() => resolvePresentation(name));
+  // The name-only rule is right for a built-in and wrong for an extension that SHADOWS one: its
+  // `present.text` is still the only result channel a host reading `part.display` has, and the
+  // built-in formatter a host would otherwise fall back to is not the live implementation.
+  const builtinImplementation = isBuiltinToolName(name) && isCoreImplementation(name);
+  if (isErrorOutput(output) && !carriesCancelMarker && (isBareToolErrorResult(output) || builtinImplementation)) {
     return undefined;
   }
 
-  const present = safe(() => resolvePresentation(name));
   // Only the SYNTHETIC framework payload is replaced wholesale: it carries no output at all (the
   // tool never returned). A tool that caught its own abort DOES have output, and its own `text`
   // renderer is what renders it — see {@link isSyntheticCancelOutput}.

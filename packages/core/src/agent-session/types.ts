@@ -456,11 +456,15 @@ export interface AgentSession {
   /** Session-scoped tool presentation (local agent catalog or a remote snapshot's descriptors). */
   getToolPresentation?(name: string): ToolPresentation | undefined;
   /**
-   * Whether the live registration under `name` is the tool the agent was seeded with.
+   * Whether a host's built-in-only renderer may handle this row.
    *
-   * A host's built-in-only renderer or classification must ask this instead of comparing the name:
-   * dispatch is by name, so an extension may shadow a built-in and only this answers which
-   * implementation runs. Optional — absent means "unknown", and hosts keep their name-based default.
+   * `true` for a core-provided implementation (including core's built-in extensions) and for a
+   * name nothing is currently registered under ("we cannot tell" — a historical row whose tool was
+   * unregistered must keep rendering). `false` when a user extension shadows the name.
+   *
+   * This is a RENDERING predicate, not an identity check: exact identity (task pre-fork, plan-mode
+   * `run_command`) must ask the run's incumbent predicate instead. Optional — absent means
+   * "unknown", and hosts keep their name-based default.
    */
   isBuiltinTool?(name: string): boolean;
   dispatch<C extends AgentSessionCommand["type"]>(

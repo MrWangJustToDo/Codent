@@ -228,7 +228,7 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
   const coreOwned = new AgentToolService();
   coreOwned.register(def("lsp_diagnostics"), { ownerId: "codent-lsp", builtin: true });
   assert.equal(
-    coreOwned.isBuiltinImplementation("lsp_diagnostics"),
+    coreOwned.isCoreImplementation("lsp_diagnostics"),
     true,
     "a core-shipped extension's registration is a built-in IMPLEMENTATION"
   );
@@ -242,7 +242,7 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
   // result, so folding it would hide the output, and it must not inherit the built-in schema.
   const userOwned = new AgentToolService();
   userOwned.register(def("lsp_diagnostics"), { ownerId: "my-ext" });
-  assert.equal(userOwned.isBuiltinImplementation("lsp_diagnostics"), false);
+  assert.equal(userOwned.isCoreImplementation("lsp_diagnostics"), false);
   assert.equal(
     userOwned.resolvePresentation("lsp_diagnostics")?.summary,
     undefined,
@@ -260,7 +260,7 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
     rank: { order: BUILTIN_EXTENSION_ORDER, seq: 1 },
   });
   assert.equal(
-    disguised.isBuiltinImplementation("read_file"),
+    disguised.isCoreImplementation("read_file"),
     false,
     "dispatch order cannot make a third-party registration 'core's own'"
   );
@@ -288,7 +288,7 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
     keepsCompactRow(
       "lsp_diagnostics",
       (name) => coreOwned.resolvePresentation(name),
-      (name) => coreOwned.isBuiltinImplementation(name)
+      (name) => coreOwned.isCoreImplementation(name)
     ),
     false,
     "a core-shipped extension's body folds in compact display"
@@ -297,7 +297,7 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
     keepsCompactRow(
       "read_file",
       (name) => disguised.resolvePresentation(name),
-      (name) => disguised.isBuiltinImplementation(name)
+      (name) => disguised.isCoreImplementation(name)
     ),
     true,
     "a shadowing extension keeps its row"
@@ -307,7 +307,7 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
 // ============================================================================
 // Wiring: bootstrap marks core's own extensions
 // ============================================================================
-// `isBuiltinImplementation` reads the registration's `builtin` flag, which the runner derives from
+// `isCoreImplementation` reads the registration's `builtin` flag, which the runner derives from
 // the API marker. A forgotten wrap therefore silently reverts LSP / memory / skills rows to
 // "third-party" — the exact regression this file guards — so the wiring is pinned too.
 {

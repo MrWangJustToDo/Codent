@@ -10,12 +10,22 @@
 
 import { isActivePlanPhase } from "../plan/plan-mode-controller.js";
 
-import { createModeState, type ModeState } from "./mode-state.js";
+import { createModeState, type ModeSnapshot, type ModeState } from "./mode-state.js";
 import { resolveAgentPolicyFacts, type AgentPolicyFacts, type AgentPolicyFactsInput } from "./policy-facts.js";
 
 import type { AgentMode } from "../../runtime-types/session-payloads.js";
 import type { AutoModeController } from "../approval/auto-mode-controller.js";
 import type { PlanModeController, PlanModeState } from "../plan/plan-mode-controller.js";
+
+/**
+ * The one spelling of "auto is persisted": never true while a plan phase is active.
+ *
+ * Persist (`getSessionPersistInput`) and the coordinator's own accessor both read this, so a future
+ * change to the mutual-exclusivity rule cannot leave one of them writing `plan on + auto on`.
+ */
+export function persistedAutoMode(snapshot: Pick<ModeSnapshot, "planPhase" | "auto">): boolean {
+  return snapshot.planPhase === "off" && snapshot.auto;
+}
 
 export interface ModeCoordinatorDeps {
   planMode: PlanModeController;
@@ -129,8 +139,7 @@ export class ModeCoordinator {
 
   /** The auto flag as it must be persisted: never true while a plan phase is active. */
   getPersistedAutoMode(): boolean {
-    const snapshot = this.state.snapshot();
-    return snapshot.planPhase === "off" && snapshot.auto;
+    return persistedAutoMode(this.state.snapshot());
   }
 
   /** Restore both modes; a restored plan phase wins over the persisted auto flag. */

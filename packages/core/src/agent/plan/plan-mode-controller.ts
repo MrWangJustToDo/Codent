@@ -171,7 +171,9 @@ export class PlanModeController {
       planMarkdown: this.planMarkdown,
       steps: [...this.steps],
       enabledAt: this.enabledAt,
-      todosSeeded: this.todosSeeded,
+      // Derived, not the remembered flag: persistence and the mode snapshot read this value, so a
+      // stale `true` is corrected on the next write instead of granting a permanent exemption.
+      todosSeeded: this.planSeedVisible(),
       preservedExistingTodos: this.preservedExistingTodos,
       planFilePath: this.planFilePath,
     };
@@ -200,7 +202,32 @@ export class PlanModeController {
    * approval (see `validate:plan-session`).
    */
   shouldAutoApproveTools(): boolean {
-    return planExecutionAutoApproves(this.phase, this.todosSeeded);
+    return planExecutionAutoApproves(this.phase, this.planSeedVisible());
+  }
+
+  /**
+   * Whether the persisted "seeded" claim still describes a plan-owned, non-empty live list.
+   *
+   * `todosSeeded` is a boolean remembered on disk, and a restore cannot verify that the list it
+   * referred to survived. Every reader derives `todosSeeded` from this pair, so a stale flag cannot
+   * keep every tool auto-approved. `planBound` is the ownership signal; a lost binding (the legacy
+   * mismatch `reapplyTodoBinding` repairs) is recognized by the list still matching the plan's step
+   * texts. The title is deliberately NOT consulted — the model authors it, so it cannot own a list.
+   * No live manager or an empty list means no evidence, so the exemption stays off.
+   */
+  private planSeedVisible(): boolean {
+    if (!this.todosSeeded) return false;
+    const todoManager = this.deps.getTodoManager();
+    if (!todoManager) return false;
+    const items = todoManager.getItems();
+    if (items.length === 0) return false;
+    return todoManager.getSource() === "plan" || this.matchesSeedSteps(items);
+  }
+
+  /** The legacy-repair evidence: the restored list still starts with this plan's steps. */
+  private matchesSeedSteps(items: ReadonlyArray<{ content: string }>): boolean {
+    if (this.steps.length === 0 || items.length < this.steps.length) return false;
+    return this.steps.every((step, index) => items[index]?.content === step.text);
   }
 
   /**
@@ -258,6 +285,11 @@ export class PlanModeController {
       if (this.todosSeeded) {
         this.setPlanTodoAutoClear(false);
         this.deps.getTodoManager()?.setPlanBound(true);
+      } else {
+        // A restore that did not seed a plan list must turn auto-clear back ON. Only `off` and
+        // `disable()` used to do it, so switching from an `executing` session (where the switch is
+        // off) to a plain plan review left the agent's own completed todos in the footer forever.
+        this.setPlanTodoAutoClear(true);
       }
     }
 
@@ -279,7 +311,12 @@ export class PlanModeController {
     if (this.phase !== "executing" && this.phase !== "retro" && this.phase !== "ready" && this.phase !== "planning") {
       return;
     }
-    if (!this.todosSeeded) return;
+    if (!this.planSeedVisible()) {
+      // The claim has no live evidence (list cleared / replaced / never restored). Re-open
+      // auto-clear: leaving it off kept an unrelated list in the footer forever.
+      this.setPlanTodoAutoClear(true);
+      return;
+    }
     this.setPlanTodoAutoClear(false);
     this.deps.getTodoManager()?.setPlanBound(true);
     if (this.phase === "executing") this.maybeEnterRetro();

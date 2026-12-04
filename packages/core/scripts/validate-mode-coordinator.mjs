@@ -11,9 +11,16 @@
 
 import assert from "node:assert/strict";
 
-import { AutoModeController, ModeCoordinator, PlanModeController, loadPlanFromWorkspace } from "../dist/dev.mjs";
+import {
+  AutoModeController,
+  ModeCoordinator,
+  PlanModeController,
+  TodoManager,
+  loadPlanFromWorkspace,
+} from "../dist/dev.mjs";
 
-const plan = new PlanModeController({ getTodoManager: () => null, getCoreEnv: () => ({}) });
+const modeTodos = new TodoManager();
+const plan = new PlanModeController({ getTodoManager: () => modeTodos, getCoreEnv: () => ({}) });
 const snapshots = [];
 let persistCalls = 0;
 const record = () => {
@@ -77,6 +84,8 @@ const executing = {
   planFilePath: null,
 };
 const beforeRestore = persistCalls;
+modeTodos.update([{ content: "step", status: "pending", priority: "medium" }], "Plan");
+modeTodos.setPlanBound(true);
 mode.restore(executing, true);
 assert.equal(mode.getMode(), "plan");
 assert.equal(mode.isAutoEnabled(), false, "plan wins on restore");
@@ -188,6 +197,8 @@ console.log("mode-coordinator validation passed");
   assert.equal(facts.planExecutionAutoApprove, false, "executing without seeded todos must not auto-approve");
   assert.equal(mode.getState().approvalPolicy("write_file"), "ask");
 
+  modeTodos.update([{ content: "step", status: "pending", priority: "medium" }], "Plan");
+  modeTodos.setPlanBound(true);
   plan.restoreState(planState("executing", true));
   facts = mode.getPolicyFacts();
   assert.equal(
