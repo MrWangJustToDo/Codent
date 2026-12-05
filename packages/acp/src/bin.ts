@@ -124,7 +124,7 @@ async function main(): Promise<void> {
     const detail = flags.sandbox === "" ? "requires a value" : `got "${flags.sandbox}"`;
     throw new Error(`--sandbox must be "local" (OS sandbox) or "native" (no OS sandbox); ${detail}`);
   }
-  const options = await bootstrapAcpAgent({
+  const optionsPromise = bootstrapAcpAgent({
     ...(flags.model ? { model: flags.model } : {}),
     // Opt-in: without it the env planes are byte-for-byte what they were before this flag existed.
     clientEnv: flags.clientEnv,
@@ -136,7 +136,12 @@ async function main(): Promise<void> {
     ...(flags.extensionDirs ? { extensionDirs: flags.extensionDirs } : {}),
     ...(flags.mcpConfigPath ? { mcpConfigPath: flags.mcpConfigPath } : {}),
   });
-  const { connection, drain } = runAcpAgentStdio(options);
+  // Both are assigned once after bootstrap, but the declaration must precede the signal handlers
+  // that read them; `prefer-const` cannot express that "declare early, assign later" shape.
+  /* eslint-disable prefer-const */
+  let connection: ReturnType<typeof runAcpAgentStdio>["connection"] | undefined;
+  let drainFn: (() => Promise<void>) | undefined;
+  /* eslint-enable prefer-const */
 
   /**
    * Leave only after the sessions are torn down.
@@ -148,10 +153,12 @@ async function main(): Promise<void> {
    * process" for the full TTL — a client closing a tab made that conversation unresumable.
    */
   const finish = async (): Promise<void> => {
-    await Promise.race([
-      drain().catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_DRAIN_MS).unref?.()),
-    ]);
+    if (drainFn) {
+      await Promise.race([
+        drainFn().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_DRAIN_MS).unref?.()),
+      ]);
+    }
     // Let the JSON-RPC transport flush its last frame before exiting. `process.exit()` truncates
     // stdout, which a client can see as a dropped final response.
     let exited = false;
@@ -174,6 +181,12 @@ async function main(): Promise<void> {
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    // A client can leave during bootstrap, before `runAcpAgentStdio` exists. No session/lock has
+    // been created yet, so there is nothing to drain — exit cleanly instead of dying to SIGTERM.
+    if (!connection) {
+      process.exit(0);
+      return;
+    }
     try {
       connection.close();
     } catch {
@@ -183,17 +196,34 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-  process.stdin.on("end", shutdown);
-  process.stdin.on("close", shutdown);
   process.stdout.on("error", (error: NodeJS.ErrnoException) => {
     // The client closed its end. Nothing can be delivered; exit quietly rather than crash.
     if (error.code === "EPIPE") shutdown();
   });
 
+  const options = await optionsPromise;
+  const stdio = runAcpAgentStdio(options);
+  connection = stdio.connection;
+  drainFn = stdio.drain;
+  // After the transport owns stdin: its `end` handler closes the input stream, and our shutdown
+  // also closes the connection. Registering ours first made the transport close an already-closed
+  // controller (an uncaughtException on EOF).
+  process.stdin.on("end", shutdown);
+  process.stdin.on("close", shutdown);
+  if (shuttingDown) {
+    try {
+      connection.close();
+    } catch {
+      // ignore
+    }
+    await finish();
+    return;
+  }
+
   await connection.closed.catch(() => undefined);
   // The normal path (stdin ended without a signal) reaches here first: drain before returning, so
   // `main` returning does not race the lock release.
-  await drain().catch(() => undefined);
+  await drainFn?.().catch(() => undefined);
 }
 
 main().catch((error: unknown) => {

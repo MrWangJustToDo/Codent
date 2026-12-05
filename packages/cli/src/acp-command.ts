@@ -44,17 +44,24 @@ export async function runAcpCommand(
     ...(options.extensionDirs?.length ? { extensionDirs: options.extensionDirs } : {}),
     ...(options.mcpConfigPath ? { mcpConfigPath: options.mcpConfigPath } : {}),
   };
-  const acpOptions = await bootstrapAcpAgent(bootOptions);
-  const { connection, drain } = runAcpAgentStdio(acpOptions);
+  const acpOptionsPromise = bootstrapAcpAgent(bootOptions);
+  // Both are assigned once after bootstrap, but the declaration must precede the signal handlers
+  // that read them; `prefer-const` cannot express that "declare early, assign later" shape.
+  /* eslint-disable prefer-const */
+  let connection: { close(): void; closed: Promise<void> } | undefined;
+  let drainFn: (() => Promise<void>) | undefined;
+  /* eslint-enable prefer-const */
 
   // The sessions own their disk lock (and their extensions / per-session env); `connection.close()`
   // only ends the transport, so exiting here left `<id>.session.lock` behind with a fresh heartbeat
   // and made the next `codent --resume` refuse that session until the lock TTL expired.
-  const settle = (): Promise<void> =>
-    Promise.race([
-      drain().catch(() => undefined),
+  const settle = (): Promise<void> => {
+    if (!drainFn) return Promise.resolve();
+    return Promise.race([
+      drainFn().catch(() => undefined),
       new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_DRAIN_MS).unref?.()),
     ]);
+  };
   // A signal, stdin EOF, EPIPE and the normal end all converge here: exactly one of them owns the exit.
   let leaving = false;
   let shuttingDown = false;
@@ -66,6 +73,12 @@ export async function runAcpCommand(
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    // A client can leave during bootstrap, before `runAcpAgentStdio` exists. No session/lock has
+    // been created yet, so there is nothing to drain — exit cleanly instead of dying to SIGTERM.
+    if (!connection) {
+      process.exit(0);
+      return;
+    }
     try {
       connection.close();
     } catch {
@@ -75,8 +88,26 @@ export async function runAcpCommand(
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+
+  const acpOptions = await acpOptionsPromise;
+  const stdio = runAcpAgentStdio(acpOptions);
+  connection = stdio.connection;
+  drainFn = stdio.drain;
+  // After the transport owns stdin: its `end` handler closes the input stream, and our shutdown
+  // also closes the connection. Registering ours first made the transport close an already-closed
+  // controller (an uncaughtException on EOF).
   process.stdin.on("end", shutdown);
   process.stdin.on("close", shutdown);
+  if (shuttingDown) {
+    // A signal landed between bootstrap and the assignment above: run the normal drain path.
+    try {
+      connection.close();
+    } catch {
+      // ignore
+    }
+    await settle();
+    return process.exit(0);
+  }
 
   await connection.closed.catch(() => undefined);
   await settle();
