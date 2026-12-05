@@ -3,7 +3,8 @@
  *
  * Part 1 — **process matrix**: both stdio entries (`codent-acp` and `codent acp`) × both ways a client
  * leaves (stdin EOF, SIGTERM) × both env planes (local, `--client-env`) must exit cleanly AND release
- * the session lock. The lock is the visible half of teardown: the same `host.destroy` releases
+ * the session lock. (The SIGTERM cells are POSIX-only: on win32 Node terminates the process
+ * unconditionally, so no handler can run — the same boundary `validate-extension-flush` skips.) The lock is the visible half of teardown: the same `host.destroy` releases
  * extensions and the per-session env, and `<id>.session.lock` names its owner with the mtime as
  * heartbeat, so ONLY the session teardown removes it. Leaving it behind made the next process refuse
  * that session ("open in another process") until the TTL expired — closing a tab in an ACP client
@@ -202,12 +203,22 @@ async function runCell(entry, env, mode) {
   }
 }
 
+// Node documents that on Windows, `SIGINT` / `SIGTERM` / `SIGKILL` all cause the unconditional
+// termination of the target process: no JS signal handler runs, so the exit code and the lock are
+// not a contract there. The `sigterm` cells assert a POSIX signal path; skip them on win32 instead
+// of reporting a product defect for a platform where the signal has no handler semantics.
+const SIGNAL_MODES = process.platform === "win32" ? ["eof"] : ["eof", "sigterm"];
+
 for (const entry of ENTRIES) {
   for (const env of ENVS) {
-    for (const mode of ["eof", "sigterm"]) {
+    for (const mode of SIGNAL_MODES) {
       await runCell(entry, env, mode);
     }
   }
+}
+
+if (process.platform === "win32") {
+  console.log("SKIP  sigterm cells: win32 terminates the process unconditionally (no signal handler runs)");
 }
 
 // ===========================================================================
