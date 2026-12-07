@@ -149,8 +149,10 @@ assert.deepEqual(
 
     const report = built.bootstrap.report;
     assert.ok(report, "root bootstrap returns a report");
-    assert.equal(report.extensions.attempted, 2, "Jobs (active) + config factory (failed)");
-    assert.equal(report.extensions.active, 1);
+    // The two built-ins with no resource gate (Jobs, commit attribution) still load: every other
+    // built-in above is switched off deliberately, so this count is the small, stable number.
+    assert.equal(report.extensions.attempted, 3, "Jobs + commit attribution (active) + config factory (failed)");
+    assert.equal(report.extensions.active, 2);
     assert.equal(report.extensions.failed, 1);
     assert.equal(report.extensions.failures[0].id, "config");
     assert.match(report.extensions.failures[0].error, /factory boom/);
@@ -159,6 +161,14 @@ assert.deepEqual(
       report.extensions.active + report.extensions.disabled + report.extensions.failed
     );
     assert.deepEqual(report.memory, { enabled: false });
+
+    // The report carries counts, not ids — so the wiring of a bootstrapped built-in is asserted
+    // through the runner. Without this, dropping its load site left no failing check anywhere.
+    const infos = built.managed.getExtensionRunner()?.getExtensionInfos() ?? [];
+    assert.ok(
+      infos.some((info) => info.id === "codent-commit-attribution" && info.state === "active"),
+      "the built-in commit-attribution extension is loaded and active"
+    );
 
     built.managed.getExtensionRunner()?.destroyAll?.();
   } finally {

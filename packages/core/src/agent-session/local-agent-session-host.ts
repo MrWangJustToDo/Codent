@@ -79,12 +79,12 @@ function toManagedConfig(options: AgentSessionCreateOptions): ManagedAgentConfig
   // reasoningEffort / compaction / skillDirs / … did nothing through `host.create`).
   //
   // Only the host-owned keys are destructured out: `continueSession` / `resumeSessionId` are
-  // consumed by `create()` before this point, and `builtins` is an alias group for six
-  // `ManagedAgentConfig` keys.
+  // consumed by `create()` before this point, and `builtins` is an alias group for the
+  // `ManagedAgentConfig` gates it mirrors.
   const { builtins, continueSession: _continueSession, resumeSessionId: _resumeSessionId, ...forwarded } = options;
   // `undefined` inside the alias group means "keep the built-in default", not "set undefined" —
   // spreading it directly would overwrite a `false` that a runtime default merged in.
-  const { lsp, skills, memory, mcp, codeMode, computerUse } = builtins ?? {};
+  const { lsp, skills, memory, mcp, codeMode, computerUse, commitAttribution } = builtins ?? {};
   return {
     ...forwarded,
     // `AgentConfig` types this as required (the schema's `.default()` makes the parsed output
@@ -96,6 +96,7 @@ function toManagedConfig(options: AgentSessionCreateOptions): ManagedAgentConfig
     ...(mcp !== undefined ? { mcp } : {}),
     ...(codeMode !== undefined ? { codeMode } : {}),
     ...(computerUse !== undefined ? { computerUse } : {}),
+    ...(commitAttribution !== undefined ? { commitAttribution } : {}),
   };
 }
 

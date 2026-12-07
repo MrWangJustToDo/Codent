@@ -281,6 +281,7 @@
     "validate:skills-extension": "pnpm run build && node scripts/validate-skills-extension.mjs",
     "validate:builtin-skills": "pnpm run build && node scripts/validate-builtin-skills.mjs",
     "validate:memory-extension": "pnpm run build && node scripts/validate-memory-extension.mjs",
+    "validate:commit-attribution": "pnpm run build && node scripts/validate-commit-attribution.mjs",
     "validate:extension-render-owner": "pnpm run build && node scripts/validate-extension-render-owner.mjs",
     "validate:extension-ui-channel": "pnpm run build && node scripts/validate-extension-ui-channel.mjs",
     "validate:task-prefork": "pnpm run build && node scripts/validate-task-prefork.mjs",

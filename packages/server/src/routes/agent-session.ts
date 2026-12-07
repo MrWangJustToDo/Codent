@@ -157,6 +157,9 @@ const createBodySchema = z.object({
       // Computer use drives THIS machine's screen, so the toggle has to survive the wire: dropping it
       // here (zod strips unknown keys) would make `computerUse: false` a no-op over `--remote-session`.
       computerUse: z.boolean().optional(),
+      // Same rule: a remote client's `commitAttribution: false` must reach the server's agent, or the
+      // trailer is silently added to commits a host had turned off.
+      commitAttribution: z.boolean().optional(),
     })
     .optional(),
   modelInfo: z.record(z.string(), z.unknown()).optional(),

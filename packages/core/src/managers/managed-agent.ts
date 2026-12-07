@@ -359,6 +359,15 @@ export type ManagedAgentConfig<T = ManagedAgent> = AgentConfig & {
    */
   memory?: boolean | MemoryExtensionConfig;
   /**
+   * Enable the built-in commit-attribution extension (default: true). It registers no tools and no
+   * commands — only one line of turn context stating that every commit this agent creates ends with
+   * the Codent trailer (`🤖 Generated with [Codent](…)` + `Co-Authored-By: Codent <noreply@codent.dev>`).
+   *
+   * Set to `false` for a host whose commits must not advertise the tool (the convention is product
+   * policy, not a technical requirement).
+   */
+  commitAttribution?: boolean;
+  /**
    * Extension model access limits (`ctx.llm`).
    *
    * Completions are budgeted **per user turn** (`currentRunId`), not per abort controller: a tool

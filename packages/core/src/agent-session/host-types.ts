@@ -37,6 +37,7 @@ export interface AgentSessionBuiltins {
   mcp?: boolean;
   codeMode?: boolean;
   computerUse?: boolean;
+  commitAttribution?: boolean;
 }
 
 /**

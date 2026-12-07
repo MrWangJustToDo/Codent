@@ -8,6 +8,10 @@
  */
 
 import { CODE_MODE_LAZY_TOOL_NAMES, CODE_MODE_TOOL_NAMES, createCodeModeExtension } from "../agent/code-mode";
+import {
+  COMMIT_ATTRIBUTION_EXTENSION_ID,
+  createCommitAttributionExtension,
+} from "../agent/commit-attribution/extension.js";
 import { createComputerUseExtension } from "../agent/computer-use/extension.js";
 import { ExtensionLoader, ExtensionRunner, getDefaultExtensionDirs } from "../agent/extension";
 import { markBuiltinExtension } from "../agent/extension/builtin-origin.js";
@@ -616,6 +620,21 @@ export class AgentBootstrap {
         this.extensionError("config", errorMessage(err), "codent-computer-use");
       }
     }
+    // Built-in commit-attribution extension (enabled unless explicitly disabled). Pure turn-context
+    // policy: no tools, no commands, no resources of its own, so it also cannot fail at activation.
+    if (config.commitAttribution !== false) {
+      try {
+        recordExtensionResult(
+          report,
+          COMMIT_ATTRIBUTION_EXTENSION_ID,
+          await extensionRunner.loadExtension(markBuiltinExtension(createCommitAttributionExtension()))
+        );
+      } catch (err) {
+        recordExtensionError(report, COMMIT_ATTRIBUTION_EXTENSION_ID, err);
+        this.extensionError("config", errorMessage(err), COMMIT_ATTRIBUTION_EXTENSION_ID);
+      }
+    }
+
     // Startup is over: every later state change is a runtime transition and must reach the timeline.
     startupLoading = false;
   }
