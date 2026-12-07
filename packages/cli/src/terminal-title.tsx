@@ -1,5 +1,5 @@
 import { useAgent, useConfig } from "@codent/app";
-import { getEnv, type AgentStatus } from "@codent/core";
+import { getEnv, hasCoreEnv, type AgentStatus } from "@codent/core";
 import { useEffect } from "react";
 
 // ============================================================================
@@ -40,28 +40,42 @@ const STATUS_SUFFIX: Record<AgentStatus, string> = {
   responding: "",
 };
 
+/**
+ * The workspace's display name, from the ambient registry.
+ *
+ * Guarded instead of trusting the registry: the title is also restored from an unmount cleanup, and
+ * the exit sequence tears the runtime down (`CodentAgent.dispose` → `clearCoreEnv`) BEFORE the
+ * renderer unmounts the UI. An unguarded `getEnv()` there throws "CoreEnv not registered" inside a
+ * renderer hook — loud in development, silently swallowed in production — for a title write that has
+ * no business failing an exit. Callers still capture this value while the runtime is alive, so the
+ * empty-label branch is the seatbelt, not the plan.
+ */
 function workspaceLabel(): string {
+  if (!hasCoreEnv()) return "";
   const root = getEnv().rootPath;
   if (!root) return "";
   return root.split(/[\\/]/).filter(Boolean).pop() || "";
+}
+
+/** `<icon> <workspace> · <app> <status>` — empty parts drop out rather than leaving a stray separator. */
+function titleText(label: string, appName: string, status?: AgentStatus): string {
+  const base = label ? `${label} · ${appName}` : appName;
+  if (!status) return base;
+  const icon = STATUS_ICON[status];
+  const suffix = STATUS_SUFFIX[status];
+  return `${icon ? `${icon} ` : ""}${base}${suffix ? ` ${suffix}` : ""}`;
 }
 
 function writeTitle(title: string): void {
   process.stdout.write(`${OSC_TITLE}${title}${OSC_END}`);
 }
 
-function setTitle(appName: string, status: AgentStatus): void {
-  const icon = STATUS_ICON[status];
-  const suffix = STATUS_SUFFIX[status];
-  const prefix = icon ? `${icon} ` : "";
-  const title = suffix
-    ? `${prefix}${workspaceLabel()} · ${appName} ${suffix}`
-    : `${prefix}${workspaceLabel()} · ${appName}`;
-  writeTitle(title);
+function setTitle(label: string, appName: string, status: AgentStatus): void {
+  writeTitle(titleText(label, appName, status));
 }
 
-function restoreTitle(appName: string): void {
-  writeTitle(`${workspaceLabel()} · ${appName}`);
+function restoreTitle(label: string, appName: string): void {
+  writeTitle(titleText(label, appName));
 }
 
 /** Live-updating terminal window title (OSC-0). */
@@ -73,18 +87,24 @@ export function TerminalTitle() {
   useEffect(() => {
     if (!session) return;
 
-    setTitle(appName, session.getSnapshot().status);
+    // Read the workspace label ONCE, while the runtime that owns it is still alive, and keep it for
+    // the cleanup. The label cannot change under a mounted session (a different workspace is a
+    // different runtime, hence a different session), and asking again on the way out asks a registry
+    // that `dispose()` has already cleared.
+    const label = workspaceLabel();
+
+    setTitle(label, appName, session.getSnapshot().status);
 
     const unsub = session.subscribe(
       (event) => {
-        if (event.channel === "state") setTitle(appName, event.payload.status);
+        if (event.channel === "state") setTitle(label, appName, event.payload.status);
       },
       { channels: ["state"] }
     );
 
     return () => {
       unsub();
-      restoreTitle(appName);
+      restoreTitle(label, appName);
     };
   }, [session, appName]);
 
