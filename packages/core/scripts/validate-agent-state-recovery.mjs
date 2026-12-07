@@ -23,7 +23,10 @@
  * 8. A reset inside an unsettled session switch is refused.
  * 9. A USER stop of a compaction emits ONE net status move (no restored phase in between).
  * 10. A user stop while `run: compacting, outcome: error` restores the phase (no wedge).
- * 11. A manual compaction's user cancel does not fabricate a run abort.
+ * 11. A manual compaction's user cancel restores the phase it took — for every reachable previous
+ *     state (idle / completed / error / aborted), never fabricating a run abort. `running` is not in
+ *     the matrix because `/compact` refuses while a run is active (pinned by
+ *     `validate:manual-compact-interlock`).
  * 12. A state batch emits ONE merged `agent:status` (and nested/empty batches emit none).
  * 13. A `length` finish is PROVISIONAL (max_tokens continuation): it must not settle the turn or
  *     consume the duration, or a truncated attempt published a fake `completed` and the footer's
@@ -392,20 +395,84 @@ const CHUNK = { type: "REASONING_MESSAGE_CONTENT", delta: "hmm" };
 }
 
 // ---------------------------------------------------------------------------
-// 11. A manual compaction's user cancel does not fabricate a run abort
+// 11. A manual compaction's user cancel restores the phase it took — for EVERY previous state
 // ---------------------------------------------------------------------------
+// The cancel has no run to finalize, so the only correct result is "exactly as before /compact".
+// Writing `aborted` fabricated a turn AND overwrote the previous verdict: a successful turn rendered
+// `Aborted`, and `isWakeableStatus("aborted")` stopped background completions from waking the
+// session (`compact()`'s `finally` wakes precisely because a unit may have finished under the lease).
+// The matrix is the contract — every axis set a manual compaction may start from comes back unchanged.
 {
-  const agent = await makeAgent("compact-manual-user-cancel");
+  const agent = await makeAgent("compact-manual-cancel-matrix");
   let aborts = 0;
+  let stops = 0;
   agent.getEventBus().on("agent:abort", () => (aborts += 1), { replay: false });
-  const lease = agent.compactions.begin("manual");
-  assert.ok(lease);
+  agent.getEventBus().on("agent:stop", () => (stops += 1), { replay: false });
 
-  agent.abort("user-cancelled", { userCancel: true });
-  assert.equal(agent.getStatus(), "aborted", "a manual cancel owns the verdict itself");
-  assert.equal(agent.getAgentState().run, "finalizing");
-  assert.equal(aborts, 0, "no run existed, so no `agent:abort`");
-  agent.compactions.release(lease);
+  const cases = [
+    { label: "idle", prepare: () => {}, run: "idle", outcome: "none", status: "idle" },
+    {
+      label: "completed",
+      prepare: () => {
+        agent.transitionStatus({ type: "prepare" });
+        agent.transitionStatus({ type: "settle", result: "completed" });
+      },
+      run: "finalizing",
+      outcome: "completed",
+      status: "completed",
+    },
+    {
+      label: "error",
+      prepare: () => {
+        agent.transitionStatus({ type: "prepare" });
+        agent.transitionStatus({ type: "fail", error: "provider exploded" });
+      },
+      run: "finalizing",
+      outcome: "error",
+      status: "error",
+    },
+    {
+      label: "aborted",
+      prepare: () => {
+        agent.transitionStatus({ type: "prepare" });
+        agent.transitionStatus({ type: "interrupt" });
+      },
+      run: "finalizing",
+      outcome: "aborted",
+      status: "aborted",
+    },
+    // `running` is deliberately NOT a row: `/compact` refuses while a run is active
+    // (`isRunActive()`), so a `preparing`/`streaming` phase cannot be the state a manual lease
+    // replaces. Esc on a genuinely active run is a different command and MUST mark that run
+    // `aborted` — that is not a fabricated verdict. The refusal is pinned in
+    // `validate-manual-compact-interlock`.
+  ];
+
+  for (const testCase of cases) {
+    agent.transitionStatus({ type: "reset" });
+    testCase.prepare();
+    assert.equal(agent.getStatus(), testCase.status, `${testCase.label}: fixture status`);
+
+    const lease = agent.compactions.begin("manual");
+    assert.ok(lease, `${testCase.label}: a manual lease is granted`);
+    agent.abort("user-cancelled", { userCancel: true });
+
+    const after = agent.getAgentState();
+    assert.equal(agent.getStatus(), testCase.status, `${testCase.label}: the projection is unchanged`);
+    assert.equal(after.run, testCase.run, `${testCase.label}: the run phase is restored`);
+    assert.equal(after.outcome, testCase.outcome, `${testCase.label}: the verdict is not rewritten`);
+    assert.equal(agent.compactions.isRunning(), false, `${testCase.label}: the lease is released`);
+    agent.compactions.release(lease); // lease-checked no-op, pins idempotence
+  }
+
+  assert.equal(aborts, 0, "no run existed under a manual lease, so no `agent:abort`");
+  assert.equal(stops, 0, "and no `agent:stop` either");
+
+  // Which rows discriminate what: the cancel runs through `ManagedAgent.abort` →
+  // `compactions.cancel` (a manual lease makes `hadLiveRun` false), NOT through
+  // `abortManagedAgentRun`'s own verdict, so `alreadySettled` cannot bypass it. Reverting the fix
+  // (calling `onUserCancel`) turns idle/completed/error into `aborted`; the `aborted` row is green
+  // either way and instead guards the opposite bug — a cancel that unconditionally resets to `idle`.
 }
 
 // ---------------------------------------------------------------------------

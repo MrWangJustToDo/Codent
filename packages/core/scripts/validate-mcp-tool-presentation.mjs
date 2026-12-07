@@ -275,6 +275,14 @@ assert.equal(resolved.keepRow, true);
 assert.equal(resolved.detailed, true);
 
 assert.equal(keepsCompactRow(MCP_NAME, resolvePresent), true, "an MCP tool keeps its compact row");
+// The marker makes `isBuiltinTool("mcp__…")` true (the extension is core-shipped), so the row rule
+// reaches the DESCRIPTOR instead of short-circuiting on built-in identity. This is the assertion that
+// fails if MCP ever loses `keepRow` — the one host-visible consequence of marking the extension.
+assert.equal(
+  keepsCompactRow(MCP_NAME, resolvePresent, () => true),
+  true,
+  "with the built-in renderer allowed, the descriptor's keepRow is what keeps an MCP row"
+);
 assert.equal(
   keepsCompactRow("mcp__undeclared_thing", resolvePresent),
   false,

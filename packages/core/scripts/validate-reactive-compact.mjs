@@ -227,9 +227,6 @@ const compactionController = new CompactionController({
   setStatus: (next) => {
     status = next;
   },
-  onUserCancel: () => {
-    status = "aborted";
-  },
   emitEvent: (type, data) => events.push({ type, data }),
 });
 
@@ -412,9 +409,6 @@ function oversizedWire() {
       setStatus: (next) => {
         status = next;
       },
-      onUserCancel: () => {
-        status = "aborted";
-      },
       emitEvent: (type, data) => events.push({ type, data }),
     }),
     getCanonicalFromUI: () => [],
@@ -549,8 +543,8 @@ function oversizedWire() {
 
   const complete = events.find((e) => e.type === "compaction:reactive-complete");
   assert.ok(
-    complete.data.tokensBefore >= 0 && complete.data.tokensAfter >= 0,
-    "the complete event must carry before/after tokens"
+    complete.data.tokensBefore >= 0 && complete.data.tokensAfter > 0,
+    "the complete event must carry a REAL post-compact fill (>0 — the reactive path used to report 0 because it never seeded the window)"
   );
   assert.ok(complete.data.compactedCount <= complete.data.originalCount, "compaction cannot grow the wire");
   console.log(
@@ -583,9 +577,6 @@ for (const [label, error, expectSilent] of [
       getStatus: () => status,
       setStatus: (next) => {
         status = next;
-      },
-      onUserCancel: () => {
-        status = "aborted";
       },
       emitEvent: (type, data) => events.push({ type, data }),
     }),

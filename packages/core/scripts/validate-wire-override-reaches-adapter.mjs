@@ -245,7 +245,6 @@ function makeCompactionDeps(channel, cache = new WireProjectionCache()) {
     compactions: new CompactionController({
       getStatus: () => "running",
       setStatus: noop,
-      onUserCancel: noop,
       emitEvent: noop,
     }),
     log: undefined,

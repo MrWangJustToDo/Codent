@@ -56,7 +56,8 @@
     "validate:run-command-safety-guard": "pnpm run build && node scripts/validate-run-command-safety-guard.mjs",
     "validate:fs-symlink-containment": "pnpm run build && node scripts/validate-fs-symlink-containment.mjs",
     "validate:image-to-text": "pnpm run build && node scripts/validate-image-to-text.mjs",
-    "validate:computer-driver": "pnpm run build && node scripts/validate-computer-driver.mjs"
+    "validate:computer-driver": "pnpm run build && node scripts/validate-computer-driver.mjs",
+    "validate:detached-exit-cleanup": "pnpm run build && node scripts/validate-detached-exit-cleanup.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "^0.0.75",

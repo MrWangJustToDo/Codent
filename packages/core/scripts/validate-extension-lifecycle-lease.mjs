@@ -694,4 +694,32 @@ const toolDef = (name) => ({
   await runner.destroyAll();
 }
 
+// ============================================================================
+// 5. A revoked context's UI calls are refused AT THE RUNNER BOUNDARY and reported
+// ============================================================================
+// `ctx.ui.*` checked the lease but used to drop the call silently, so a late timer's message vanished
+// with no line in the timeline. The runner now passes `onRefused` into the bridge's wrapper; this is
+// the assertion for that wiring (the bridge's own three branches are covered in
+// `validate:extension-ui-bridge` — without this, deleting the 4th argument would stay green).
+{
+  const { runner, logEntries } = makeRunner();
+  let captured;
+  await runner.loadExtension({
+    id: "ui-late",
+    name: "ui-late",
+    activate(ctx) {
+      captured = ctx;
+    },
+  });
+  await runner.setEnabled("ui-late", false);
+
+  captured.ui.notify("hello");
+  await sleep(20);
+
+  const refusals = logEntries.filter((entry) => entry.message.includes("ui.notify()"));
+  assert.equal(refusals.length, 1, "a post-disable `ctx.ui.notify` is reported through the runner");
+  assert.equal(refusals[0].level, "warn");
+  await runner.destroyAll();
+}
+
 console.log("\nvalidate-extension-lifecycle-lease: all assertions passed");

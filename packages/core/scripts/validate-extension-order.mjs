@@ -536,6 +536,64 @@ console.log("15. built-ins declare the baseline order — ok");
   await fireProbe(runner);
   assert.deepEqual(seen, ["builtin", "user"], "…and the user extension gets the last word in a chain");
   console.log("15b. equal order keeps the user extension ahead of a built-in — ok");
+
+  // ============================================================================
+  // 15c. A duplicate-id REPLACEMENT re-derives the origin marker
+  // ============================================================================
+  //
+  // `loadExtension` replaces an instance with the same id in place, keeping its `seq` (that is what
+  // makes a re-load return to its dispatch position). `order` and `builtin` must nevertheless come from
+  // the NEW module — a built-in that replaces a same-id user extension has to win the equal-order
+  // tie-break, and a stale `builtin: undefined` left the replacement ranked as a user extension (which
+  // is the bug this pins).
+  //
+  // The discriminator is the sequence: the challenger loads FIRST (lower seq), the replaced extension
+  // loads SECOND (higher seq) and is then replaced by a marked built-in. With the marker re-derived, the
+  // built-in sorts BELOW the challenger despite its later sequence; without it, the later sequence wins.
+  {
+    const { runner, managed } = makeRunner("agent_builtin_replace");
+    const ext = (id, marker) => ({
+      id,
+      name: id,
+      version: "1.0.0",
+      order: BUILTIN_EXTENSION_ORDER,
+      activate(ctx) {
+        ctx.registerTool({
+          name: "replace_tool",
+          description: marker,
+          inputSchema: { type: "object", properties: {} },
+          execute: async () => ({}),
+        });
+      },
+    });
+
+    await runner.loadExtension(ext("challenger", "TOOL-challenger")); // seq 0, user
+    await runner.loadExtension(ext("dup", "TOOL-user-dup")); // seq 1, user
+    assert.equal(managed.tools.replace_tool.description, "TOOL-user-dup", "the later user extension owns the name");
+
+    // Same id, now core-shipped: the replacement keeps seq 1 but must be ranked as a built-in.
+    await runner.loadExtension(markBuiltinExtension(ext("dup", "TOOL-builtin-dup")));
+
+    assert.equal(
+      managed.tools.replace_tool.description,
+      "TOOL-challenger",
+      "a built-in that replaced a user extension at the same id must lose the equal-order tie-break"
+    );
+    console.log("15c. duplicate-id replacement re-derives the origin marker — ok");
+
+    // ============================================================================
+    // 15d. `markBuiltinExtension` is idempotent
+    // ============================================================================
+    // The marker property is non-configurable, so a second `defineProperty` throws `Cannot redefine
+    // property` — and bootstrap's per-extension try/catch turns that into a built-in that is simply
+    // absent from the session (one `failed` row in the summary, no other clue). Re-marking is a no-op.
+    {
+      const api = { id: "double-mark", name: "double-mark", version: "1.0.0", activate() {} };
+      markBuiltinExtension(api);
+      assert.doesNotThrow(() => markBuiltinExtension(api), "marking the same API twice must not throw");
+      console.log("15d. markBuiltinExtension is idempotent — ok");
+    }
+  }
 }
 
 console.log("\nextension-order validation passed");

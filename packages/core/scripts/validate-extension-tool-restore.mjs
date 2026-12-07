@@ -695,4 +695,64 @@ const ext = (id) => ({
   await runner.destroyAll();
 }
 
+// ============================================================================
+// 11. A host REFUSAL rolls the mirror back instead of leaving a ghost
+// ============================================================================
+// `ctx.registerTool` is also a RUNTIME registration (an extension may register more after
+// activation). The runner took the per-name claim before calling the host, so a throwing host left
+// the mirror advertising a tool nothing could execute — and a failed RE-registration also dropped the
+// definition that was previously live. Both are pinned here.
+{
+  const { managed, builtinReadFile } = await makeBuiltinAgent("agent_reg_rollback");
+  let failNext = false;
+  const runner = new ExtensionRunner({
+    onRegisterTool: (def, ownerId, rank) => {
+      if (failNext) throw new Error("host refused the registration");
+      managed.registerTool(def, ownerId, rank);
+    },
+    onUnregisterTool: (name, ownerId) => managed.unregisterExtensionTool(name, ownerId),
+  });
+  let liveContext;
+  await runner.loadExtension({
+    id: "rollback-ext",
+    name: "rollback-ext",
+    version: "1.0.0",
+    activate(ctx) {
+      liveContext = ctx;
+      ctx.registerTool(extTool("TOOL-first"));
+    },
+  });
+  assert.equal(managed.tools.read_file.description, "TOOL-first", "the accepted registration is live");
+  assert.equal(runner.getTool("read_file")?.description, "TOOL-first", "and mirrored");
+
+  failNext = true;
+  assert.throws(
+    () => liveContext.registerTool(extTool("TOOL-second")),
+    /host refused/,
+    "a throwing host registration surfaces to the caller"
+  );
+  assert.equal(
+    runner.getTool("read_file")?.description,
+    "TOOL-first",
+    "the mirror keeps the definition that WAS live (no ghost, no silent removal)"
+  );
+  assert.equal(managed.tools.read_file.description, "TOOL-first", "the host keeps the tool it accepted");
+
+  // FIRST registration refused for a NEW name: nothing was live before, so the only correct rollback
+  // is to drop the name entirely — leaving it would advertise a ghost (the `else` half of the
+  // rollback, which the re-registration case above cannot reach).
+  failNext = true;
+  assert.throws(
+    () => liveContext.registerTool({ ...extTool("TOOL-brand-new"), name: "brand_new_tool" }),
+    /host refused/,
+    "a refused FIRST registration surfaces too"
+  );
+  assert.equal(runner.getTool("brand_new_tool"), undefined, "the mirror does not keep a ghost name");
+  assert.equal("brand_new_tool" in managed.tools, false, "and the host never received it");
+
+  failNext = false;
+  await runner.setEnabled("rollback-ext", false);
+  assert.equal(managed.tools.read_file, builtinReadFile, "disable still restores the built-in underneath");
+}
+
 console.log("extension-tool-restore validation passed");

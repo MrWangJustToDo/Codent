@@ -269,16 +269,34 @@ setFile("CLAUDE.override.md", "# personal override\n");
   const turnPreserved = (await managed.getDynamicTurnContextSections()).map((section) => section.content).join("\n\n");
   assert.ok(turnPreserved.includes("<instruction_context>"), "compaction preserves changed instruction context");
 
-  // The full `/new` reset owns the turn-context transaction: it clears the instruction snapshot
-  // (re-baselines) together with the prompt and per-turn state.
+  // The full `/new` reset re-announces the CURRENT instructions to the new transcript. The digest is
+  // a workspace fact and survives the switch (clearing it made the next turn take the "baseline"
+  // branch, while the frozen prompt is only rebuilt from the doc cached at agent creation); the
+  // section is what carries an edit the previous session was the only one told about.
   setFile("AGENTS.md", "# AGENTS\n- rule baseline\n- rule RESET\n");
   const turnBeforeReset = (await managed.getDynamicTurnContextSections())
     .map((section) => section.content)
     .join("\n\n");
   assert.ok(turnBeforeReset.includes("rule RESET"), "a fresh change is active before reset");
-  managed.reset();
+  assert.equal(managed.reset(), true, "the reset ran (not refused by an in-flight switch)");
   const turnAfterReset = (await managed.getDynamicTurnContextSections()).map((section) => section.content).join("\n\n");
-  assert.ok(!turnAfterReset.includes("<instruction_context>"), "ManagedAgent.reset re-baselines instruction state");
+  assert.ok(
+    turnAfterReset.includes("<instruction_context>"),
+    "a reset re-announces the current instructions to the new transcript"
+  );
+  assert.ok(turnAfterReset.includes("rule RESET"), "with the latest content, not the prompt's frozen copy");
+
+  // The discriminating assertion is the one above: with the baseline cleared, the first evaluation
+  // after the switch re-baselines to the current file and injects nothing. This second edit keeps the
+  // "change detected later in the new session" property pinned as well.
+  setFile("AGENTS.md", "# AGENTS\n- rule baseline\n- rule POST-RESET\n");
+  const turnAfterPostReset = (await managed.getDynamicTurnContextSections())
+    .map((section) => section.content)
+    .join("\n\n");
+  assert.ok(
+    turnAfterPostReset.includes("rule POST-RESET"),
+    "the digest baseline survived the reset, so a later edit is still a change"
+  );
 }
 
 // ---------------------------------------------------------------------------

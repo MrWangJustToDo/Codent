@@ -488,10 +488,10 @@ assert.equal(managed.getStatus(), "waiting");
   }
 }
 
-// The compaction controller calls `onUserCancel` for Esc on a manual `/compact`. Its predicate
-// was a hand-written subset (running/thinking/responding/compacting) that omitted the active
-// WAITS, while the other abort writer (`abortManagedAgentRun`) did mark them — one cancel, two
-// verdicts depending on which entry reached it.
+// `AgentStatusController.onUserCancel` (the verdict for a LIVE run the user stopped) used to use a
+// hand-written subset (running/thinking/responding/compacting) that omitted the active WAITS, while
+// the other abort writer (`abortManagedAgentRun`) did mark them — one cancel, two verdicts depending
+// on which entry reached it. A manual `/compact` no longer routes through it at all (it has no run).
 {
   const makeController = (initial) => {
     let current = initial;

@@ -51,27 +51,47 @@ const ALLOWLIST = new Map([
 
 const PATTERNS = [
   // `<x>.getLog()` / `getLog?.()` / `(x.getLog())` — closing parens are allowed between the call and
-  // the member, because `(managed.getLog()).warn(` is the same write.
+  // the member, because `(managed.getLog()).warn(` is the same write. The trailing `?.(` covers the
+  // OPTIONAL CALL spelling (`getLog()?.warn?.("system", "x")`), which used to slip through because
+  // the pattern required `(` immediately after the level name.
   {
-    re: /\bgetLog\s*(?:\?\.)?\s*\(\s*\)\s*\)*\s*(?:\?\.|\.)\s*(debug|info|warn|error)\s*\(/,
+    re: /\bgetLog\s*(?:\?\.)?\s*\(\s*\)\s*\)*\s*(?:\?\.|\.)\s*(debug|info|warn|error)\s*(?:\?\.)?\s*\(/,
     what: "getLog() write",
   },
   // `managed["getLog"]()?.warn(` — computed access is the same accessor.
   {
-    re: /\[\s*["']getLog["']\s*\]\s*\(\s*\)\s*\)*\s*(?:\?\.|\.)\s*(debug|info|warn|error)\s*\(/,
+    re: /\[\s*["']getLog["']\s*\]\s*\(\s*\)\s*\)*\s*(?:\?\.|\.)\s*(debug|info|warn|error)\s*(?:\?\.)?\s*\(/,
     what: "getLog() write (computed access)",
   },
   // The bus-scope resolver: `resolveLog(scopeId)?.warn(`.
   {
-    re: /\bresolveLog\s*\([^)]*\)\s*(?:\?\.|\.)\s*(debug|info|warn|error)\s*\(/,
+    re: /\bresolveLog\s*\([^)]*\)\s*(?:\?\.|\.)\s*(debug|info|warn|error)\s*(?:\?\.)?\s*\(/,
     what: "resolveLog() write",
   },
-  { re: /\.log\s*\??\.\s*(debug|info|warn|error)\s*\(/, what: "AgentLog field write" },
+  { re: /\.log\s*\??\.\s*(debug|info|warn|error)\s*(?:\?\.)?\s*\(/, what: "AgentLog field write" },
   // `log.warn(` / `agentLog.warn(` / any identifier that ENDS in `Log` (`subagentLog?.warn(`).
   // Deliberately `Log` (capital L): `catalog.info(` / `dialog.warn(` are not AgentLog handles.
+  // A bare `logger.` is NOT matched on purpose: core has non-AgentLog loggers with that name
+  // (`MemoryLog`, `SkillRegistryLogger`), so the spelling is ambiguous and a match would be a false
+  // positive. Use a `Log`-suffixed handle for an AgentLog.
   {
-    re: /\b(?:log|agentLog|[A-Za-z_$][\w$]*Log)\s*\??\.\s*(debug|info|warn|error)\s*\(/,
+    re: /\b(?:log|agentLog|[A-Za-z_$][\w$]*Log)\s*\??\.\s*(debug|info|warn|error)\s*(?:\?\.)?\s*\(/,
     what: "AgentLog parameter write",
+  },
+  // Computed member access is the same write: `log["warn"](…)`, `managed.getLog()?.["warn"]?.(…)`.
+  // A table-driven `log[level](…)` still needs a literal (`log[level]` is data flow, which the scan
+  // cannot see — stated in the header).
+  {
+    re: /\b(?:log|agentLog|[A-Za-z_$][\w$]*Log)\s*(?:\?\.|\.)?\s*\[\s*["'](debug|info|warn|error)["']\s*\]\s*(?:\?\.)?\s*\(/,
+    what: "AgentLog computed-level write",
+  },
+  {
+    re: /\bgetLog\s*(?:\?\.)?\s*\(\s*\)\s*\)*\s*(?:\?\.)?\s*\[\s*["'](debug|info|warn|error)["']\s*\]\s*(?:\?\.)?\s*\(/,
+    what: "getLog() computed-level write",
+  },
+  {
+    re: /\bresolveLog\s*\([^)]*\)\s*(?:\?\.)?\s*\[\s*["'](debug|info|warn|error)["']\s*\]\s*(?:\?\.)?\s*\(/,
+    what: "resolveLog() computed-level write",
   },
   // `const { warn } = agent.getLog()` — reading the level methods off the accessor is the same write.
   {
@@ -82,10 +102,22 @@ const PATTERNS = [
   { re: /(?<![\w$])eventEntry\s*\(/, what: "eventEntry write" },
 ];
 
-/** Comment-only lines describe the calls that were removed; they are not writes. */
+/**
+ * Comment-only lines describe the calls that were removed; they are not writes.
+ *
+ * A line that CLOSES a block comment and continues with code (a block-comment prefix followed by a
+ * real `log.warn(…)`) is code, not prose: treating every such line as a comment was a silent miss.
+ * JSDoc continuation lines start with `*` and stay skipped.
+ */
 function isCommentLine(line) {
   const trimmed = line.trim();
-  return trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*");
+  if (trimmed.startsWith("//") || trimmed.startsWith("*")) return true;
+  if (trimmed.startsWith("/*")) {
+    const end = trimmed.indexOf("*/");
+    if (end === -1) return true;
+    return trimmed.slice(end + 2).trim().length === 0;
+  }
+  return false;
 }
 
 /**
@@ -148,6 +180,17 @@ const MUST_MATCH = [
   'log.eventEntry("info", "system", "e", "m")',
   'eventEntry("info", "system", "e", "m")',
   'agentLog.error("system", "x")',
+  // Computed level access and the optional-call spelling: both are the same write, and both used to
+  // slip through (`log["warn"](…)`, `log.info?.(…)`).
+  'log["warn"]("system", "x")',
+  'agentLog["error"]("system", "x")',
+  'managed.getLog()?.["warn"]("system", "x")',
+  'deps.resolveLog(scopeId)?.["debug"]("hooks", "x")',
+  'log["warn"]?.("system", "x")',
+  'managed.getLog()?.["warn"]?.("system", "x")',
+  'log.info?.("system", "x")',
+  // A block-comment prefix on the same line does not make the rest of it prose.
+  '/* legacy */ log.warn("system", "x")',
 ];
 const MUST_MATCH_MULTILINE = [
   'const x = managed.getLog()\n  ?.warn("system", "x");',

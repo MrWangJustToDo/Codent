@@ -318,18 +318,26 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
     "createMemoryExtension",
     "createCodeModeExtension",
     "createComputerUseExtension",
+    "createJobsExtension",
   ]) {
     assert.ok(
       new RegExp(`markBuiltinExtension\\(\\s*${factory}\\(`).test(bootstrapSource),
       `${factory} must be marked as a core-shipped extension`
     );
   }
-  // MCP tools are third-party schemas (`mcp__…`) with no built-in table entry, and marking them
-  // would hand their rows to `formatToolOutput`'s name-keyed formatters.
+  // MCP tools are third-party schemas (`mcp__…`) with no built-in table entry. Marking the extension
+  // is still required: the marker is ALSO the equal-order tie-break in `dispatch-order`, and because
+  // built-ins load LAST an UNMARKED built-in wins an equal `order` outright — which is exactly how a
+  // user extension declaring `order: -100` (the value the shipped `write-extension` skill teaches)
+  // was buried under `/mcp`.
   assert.ok(
-    !/markBuiltinExtension\(\s*createMcpExtension\(/.test(bootstrapSource),
-    "the MCP extension is not marked: its tools are not built-in names"
+    /markBuiltinExtension\(\s*createMcpExtension\(/.test(bootstrapSource),
+    "the MCP extension is marked for dispatch order (its tools still keep their declared presentation)"
   );
+  // The RENDERING side of that marker is asserted where the descriptor actually exists
+  // (`validate:mcp-tool-presentation`: `present.keepRow === true`, `present.text === undefined`, and
+  // `keepsCompactRow(..., () => true)`), because `isBuiltinTool("mcp__…")` is now true. A source-shape
+  // regex here would break on a correct refactor (moving `present` into its own module).
 
   // The mark is only half the chain — the flag has to travel through three more hops. TS allows a
   // callback to ignore an extra argument, so dropping any of these compiles and silently reverts the

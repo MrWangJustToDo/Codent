@@ -555,6 +555,25 @@ assert.ok(
   realHost.connect(realId); // pruneDanglingSessions runs first
   assert.equal(closed, 1, "pruning a dangling session closes its handle (releasing its bus subscription)");
 
+  // A failure AFTER `createManagedAgent` (here: the per-spawn tool override) must not leave a
+  // registered child with no owner — the caller treats the spawn as failed and nobody destroys it, so
+  // it survived as a live subagent row until the next session switch.
+  const agentCount = realManager.getAgents().length;
+  const poisonedTools = new Proxy(
+    {},
+    {
+      ownKeys() {
+        throw new Error("refused tool record");
+      },
+    }
+  );
+  await assert.rejects(
+    () => realManager.spawnSubagent(realId, { name: "spawn-rollback", subagentTools: poisonedTools }),
+    /refused tool record/,
+    "the post-create failure surfaces to the caller"
+  );
+  assert.equal(realManager.getAgents().length, agentCount, "the half-built subagent is torn down, not left registered");
+
   await realHost.destroy(realId);
   assert.equal((await realHost.list()).length, 0, "real host destroy removes the agent");
 

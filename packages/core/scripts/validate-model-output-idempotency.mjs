@@ -192,11 +192,26 @@ const DELEGATES = [
     file: "agent/tools/builtin/fs/read-file-tool.ts",
     to: "agent/tools/builtin/fs/read/format-result.ts",
     why: "the projection delegates to the shared formatter, which owns its guard",
+    // The arrow is the load-bearing half: replacing it with the bare identifier would make `sites` 0
+    // and skip this file entirely, while the target keeps its guard.
+    wiring: "toModelOutput:[^;\\n]*formatReadFileToolResult\\b",
   },
   {
     file: "agent/code-mode/extension.ts",
     to: "agent/code-mode/model-output.ts",
     why: "the projection delegates to the code-mode media lifter, which owns its guard",
+    wiring: "toModelOutput:[^;\\n]*projectCodeModeModelOutput\\b",
+  },
+  {
+    // `toolset.ts` wires this function into every `lsp_*` / tree-sitter tool by IDENTIFIER
+    // (`toModelOutput: lspTextToModelOutput`), so the source-shape patterns above cannot see the
+    // site at all. Without this entry the whole family was unguarded AND unvalidated.
+    file: "agent/lsp/toolset.ts",
+    to: "agent/lsp/shared/tool-output.ts",
+    why: "the projection delegates to the shared LSP formatter, which owns its guard",
+    // …and the wiring itself must name that function: "the target file has a guard" is not the same
+    // claim as "this file installs the guarded one".
+    wiring: "toModelOutput:[^;\\n]*lspTextToModelOutput\\b",
   },
 ];
 
@@ -234,13 +249,23 @@ const DELEGATES = [
     const rel = relOf(file);
     assert.ok(!rel.includes("\\"), `${rel}: the relative path must be POSIX-normalized before matching`);
     const src = readFileSync(file, "utf8");
+    // Three declaration shapes, spelled out rather than `toModelOutput\s*\(\s*\{`: that broader form
+    // also matches the CALL site in `apply-tool-compact.ts`, which is a consumer of a projection, not
+    // a declaration (and has no guard to find).
     const sites =
-      (src.match(/toModelOutput\(\{ output \}/g) ?? []).length + (src.match(/toModelOutput: \(/g) ?? []).length;
+      (src.match(/toModelOutput\(\{ output \}/g) ?? []).length +
+      // A projection that needs the INPUT too (session_search) — it was invisible to the counter and
+      // therefore skipped the guard check entirely.
+      (src.match(/toModelOutput\(\{ input, output \}/g) ?? []).length +
+      (src.match(/toModelOutput: \(/g) ?? []).length;
     const guards = (src.match(/isProjectedModelContent\(output\)/g) ?? []).length;
     declarations += sites;
 
     if (isDelegating(rel)) {
-      assert.equal(sites, 1, `${rel}: the delegating projection is still a single site`);
+      // A delegating file may expose the projection by IDENTIFIER (`toModelOutput: lspTextToModelOutput`)
+      // rather than as a literal, in which case the source-shape count is 0 — the guard lives in the
+      // target and the DELEGATES loop below asserts it there.
+      assert.ok(sites <= 1, `${rel}: the delegating projection must not declare more than one site`);
       continue;
     }
     if (sites === 0) continue;
@@ -259,9 +284,21 @@ const DELEGATES = [
       `agent/ — if the declaration shape changed, update the patterns here`
   );
 
-  for (const { file, to, why } of DELEGATES) {
-    assert.ok(readFileSync(join(SRC, file), "utf8").includes("toModelOutput"), `${file} still declares a projection`);
-    assert.ok(readFileSync(join(SRC, to), "utf8").includes("isProjectedModelContent(output)"), `${file}: ${why}`);
+  for (const { file, to, why, wiring } of DELEGATES) {
+    const delegatingSource = readFileSync(join(SRC, file), "utf8");
+    assert.ok(delegatingSource.includes("toModelOutput"), `${file} still declares a projection`);
+    // Either spelling of the guarded value: a formatter that receives `ctx` may check `ctx.output`
+    // before narrowing it (which is the safer order — see `lsp/shared/tool-output.ts`).
+    assert.match(
+      readFileSync(join(SRC, to), "utf8"),
+      /isProjectedModelContent\(\s*(?:ctx\.)?output\s*\)/,
+      `${file}: ${why}`
+    );
+    if (wiring) {
+      // The wiring is the load-bearing half: swapping the identifier for an unguarded function leaves
+      // both assertions above green while every tool in the family loses the guard.
+      assert.match(delegatingSource, new RegExp(wiring), `${file}: the projection must wire ${to}`);
+    }
   }
 }
 

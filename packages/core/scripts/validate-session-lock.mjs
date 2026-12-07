@@ -154,6 +154,30 @@ assert.throws(() => sessionLockPath("../escape"), /Invalid session id/, "the loc
 }
 
 // ---------------------------------------------------------------------------
+// 1d. Refreshing keeps the acquisition time (`since`), not "held for 0s"
+// ---------------------------------------------------------------------------
+// `since` is what `SessionLockedError` and every staleness reader quote. The heartbeat and the
+// idempotent re-lock both rewrite the file, and rewriting the timestamp turned "held for 2 hours"
+// into "held for 0s" on the very next beat.
+{
+  const holder = new SessionLock(env, "since-agent");
+  assert.deepEqual(await holder.acquire("ses-since"), { ok: true });
+  const readSince = () => JSON.parse(readFileSync(lockPath("ses-since"), "utf8")).since;
+  const acquired = readSince();
+  assert.ok(Number.isFinite(acquired) && acquired > 0, "the acquisition time is a real epoch ms");
+
+  // Advance the clock past the millisecond the acquisition landed in: the buggy version rewrote
+  // `Date.now()`, and without a real tick that value could equal `acquired`, hiding the regression.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(await holder.refreshOwnership(env), "held", "the heartbeat still reports the lock");
+  assert.deepEqual(await holder.acquire("ses-since"), { ok: true }, "a re-lock of the held id succeeds");
+  assert.equal(readSince(), acquired, "a refresh must not rewrite the acquisition time");
+
+  holder.dispose();
+  rmSync(lockPath("ses-since"), { force: true });
+}
+
+// ---------------------------------------------------------------------------
 // 2. A released lock is free
 // ---------------------------------------------------------------------------
 {

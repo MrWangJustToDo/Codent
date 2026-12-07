@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 
-import { AGENT_EVENT_META, createAgentEventBus } from "../dist/dev.mjs";
+import { AGENT_EVENT_META, CallbackTimeoutError, createAgentEventBus } from "../dist/dev.mjs";
 
 // ============================================================================
 // 1. Observer: ordered, error-isolated
@@ -284,6 +284,55 @@ import { AGENT_EVENT_META, createAgentEventBus } from "../dist/dev.mjs";
   assert.ok(elapsed < 1000, `a hung handler cannot hold the chain (waited ${elapsed}ms)`);
   assert.equal(reported.length, 1, "the timeout is reported once, like a throw");
   assert.match(String(reported[0].error), /did not settle within \d+ms/);
+}
+
+{
+  // A `CallbackTimeoutError` raised INSIDE a handler belongs to some other bounded call, not to this
+  // chain. `instanceof` alone could not tell them apart: it took the "this handler is hung" branch,
+  // which stops the rest of the chain (a later interceptor's deny/rewrite never runs) and marks the
+  // event `skip` as if the handler had hung.
+  const bus = createAgentEventBus("root", () => {});
+  const order = [];
+  bus.onIntercept("tool:before:*", () => {
+    throw new CallbackTimeoutError("memory-prefetch", 5);
+  });
+  bus.onIntercept("tool:before:*", () => {
+    order.push("second");
+  });
+
+  const event = { type: "tool:before:read_file", payload: {}, defaultReturn: undefined };
+  await bus.intercept(event);
+
+  assert.deepEqual(order, ["second"], "a nested timeout does not short-circuit the chain");
+  assert.equal(event.skip, undefined, "…and is not read as this chain's budget (no fail-closed skip)");
+  assert.equal(event.handlerError, true, "but the handler that threw is still marked");
+}
+
+{
+  // The CHAIN budget (a handler that consumed the deadline, e.g. a long synchronous block) is the one
+  // case that must fail closed: the next interceptor — possibly the deny — never ran.
+  const reported = [];
+  const bus = createAgentEventBus("root", (info) => reported.push(info), { interceptorTimeoutMs: 20 });
+  const order = [];
+  bus.onIntercept("tool:before:*", () => {
+    const start = Date.now();
+    while (Date.now() - start < 30) {
+      // deliberately occupy the loop so the deadline is gone before the next iteration
+    }
+    order.push("slow");
+  });
+  bus.onIntercept("tool:before:*", () => {
+    order.push("second");
+  });
+
+  const event = { type: "tool:before:read_file", payload: {}, defaultReturn: undefined };
+  await bus.intercept(event);
+
+  assert.deepEqual(order, ["slow"], "a consumed chain budget stops the remaining interceptors");
+  assert.equal(event.skip, true, "and fails CLOSED (the missing deny is not an approval)");
+  assert.equal(event.handlerError, true, "the stop is marked as a handler failure");
+  assert.equal(reported.length, 1, "the budget exhaustion is reported once");
+  assert.match(String(reported[0].error), /chain exceeded \d+ms/);
 }
 
 // ============================================================================

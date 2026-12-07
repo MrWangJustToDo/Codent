@@ -108,16 +108,39 @@ assert.deepEqual(keepPolicyProjectionOptions({ kind: "tokens", keepRecentTokens:
     policy.keepRecentTokens < resolveAutoCompactTrigger({ tokenThreshold: 8_000 }, 128_000).triggerAt,
     "…below the trigger, which is the whole point of the clamp"
   );
-  const chain = [
-    user("first question"),
-    assistant("first answer"),
-    user("second question"),
-    assistant("second answer"),
-  ];
+  // The clamp must not DISABLE compaction: a chain longer than the budget still cuts. (A chain that
+  // fits inside the budget is fully kept on purpose — that is what the floor buys — so the fixture
+  // below has to exceed it rather than asserting a cut on four short messages.)
+  const chain = [];
+  for (let i = 0; i < 40; i += 1) {
+    chain.push(user(`question ${i} `.repeat(200)), assistant(`answer ${i} `.repeat(200)));
+  }
   const { cutIndex } = findCutPointByBudget(chain, policy.keepRecentTokens);
   assert.ok(cutIndex > 0, `a degenerate keep budget must still cut (got cutIndex ${cutIndex})`);
   assert.ok(chain.length - cutIndex >= 1, "…and keep at least the newest message");
 }
+
+// The reserve is capped at half the trigger, so a small `tokenThreshold` (20k → trigger 16k) still
+// has room: the kept tail gets 8k and there is something left to summarize. Without the cap, the
+// default 16,384 reserve made room = 1 and the floor could only exceed it.
+assert.equal(
+  resolveKeepPolicy({ tokenThreshold: 20_000 }, 128_000).keepRecentTokens,
+  8_000,
+  "the reserve is capped at half the trigger, so the floor has real room"
+);
+// A tiny budget caps BOTH the reserve and the floor: keep stays half the trigger, not 4,000 (which
+// would exceed the room and re-trigger a compaction after every single message).
+assert.equal(
+  resolveKeepPolicy({ tokenThreshold: 1_000 }, 128_000).keepRecentTokens,
+  400,
+  "a tiny trigger keeps half of it, never a floor that lands past the room"
+);
+// An EXPLICIT budget is the user's number: it is honoured inside the room and NOT raised to the floor.
+assert.equal(
+  resolveKeepPolicy({ keepRecentTokens: 2_000, tokenThreshold: 20_000 }, 128_000).keepRecentTokens,
+  2_000,
+  "an explicit budget is neither raised to the floor nor clamped away"
+);
 
 // An explicit budget that fits under the trigger is NOT lowered: the clamp is a ceiling, not a
 // normalisation, and silently shrinking a working config is the other half of this rule.

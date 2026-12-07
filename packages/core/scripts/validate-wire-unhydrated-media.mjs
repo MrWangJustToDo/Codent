@@ -184,7 +184,6 @@ function makeCompactionDeps(channel) {
     compactions: new CompactionController({
       getStatus: () => "running",
       setStatus: noop,
-      onUserCancel: noop,
       emitEvent: noop,
     }),
     log: undefined,

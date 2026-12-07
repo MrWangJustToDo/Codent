@@ -81,11 +81,14 @@ assert.equal(
 );
 
 tracker.markPersisted([userMessage, stableAssistant]);
+// `force` is the one reason a fingerprint no-op does NOT refuse: a command asked for the bytes on
+// disk now, and depending on "nothing changed" made the reason a lie (`/compact` only persisted
+// because it had just appended a summary).
 assert.equal(
   shouldPersistUIMessages([userMessage, stableAssistant], tracker.getSnapshot(), {
     reason: "force",
   }),
-  false
+  true
 );
 
 const snap = computeSessionSyncSnapshot([userMessage, stableAssistant]);

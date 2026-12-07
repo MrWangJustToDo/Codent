@@ -93,4 +93,37 @@ try {
 }
 assert.equal(errs.length, 1, "an unattributable failure is reported once on stderr");
 
+// ---------------------------------------------------------------------------
+// A child of a MISSING parent is rooted, and does not mint a scope for the parent
+// ---------------------------------------------------------------------------
+// `of(childId, parentId)` is reached by a subagent build whose parent may have been destroyed while
+// the build was in flight. Creating the parent scope on demand cached an entry nothing would ever
+// delete (one per failed build in a long-lived server); the child belongs to root instead, which is
+// also where its events must up-flow.
+{
+  const cache = new AgentEventBusScope({ resolveLogOwner: () => undefined });
+  const baseline = cache.getScopeCount();
+
+  const events = [];
+  cache.on("session:start", (event) => events.push(event.agentId));
+  const orphan = cache.of("orphan-child", "never-registered-parent");
+  orphan.emit("session:start", { cwd: "/tmp" });
+
+  assert.deepEqual(events, ["orphan-child"], "a child of a missing parent still up-flows to root");
+  assert.equal(
+    cache.getScopeCount(),
+    baseline + 1,
+    "only the child is cached — the missing parent must not be minted (that entry leaks forever)"
+  );
+
+  // A registered parent is a different story: the child is cached too, so the count grows by two.
+  cache.of("live-parent");
+  cache.of("live-child", "live-parent");
+  assert.equal(cache.getScopeCount(), baseline + 3, "a live parent and its child are both cached");
+
+  cache.delete("live-child");
+  cache.delete("live-parent");
+  assert.equal(cache.getScopeCount(), baseline + 1, "delete drops each entry, leaving the orphan child");
+}
+
 console.log("agent-event-bus-scope validation passed");

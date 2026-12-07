@@ -193,6 +193,11 @@ function createFake(id, parentId, { bus: busOverride, todoProvider = true } = {}
     async restoreSession() {
       return { id: "s1" };
     },
+    usageHistory: {
+      async getHistory() {
+        return { totalSessions: 1, totalMessages: 2, totalTokens: 3 };
+      },
+    },
   };
   return managed;
 }
@@ -240,6 +245,24 @@ assert.match(String(compact.data?.message ?? ""), /Compacted/);
 const planList = await session.dispatch({ type: "plan.list" });
 assert.equal(planList.ok, true);
 assert.deepEqual(planList.data?.files, ["alpha.md", "beta.md"]);
+
+// A DESTROYED agent refuses mutations but keeps the read-only commands. A host that still holds the
+// handle (a teardown race, a reopened panel) must not be told "destroyed" for a pure read — while a
+// command that would write into a dead session must not report a success nobody can persist.
+{
+  const saved = managed.isDestroyed;
+  managed.isDestroyed = () => true;
+  const rejected = await session.dispatch({ type: "effort.set", effort: "high" });
+  assert.equal(rejected.ok, false, "a destroyed agent refuses a state mutation");
+  assert.match(String(rejected.error), /destroyed/);
+  const readOnly = await session.dispatch({ type: "plan.list" });
+  assert.equal(readOnly.ok, true, "…but a read-only command still answers");
+  assert.deepEqual(readOnly.data?.files, ["alpha.md", "beta.md"]);
+  const usage = await session.dispatch({ type: "usage.history", weeks: 4 });
+  assert.equal(usage.ok, true, "the global usage history is a pure read and stays available");
+  assert.equal(usage.data?.totalSessions, 1);
+  managed.isDestroyed = saved;
+}
 
 const planSave = await session.dispatch({ type: "plan.save", nameHint: "demo" });
 assert.equal(planSave.ok, true);

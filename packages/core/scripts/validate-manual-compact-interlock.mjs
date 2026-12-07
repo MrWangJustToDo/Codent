@@ -17,8 +17,9 @@
  *
  * What this locks down:
  *   1. The routing decision (`shouldDeferMidRunQueue` also pinned in `validate-pump-continuation`).
- *   2. Esc → `aborted` (the auto path's verdict), the summarizer's controller is aborted, and the
- *      unwinding compaction does not restore its old status.
+ *   2. Esc aborts the summarizer and restores the status the lease took. A manual compaction has
+ *      no run, so there is no verdict to record — mark it `aborted` and the successful turn before
+ *      it renders `Aborted`, and the session stops being wakeable (`isWakeableStatus("aborted")`).
  *   3. No run existed, so Esc fabricates none: no `agent:abort`, no `agent:stop`.
  *   4. Input typed during the compaction is released when it ends — and starts the turn it was
  *      always meant to start. (Before: it started that turn immediately.)
@@ -181,23 +182,19 @@ function observeRunEvents(events) {
   chat.stop();
   assert.equal(
     managed.getStatus(),
-    "aborted",
-    "Esc is an abort on the auto path, so it is one here too (not a return to the previous status)"
+    "idle",
+    "a cancelled maintenance operation restores the status it took — no run, so no `aborted` verdict"
   );
-  // The cancel releases ownership immediately (the verdict is `aborted`, not "still working"), and
-  // the unwinding producer can no longer apply or restore anything: `isCurrent(lease)` is false and
-  // a fresh `/compact` gets a brand-new lease instead of racing the old one.
+  // The cancel releases ownership immediately (the status is no longer `compacting`), and the
+  // unwinding producer can no longer apply or restore anything: `isCurrent(lease)` is false and a
+  // fresh `/compact` gets a brand-new lease instead of racing the old one.
   assert.equal(managed.compactions.ownsManual(), false, "cancel releases the lease right away");
   assert.equal(managed.compactions.isRunning(), false, "no compaction owns the agent after a cancel");
 
   const result = await compacting;
   assert.equal(result.ok, false, "a cancelled compaction does not report success");
   assert.match(String(result.error), /aborted/i, "and says it was aborted");
-  assert.equal(
-    managed.getStatus(),
-    "aborted",
-    "the unwinding compaction must not restore the status the aborted generation lost"
-  );
+  assert.equal(managed.getStatus(), "idle", "the unwinding compaction must not resurrect `compacting` either");
   assert.equal(managed.compactions.ownsManual(), false, "the lease is released when it unwinds");
   assert.equal(managed.compactions.isRunning(), false, "and no compaction owns the agent any more");
 
@@ -216,7 +213,74 @@ function observeRunEvents(events) {
 }
 
 // ============================================================================
-// 1b. A caller-supplied transcript is rolled back — including on CANCEL
+// 1b. Cancelling a maintenance operation does not rewrite the previous turn's verdict
+// ============================================================================
+// The verdict `cancel` used to publish (`aborted`) described a run that never existed, and it
+// OVERWROTE the turn that had just finished: a user who cancelled `/compact` saw the successful
+// turn render `Aborted`, and `isWakeableStatus("aborted")` stopped background completions from
+// waking the session (`compact()`'s `finally` wakes precisely because a unit may have finished
+// while the lease was held).
+{
+  const { managed, chat } = await makeAgent("manual-compact-cancel-verdict");
+  managed.statusController.onRunStart();
+  managed.statusController.onRunFinish("stop");
+  assert.equal(managed.getStatus(), "completed", "a finished turn is `completed`");
+
+  const compacting = managed.compact();
+  assert.equal(managed.getStatus(), "compacting", "the lease owns the projection while it runs");
+  chat.stop();
+  await compacting;
+
+  assert.equal(managed.getStatus(), "completed", "cancelling the maintenance keeps the turn's verdict");
+  assert.equal(managed.compactions.isRunning(), false, "and releases the lease");
+
+  manager.destroyAgent(managed.id);
+}
+
+// ============================================================================
+// 1c. `/compact` is refused while a run is active — why the cancel matrix has no `running` row
+// ============================================================================
+// A manual compaction starts only from a settled agent: started beside a live pump it writes its
+// checkpoint into a half-finished turn. Esc on a genuinely active run is a DIFFERENT command and must
+// mark that run `aborted`, so this guard is what makes "a cancelled maintenance operation restores the
+// previous verdict" well-defined.
+{
+  const { managed, chat } = await makeAgent("manual-compact-while-running");
+  const channel = chat.getUIChannel();
+  channel.setMessages([
+    { id: "u1", role: "user", parts: [{ type: "text", content: "go" }], createdAt: 1 },
+    {
+      id: "a1",
+      role: "assistant",
+      parts: [
+        { type: "text", content: "which?" },
+        {
+          type: "tool-call",
+          id: "call_ask",
+          name: "ask_user",
+          arguments: '{"question":"which?"}',
+          state: "input-complete",
+        },
+      ],
+      createdAt: 2,
+    },
+  ]);
+  assert.equal(chat.isRunActive(), true, "an unanswered client tool is active work");
+
+  const refused = await managed.compact();
+  assert.equal(refused.ok, false, "a manual compaction is refused beside a live interaction");
+  assert.match(
+    String(refused.error),
+    /Cannot compact while the agent is running/,
+    "and says the run must be stopped first (not `already in progress`)"
+  );
+  assert.equal(managed.compactions.ownsManual(), false, "no lease was taken");
+
+  manager.destroyAgent(managed.id);
+}
+
+// ============================================================================
+// 1d. A caller-supplied transcript is rolled back — including on CANCEL
 // ============================================================================
 // `compact({ messages })` replaces the live channel, so a compaction that never applies must put the
 // previous transcript back; otherwise the next persist writes the caller's compaction INPUT as the

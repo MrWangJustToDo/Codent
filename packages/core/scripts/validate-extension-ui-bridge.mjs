@@ -100,4 +100,28 @@ parent.emit("agent:state", { status: "idle" });
 await sleep(SETTLE_MS);
 assert.equal(pushes, 2, "a disposed bridge stops pushing");
 
+// A REVOKED context's UI calls must be refused *and* reported: silently dropping them made a late
+// timer's message vanish from the UI with nothing in the timeline, while the same call on
+// `registerTool` warns.
+{
+  const bus = createAgentEventBus();
+  const bridge = createExtensionUiBridge({ bus, reportFailure: () => {} });
+  const refused = [];
+  const ui = bridge.wrap(
+    "revoked-ext",
+    undefined,
+    () => false,
+    (operation) => refused.push(operation)
+  );
+
+  ui.notify("hello");
+  const unsubscribe = ui.subscribe("agent:state", () => {});
+  unsubscribe();
+  ui.render("footer", "slot", { text: "x" });
+
+  assert.deepEqual(refused, ["ui.notify", "ui.subscribe", "ui.render"], "each refused call names itself");
+  assert.ok(ui.getContext(), "read-only facts stay available after a revoke");
+  bridge.dispose();
+}
+
 console.log("extension-ui-bridge validation passed");

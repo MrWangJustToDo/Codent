@@ -49,7 +49,6 @@ function harness() {
       state.status = status;
     },
     setError: () => {},
-    onUserCancel: () => {},
     emitEvent: (type, payload) => events.push({ type, payload }),
   });
   return { controller, state, events, throwOnNextEnd: (count = 1) => (endThrows = count) };

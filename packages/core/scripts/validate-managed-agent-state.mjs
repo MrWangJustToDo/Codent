@@ -626,4 +626,77 @@ registerCoreEnv({
   assert.equal(chat.runPending(), false, "…and the queued pump is invalidated");
 }
 
+// ---------------------------------------------------------------------------
+// 10. The retained `session:queues` provider exists without a chat controller, and re-binding the
+//     SAME bus does not replace it
+// ---------------------------------------------------------------------------
+// Two silent wiring faults in one place:
+// - `AgentChatController.setEventBus` used to be the only owner of the provider, and a subagent never
+//   initializes a chat controller — a session subscribed to a child warned "declared retained but no
+//   provider" and got no initial frame, while its snapshot reported empty queues.
+// - `AgentManager.rebindLiveAgent` re-attaches the SAME scoped bus on a retried registration. Every
+//   retained provider was a fresh arrow function, so `retain()` reported "provider was replaced" for
+//   each channel, and its per-type dedupe then hid a real second owner for the rest of the scope.
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "queues-retained", model: "test-model" });
+  const bus = agent.getEventBus();
+  assert.ok(bus, "the factory attaches a scoped bus");
+  assert.deepEqual(
+    bus.retainedValue("session:queues"),
+    { steer: [], followUp: [] },
+    "a session with no chat controller still ships an initial queues frame"
+  );
+
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    agent.setEventBus(bus);
+    agent.setEventBus(bus);
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.deepEqual(warnings, [], "re-attaching the same bus must not replace any retained provider");
+  assert.deepEqual(
+    bus.retainedValue("session:queues"),
+    { steer: [], followUp: [] },
+    "…and the provider is still the same one"
+  );
+
+  // The provider must read the controller LIVE, not capture a snapshot at binding time: `initChat`
+  // runs after the bus is attached, and the queue it reports changes every turn.
+  const chat = agent.initChat(manager);
+  chat.getQueuedMessages = () => ({ steer: ["steer-me"], followUp: [] });
+  assert.deepEqual(
+    bus.retainedValue("session:queues"),
+    { steer: ["steer-me"], followUp: [] },
+    "the retained provider delegates to the live chat controller"
+  );
+
+  // `force` is the RECOVERY path: a failed build sharing this bus left ITS provider on the channel,
+  // and a plain re-attach is deliberately a no-op. Only `rebindLiveAgent` passes `force`, and it does
+  // so after such a build — without it the live agent's channels stay frozen at the dead build's
+  // values (an `agent:state` that reads `destroyed`).
+  const staleProvider = () => ({ steer: ["stale"], followUp: [] });
+  bus.retain("session:queues", staleProvider);
+  assert.deepEqual(
+    bus.retainedValue("session:queues"),
+    { steer: ["stale"], followUp: [] },
+    "fixture: a foreign provider took the channel"
+  );
+  agent.setEventBus(bus);
+  assert.deepEqual(
+    bus.retainedValue("session:queues"),
+    { steer: ["stale"], followUp: [] },
+    "a same-bus attach is a no-op, not a recovery"
+  );
+  agent.setEventBus(bus, { force: true });
+  assert.deepEqual(
+    bus.retainedValue("session:queues"),
+    { steer: ["steer-me"], followUp: [] },
+    "force re-registers the LIVE agent's providers (the recovery path)"
+  );
+}
+
 console.log("managed-agent-state validation passed");
