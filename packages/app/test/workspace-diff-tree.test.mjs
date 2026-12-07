@@ -317,8 +317,10 @@ const names = (items) => items.map((i) => `${i.name}${i.type === "directory" ? "
 //
 // A file with no changes has no diff and no row in the changed-files tree, so the pane used to open
 // on an empty document while the highlight sat on an unrelated row. The rule: the selection is kept
-// when it is a changed file, and the FIRST changed file (tree display order — the top of the list the
-// user is looking at) is selected otherwise.
+// when it is a changed file, the FIRST changed file (tree display order — the top of the list the
+// user is looking at) is selected when the selection has no diff, and the selection is CLEARED when
+// no file has a diff at all (an empty document under a stale selection reads as "unchanged file",
+// which is only true by accident in a clean worktree).
 {
   const map = status([
     ["src/a.ts", "M"],
@@ -329,12 +331,14 @@ const names = (items) => items.map((i) => `${i.name}${i.type === "directory" ? "
   assert.equal(defaultDiffSelection(env, map, "/repo", "/repo/src/b.ts"), null);
   // Nothing selected yet (`open()`): take the first changed file, in display order.
   assert.deepEqual(defaultDiffSelection(env, map, "/repo", null), {
+    action: "select",
     target: "/repo/a/b/c/d/deep.ts",
     revealKeys: ["a", "a/b/c/d"],
   });
   // An unchanged (or stale) selection: same default, and the chain comes back even though the
   // collapse hides the row — the reveal must not be read off the rendered rows.
   assert.deepEqual(defaultDiffSelection(env, map, "/repo", "/repo/README.md"), {
+    action: "select",
     target: "/repo/a/b/c/d/deep.ts",
     revealKeys: ["a", "a/b/c/d"],
   });
@@ -343,12 +347,16 @@ const names = (items) => items.map((i) => `${i.name}${i.type === "directory" ? "
     buildDiffTreeItems(env, map, "/repo", new Set()).some((r) => r.path === "/repo/a/b/c/d/deep.ts"),
     "the default target is a row of the uncollapsed tree"
   );
-  // No changes at all: nothing to select (the pane keeps its "(no changes)" state).
-  assert.equal(defaultDiffSelection(env, new Map(), "/repo", "/repo/src/a.ts"), null);
+  // No changes at all: there is nothing to select, so the stale selection is dropped.
+  assert.deepEqual(defaultDiffSelection(env, new Map(), "/repo", "/repo/src/a.ts"), { action: "clear" });
+  assert.deepEqual(defaultDiffSelection(env, new Map(), "/repo", null), { action: "clear" });
+  // No root yet is not evidence of a clean worktree: say nothing rather than clear.
   assert.equal(defaultDiffSelection(env, map, "", "/repo/src/a.ts"), null, "no root path yet");
+  assert.equal(defaultDiffSelection(env, new Map(), "", "/repo/src/a.ts"), null, "empty root, empty status");
   // A file that is already the first changed one: still a real answer (it may be under a collapsed
   // directory, and the reveal is what makes it visible).
   assert.deepEqual(defaultDiffSelection(env, status([["gone.ts", "M"]]), "/repo", "/repo/src/a.ts"), {
+    action: "select",
     target: "/repo/gone.ts",
     revealKeys: [],
   });

@@ -68,7 +68,7 @@ export const WorkspaceFileMode = () => {
   const quickOpen = useWorkspacePanel((s) => s.quickOpen);
   const imageZoom = useWorkspacePanel((s) => s.imageZoom);
   const screenReader = useIsScreenReaderEnabled();
-  const { close, openQuickOpen, selectFile, setPaneFocus, toggleMode } = useWorkspacePanel.getActions();
+  const { close, openQuickOpen, selectFile, setPaneFocus, toggleMode, clearSelection } = useWorkspacePanel.getActions();
   const { zoomImage, panImage, resetImageView } = useWorkspacePanel.getActions();
 
   const previewRef = useRef<CodeViewRef>(null);
@@ -338,8 +338,15 @@ export const WorkspaceFileMode = () => {
   // selecting, because the row it would read the chain from is exactly the row a
   // collapsed ancestor removed.
   useEffect(() => {
+    // A cleared selection forgets the alignment. Without this, re-selecting the path that was
+    // selected before the clear looks "already aligned" and the cursor stays wherever it was — the
+    // row would read as selected while the highlight sits on another one.
+    if (!selectedPath) {
+      alignedSelectionRef.current = null;
+      return;
+    }
     const action = decideReveal({
-      rowIndex: selectedPath ? items.findIndex((item) => item.path === selectedPath) : -1,
+      rowIndex: items.findIndex((item) => item.path === selectedPath),
       selectedPath,
       pendingReveal,
       isDiffMode,
@@ -456,11 +463,19 @@ export const WorkspaceFileMode = () => {
         // Applied in the same handler as the mode switch (both are store writes, so they land in one
         // render): the tree, the highlight and the pane change together, with no effect to be a frame
         // behind. `focus: false` keeps the keyboard where the user left it.
+        //
+        // And when NO file has a diff, the selection is dropped rather than kept: the same stale
+        // selection would otherwise render an empty document with no row under the highlight, which
+        // reads as "this file is unchanged" only if you already knew the worktree was clean. The
+        // verdict needs a completed `git status` read (`statusVersion`), because an empty map before
+        // the first read is "not looked yet", not "nothing changed".
         if (!isDiffMode) {
-          const fallback = defaultDiffSelection(env, gitStatus, rootPath, selectedPath);
-          if (fallback) {
-            revealDiffDirs(fallback.revealKeys);
-            selectFile(fallback.target, { focus: false });
+          const advice = defaultDiffSelection(env, gitStatus, rootPath, selectedPath);
+          if (advice?.action === "select") {
+            revealDiffDirs(advice.revealKeys);
+            selectFile(advice.target, { focus: false });
+          } else if (advice?.action === "clear" && statusVersion > 0) {
+            clearSelection();
           }
         }
         toggleMode();
@@ -521,6 +536,8 @@ export const WorkspaceFileMode = () => {
       selectedPath,
       revealDiffDirs,
       selectFile,
+      clearSelection,
+      statusVersion,
     ]
   );
 

@@ -39,7 +39,7 @@ export const WorkspacePreviewPane = ({
     return (
       <Box height={height} alignItems="center" justifyContent="center">
         <Text color={COLORS.muted} dimColor>
-          Select a file (→) to preview
+          {mode === "diff" ? "Select a changed file (→) to diff" : "Select a file (→) to preview"}
         </Text>
       </Box>
     );

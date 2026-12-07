@@ -127,6 +127,23 @@ export const useWorkspacePanel = createState(
         state.imageGeometry = null;
       },
       /**
+       * Drop the selection, leaving the content pane with nothing to show.
+       *
+       * The diff view's own case: a file with no changes has no diff, and a clean worktree has no
+       * changed file to fall back to, so keeping the old selection would render an empty document
+       * under a highlight that has no row. Focus is left alone — the placeholder pane is a message,
+       * not a target, and pulling the keyboard somewhere the user did not ask for is worse than
+       * leaving it where their hands are. The image viewport resets for the same reason it does on
+       * `selectFile`: it described the picture that is now gone.
+       */
+      clearSelection: () => {
+        state.selectedPath = null;
+        state.imageZoom = 1;
+        state.imagePanX = 0.5;
+        state.imagePanY = 0.5;
+        state.imageGeometry = null;
+      },
+      /**
        * Switch the right pane between preview and diff.
        *
        * Nothing else to reset: the two row sets differ, but the tree cursor is remembered as a

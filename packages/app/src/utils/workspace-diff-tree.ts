@@ -246,6 +246,22 @@ function revealChainFor(env: CoreEnv, gitStatus: Map<string, string>, rootPath: 
 }
 
 /**
+ * What the diff view should do with the selection on the way in.
+ *
+ * Three outcomes, not two. "Leave it alone" and "there is nothing here to show" were both `null`,
+ * and that conflation is what kept the pane on an empty document in a clean worktree: the caller
+ * could not tell "your file is already a changed file" (nothing to do) from "no file has a diff"
+ * (the selection cannot be shown at all).
+ */
+export type DiffSelectionAdvice =
+  /** Select this changed file and expand its chain — the current selection has no diff. */
+  | { action: "select"; target: string; revealKeys: string[] }
+  /** Nothing in the worktree has a diff: drop the selection rather than show an empty document. */
+  | { action: "clear" }
+  /** Already represented (or not decidable yet): leave the selection exactly as it is. */
+  | null;
+
+/**
  * What the diff view selects when the current selection has nothing to show there.
  *
  * A file with no changes has no diff and no row in the changed-files tree, so switching to the diff
@@ -254,19 +270,22 @@ function revealChainFor(env: CoreEnv, gitStatus: Map<string, string>, rootPath: 
  * display order, so it matches the top of the list the user is looking at (and it is the same order
  * `[` / `]` walks).
  *
- * @returns the path to select plus the directory keys to expand for it, or `null` when there is
- *   nothing to do (no changed files, or the selection is already represented).
+ * @returns the advice; `null` when there is nothing to decide (the selection is already a changed
+ *   file, or `rootPath` has not resolved yet — an empty root is not evidence of a clean worktree).
  */
 export function defaultDiffSelection(
   env: CoreEnv,
   gitStatus: Map<string, string>,
   rootPath: string,
   selectedPath: string | null
-): { target: string; revealKeys: string[] } | null {
+): DiffSelectionAdvice {
+  // No root yet means no answer: the changed-file list is built from it, so its emptiness would be
+  // an artifact of the missing root rather than a fact about the worktree.
+  if (!rootPath) return null;
   const changed = orderedChangedFiles(env, gitStatus, rootPath);
-  if (changed.length === 0) return null;
+  if (changed.length === 0) return { action: "clear" };
   // Represented already: its diff is what the pane shows, so leave the selection alone.
   if (selectedPath && changed.includes(selectedPath)) return null;
   const target = changed[0]!;
-  return { target, revealKeys: revealChainFor(env, gitStatus, rootPath, target) };
+  return { action: "select", target, revealKeys: revealChainFor(env, gitStatus, rootPath, target) };
 }
