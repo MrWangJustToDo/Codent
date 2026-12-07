@@ -373,6 +373,9 @@ export class AcpProjector {
   private onState(state: AgentL1State): void {
     this.options.onState?.(state);
     this.state.emitTitle(state.name);
+    // A live retry is invisible otherwise: the provider call that failed produces no transcript rows
+    // during the backoff, so the client would sit on a turn that looks dead.
+    this.state.emitRetry(state.retry);
     this.compaction.onStatus(state.status);
   }
 

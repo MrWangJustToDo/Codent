@@ -11,7 +11,7 @@
 import { findBuiltinCommand } from "@codent/core";
 
 import type { SessionUpdate, AcpCommands, PlanEntry } from "../wire/types.js";
-import type { AgentSessionSnapshot } from "@codent/core";
+import type { AgentRetryState, AgentSessionSnapshot } from "@codent/core";
 
 export interface SessionStateProjectionDeps {
   publish: (update: SessionUpdate) => void;
@@ -29,6 +29,13 @@ export class SessionStateProjection {
   /** Last emitted plan/usage, so a retained delivery plus a seed does not duplicate them. */
   private priorPlan: string | undefined;
   private priorUsage: string | undefined;
+  /**
+   * Last advertised retry state.
+   *
+   * `"null"` from the start so the ordinary "no retry" delivery is silent: the frame exists to
+   * ANNOUNCE a retry and to CLEAR it, not to say "still idle" on every attach.
+   */
+  private priorRetry: string | undefined = "null";
 
   constructor(private readonly deps: SessionStateProjectionDeps) {}
 
@@ -44,6 +51,7 @@ export class SessionStateProjection {
     this.priorCommands = undefined;
     this.priorMode = undefined;
     this.priorTitle = undefined;
+    this.priorRetry = "null";
   }
 
   /** The non-transcript seed a session-creating response owes the client. */
@@ -52,6 +60,7 @@ export class SessionStateProjection {
     this.emitMode(snapshot.mode);
     this.emitUsage(snapshot.usage);
     this.emitTitle(snapshot.name);
+    this.emitRetry(snapshot.retry);
     this.emitCommands();
   }
 
@@ -94,6 +103,38 @@ export class SessionStateProjection {
     if (!name || name === this.priorTitle) return;
     this.priorTitle = name;
     this.deps.publish({ sessionUpdate: "session_info_update", title: name });
+  }
+
+  /**
+   * Surface (or clear) the live LLM retry.
+   *
+   * ACP v1 has no retry frame, so this rides `_meta.retry` on a metadata-only `session_info_update`
+   * — the same extension channel `_meta.diskSessionId` uses. It is what lets a client show "retrying
+   * 1/3 in 2s" instead of an apparently dead turn; before this the backoff was invisible (and, worse,
+   * a transient `error` used to end the prompt — see `waitForTurnEnd`).
+   *
+   * Identity is the retry itself (strategy/attempt/backoff), not the countdown: `startedAt` and
+   * `delayMs` are fixed for one retry, so the per-chunk `state` ticks dedupe to one frame.
+   */
+  emitRetry(retry?: AgentRetryState | null): void {
+    const payload = retry
+      ? {
+          strategy: retry.strategy,
+          attempt: retry.attempt,
+          maxAttempts: retry.maxAttempts,
+          startedAt: retry.startedAt,
+          ...(retry.delayMs !== undefined ? { delayMs: retry.delayMs } : {}),
+          ...(retry.retryAfterSeconds !== undefined ? { retryAfterSeconds: retry.retryAfterSeconds } : {}),
+          ...(retry.error ? { error: retry.error } : {}),
+        }
+      : null;
+    const signature = JSON.stringify(payload);
+    if (signature === this.priorRetry) return;
+    this.priorRetry = signature;
+    this.deps.publish({
+      sessionUpdate: "session_info_update",
+      _meta: { retry: payload },
+    } as SessionUpdate);
   }
 
   emitCommands(): void {

@@ -115,6 +115,11 @@ in chat**; use the agent's `/models` command instead (see below).
   `/clone` or `/resume` keeps the handle and reports the new disk id in
   `session_info_update._meta.diskSessionId`; `session/list` / `session/delete` use disk ids, and
   `session/load` accepts either.
+- A **live LLM retry** (429 / gateway / network / timeout) is reported on
+  `session_info_update._meta.retry` instead of ending the turn: `session/prompt` does not resolve
+  until recovery succeeds or gives up, so a bridge must not read a transient `error` status as the
+  end of the turn. The retry object is `{ strategy, attempt, maxAttempts, delayMs?, startedAt,
+  error? }`, and the settlement clears it with `retry: null`.
 - `/list` pages at 50 sessions by default and cc-connect reads only the first page; a workspace with
   more sessions needs `/switch <id>` or a narrower workspace.
 - `session/load` replayed history includes assistant/tool records; cc-connect suppresses the replayed

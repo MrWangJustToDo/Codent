@@ -63,8 +63,15 @@ export function registerPromptTurns(ctx: AcpAgentContext): void {
    */
   const waitForTurnEnd = (bridge: SessionBridge): Promise<void> =>
     new Promise((resolve) => {
-      const isOver = (): boolean =>
-        bridge.cancelled || hasPendingTextAsk(bridge) || !isActiveStatus(bridge.session.getSnapshot().status);
+      const isOver = (): boolean => {
+        if (bridge.cancelled || hasPendingTextAsk(bridge)) return true;
+        const snapshot = bridge.session.getSnapshot();
+        // A live retry keeps the turn OPEN even when a writer flipped the status to `error`: the
+        // recovery layer is about to replace the attempt, so resolving here would end the prompt
+        // while the retry keeps streaming (`error` is terminal only when the retry state is clear,
+        // and `applyStatus` clears it on every terminal status).
+        return !isActiveStatus(snapshot.status) && !snapshot.retry;
+      };
       if (isOver()) {
         resolve();
         return;
