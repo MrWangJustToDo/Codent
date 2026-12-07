@@ -17,7 +17,8 @@
  *
  * - `finish` — terminal, emits `compaction:<kind>-complete|error` and restores the status.
  * - `release` — terminal but silent (a cancel is not a failure; an unexpected throw still restores).
- * - `cancel` — the user's Esc on a manual compaction: status `aborted`, summarizer aborted.
+ * - `cancel` — the user's Esc on a manual compaction: summarizer aborted, status restored to the one
+ *   the lease took (there is no run, so there is no verdict to record).
  * - `abortForTeardown` — session switch / agent destroy: invalidate and abort, restore the status
  *   it replaced (the reset paths overwrite it before the new session is adopted).
  *
@@ -91,8 +92,6 @@ export interface CompactionControllerDeps {
    * render `error` keep showing a failure beside a `compaction:manual-complete` that succeeded.
    */
   setError?: (error: string) => void;
-  /** `AgentStatusController.onUserCancel` — the one "the user cancelled" verdict. */
-  onUserCancel: () => void;
   emitEvent: EmitAgentTelemetryFn;
 }
 
@@ -298,27 +297,23 @@ export class CompactionController {
   /**
    * Cancel the running manual compaction (the user's Esc).
    *
-   * The verdict matches the auto path — a user cancel is an ABORT — but there is no run to
-   * finalize, so nothing is emitted: `agent:abort` / `agent:stop` would describe a turn that never
-   * existed. Dropping the lease is what makes the unwinding producer's `finish` a no-op, which is
-   * why the status has to be restored HERE and not by the producer.
+   * A manual `/compact` has NO run: there is no turn to finalize, which is why nothing is emitted
+   * (`agent:abort` / `agent:stop` would describe a turn that never existed). The same reasoning
+   * applies to the STATUS. `onUserCancel()` marks a run `aborted`, so calling it here wrote a
+   * verdict for a turn that does not exist — and, worse, overwrote the verdict of the turn that
+   * HAD just finished (cancelling a maintenance operation made a successful turn render `Aborted`
+   * and left the session unwakeable, because `isWakeableStatus("aborted")` is false).
+   *
+   * Aborting the summarizer and restoring the phase the lease took is the whole cancel: the
+   * session goes back to exactly the state it was in before `/compact`.
+   *
+   * Dropping the lease is what makes the unwinding producer's `finish` a no-op, which is why the
+   * status has to be restored HERE and not by the producer.
    */
   cancel(reason = "user-cancelled"): boolean {
     if (this.active?.lease.kind !== "manual") return false;
     const { previousStatus } = this.active;
-    // `onUserCancel` reaches host writers. A throw must not skip the abort below: without it the
-    // summarizer keeps running, the lease stays held and Esc did nothing.
-    try {
-      this.deps.onUserCancel();
-    } catch {
-      // Continue: dropping the lease is what actually cancels the summarizer.
-    }
-    // Restore the phase the lease took. `onUserCancel()` is a no-op once the projection is terminal
-    // (`outcome: "error" | "aborted"`), and dropping the lease removes the only owner that could
-    // publish `compaction-end` — the run phase then stayed `compacting` forever, which rejects every
-    // later `prepare` and `compaction-start` while the terminal projection hides it.
-    // `restoreStatusFor` reads the run AXIS and is a no-op when a transition already moved on, so
-    // this is safe on both branches (it keeps the `aborted` verdict `interrupt` just wrote).
+    // `restoreStatusFor` reads the run AXIS and is a no-op when a transition already moved on.
     this.abortAndRestore(reason, "manual", previousStatus);
     return true;
   }
@@ -332,8 +327,8 @@ export class CompactionController {
    * published `compacting → <previous> → aborted`, and a consumer that classifies a compaction by
    * "left the compacting phase" read the cancel as a completion.
    *
-   * A manual `/compact` has no run to interrupt, so it uses {@link cancel} (which owns that
-   * verdict itself).
+   * A manual `/compact` has no run to interrupt: it uses {@link cancel}, which restores the status
+   * the lease took instead of recording a verdict for a turn that never existed.
    */
   abortForUserCancel(reason = "user-cancelled"): void {
     if (!this.active) return;

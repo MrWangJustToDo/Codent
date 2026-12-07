@@ -205,7 +205,9 @@ export class AgentChatController {
     if (this.eventBus === bus) return;
     this.eventBus = bus;
     this.channel.setEventBus(bus);
-    bus.retain("session:queues", () => this.getQueuedMessages());
+    // `session:queues` is retained by `ManagedAgent.setEventBus` (one owner for both the chat and the
+    // subagent case), which reads this controller's queue. Retaining it here too replaced that provider
+    // the moment `initChat` ran after the bus was attached.
   }
 
   constructor(

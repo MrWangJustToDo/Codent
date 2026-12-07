@@ -171,9 +171,17 @@ function projectChannelEvent(channel: AgentSessionChannel, event: AgentEvent): A
     case "iteration":
       return { channel, payload: event.payload as ChannelPayload<"iteration">, ts };
     case "mcp":
+      // Pass the WHOLE payload: `getStatusPayload()` carries the config provenance beside the
+      // servers, and the `/mcp refresh` path publishes the same shape. Stripping to `{ servers }`
+      // here silently dropped it, so the retained channel, the snapshot and the bus event answered
+      // "where did this list come from?" three different ways. `servers` is optional on the EVENT
+      // and required on the CHANNEL, so default it here instead of letting the `as` hide the gap.
       return {
         channel,
-        payload: { servers: (event.payload as { servers?: ChannelPayload<"mcp">["servers"] }).servers ?? [] },
+        payload: {
+          ...(event.payload as ChannelPayload<"mcp">),
+          servers: (event.payload as ChannelPayload<"mcp">).servers ?? [],
+        },
         ts,
       };
     case "jobs":

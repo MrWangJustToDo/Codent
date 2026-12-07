@@ -204,16 +204,18 @@ export interface ShouldPersistUIMessagesOptions {
 /**
  * Decide whether to flush {@link UIMessage} history to session storage.
  *
- * All reasons persist when messages are non-empty and the fingerprint changed
- * since the last successful write. Streaming chunks never call this path.
+ * Every reason persists when messages are non-empty and the fingerprint changed since the last
+ * successful write, EXCEPT `force`: a forced save is a command asking for the bytes on disk now, so
+ * it must not be refused by "nothing changed since the last write". A fingerprint no-op there looked
+ * correct only because the caller happened to have just appended a summary.
  */
 export function shouldPersistUIMessages(
   messages: UIMessage[],
   previous: SessionSyncSnapshot | null,
   options: ShouldPersistUIMessagesOptions
 ): boolean {
-  void options;
   if (messages.length === 0) return false;
+  if (options.reason === "force") return true;
 
   const snapshot = computeSessionSyncSnapshot(messages);
   return !snapshotsEqual(previous, snapshot);

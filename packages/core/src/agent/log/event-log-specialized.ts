@@ -60,12 +60,18 @@ const LOG_CATEGORIES: readonly LogCategory[] = logCategorySchema.options as read
  * Dedupe is per ROW, not per snapshot signature: resetting the whole set on any change rewrote a
  * line for every unchanged server when one server connected. The memo is level-aware in BOTH
  * directions: a row hidden by `AGENT_LOG_LEVEL` is not recorded, so it is written once it becomes
- * visible, and a visible one is never emitted twice. */
+ * visible, and a visible one is never emitted twice.
+ *
+ * The key is scoped to the SESSION (switching conversations must re-announce the server set into the
+ * new slice of the file). Two limits are deliberate: a row published while `sessionId` is still
+ * unknown (build-time, no session data yet) keys on `""` and is written a second time once the id
+ * appears, and a switch where BOTH sides lack an id cannot be told apart — there is nothing else to
+ * key on, and inventing one would re-announce the same set on every unrelated extension change. */
 const lastMcpRows = new WeakMap<AgentLog, Set<string>>();
 
-/** One row's identity. */
-function mcpRowKey(row: { level: LogLevel; message: string }): string {
-  return `${row.level}\u0000${row.message}`;
+/** One row's identity — scoped to the session, so a switch re-announces the server set. */
+function mcpRowKey(row: { level: LogLevel; message: string }, sessionId: string | undefined): string {
+  return `${sessionId ?? ""}\u0000${row.level}\u0000${row.message}`;
 }
 
 function logSessionMcp(log: AgentLog, event: AgentEvent): void {
@@ -111,10 +117,10 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
   // one server rewrote a line for every UNCHANGED server; rows are what "news" means here. Keys
   // whose row is gone from the current snapshot are pruned, so a server that leaves and comes back
   // logs again.
-  const currentKeys = new Set(rows.map(mcpRowKey));
+  const currentKeys = new Set(rows.map((row) => mcpRowKey(row, event.sessionId)));
   const written = new Set([...(previous ?? [])].filter((key) => currentKeys.has(key)));
   for (const row of rows) {
-    const key = mcpRowKey(row);
+    const key = mcpRowKey(row, event.sessionId);
     if (!log.isLevelEnabled(row.level) || written.has(key)) continue;
     entry(log, event, row.level, "system", row.message);
     written.add(key);

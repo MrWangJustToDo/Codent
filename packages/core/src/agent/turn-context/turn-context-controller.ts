@@ -89,6 +89,14 @@ export class TurnContextController {
   /** Once an instruction change is detected, keep re-injecting (stable payload). */
   private instructionContextActive = false;
   /**
+   * The last rendered `<instruction_context>` section, keyed to {@link instructionContextState}.
+   *
+   * Once `active` is set it stays set for the instance's life, so every turn would otherwise re-read
+   * and re-hash the instruction files (including `@` expansion) just to produce the SAME string.
+   * Reusing it keeps the payload byte-identical and the per-turn cost to the digest read.
+   */
+  private lastInstructionSection: string | undefined;
+  /**
    * Whether the workspace had conversation history when this agent was created.
    * Evaluated once: the retrieval section must be byte-stable across turns, so it
    * cannot be re-probed per turn (a new session would flip it and re-inject).
@@ -210,7 +218,8 @@ export class TurnContextController {
     // NOTE: instructionContextState / instructionContextActive intentionally NOT
     // reset here — they must survive across user turns (clearTurnContext runs at every
     // turn finalize). Otherwise every turn re-baselines and cross-turn instruction
-    // changes are never detected. Reset only on an explicit full reset.
+    // changes are never detected. `resetTurnState` keeps them too — they are workspace facts, not
+    // session state — and only a NEW agent instance starts without a baseline.
   }
 
   resetSystemPrompt(): void {
@@ -219,11 +228,31 @@ export class TurnContextController {
     this.options.invalidateRunner();
   }
 
-  /** Full context reset (`ManagedAgent.reset`): prompt + pending per-turn state + instruction baseline. */
+  /**
+   * Context reset on a session switch (`/new`, `/resume`, `ManagedAgent.reset`): drop the pending
+   * per-turn state and unfreeze the prompt so the NEXT turn rebuilds it for the new session.
+   *
+   * The instruction digest baseline AND its `active` flag are deliberately kept. Both describe the
+   * WORKSPACE, not the session:
+   * - clearing the baseline made the next turn take {@link readChangedInstructionContext}'s "first
+   *   evaluation" branch (which assumes the frozen prompt already carries the file) while
+   *   `resetSystemPrompt()` rebuilds that prompt from the doc cached at agent creation — an edit made
+   *   before the switch then stayed invisible for the whole new session;
+   * - `active` being true means a change was detected at some point in this instance's life, which
+   *   also means the creation-time doc no longer matches the file — exactly the condition that makes
+   *   the new transcript need the section.
+   * When no change was ever detected, `active` stays false and the new session gets no duplicate of
+   * instructions its rebuilt prompt already carries.
+   *
+   * Known limit, deliberately not papered over: when this instance has NEVER evaluated the file
+   * (`state === undefined` — a fresh process resuming a session, or a switch before the first turn),
+   * there is no digest to compare against. The prompt is rebuilt from the doc loaded at creation, and
+   * an edit made between that read and this reset is only noticed by a LATER evaluation. Announcing
+   * a section "just in case" would re-inject the whole file (up to 64 KB) on the most common path —
+   * every fresh `--continue` — and claim it changed. No duplication wins over that.
+   */
   resetTurnState(): void {
     this.clearTurnContext();
-    this.instructionContextState = undefined;
-    this.instructionContextActive = false;
     this.resetSystemPrompt();
   }
 
@@ -295,12 +324,18 @@ export class TurnContextController {
       this.instructionContextState = current;
       if (!this.instructionContextActive && !changed) return undefined;
 
+      // Sticky but UNCHANGED: the file is byte-identical to the one the last section was rendered
+      // from, so reuse that string instead of reading/hashing up to 64 KB every turn.
+      if (!changed && this.lastInstructionSection !== undefined) return this.lastInstructionSection;
+
       // Sticky: once a change is detected we keep re-injecting the latest content so
       // the payload stays stable across turns (prompt-cache friendly). A fresh
       // change re-reads the newest file content into the section.
       this.instructionContextActive = true;
       const loaded = await loadLatestInstructionContent(this.options.getCoreEnv());
-      return formatInstructionContextSection(loaded);
+      const section = formatInstructionContextSection(loaded);
+      this.lastInstructionSection = section;
+      return section;
     } catch (err) {
       const message = errorMessage(err);
       this.options.emitDiagnostic?.("context", "Instruction-context detection failed", {

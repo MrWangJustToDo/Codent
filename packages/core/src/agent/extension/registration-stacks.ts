@@ -63,6 +63,16 @@ export class ExtensionRegistrationStacks {
     return stack && stack.length > 0 ? pickTopByRank(stack).def : undefined;
   }
 
+  /**
+   * This owner's own entry for a name, regardless of rank.
+   *
+   * Needed to ROLL BACK a registration the host refused: the entry was replaced in place, so undoing
+   * it means putting the previous definition back (or removing the name only when there was none).
+   */
+  ownedTool(ownerId: string, name: string): ToolRegistration | undefined {
+    return this.tools.get(name)?.find((entry) => entry.ownerId === ownerId);
+  }
+
   /** Every name's live definition — a mirror of what the host holds. */
   allTools(): ExtensionToolDefinition[] {
     return Array.from(this.tools.values(), (stack) => pickTopByRank(stack).def);

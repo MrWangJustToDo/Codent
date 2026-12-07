@@ -1,11 +1,19 @@
 import { isAbortError } from "../../../runtime-types/abort.js";
 import { headDisplayLines } from "../../../utils/display-lines.js";
 import { errorMessage } from "../../../utils/errors.js";
+import { isProjectedModelContent } from "../../tools/runtime/projected-model-content.js";
 
 import type { ModelToolContent, ToModelOutputContext } from "../../tools/runtime/contract.js";
 
 /** Extension/LSP tools that return `{ text: string, ... }` for the model. */
 export function lspTextToModelOutput(ctx: ToModelOutputContext): ModelToolContent {
+  // Idempotency: a re-projected wire, a host re-deriving a received transcript, or a decorator
+  // feeding a shaped result back must not be stringified a second time (`JSON.stringify` of a
+  // string adds quotes and escapes every newline, which is how an LSP body reached the model
+  // mangled). Checked BEFORE the object assertion below, because the input may legitimately be a
+  // string or `ContentPart[]` here. `validate:model-output-idempotency` pins the guard through the
+  // delegating entry.
+  if (isProjectedModelContent(ctx.output)) return ctx.output;
   const output = ctx.output as { text?: string } | undefined;
   if (typeof output?.text === "string") return output.text;
   return JSON.stringify(output ?? {});

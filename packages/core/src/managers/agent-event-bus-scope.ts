@@ -87,6 +87,10 @@ export class AgentEventBusScope {
   }): void {
     if (this.reportingHandlerError) return;
     const ownerId = this.deps.resolveLogOwner(info.scopeId);
+    // SEMANTIC parent, which is not always the bus parent: `of()` roots a child whose parent scope is
+    // gone (it must not mint one for a destroyed id), so this id can name a scope the tree no longer
+    // holds. It stays the truthful "who spawned this agent" for the diagnostic, and no consumer reads
+    // it as a tree position.
     const parentId = ownerId ? this.parents.get(info.scopeId) : undefined;
     if (ownerId === undefined) {
       // Nothing owns an `AgentLog` here, so the emitted report cannot reach disk. Say it on stderr
@@ -162,21 +166,20 @@ export class AgentEventBusScope {
           `cannot be re-parented to "${parentId}". Create the scope with its parent on the first call.`
       );
     }
-    // Recursive parent creation must not re-validate the parent's own relation: callers only pass
-    // one level, and the parent may already have been created under its own parent.
-    const parent = parentId ? this.ensureScope(parentId) : this.root;
+    // The parent must have a LIVE scope: a child built against an agent that was destroyed while the
+    // build was in flight must not mint a scope for it. `ensureScope` cached one unconditionally, and
+    // nothing ever deletes a scope whose agent was never registered — one leaked entry per failed
+    // subagent build in a long-lived server. Rooting the child is the truthful tree there (the parent
+    // cannot receive its events anyway), while a registered parent always has its scope by now.
+    //
+    // ORDERING is therefore part of this method's contract: `of(child, parent)` must not be called
+    // before the parent's own scope exists, or the child is rooted and its events never reach the
+    // parent. That holds today — `createManagedAgent` attaches the parent's bus at registration, and a
+    // subagent is spawned only after — and a violation is silent, so the caller owns the order.
+    const parent = parentId ? (this.scopes.get(parentId) ?? this.root) : this.root;
     const bus = parent.scope(agentId);
     this.scopes.set(agentId, bus);
     this.parents.set(agentId, parentId);
-    return bus;
-  }
-
-  private ensureScope(agentId: string): AgentEventBus {
-    const cached = this.scopes.get(agentId);
-    if (cached) return cached;
-    const bus = this.root.scope(agentId);
-    this.scopes.set(agentId, bus);
-    this.parents.set(agentId, undefined);
     return bus;
   }
 
@@ -184,6 +187,17 @@ export class AgentEventBusScope {
   delete(agentId: string): void {
     this.scopes.delete(agentId);
     this.parents.delete(agentId);
+  }
+
+  /**
+   * How many scopes are cached.
+   *
+   * TEST-ONLY diagnostic: a scope is created once per live agent and dropped by `delete`, so a count
+   * that grows without agents is a leak (a child minted for a destroyed parent used to do exactly
+   * that). No production reader; `validate:agent-event-bus-scope` is the only caller.
+   */
+  getScopeCount(): number {
+    return this.scopes.size;
   }
 
   /**

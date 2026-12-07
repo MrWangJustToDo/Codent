@@ -1,4 +1,5 @@
 import { isInterruptedToolOutput } from "../../../runtime-types/tool-truncation.js";
+import { compareCodeUnits } from "../../../utils/code-unit-order.js";
 import { parseToolInput } from "../../../utils/parse-tool-arguments.js";
 import { truncateText } from "../../../utils/text-truncation.js";
 import { isBuiltinToolName } from "../catalog/tool-names.js";
@@ -181,7 +182,10 @@ export function collectOtherToolNames(
   }
 
   return Array.from(counts, ([name, count]) => ({ name, count })).sort(
-    (a, b) => b.count - a.count || a.name.localeCompare(b.name)
+    // Code-unit order, matching the tool-schema / prompt-section ordering: `localeCompare` depends on
+    // ICU data, so the same transcript could list `ext_echo` before `my_tool` in one locale and after
+    // it in another.
+    (a, b) => b.count - a.count || compareCodeUnits(a.name, b.name)
   );
 }
 

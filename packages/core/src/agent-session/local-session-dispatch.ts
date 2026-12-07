@@ -29,6 +29,21 @@ export const SUBAGENT_ALLOWED_COMMANDS = new Set<AgentSessionCommand["type"]>([
 ]);
 
 /**
+ * Commands that stay valid on a DESTROYED agent because they only read.
+ *
+ * `session.list` / `plan.list` read the workspace catalogs, `usage.history` reads the global usage
+ * store, and `extension.getCommandOptions` reads the command registry (a re-opened nested menu) —
+ * none of them touch this dead object's session, tools, bus or log. Everything else mutates an agent
+ * whose sink and writer are gone, so it is refused rather than reporting a success nobody can persist.
+ */
+const DESTROYED_SAFE_COMMANDS = new Set<AgentSessionCommand["type"]>([
+  "session.list",
+  "plan.list",
+  "usage.history",
+  "extension.getCommandOptions",
+]);
+
+/**
  * Plan commands that MUTATE session state and must not land while a switch is in flight.
  *
  * The dispatcher is the single entry point for TUI / ACP / remote sessions, and these cases both
@@ -74,6 +89,20 @@ export async function dispatchLocalAgentSessionCommand(
   }
 
   const chat = managed.getChatController();
+
+  // A destroyed agent answers nothing that mutates it: its log sink, bus scope and session writer
+  // are gone, so a command that returns `ok` writes state nobody can persist or observe (the user
+  // sees the setting applied; disk and timeline show nothing). Two classes are exempt: the commands
+  // that only READ (a host that still holds the handle — a teardown race, a reopened panel — must be
+  // able to list sessions/plans and read global usage), and `stop`, which is a no-op on a dead agent
+  // and used to be an idempotent success. Answering "Agent has been destroyed" there turns an ordinary
+  // "cancel after close" race into a failure a host may surface.
+  if (managed.isDestroyed?.() === true) {
+    if (command.type === "stop") return { ok: true };
+    if (!DESTROYED_SAFE_COMMANDS.has(command.type)) {
+      return { ok: false, code: "failed", error: "Agent has been destroyed" };
+    }
+  }
 
   if (PLAN_MUTATIONS.has(command.type) && managed.isSessionSwitching?.() === true) {
     return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
@@ -231,11 +260,11 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "mcp.refresh": {
         const mcp = managed.getMcpManager();
-        const servers = mcp?.getServerStatuses() ?? [];
-        // Same payload shape as bootstrap (and the retained value): a refresh must not drop the
-        // config provenance the load report carries.
-        managed.getEventBus()?.emit("session:mcp", mcp?.getStatusPayload() ?? { servers });
-        return { ok: true, data: { servers } };
+        // `configSourceKind` is optional on the summary, so "no MCP manager" is a bare server list
+        // rather than a made-up source.
+        const payload = mcp?.getStatusPayload() ?? { servers: [] };
+        managed.getEventBus()?.emit("session:mcp", payload);
+        return { ok: true, data: payload };
       }
       case "extension.toggle": {
         const runner = managed.getExtensionRunner();

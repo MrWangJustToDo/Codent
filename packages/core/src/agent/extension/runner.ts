@@ -346,10 +346,34 @@ export class ExtensionRunner {
 
       rankOf: (extensionId) => this.rankOf(extensionId),
       registerTool: (extensionId, def, rank) => {
+        // Captured before the replace-by-owner registration so a host refusal can restore it.
+        const previous = this.stacks.ownedTool(extensionId, def.name);
         this.stacks.registerTool(extensionId, def, rank);
         // The rank travels with the registration: the authoritative tool stack (which entry is
         // live) lives in the host's registry, which cannot see the extension's own order.
-        this.options.onRegisterTool?.(def, extensionId, rank, this.isBuiltinExtensionId(extensionId));
+        try {
+          this.options.onRegisterTool?.(def, extensionId, rank, this.isBuiltinExtensionId(extensionId));
+        } catch (error) {
+          // The host refused the registration (schema validation, catalog serialization, a
+          // conflicting tool record). The stack claim was taken FIRST so the failure is visible with
+          // its name, but leaving it behind makes this mirror advertise a tool the agent cannot
+          // execute. Put the previous entry back (a re-registration that failed must not also drop
+          // the definition that WAS live) and let the failure surface. The per-instance ledger still
+          // names the tool: teardown removes by name, which is idempotent for a host that never took
+          // it.
+          // The RANK is the CURRENT attempt's: a duplicate-id replacement may already have updated
+          // `this.ranks` (the new module's order/origin), and restoring the previous rank would leave
+          // the mirror ordering by a value dispatch no longer uses. The DEF is the last one the host
+          // actually accepted.
+          if (previous) this.stacks.registerTool(extensionId, previous.def, rank);
+          else this.stacks.removeTool(def.name, extensionId);
+          // MIRROR-ONLY rollback: the host's record is untouched (its throw happens before
+          // `registry.register`), so the two agree today. A host that started throwing *after* its own
+          // registration would diverge from this runner's mirror until the next unregister — and this
+          // mirror has no production reader, only the validators, so that divergence would be
+          // invisible in a session.
+          throw error;
+        }
         // Activation publishes one catalog after ALL tools are in. A runtime registration has no
         // such batch boundary, so publish immediately after it lands.
         if (!this.activating.has(extensionId)) {
@@ -568,7 +592,12 @@ export class ExtensionRunner {
     registrations?: ExtensionRegistrations,
     getContext?: () => ExtensionContext
   ): ExtensionUI {
-    return this.uiBridge.wrap(ownerId, registrations, getContext ? () => this.isContextLive(getContext()) : undefined);
+    return this.uiBridge.wrap(
+      ownerId,
+      registrations,
+      getContext ? () => this.isContextLive(getContext()) : undefined,
+      (operation) => this.refuseRegistration(ownerId, operation)
+    );
   }
 
   /**
@@ -787,9 +816,17 @@ export class ExtensionRunner {
       // Replace IN PLACE. `seq` is the stable tie-break WITHIN one `order` value, and deleting the
       // rank made the replacement take a fresh (larger) `seq` — it moved behind every same-order
       // sibling, silently changing interceptor chains, transformer order and same-name tool
-      // precedence. Only `order` is re-derived, because it comes from the NEW module's declaration.
+      // precedence. `order` AND `builtin` are re-derived, because both come from the NEW module (its
+      // declaration and its marker): keeping a stale `builtin` left the replacement ranked as a USER
+      // extension, so its later `seq` made it WIN the equal-order tie-break it must lose. Spread first
+      // so a future optional `DispatchRank` field is not silently dropped by the rebuild.
       const previousRank = this.ranks.get(api.id);
-      if (previousRank) this.ranks.set(api.id, { ...previousRank, order: resolveExtensionOrder(api.order) });
+      if (previousRank) {
+        const nextRank: DispatchRank = { ...previousRank, order: resolveExtensionOrder(api.order) };
+        if (isBuiltinExtension(api)) nextRank.builtin = true;
+        else delete nextRank.builtin;
+        this.ranks.set(api.id, nextRank);
+      }
       this.turnContextSections.clearNotices(api.id);
       // The old instance's `<ctx kind="ext:ID">` section may already be in THIS turn's collected
       // snapshot; `clearNotices` only affects future collections. Retract the section the same way

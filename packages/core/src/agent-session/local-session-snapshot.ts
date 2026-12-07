@@ -51,7 +51,9 @@ export function readLocalAgentSessionSnapshot(
     todosTitle: todos?.getTitle() ?? null,
     plan: managed.getPlanModeState(),
     autoMode: managed.getModeState().snapshot().auto,
-    mcp: { servers: managed.getMcpManager()?.getServerStatuses() ?? [] },
+    // The same payload the retained channel and the `/mcp refresh` row publish — provenance
+    // included, so a host that reads only the snapshot can still explain an empty server list.
+    mcp: managed.getMcpManager()?.getStatusPayload() ?? { servers: [] },
     extensions: readExtensionSummary(managed.getExtensionRunner()),
     toolDescriptors:
       typeof managed.getToolPresentationCatalog === "function"

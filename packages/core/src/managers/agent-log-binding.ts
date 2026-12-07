@@ -74,6 +74,11 @@ export class AgentLogBinding {
     // A build that failed before the factory bound the sink drops its pending buffer with the
     // object. That buffer is exactly the bootstrap diagnostics the buffer exists for, so the loss
     // must at least be visible.
+    //
+    // `everBound` is part of the condition: a log that DID have a sink is the shared case, and its
+    // leftover buffer is reported by `log.close()` below ("late entries could not be written") with
+    // the count that method consumes. Reporting it here as well produced two contradictory lines for
+    // one batch (and `stage: "unbound"` was false for it).
     if (!this.everBound && !log.hasSink() && (log.getPendingEntryCount() > 0 || log.getPendingDroppedCount() > 0)) {
       const count = log.getPendingEntryCount();
       const dropped = log.getPendingDroppedCount();

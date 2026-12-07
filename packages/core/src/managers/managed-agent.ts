@@ -865,7 +865,6 @@ export class ManagedAgent {
       transition: (event) => this.transitionStatus(event),
       setStatus: (status, trigger) => this.setStatus(status, trigger),
       setError: (error) => this.setError(error),
-      onUserCancel: () => this.statusController.onUserCancel(),
       emitEvent: (type, ...args) => this.emitEvent(type, ...args),
     });
     this.runFinalizer = new RunFinalizer({
@@ -1073,8 +1072,16 @@ export class ManagedAgent {
           }
         },
         // The teardown is asynchronous even though `destroyAgent` is not (extension deactivate,
-        // MCP/LSP shutdown, log flush). The switch awaits it so the leaving session's
-        // `subagent:destroyed` rows and shutdown diagnostics land in the transcript they describe.
+        // MCP/LSP shutdown, log flush). The switch awaits it so the leaving session's child teardown
+        // has FINISHED before the target is presented — otherwise a late `subagent:destroyed` row
+        // re-appears in the new timeline. Note what that buys and what it does not: the rows are
+        // emitted AFTER the session pointer moved, so their envelope carries the NEW session id (only
+        // the snapshot is corrected, by the `refreshSubagents` that follows). Waiting is about
+        // ordering, not attribution.
+        //
+        // Bounded but manager-wide (`settleTeardowns` awaits every in-flight teardown, not just these
+        // children): a concurrent slow teardown can delay a switch up to the per-step ceiling. Scoping
+        // it per destroyed child would need the coordinator to track teardowns by agent id.
         settleChildTeardowns: () => this.manager?.settleTeardowns?.() ?? Promise.resolve(),
         resetBackgroundWork: (reason) => {
           // Drop the facade whole: its sources are closed/generation-bumped by `reset()`, and the
@@ -1608,6 +1615,11 @@ export class ManagedAgent {
    * The individual reset/restore steps still update their own channels, but `state` is
    * committed once after the target session has been adopted. A nested begin/end pair is
    * counted, so an outer host transaction can safely wrap a lifecycle operation.
+   *
+   * Scope: FRAMES only. The axes move through their intermediate values while the transaction runs,
+   * so a host that polls `getSnapshot()` mid-switch can still observe them (e.g. the `aborted` an
+   * in-flight unload writes before `resetToIdle`). That is a snapshot-vs-frame difference, not a
+   * second write.
    * @internal
    */
   beginStateBatch(): void {
@@ -1810,7 +1822,18 @@ export class ManagedAgent {
    * domain objects (session channel projections + retained values).
    * @internal Wired by `agent-factory` during construction.
    */
-  setEventBus(bus: AgentEventBus): void {
+  setEventBus(bus: AgentEventBus, options: { force?: boolean } = {}): void {
+    // Same-bus re-attach is a no-op for ORDINARY callers: `initChat` and repeated wiring would
+    // otherwise re-register every retained provider as a new arrow function, which `retain()` reports
+    // as "provider was replaced" (and its per-type dedupe then hides a real second owner for the rest
+    // of the scope's life).
+    //
+    // `force` exists for the one caller that MUST re-register: `AgentManager.rebindLiveAgent` runs
+    // after a failed build shared this agent's bus. That build called `setEventBus` first, so the
+    // retained providers now close over a DESTROYED agent — re-binding is the only thing that puts
+    // the live agent's snapshots back. (Skipping it left `agent:state` reporting `destroyed` and every
+    // other channel frozen at the failed build's values, for every later subscriber and reconnect.)
+    if (!options.force && this.eventBus === bus) return;
     this.eventBus = bus;
     this.usage.setEventBus(bus);
     this.streamHub.setEventBus(bus);
@@ -1824,7 +1847,14 @@ export class ManagedAgent {
       // never receives an initial frame; an empty list is the truthful snapshot.
       bus.retain("session:todos", () => ({ items: [], title: null }));
     }
-    this.chatController?.setEventBus(bus);
+    if (this.chatController) {
+      this.chatController.setEventBus(bus);
+    }
+    // ONE owner for the queues snapshot: the managed agent reads the chat controller when it exists
+    // and reports an empty queue when it does not (a subagent never initializes one). Retaining it in
+    // `AgentChatController.setEventBus` as well meant `initChat` — which runs AFTER this — replaced
+    // the provider, which `retain` correctly reports as a second owner.
+    bus.retain("session:queues", () => this.chatController?.getQueuedMessages() ?? { steer: [], followUp: [] });
     bus.retain("agent:state", () => this.getL1State());
     bus.retain("session:mode", () => this.readModeProjection());
     bus.retain("session:extensions", () => readExtensionSummary(this.extensions.getExtensionRunner()));
@@ -3630,7 +3660,7 @@ export class ManagedAgent {
    * Agent-local tool presentation; the live tool entry wins.
    *
    * The built-in table is a fallback for a CORE implementation — the tool the agent was SEEDED with,
-   * or one a core-shipped extension registered (LSP / skills / memory / code-mode / computer-use).
+   * or one a core-shipped extension registered (see `agent/extension/builtin-origin.ts` for the list).
    * Never for a third-party tool that merely shares a name: an extension may register a write tool
    * called `read_file` and declare no presentation, and borrowing the built-in's descriptor would
    * (a) let plan mode classify it as read-only (the fail-closed rule needs "unknown ⇒ editing") and

@@ -27,11 +27,18 @@ export class ToolFacet {
   constructor(private readonly host: ToolFacetHost) {}
 
   getApprovalRequirement(toolName: string): ApprovalRequirement | undefined {
+    // Same sync as the sibling readers below: the registry materializes a stack only when it is told
+    // about the record, and a host may write the record directly during bootstrap. Reading `resolve`
+    // before that sync returned `undefined`, which the authorization pipeline fails CLOSED on — a free
+    // tool suddenly asked for approval.
+    this.host.getToolService().useTools(this.host.getTools());
     return this.host.getToolService().getApprovalRequirement(toolName);
   }
 
   isToolNeedsApproval(toolName: string): boolean {
-    const requirement = this.host.getToolService().getApprovalRequirement(toolName);
+    // Same read as `getApprovalRequirement` (which syncs the registry first): two entry points that
+    // answer one question must not be able to see different generations of the record.
+    const requirement = this.getApprovalRequirement(toolName);
     if (requirement) return requirement.requiresApproval;
     const tool = this.host.getTools()[toolName];
     return tool != null && resolveApprovalRequirement(tool).requiresApproval;
@@ -72,7 +79,7 @@ export class ToolFacet {
     // and remote renderings disagree.
     //
     // The live answer is `isCoreImplementation`, not `isIncumbent`: core's built-in extensions
-    // (LSP / skills / memory / code-mode / computer-use) register through `ctx.registerTool`, so an
+    // (see `builtin-origin.ts` for the list) register through `ctx.registerTool`, so an
     // incumbent check reported every one of them as a third-party extension — their compact rows
     // never folded. A user extension shadowing a built-in name still answers `false`.
     //

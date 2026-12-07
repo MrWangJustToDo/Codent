@@ -141,7 +141,12 @@ export { handleManagedReactiveCompact } from "../managers/compact-facet.js";
 // Tool presentation (internal validation exports): pure descriptor helpers over the static
 // built-in table plus a supplied resolver.
 export { describeToolPresentations, presentationFromInfo } from "../agent/tools/presentation/describe.js";
+// Extension callback budget (the interceptor label / nested-timeout distinction is asserted against
+// these): the class is the ONLY way to produce the shape the bus compares by label.
+export { CallbackTimeoutError } from "../agent/extension/callback-timeout.js";
 export { getBuiltinToolPresentation } from "../agent/tools/presentation/builtin.js";
+// The name registry a host consults before the built-in fallback: a marked-but-not-built-in tool
+// (`mcp__…`) must still answer `false` here, which is what keeps the table from describing it.
 // The row rule a host branches on — asserted alongside the MCP descriptor it consumes.
 export { keepsCompactRow } from "../agent/tools/presentation/row-rules.js";
 export { AgentToolService } from "../managers/services/agent-tool-service.js";

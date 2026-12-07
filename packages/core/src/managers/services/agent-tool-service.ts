@@ -222,7 +222,7 @@ export class AgentToolService {
 
   /**
    * Whether the live implementation is core's own — the seeded built-in OR a built-in extension's
-   * tool (LSP / skills / memory / code-mode / computer-use). This is the RENDERING question; see
+   * tool (see `builtin-origin.ts` for the list). This is the RENDERING question; see
    * {@link AgentToolRegistry.isCoreImplementation}.
    */
   isCoreImplementation(name: string): boolean {

@@ -52,7 +52,12 @@ export interface ExtensionUiBridge {
    */
   drainNotices(): PendingExtensionNotice[];
   /** The view one extension sees: renders attributed to it, subscriptions contained and tracked. */
-  wrap(ownerId: string, registrations?: ExtensionRegistrations, isLive?: () => boolean): ExtensionUI;
+  wrap(
+    ownerId: string,
+    registrations?: ExtensionRegistrations,
+    isLive?: () => boolean,
+    onRefused?: (operation: string) => void
+  ): ExtensionUI;
   /** Drop every slot rendered by one extension (disable / destroy). */
   clearOwner(ownerId: string): void;
   /** Drop every slot (full teardown). */
@@ -137,15 +142,21 @@ export function createExtensionUiBridge(options: ExtensionUiBridgeOptions): Exte
     getSlots: () => ui.getSlots(),
     /** Notices published before a host subscribed; the subscriber takes them by draining. */
     drainNotices: () => ui.drainNotices(),
-    wrap: (ownerId, registrations, isLive) => ({
+    wrap: (ownerId, registrations, isLive, onRefused) => ({
       notify: (message, level) => {
-        if (isLive && !isLive()) return;
+        // A revoked context's notify is refused like every other registration, and it has to SAY so:
+        // silently dropping it made a late `setInterval`'s message vanish from the UI with no line in
+        // the timeline (the same call shape on `registerTool` warns).
+        if (isLive && !isLive()) return onRefused?.("ui.notify");
         ui.notify(message, level);
       },
       subscribe: (type, handler) => {
         // A disabled extension's late `subscribe` must not keep a listener alive for the session:
         // the same lease every other registration checks.
-        if (isLive && !isLive()) return () => {};
+        if (isLive && !isLive()) {
+          onRefused?.("ui.subscribe");
+          return () => {};
+        }
         // Containment first: `Emitter` swallows only synchronous throws, so an `async` handler's
         // rejection would escape to `unhandledRejection` — and the CLI's process guards turn that
         // into `exit(1)`. Tracking second: an untracked subscription keeps delivering to a disabled
@@ -181,7 +192,7 @@ export function createExtensionUiBridge(options: ExtensionUiBridgeOptions): Exte
         };
       },
       render: (surface, key, payload) => {
-        if (isLive && !isLive()) return;
+        if (isLive && !isLive()) return onRefused?.("ui.render");
         ui.render(surface, key, payload, ownerId);
       },
       // Read-only facts, not registrations: a retained context may still read them after a revoke

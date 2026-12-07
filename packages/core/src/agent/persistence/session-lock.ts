@@ -217,6 +217,16 @@ export class SessionLock {
   /** Set when a refresh found the file taken by someone else: stop pretending to hold it. */
   private lost = false;
   /**
+   * Epoch ms when THIS holder acquired the current lock.
+   *
+   * Kept in memory so every refresh (the heartbeat, and the idempotent re-lock `acquire` performs on
+   * the session it already holds) rewrites the ORIGINAL acquisition time. Reading it back from disk
+   * on each beat was the only source of truth, and the fast path skipped it entirely — so a lock held
+   * for two hours reported "held for 0s", which is what `SessionLockedError` and every staleness
+   * reader base their decision on.
+   */
+  private currentSince: number | undefined;
+  /**
    * The heartbeat write currently on disk, if any.
    *
    * `release()` must not remove the file while a beat that already passed its ownership read is
@@ -250,7 +260,8 @@ export class SessionLock {
    */
   async acquire(sessionId: string): Promise<SessionLockAcquisition> {
     if (!this.lost && this.current === sessionId) {
-      await this.write(sessionId, Date.now());
+      // Preserve the acquisition time: this is a refresh, not a new hold.
+      await this.write(sessionId, this.currentSince ?? Date.now());
       return { ok: true };
     }
     const taken = await this.inspect(sessionId);
@@ -266,8 +277,13 @@ export class SessionLock {
     if (!contest.ok) return { ok: false, held: contest.held };
     try {
       const previous = this.current;
-      await this.write(sessionId, taken?.since ?? Date.now());
+      // `since` is a display/diagnostic field ("held for Ns"): an old or corrupt file may carry 0 or
+      // a non-finite value, and preserving it verbatim would report the lock as held since 1970 for
+      // the rest of the run. A real timestamp is the only thing worth carrying over.
+      const since = this.usableSince(taken?.since) ?? Date.now();
+      await this.write(sessionId, since);
       this.current = sessionId;
+      this.currentSince = since;
       this.lost = false;
       this.startHeartbeat();
       if (previous !== undefined && previous !== sessionId) await this.release(previous);
@@ -362,7 +378,10 @@ export class SessionLock {
   async release(sessionId?: string): Promise<void> {
     const target = sessionId ?? this.current;
     if (target === undefined) return;
-    if (target === this.current) this.current = undefined;
+    if (target === this.current) {
+      this.current = undefined;
+      this.currentSince = undefined;
+    }
     if (this.current === undefined) this.stopHeartbeat();
     // Serialize against the heartbeat: a beat that already read `current` would otherwise write the
     // file back AFTER the `remove` below, resurrecting a lock this process just gave up.
@@ -387,6 +406,7 @@ export class SessionLock {
   dispose(): void {
     this.stopHeartbeat();
     this.current = undefined;
+    this.currentSince = undefined;
   }
 
   /**
@@ -472,16 +492,24 @@ export class SessionLock {
       if (held && held.owner !== this.owner && !this.isSameProcess(held)) {
         this.lost = true;
         this.current = undefined;
+        this.currentSince = undefined;
         this.stopHeartbeat();
         this.onLost?.(sessionId);
         return "lost";
       }
-      await this.write(sessionId, held?.since ?? Date.now());
+      const since = this.usableSince(held?.since) ?? this.currentSince ?? Date.now();
+      await this.write(sessionId, since);
+      this.currentSince = since;
       return "held";
     } catch {
       // A failed beat is not a lost lock: the next tick retries, and the TTL is generous.
       return "held";
     }
+  }
+
+  /** A timestamp worth carrying over (`since`): a real epoch ms. */
+  private usableSince(value: number | undefined): number | undefined {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
   }
 
   private beat(): void {

@@ -164,11 +164,14 @@ export interface AgentEventMeta {
  * passed all 249 validators. The pairing was the one unstated fact; now it is the stated one.
  *
  * Two channels are exempt, and they are exempt for the same reason — the channel does not carry the
- * event's payload:
+ * event's payload verbatim:
  *  * `lifecycle` carries the `AgentEvent` **envelope** (the branch maps `event`, not
  *    `event.payload`), so a lifecycle event's payload is not the channel payload;
- *  * `mcp` carries a **re-shaped** summary (`{ servers }`), because `session:mcp`'s own payload is
- *    the load report (config path / source), not the server list.
+ *  * `mcp` is exempt because the two sides differ in OPTIONALITY, not in shape: the event's `servers`
+ *    is optional (a load report may carry only provenance) while the channel's snapshot always has a
+ *    list, so the projector defaults it (`servers ?? []`). It passes the rest of the summary through
+ *    unchanged — do NOT "re-shape" it back to `{ servers }`: `configPath` / `configLoadedFrom` /
+ *    `configSourceKind` / `toolCount` are what let a panel explain an empty list.
  * Whose mis-pairing the projector's `never` exhaustiveness check already catches.
  */
 export type AgentEventMetaTable = {

@@ -279,6 +279,11 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
   "model:change": {
     level: "info",
     category: "agent",
+    // Emitter-side exception: `ManagedAgent.emitEvent` drops this event entirely while a session
+    // restore is adopting the persisted model (`sessionRestoreDepth > 0`), because the change was
+    // made by neither the departure nor the target session — the target's `session:restore` row is
+    // the record (it carries the adopted `model`). So there is deliberately NO `suppress` cell here:
+    // a suppression would be too late, the fact never reaches the bus.
     formatMessage: (event) => {
       const d = p(event);
       const style = d.style ? ` (${d.style})` : "";
@@ -291,6 +296,8 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
   "mode:change": {
     level: "info",
     category: "agent",
+    // Same emitter-side exception as `model:change`: a restore's effort adoption never reaches the
+    // bus (the target never made that change; `session:restore` carries the adopted effort).
     formatMessage: (event) => {
       const d = p(event);
       if (d.field === "effort") {
@@ -522,7 +529,12 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     category: "approval",
     // Same fact as the request row above — suppressed by the decision's source, which the request
     // could not know. A human answer and a command-safety verdict keep their rows.
-    suppress: (event) => p(event).source === "auto",
+    //
+    // The DECISION is part of the predicate: "auto" describes who answered, not what they said. Only
+    // an auto-APPROVAL is machinery nobody was asked about; an auto-DENY (a policy refusal) is a tool
+    // that did not run and must stay visible. Today `authorizeToolCall` only auto-approves, so this
+    // is the guard that keeps that assumption from becoming an invisible rejection if it changes.
+    suppress: (event) => p(event).source === "auto" && p(event).decision === "approved",
     formatMessage: (event) => {
       const d = p(event);
       const by = d.source === "policy" ? ", by policy" : "";

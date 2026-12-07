@@ -13,6 +13,7 @@ import { extractCompactionSummaryBody } from "./compaction-summary.js";
 import { deriveKeepRecentTokens } from "./keep-policy.js";
 import { createCompactionSummaryUIMessage, getModelVisibleMessages } from "./message-chain-projection.js";
 import { DEFAULT_SUMMARIZATION_CONTEXT_WINDOW } from "./summarization-budget.js";
+import { estimateMessageTokens } from "./token-estimator.js";
 
 import type { CompactionResult } from "./types.js";
 import type { ResolvedCoreEnv } from "../../env";
@@ -111,6 +112,14 @@ export function applyReactiveCompactionResult(
   const body = extractCompactionSummaryBody(text);
   if (!body) return false;
 
+  // Seed the window with the post-compact fill, exactly as the auto/manual path does. Reactive used
+  // to pass 0, so `applyCompactionResult` skipped `setWindowUsage` (it only seeds a positive fill):
+  // a retry that failed in the same turn then persisted `contextTokens: 0`, and resume treats falsy
+  // as "nothing to restore" — the footer read 0% and auto-compaction could not fire until a later
+  // response landed. The estimate is the summary plus the tail that survived, which is what the
+  // next projection will actually send.
+  const tokensAfter = compactedMessages.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
+
   return applyCompactionResult(
     env,
     messages,
@@ -119,7 +128,7 @@ export function applyReactiveCompactionResult(
     {
       compacted: true,
       tokensBefore: 0,
-      tokensAfter: 0,
+      tokensAfter,
       type: "reactive",
       summary: body,
     },

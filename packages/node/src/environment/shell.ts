@@ -7,7 +7,7 @@
  * - Detached child PID tracking for cleanup
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { platform } from "node:os";
@@ -100,11 +100,57 @@ export function getShellEnv(): NodeJS.ProcessEnv {
 const trackedPids = new Set<number>();
 
 /**
- * Track a detached child process PID so it can be cleaned up later.
+ * Kill every tracked detached process group when the process exits.
+ *
+ * EVERY tracked child is reaped, not only background jobs: `runShellCommand` also spawns detached (its
+ * own process group) and tracks the pid, so a foreground command that outlives the host is killed too.
+ * That is the intended ownership — this module spawned it — but it is a public behaviour change for a
+ * host that previously relied on such a child surviving its parent.
+ *
+ * A detached child is in its own process group, so the terminal's SIGHUP does not reach it: if the
+ * host reaches `process.exit()` (a quit, or a signal that the guard turns into one) before the
+ * awaited teardown kills it, the child outlives its owner. `exit` is the hook that still runs then,
+ * and it is synchronous — which is why this signals directly (and uses `spawnSync` on Windows, where
+ * negative-PID signalling does not exist).
+ *
+ * A true SIGKILL of the host cannot be covered by any in-process hook; this narrows the window to
+ * "the process got a chance to run JS at all".
+ *
+ * Installed lazily on the first tracked PID so a host that never spawns a detached child pays
+ * nothing. `untrackDetachedChildPid` removes a child that finished normally, so this only fires for
+ * genuinely orphaned ones.
+ */
+let exitCleanupInstalled = false;
+function installDetachedExitCleanup(): void {
+  if (exitCleanupInstalled) return;
+  exitCleanupInstalled = true;
+  process.once("exit", () => {
+    for (const pid of trackedPids) {
+      try {
+        if (process.platform === "win32") {
+          spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+        } else {
+          // The negative PID addresses the group, so a shell's own children die with it.
+          process.kill(-pid, "SIGKILL");
+        }
+      } catch {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already gone (or never ours) — nothing left to do from an exit hook.
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Track a detached child process PID so it can be cleaned up if this process exits early.
  * Call {@link untrackDetachedChildPid} when the process completes normally.
  */
 export function trackDetachedChildPid(pid: number): void {
   trackedPids.add(pid);
+  installDetachedExitCleanup();
 }
 
 /**

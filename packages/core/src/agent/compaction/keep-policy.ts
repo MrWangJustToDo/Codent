@@ -102,8 +102,7 @@ export function resolveKeepPolicy(
   const resolved = createCompactionConfig(config ?? undefined);
   const explicit = resolved.keepRecentTokens;
   const contextBudget = contextWindow && contextWindow > 0 ? contextWindow : DEFAULT_SUMMARIZATION_CONTEXT_WINDOW;
-  const requested =
-    explicit && explicit > 0 ? explicit : deriveKeepRecentTokens(contextBudget, resolveReserveTokens(resolved));
+  const derived = deriveKeepRecentTokens(contextBudget, resolveReserveTokens(resolved));
   // The cut needs ROOM: everything before it is summarized and the kept window is the tail, so a keep
   // budget at or above the trigger point makes `findCutPointByBudget` return `cutIndex 0` forever —
   // auto-compaction fires, finds nothing to cut, and reports `skipped` on every model call. That is a
@@ -113,8 +112,26 @@ export function resolveKeepPolicy(
   // Both numbers come from the same config/window here, so the clamp cannot disagree with the
   // trigger the middleware computes. The reserve is the room the summary + next turn need.
   const { triggerAt } = resolveAutoCompactTrigger(resolved, contextWindow);
-  const ceiling = Math.max(1, triggerAt - effectiveReserveTokens(resolveReserveTokens(resolved), contextBudget));
-  return { kind: "tokens", keepRecentTokens: Math.min(requested, ceiling) };
+  const reserve = effectiveReserveTokens(resolveReserveTokens(resolved), contextBudget);
+  // The reserve must leave room for the kept tail. Capping it at half the trigger guarantees
+  // `room >= triggerAt / 2`, which is what stops a small `tokenThreshold` from collapsing the cut to
+  // a no-op (or from making the floor exceed the trigger, which re-compacted on every message).
+  const cappedReserve = Math.min(reserve, Math.max(1, Math.floor(triggerAt / 2)));
+  const room = Math.max(1, triggerAt - cappedReserve);
+  // An EXPLICIT `keepRecentTokens` is the user's number: it is clamped to the room above (never past
+  // the trigger) but NOT raised — silently replacing a deliberate 2,000 with 4,000 is the same class
+  // of surprise as lowering it.
+  if (explicit !== undefined && explicit > 0) {
+    return { kind: "tokens", keepRecentTokens: Math.min(explicit, room) };
+  }
+  // A DERIVED budget gets the documented floor as well, capped by BOTH the trigger and the room:
+  // - below the trigger, or `findCutPointByBudget` returns 0 forever;
+  // - at or below the room, or the kept tail plus the summary lands past the trigger again and the
+  //   agent summarizes one more time on every message (the failure the old `room = 1` had, inverted).
+  // A degenerate budget (`triggerAt <= 1`) caps the floor at 1; the walk still advances there because
+  // every message estimates to at least one token.
+  const floor = Math.min(KEEP_RECENT_WINDOW_MIN, Math.max(1, room), Math.max(1, triggerAt - 1));
+  return { kind: "tokens", keepRecentTokens: Math.max(floor, Math.min(derived, room)) };
 }
 
 /**

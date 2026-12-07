@@ -518,7 +518,10 @@ export class RemoteSessionClient implements AgentSession {
     deliver("plan", snapshot.plan);
     deliver("mode", { mode: snapshot.mode, autoMode: snapshot.autoMode });
     deliver("extensions", snapshot.extensions);
-    deliver("mcp", { servers: snapshot.mcp.servers });
+    // The whole summary, provenance included: the same shape the retained channel and
+    // `/mcp refresh` publish. Re-shaping to `{ servers }` here made a late remote subscriber the one
+    // consumer that could not answer "where did this server list come from?".
+    deliver("mcp", snapshot.mcp);
     deliver("interaction", snapshot.interactions);
     deliver("iteration", snapshot.iteration);
     deliver("jobs", snapshot.jobs);

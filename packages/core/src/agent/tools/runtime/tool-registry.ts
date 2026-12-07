@@ -79,7 +79,7 @@ export class AgentToolRegistry {
    * {@link isIncumbent} answers the narrow question "is the seeded implementation still live",
    * which is what approval/policy need: a shadowing extension must not inherit the built-in's
    * output schema. This predicate answers the RENDERING question "is this tool core's own" — and
-   * core's built-in extensions (LSP, skills, memory, code-mode, computer-use) register through
+   * core's built-in extensions (see `builtin-origin.ts` for the list) register through
    * `ctx.registerTool`, so they are not incumbents while still being core-owned. Reading
    * `isIncumbent` there classified every one of them as a third-party extension: their `text`
    * never folded in compact mode and the built-in `summary` was never merged, which is exactly the

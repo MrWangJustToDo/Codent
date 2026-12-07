@@ -217,15 +217,39 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
    * the truncate was wiped. With a move, an append that lands before the rename is preserved in the
    * rotated segment and one that lands after creates a fresh active file — neither is lost.
    *
-   * `maxFiles === 1` means "keep only the active file", so there is no segment to preserve; that case
-   * still truncates in place (a host that asked for one file has accepted rotation by discard).
+   * `maxFiles === 1` means "keep only the active file", so there is no segment to PRESERVE — the old
+   * bytes are moved aside under a `.discard` name and dropped, never truncated in place. The
+   * previously-written `agent.log.1` was a bug (its `oldest` was `.0`, so a host asking for one file
+   * silently kept two).
    */
   const rotate = async (): Promise<void> => {
     // `maxFiles: 1` means "keep only the active file". The generic shift still wrote
     // `agent.log.1` (its `oldest` was `.0` and its loop did not run), so a host that asked for
     // one file silently kept two.
     if (maxFiles <= 1) {
-      await envFs.writeFile(filePath, "");
+      // Not an in-place truncate: an exit-path `flushSync` append landing between our read and the
+      // truncate was wiped, which is the exact loss the move path above exists to avoid. Move the
+      // segment aside under a unique name, then drop it — the active file is created fresh by the
+      // next write, and a concurrent append either rides the move or lands in the new file.
+      if (await envFs.exists(filePath)) {
+        const aside = `${filePath}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.discard`;
+        await moveSegment(filePath, aside, { active: true });
+        try {
+          await envFs.remove(aside);
+        } catch (error) {
+          // The old bytes are already off the active path; failing here would fail the write that
+          // triggered the rotation. Report it (a silently growing `.discard` per rotation is how a
+          // read-only or 5xx fs fills the directory). The sweeper only collects it on a LATER rotation
+          // or the next process start, and only once it is older than the retention window.
+          console.warn(
+            `[agent] could not remove the rotated log segment ${aside}: ${errorMessage(error)}` +
+              " (it will be swept by the next rotation/start once it ages out)"
+          );
+        }
+      }
+      // Same re-arm as the multi-file path: the fresh `.discard` name did not exist when the
+      // once-per-process sweep ran, and with one retained file there is no later rotation to age it.
+      void sweepAgentLogs(env, { force: true });
       return;
     }
     // Two runtimes over the same workspace are supported (`sharedSessionOwnership`), and a CLI +

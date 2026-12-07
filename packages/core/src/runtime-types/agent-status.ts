@@ -141,6 +141,10 @@ export function isParkedStatus(status: AgentStatus): boolean {
  * Derived from the axes rather than listed: the chat controller used to keep its own
  * `WAKEABLE_STATUSES` set, so a new terminal reason or wait kind compiled clean and silently changed
  * what a background job could start.
+ *
+ * The input is a PROJECTED status, so `busy + run:idle + wait:none` (an axis set `pause`/`resume` can
+ * leave behind) already arrives here as `idle` with `lifecycle: "ready"`; this predicate cannot see
+ * that axis combination and does not need to.
  */
 export function isWakeableStatus(status: AgentStatus): boolean {
   const state = deriveAgentState(status);

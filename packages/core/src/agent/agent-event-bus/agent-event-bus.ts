@@ -538,13 +538,20 @@ export class DefaultAgentEventBus implements AgentEventBus {
         // Snapshot BEFORE the call: a failure may only undo THIS handler's partial writes, never a
         // previous interceptor's rewrite (see `snapshotInterceptorRewrite`).
         const rollback = snapshotInterceptorRewrite(event);
+        // The label is how the catch tells OUR budget from a `CallbackTimeoutError` the handler
+        // raised itself (it may await a core call with its own bound). `instanceof` alone classified
+        // a nested timeout as "this handler is hung", which short-circuits the rest of the chain —
+        // every later interceptor's deny/rewrite never ran, and the event was marked `skip` as if
+        // this handler had hung. (The handler's own reason is lost either way: this branch rolls the
+        // rewrite back and the tool gate turns `handlerError` into its own refusal text.)
+        const handlerLabel = `interceptor "${registration.pattern}"`;
         try {
           // `registration.handler(event)` is evaluated EAGERLY: deferring it behind
           // `Promise.resolve().then(...)` put it on a microtask, so a fire-and-forget emitter
           // (`emitSessionShutdown` / `emitSessionBootstrap`) returned before the interceptor ran.
           result = await withCallbackTimeout(
             Promise.resolve(registration.handler(event as InterceptableEvent)),
-            `interceptor "${registration.pattern}"`,
+            handlerLabel,
             remaining
           );
         } catch (error) {
@@ -561,7 +568,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
           // `modifiedResult` before hanging, and those are read by the caller. Roll back to the
           // snapshot (its own writes only) and fail CLOSED (`skip`) — a handler that could not
           // complete is not evidence of approval.
-          if (isCallbackTimeoutError(error)) {
+          if (isCallbackTimeoutError(error) && error.label === handlerLabel) {
             timedOutEvents.add(event);
             const mutable = event as {
               skip?: boolean;

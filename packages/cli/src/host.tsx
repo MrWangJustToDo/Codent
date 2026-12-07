@@ -87,8 +87,31 @@ export interface CliHostOptions {
   server?: CliHostServerFactories;
 }
 
-/** Upper bound on teardown during exit; a hung hook must not keep the process alive. */
-const EXIT_TEARDOWN_TIMEOUT_MS = 2000;
+/**
+ * Upper bound on teardown during exit; a hung hook must not keep the process alive.
+ *
+ * This does NOT guarantee the chain finishes — extension deactivate is bounded at 60s PER extension,
+ * and the cross-process session lock release plus the background-job kill sit several steps behind
+ * it. What the budget buys is time for the common case: at 2s a single slow `deactivate` cut the
+ * chain off routinely, leaving `<id>.session.lock` on disk (the next resume then waits out the TTL)
+ * and detached jobs running. At 5s those paths usually reach the release steps, and a SECOND Ctrl+C
+ * exits immediately (`exitStarted` handler) instead of leaving the user waiting.
+ *
+ * Two limits worth knowing: the node env's exit hook only reaps detached children THIS process
+ * spawned (with `--remote-env` / `--remote-session` the commands ran on the server, so nothing here
+ * can reach them), and a lock left by an early exit is reclaimed by its 120s TTL.
+ */
+const EXIT_TEARDOWN_TIMEOUT_MS = 5000;
+
+/**
+ * How soon after the first `exit()` a duplicate is treated as PROGRAMMATIC rather than as the user's
+ * second chord.
+ *
+ * The `--help` screen arms a 150ms timer that calls `exit()`; without this window a Ctrl+C in that
+ * interval made the timer's call look like the escape hatch and killed the teardown it had just
+ * started. A user who is actually waiting on a hung teardown presses again well after this.
+ */
+const EXIT_DUPLICATE_GRACE_MS = 250;
 
 /**
  * Upper bound on the wait for the frame that carries the exit summary.
@@ -262,8 +285,13 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
    * the frame it released and the cursor it parked.
    */
   let terminalRestored = false;
-  /** Set by the first `exit()`; every later chord is ignored (see the exit path). */
+  /**
+   * Set by the first `exit()`; a later duplicate is either a second chord (the escape hatch) or a
+   * programmatic re-entry, which the timestamp distinguishes.
+   */
   let exitStarted = false;
+  /** When the first `exit()` began — see {@link EXIT_DUPLICATE_GRACE_MS}. */
+  let exitStartedAt = 0;
   /**
    * Resolves the exit path once the renderer has painted a frame, or `null` when nobody waits.
    *
@@ -519,8 +547,21 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
       // One exit, one teardown. `/quit` and Ctrl+C both land here and a user can hit Ctrl+C twice,
       // which used to run the whole sequence twice: two destroys, two unmounts, and — now that the
       // report has two possible owners — a second copy of a summary the frame already carries.
-      if (exitStarted) return;
+      //
+      // A SECOND chord while teardown is running is the escape hatch, not a repeat: teardown is
+      // bounded but a slow extension can still own the wait, and there is nothing left to save by
+      // then (the report already ran). Exit immediately instead of leaving the user stuck at a
+      // prompt that ignores them.
+      //
+      // Only a LATER duplicate counts. `--help` arms a 150ms timer that calls `exit()`, so a Ctrl+C
+      // inside that window would otherwise be followed by a programmatic "second exit" that hard-kills
+      // the teardown it just started.
+      if (exitStarted) {
+        if (Date.now() - exitStartedAt >= EXIT_DUPLICATE_GRACE_MS) process.exit(0);
+        return;
+      }
       exitStarted = true;
+      exitStartedAt = Date.now();
       // Tell the UI layer the renderer is on its way out BEFORE anything unmounts: a cleanup that asks
       // the renderer to switch buffers writes to the dead render worker ("Render worker error: write
       // EPIPE" — the workspace panel's alternate-screen restore was the one doing it). `exitWithSummary`

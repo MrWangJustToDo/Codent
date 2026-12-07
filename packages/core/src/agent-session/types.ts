@@ -11,12 +11,8 @@
  */
 
 import type { AgentEvent } from "../agent/agent-event-bus";
-import type {
-  ExtensionCommandOption,
-  ExtensionInfo,
-  ExtensionRenderPayload,
-  ExtensionUiContext,
-} from "../agent/extension/types.js";
+import type { AgentExtensionUiEvent } from "../agent/agent-event-bus/types.js";
+import type { ExtensionCommandOption, ExtensionInfo } from "../agent/extension/types.js";
 import type { McpServerStatus } from "../agent/mcp/manager.js";
 import type { BeginPlanExecutionResult, PlanModeState } from "../agent/plan/plan-mode-controller.js";
 import type { QueuedMessagesSnapshot } from "../agent/run/chat-controller.js";
@@ -29,6 +25,7 @@ import type { ModelInfo, ModelStyle, ReasoningEffort } from "../models/types.js"
 import type { AgentRetryState } from "../runtime-types/agent-retry.js";
 import type { AgentState } from "../runtime-types/agent-state.js";
 import type { AgentStatus } from "../runtime-types/agent-status.js";
+import type { McpConfigSourceKind } from "../runtime-types/mcp-status.js";
 import type {
   AgentL1State,
   AgentMode,
@@ -111,6 +108,19 @@ export const DEFAULT_AGENT_SESSION_CHANNELS: readonly AgentSessionChannel[] = [
 
 export interface AgentSessionMcpSummary {
   servers: McpServerStatus[];
+  /**
+   * Where the server set came from — the same provenance the bootstrap load report carries.
+   *
+   * A `/mcp refresh` must not drop it (that was the whole point of publishing it), and it is what
+   * lets a panel answer "why is this list empty": no config file, a config that failed to load, or a
+   * session-supplied server set. Optional because a caller may publish a bare `{ servers }`; an
+   * ABSENT source means "unknown" (a session with no MCP manager), NOT "from the file".
+   */
+  configPath?: string;
+  configLoadedFrom?: string;
+  configSourceKind?: McpConfigSourceKind;
+  /** Sum of the servers' tool counts, as reported by the load. */
+  toolCount?: number;
 }
 
 export interface AgentSessionExtensionsSummary {
@@ -319,7 +329,7 @@ export interface AgentSessionCommandResultData {
   "plan.load": { ok: boolean; path?: string; error?: string; stepCount?: number };
   "plan.list": { files: string[] };
   "plan.complete": undefined;
-  "mcp.refresh": { servers: McpServerStatus[] };
+  "mcp.refresh": AgentSessionMcpSummary;
   "extension.toggle": { ok: boolean; message: string };
   "extension.invokeCommand": { message?: string };
   "extension.getCommandOptions": { options: ExtensionCommandOption[] };
@@ -378,10 +388,7 @@ export type AgentSessionCommandResult = { ok: true; data?: unknown } | AgentSess
  * `ExtensionUI` (`render`, `notify`, `context`) so hosts can render extension
  * surfaces without touching ManagedAgent.
  */
-export type ExtensionUIEvent =
-  | { type: "render"; surface: string; key: string; payload: ExtensionRenderPayload | null }
-  | { type: "notify"; message: string; level?: "success" | "info" | "error" }
-  | { type: "context"; context: ExtensionUiContext };
+export type ExtensionUIEvent = AgentExtensionUiEvent;
 
 /**
  * The channel → payload pairing, in one place. {@link AgentSessionEvent} is derived from it, and

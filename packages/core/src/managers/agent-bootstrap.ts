@@ -524,9 +524,16 @@ export class AgentBootstrap {
       report.memory = { enabled: false };
     }
 
-    // Built-in Jobs extension. Pure presentation (no tools, no turn-context text).
+    // Built-in Jobs extension. Pure presentation (no tools, no turn-context text), but it still
+    // declares `BUILTIN_EXTENSION_ORDER` and must be marked: the marker is also the equal-order
+    // tie-break (see `dispatch-order.ts`), and because built-ins load LAST an unmarked built-in wins
+    // an equal `order` outright — burying a user extension that declares the same value.
     try {
-      recordExtensionResult(report, "codent-jobs", await extensionRunner.loadExtension(createJobsExtension()));
+      recordExtensionResult(
+        report,
+        "codent-jobs",
+        await extensionRunner.loadExtension(markBuiltinExtension(createJobsExtension()))
+      );
     } catch (err) {
       recordExtensionError(report, "codent-jobs", err);
       this.extensionError("config", errorMessage(err), "codent-jobs");
@@ -543,12 +550,14 @@ export class AgentBootstrap {
           report,
           "codent-mcp",
           await extensionRunner.loadExtension(
-            createMcpExtension({
-              mcpManager,
-              configPath: mcpConfig?.configPath ?? config.mcpConfigPath,
-              // Session-supplied servers win over the file (see `mcpConfigFromServers`).
-              servers: mcpConfigFromServers(config.mcpServers),
-            })
+            markBuiltinExtension(
+              createMcpExtension({
+                mcpManager,
+                configPath: mcpConfig?.configPath ?? config.mcpConfigPath,
+                // Session-supplied servers win over the file (see `mcpConfigFromServers`).
+                servers: mcpConfigFromServers(config.mcpServers),
+              })
+            )
           )
         );
       } catch (err) {

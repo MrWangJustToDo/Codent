@@ -7,10 +7,22 @@
  *   what approval/policy need (a shadowing extension must not inherit the built-in's output schema).
  * - The RENDERING question is "may the built-in table describe this row, and is its `text` a body
  *   rather than the whole result". Core's own extensions (LSP / skills / memory / code-mode /
- *   computer-use) register through `ctx.registerTool`, so they are not incumbents while still being
- *   core-owned. MCP is deliberately NOT marked: its tools are server-defined names with no entry in
- *   the built-in table and their own `present` descriptor, so the marker would only change their
- *   catalog origin with no rendering benefit.
+ *   computer-use / MCP / jobs) register through `ctx.registerTool`, so they are not incumbents while
+ *   still being core-owned. MCP's tools are server-defined names with their own `present` descriptor,
+ *   so for RENDERING the marker changes nothing (the table has no entry for those names and the
+ *   declared descriptor wins) — but it is marked anyway, because this marker is also the equal-order
+ *   tie-break in `dispatch-order.ts`, and because built-ins load LAST an unmarked built-in WINS an
+ *   equal `order` outright — which is how a user extension declaring the same `order` (the value the
+ *   shipped `write-extension` skill teaches) was buried under `/mcp`.
+ *
+ *   Marking MCP does have two inert side effects worth naming, because "no rendering benefit" is not
+ *   the same as "no effect at all": host-side `isBuiltinTool("mcp__…")` now answers true (inert today
+ *   only because MCP declares `keepRow: true` and no `text`), and a catalog row's `origin` reads
+ *   `builtin` instead of `extension`. The safety on the render path is narrower than "every consumer
+ *   guards on the name": `ToolOutputView` asks `isBuiltinTool(name)` and then calls
+ *   `formatToolOutput(output, name)`, so what keeps an MCP row safe is that formatter's NAME-keyed
+ *   switch having no `mcp__…` case (its `default` is the empty string) plus MCP outputs being
+ *   objects/arrays rather than raw strings.
  *
  * Dispatch order is NOT a usable answer. `BUILTIN_EXTENSION_ORDER` is a value any extension may
  * declare, and the shipped `write-extension` skill teaches exactly that (`order: -100`), so keying
@@ -27,7 +39,13 @@ const BUILTIN_EXTENSION = Symbol("codent.builtinExtension");
 
 /** Mark a core-shipped extension API. Applied by bootstrap, not by the extension modules. */
 export function markBuiltinExtension<T extends object>(api: T): T {
-  Object.defineProperty(api, BUILTIN_EXTENSION, { value: true, configurable: false });
+  // Idempotent: the property is non-configurable, so a second `defineProperty` on the same object
+  // throws `Cannot redefine property`. A throw here is swallowed by bootstrap's per-extension
+  // try/catch, so the built-in would disappear from the session with one `failed` row and no other
+  // clue — the failure mode is silent by construction.
+  if (!isBuiltinExtension(api)) {
+    Object.defineProperty(api, BUILTIN_EXTENSION, { value: true, configurable: false });
+  }
   return api;
 }
 

@@ -427,16 +427,15 @@ export class AgentManager {
   }
 
   /**
-   * A failed build may have run `setEventBus` on a LIVE agent's shared scope before it was
-   * rejected (duplicate id). `retain()` is one-provider-per-type, so the failed build replaced the
-   * live agent's retained projections; rebind them and republish state/mode (the failed build may
-   * also have pushed teardown frames onto the same bus). Returns false when no live agent owns the
-   * id — the caller then releases the scope this build created.
+   * Re-attach the live agent's retained projections after a build that shared its bus was rejected
+   * (duplicate id). `force` is load-bearing: the identity is unchanged, so a plain `setEventBus` is a
+   * no-op and the channels would stay frozen at the failed build's values (an `agent:state` reading
+   * `destroyed`). Returns false when no live agent owns the id.
    */
   rebindLiveAgent(agentId: string): boolean {
     const live = this.agents.get(agentId);
     if (!live) return false;
-    live.setEventBus(this.of(live.id, live.parentId));
+    live.setEventBus(this.of(live.id, live.parentId), { force: true });
     live.refreshState();
     return true;
   }
@@ -670,8 +669,8 @@ export class AgentManager {
       ...(inheritedModelInfo ? { modelInfo: inheritedModelInfo } : {}),
     };
     const subagent = await this.createManagedAgent(finalConfig, parentId, subagentId);
-    // Session-scoped task rows: a completed `autoDestroy:false` child from an earlier
-    // conversation must not appear after the root switches sessions.
+    // Session-scoped task rows: an `autoDestroy:false` child from an earlier conversation must not
+    // appear after the root switches sessions.
     subagent.setSessionScopeId(parent.getSessionData()?.id);
 
     // A per-spawn override wins; otherwise the root agent's configured default applies. `null`
@@ -679,21 +678,26 @@ export class AgentManager {
     const customTools = Object.prototype.hasOwnProperty.call(config, "subagentTools")
       ? config.subagentTools
       : parent.config.subagentTools;
-    // The factory already built the default read-only subagent set; only an override needs to
-    // replace it here.
+    // The factory already built the default read-only set; only an override replaces it here.
     if (customTools !== undefined) {
       // Replace the record AND rebuild the registry from it. Assigning the field alone left the
       // registry resolving the factory's explore toolset while the runner executed this one.
       // A subagent never loads extensions (`bootstrapRoot` runs for roots only), so there are no
       // owner claims for `useTools` to refuse.
-      subagent.tools = customTools ?? {};
-      subagent.toolService.useTools(subagent.tools);
-      subagent.invalidateRunner();
+      try {
+        subagent.tools = customTools ?? {};
+        subagent.toolService.useTools(subagent.tools);
+        subagent.invalidateRunner();
+      } catch (error) {
+        // A refused override must not leave a registered child nobody would destroy: the caller
+        // treats the spawn as failed, so undo it before the failure surfaces.
+        this.destroyAgent(subagent.id);
+        await this.settleTeardowns();
+        throw error;
+      }
     }
 
-    // Subagents share the root's workspace timeline; `buildManagedAgent` binds the same shared
-    // sink, so every entry (root or child) lands in `.agents/logs/agent.log` with its own scope.
-
+    // Subagents share the root's timeline; `buildManagedAgent` binds the same shared log sink.
     return subagent;
   }
 

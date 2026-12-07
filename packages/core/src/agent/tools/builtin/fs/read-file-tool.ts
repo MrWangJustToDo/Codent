@@ -118,7 +118,12 @@ async function* withPrefix(consumed: string[], rest: AsyncIterator<string>): Asy
  * - Directories: Returns list of entries
  * - Images: Returns base64 encoded data for LLM vision capabilities
  * - PDFs: Returns base64 encoded data for document analysis
- * - Binary files: Returns error (cannot read binary files)
+ *
+ * A binary file, an image/PDF over the decode limit, and (on a host WITHOUT streaming range reads) an
+ * oversized text file are REJECTED — the tool throws and the framework settles it as the standard
+ * `{ error }` result, which is why `readFileOutputSchema` has no `error` member. A host that provides
+ * `readFileRange` streams an oversized TEXT file instead: the byte ceiling below becomes a fallback
+ * for it rather than a refusal.
  */
 export const createReadFileTool = ({ usage }: { usage?: UsageTracker } = {}) => {
   const getRemainingTokenBudget = (): number => {
