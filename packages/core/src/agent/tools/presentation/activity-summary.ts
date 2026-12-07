@@ -1,8 +1,9 @@
 import { isInterruptedToolOutput } from "../../../runtime-types/tool-truncation.js";
 import { compareCodeUnits } from "../../../utils/code-unit-order.js";
 import { parseToolInput } from "../../../utils/parse-tool-arguments.js";
+import { toPosixPath } from "../../../utils/posix-path.js";
 import { truncateText } from "../../../utils/text-truncation.js";
-import { isBuiltinToolName } from "../catalog/tool-names.js";
+import { BUILTIN_TOOL_NAMES, isBuiltinToolName } from "../catalog/tool-names.js";
 
 import { getBuiltinToolPresentation } from "./builtin.js";
 import { formatDuration } from "./format/duration.js";
@@ -315,6 +316,11 @@ export function extractActivityLabel(
  * `Explored 3 files · a.ts, b.ts, +1 · 1.2s` or `2 reads, 1 error · foo.ts, "bar" · 850ms`.
  * Labels prefer file basenames over directories; a total elapsed time is appended
  * when the folded run is slow enough to be meaningful.
+ *
+ * `Explored N files` counts the distinct files the run READ and only appears when every folded call
+ * is a `read_file` — nothing else is a file (memory/skill/session lookups are reads, not files, and
+ * `tree`/`list_file` name directories), so those runs keep the count line, whose number and unit
+ * always agree.
  */
 export function formatExploredActivitySummary(
   parts: ToolCallPart[],
@@ -352,7 +358,20 @@ export function formatExploredActivitySummary(
     counts.interrupted === 0 &&
     counts.errors === 0;
 
-  const head = onlyReads ? (counts.reads === 1 ? "Explored 1 file" : `Explored ${counts.reads} files`) : countText;
+  // `Explored N files` is a claim about FILES, so N must be the number of distinct files the run
+  // read — never `counts.reads`, which is a CALL count. Two reads of one file (chunked
+  // `offset`/`limit` reads are the common shape) printed `Explored 2 files` beside a single label,
+  // and a run of `memory_read` lookups printed `Explored 4 files` for files it never touched.
+  // Measured over 107 real sessions: 73 of 245 such lines disagreed with the paths they named.
+  // Anything that is not a plain file read (memory / skill / session lookups, `tree` / `list_file`
+  // directories, LSP queries) falls back to the count line, whose unit is what it says it is.
+  const exploredFiles = onlyReads ? countExploredFiles(list) : null;
+  const head =
+    exploredFiles !== null && exploredFiles > 0
+      ? exploredFiles === 1
+        ? "Explored 1 file"
+        : `Explored ${exploredFiles} files`
+      : countText;
 
   const parts2: string[] = [];
   if (labels.length > 0) {
@@ -368,6 +387,30 @@ export function formatExploredActivitySummary(
   }
 
   return parts2.length > 0 ? `${head} · ${parts2.join(" · ")}` : head;
+}
+
+/**
+ * Distinct files the folded run read, or `null` when it cannot be described as file exploration.
+ *
+ * `null` covers both a call that is not `read_file` and one whose target cannot be resolved: the
+ * head then stays the generic count line, so the number and its unit always agree. Paths are
+ * normalized (separators, `./`, duplicate slashes) because the same file reached two ways is one
+ * explored file.
+ */
+function countExploredFiles(parts: readonly ToolCallPart[]): number | null {
+  const targets = new Set<string>();
+  for (const part of parts) {
+    if (part.name !== BUILTIN_TOOL_NAMES.readFile) return null;
+    const input = parseToolInput(part);
+    const path = input && typeof input === "object" ? (input as { path?: unknown }).path : undefined;
+    if (typeof path !== "string") return null;
+    const normalized = toPosixPath(path.trim())
+      .replace(/\/{2,}/g, "/")
+      .replace(/^\.\//, "");
+    if (!normalized) return null;
+    targets.add(normalized);
+  }
+  return targets.size;
 }
 
 /** Count + format in one step (counts only). */

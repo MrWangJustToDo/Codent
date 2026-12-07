@@ -36,7 +36,7 @@ function toolMsg(id, tools) {
   };
 }
 
-const readFile = (id) => ({ id, name: "read_file", arguments: JSON.stringify({ file_path: `${id}.ts` }), output: {} });
+const readFile = (id) => ({ id, name: "read_file", arguments: JSON.stringify({ path: `${id}.ts` }), output: {} });
 const user = textMsg("u1", "user", "fix the bug");
 const final = (id) => textMsg(id, "assistant", "Done.");
 
@@ -75,14 +75,18 @@ assert.notEqual(
 // 2. Regression: the folded tool area follows the folded run
 // ---------------------------------------------------------------------------
 const first = getMessages([user, toolMsg("a1", [readFile("t1")]), final("a2")], { mode: "compact" });
-assert.equal(rowText(summaryRow(first)), "Explored 1 file", "single folded tool");
+assert.equal(rowText(summaryRow(first)), "Explored 1 file · t1.ts", "single folded tool");
 
 const second = getMessages(
   [user, toolMsg("a1", [readFile("t1")]), toolMsg("a2", [readFile("t2"), readFile("t3")]), final("a3")],
   { mode: "compact" }
 );
 assert.equal(summaryRow(second).id, summaryRow(first).id, "the synthetic summary keeps its id across projections");
-assert.equal(rowText(summaryRow(second)), "Explored 3 files", "the summary row must follow the folded run");
+assert.equal(
+  rowText(summaryRow(second)),
+  "Explored 3 files · t1.ts, t2.ts, +1",
+  "the summary row must follow the folded run"
+);
 
 // ---------------------------------------------------------------------------
 // 3. The cache still short-circuits unchanged rows (same object, no re-flatten)

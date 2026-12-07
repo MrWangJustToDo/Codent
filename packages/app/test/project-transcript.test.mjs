@@ -149,14 +149,14 @@ const aborted = projectTranscriptForDisplay(
   [
     user,
     toolMsg("a1", [
-      { id: "t1", name: "read_file", output: {} },
+      { id: "t1", name: "read_file", arguments: JSON.stringify({ path: "a.ts" }), output: {} },
       { id: "t2", name: "read_file", state: "input-complete" },
     ]),
   ],
   { mode: "compact" }
 );
 assert.ok(isActivitySummaryMessage(aborted[1]));
-assert.equal(aborted[1].parts[0].content, "Explored 1 file");
+assert.equal(aborted[1].parts[0].content, "Explored 1 file · a.ts");
 assert.equal(aborted[2].parts[0].id, "t2");
 
 // Error on foldable tool folds into the summary as an error count (3 reads + 1 error);
@@ -209,7 +209,14 @@ const sparse = projectTranscriptForDisplay(
       role: "assistant",
       parts: [
         undefined,
-        { type: "tool-call", id: "t1", name: "read_file", state: "complete", arguments: "{}", output: {} },
+        {
+          type: "tool-call",
+          id: "t1",
+          name: "read_file",
+          state: "complete",
+          arguments: JSON.stringify({ path: "a.ts" }),
+          output: {},
+        },
         null,
       ],
     },
@@ -218,7 +225,7 @@ const sparse = projectTranscriptForDisplay(
   { mode: "compact" }
 );
 assert.ok(isActivitySummaryMessage(sparse[1]));
-assert.equal(sparse[1].parts[0].content, "Explored 1 file");
+assert.equal(sparse[1].parts[0].content, "Explored 1 file · a.ts");
 assert.equal(sparse[2].id, "a2-d0");
 
 // Extension-injected tools: named in the folded summary, and their declared

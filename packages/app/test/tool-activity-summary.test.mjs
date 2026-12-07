@@ -223,7 +223,8 @@ assert.equal(
   "Explored 3 files · a.ts, b.ts, +1 · 1.5s"
 );
 
-// Directory labels (tree) must not crowd out file labels.
+// A directory tree is not a file: the run reports what it actually did (`3 reads`) instead of
+// claiming three explored files, and the directory label still cannot crowd out the file labels.
 assert.equal(
   formatExploredActivitySummary([
     {
@@ -248,7 +249,7 @@ assert.equal(
       output: { durationMs: 20 },
     },
   ]),
-  "Explored 3 files · a.ts, b.ts, +1"
+  "3 reads · a.ts, b.ts, +1"
 );
 
 // Errored rows surface in the summary count with labels.
@@ -285,6 +286,39 @@ assert.equal(
     },
   ]),
   "Explored 1 file · a.ts"
+);
+
+// `Explored N files` counts FILES, not read calls: chunked reads of one file are one file, and a
+// lookup that is not a file read is not a file at all. The old head used `counts.reads`, so both
+// shapes below printed an inflated `Explored 2 files` / `Explored 4 files`.
+assert.equal(
+  formatExploredActivitySummary([
+    {
+      id: "1",
+      name: "read_file",
+      type: "tool-call",
+      arguments: JSON.stringify({ path: "src/agent.ts", offset: 1, limit: 200 }),
+      output: { durationMs: 10 },
+    },
+    {
+      id: "2",
+      name: "read_file",
+      type: "tool-call",
+      arguments: JSON.stringify({ path: "./src/agent.ts", offset: 201, limit: 200 }),
+      output: { durationMs: 10 },
+    },
+  ]),
+  "Explored 1 file · agent.ts",
+  "two chunked reads of one file are one explored file (paths are normalized)"
+);
+assert.equal(
+  formatExploredActivitySummary([
+    { id: "1", name: "memory_read", type: "tool-call", arguments: JSON.stringify({ name: "a-memory" }), output: {} },
+    { id: "2", name: "memory_read", type: "tool-call", arguments: JSON.stringify({ name: "b-memory" }), output: {} },
+    { id: "3", name: "memory_read", type: "tool-call", arguments: JSON.stringify({ name: "c-memory" }), output: {} },
+  ]),
+  "3 reads · a-memory, b-memory, +1",
+  "memory lookups are reads, not explored files"
 );
 
 // --- Extension tools: named `other` bucket, display metadata, curated toUI rows -------
