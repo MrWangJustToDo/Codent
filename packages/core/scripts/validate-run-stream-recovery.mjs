@@ -1,3 +1,5 @@
+/* eslint-disable max-lines -- one recovery suite driving ONE fake stream/router fixture: the transient/transport detectors, the retry ladder (transient backoff, capability sanitize, reactive compact, max_tokens continuation), abort and empty-stream handling, epoch staleness, and the middleware stand-down for a replaced attempt. Every section inspects the same `runCalls` ledger from the same fake adapter, so splitting the file would duplicate that fixture and make the sections order-dependent. */
+
 /**
  * Validates stream recovery orchestrator (runStreamWithRecovery + helpers).
  *
@@ -67,6 +69,23 @@ for (const transport of [
 ]) {
   assert.equal(isTransientRetryableError(new Error(transport)), true, `\`${transport}\` is transient`);
 }
+
+// A request that ran out of time is transient in every spelling providers actually use. The gap this
+// pins down was measured: two real turns in a 9.5k-line log ended with `Stream error: Request timed
+// out.` and no retry, because `timed out` matched nothing in the sentinel list (only the `ETIMEDOUT`
+// code did, and the phrase is what arrives after TanStack drops the SDK error).
+for (const timeout of [
+  "Request timed out.",
+  "upstream request timeout",
+  "time out while waiting for headers",
+  "context deadline exceeded",
+  "ETIMEDOUT",
+]) {
+  assert.equal(isTransientRetryableError(new Error(timeout)), true, `\`${timeout}\` is transient`);
+}
+// A cancel is NOT a timeout: retrying one would resurrect a run somebody stopped.
+assert.equal(isTransientRetryableError(new Error("Request aborted by the client")), false);
+assert.equal(isTransientRetryableError(new Error("operation was cancelled")), false);
 
 // The bare word "error" must NOT be swept up — a permanent rejection has to stay permanent,
 // or a bad key turns into three pointless retries.
@@ -805,9 +824,14 @@ assert.equal(preAttempts, 0, "no stream starts when the signal is already aborte
 
 // --- the status middleware stands down for a replaced attempt -----------------
 //
-// The recovery loop stops the stream itself on RUN_ERROR / length. TanStack >= 1.4.1 runs a
-// terminal hook for that stop; the flag is what keeps an attempt the run retries from settling it
-// as aborted/error. This is the middleware half of that contract (the loop half is asserted above).
+// The recovery loop stops the stream itself on `finishReason: "length"`. TanStack >= 1.4.1 runs a
+// terminal hook for that stop; the flag is what keeps an attempt the run continues from settling it
+// as aborted/finished. This is the middleware half of that contract (the loop half is asserted above).
+//
+// `onError` is NOT part of it any more: the failure verdict belongs to the pump (`runManagedSpan` /
+// `run-subagent`), because the engine's error hook runs while the iterator unwinds — earlier than the
+// loop's retry decision — so it could not know an attempt was about to be replaced. See
+// `validate-status-middleware`.
 {
   const make = (recovering) => {
     const calls = [];
@@ -826,20 +850,24 @@ assert.equal(preAttempts, 0, "no stream starts when the signal is already aborte
     const ctx = {};
     middleware.onStart(ctx);
     middleware.onAbort(ctx);
-    middleware.onError(ctx, { error: new Error("boom") });
     middleware.onFinish(ctx, { finishReason: "length" });
     return calls;
   };
 
   const replaced = make(true);
   assert.ok(
-    !replaced.includes("abort") && !replaced.includes("error") && !replaced.includes("finish"),
-    "an attempt being retried/continued must not settle the run's status (onAbort/onError/onFinish)"
+    !replaced.includes("abort") && !replaced.includes("finish"),
+    "an attempt being retried/continued must not settle the run's status (onAbort/onFinish)"
   );
   const live = make(false);
   assert.ok(
-    live.includes("abort") && live.includes("error") && live.includes("finish"),
+    live.includes("abort") && live.includes("finish"),
     "a genuinely stopped attempt still settles (the guard is not over-tightened)"
+  );
+  assert.equal(
+    createStatusMiddleware({ status: { onRunError: () => {}, syncApprovals: () => {} } }).onError,
+    undefined,
+    "the failure verdict never comes from the engine's terminal hook"
   );
 }
 

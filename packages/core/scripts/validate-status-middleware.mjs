@@ -59,4 +59,24 @@ await middleware.onBeforeToolCall?.(undefined, {
 assert.equal(status, "running");
 assert.equal(pendingCount, 0);
 
+// ---------------------------------------------------------------------------
+// The failure verdict is the PUMP's, not this middleware's
+// ---------------------------------------------------------------------------
+//
+// Deliberately no `onError` hook: TanStack runs the terminal hooks while the iterator unwinds, which
+// is EARLIER than the recovery loop's retry decision. A hook here therefore settled an attempt as
+// failed for a failure that was then retried inside the same turn — measured on a thrown 429 and a
+// thrown multimodal 403: the app showed `error` for the whole backoff, the log gained an
+// `agent:stream-error` row for a turn that completed, and the live retry was hidden behind the
+// (correct) rule that an error status wins the footer. Re-adding the hook is a decision, not a
+// refactor: `runManagedSpan`'s `onError` (root pump) and `run-subagent`'s own `onError` are the two
+// writers that run AFTER recovery gave up.
+assert.equal(middleware.onError, undefined, "status middleware takes no failure verdict");
+
+// The settle path it no longer owns still exists, exactly once: the pump calls the controller.
+controller.onRunError("provider exploded");
+assert.equal(status, "error", "the pump's onRunError is what records a failed turn");
+assert.equal(events.at(-1)?.type, "agent:stream-error");
+assert.equal(events.at(-1)?.data?.error, "provider exploded");
+
 console.log("status-middleware validation passed");

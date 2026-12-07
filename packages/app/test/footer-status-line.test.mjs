@@ -56,6 +56,12 @@ assert.deepEqual(status({ status: "error", error: "rate limited", lastRunDuratio
   tone: "danger",
   spinning: false,
 });
+// …but an error whose text was already cleared draws nothing. That is a real ordering, not a
+// defensive case: a thrown failure settles the attempt as `error` and the recovery layer clears the
+// text before the retry replaces it, so the footer saw a danger-coloured empty box (i.e. a blank line)
+// for the length of the backoff.
+assert.equal(status({ status: "error", error: "" }), null, "an error with no message draws no mark");
+assert.equal(status({ status: "error", error: "   " }), null, "whitespace is not a message");
 
 // ============================================================================
 // A live retry owns the line
