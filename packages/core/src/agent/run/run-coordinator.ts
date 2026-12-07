@@ -242,11 +242,14 @@ export class RunCoordinator {
   /**
    * The CURRENT attempt is being replaced by a retry / max_tokens continuation, not ending the run.
    *
-   * TanStack >= 1.4.1 runs a middleware terminal hook when the consumer stops iterating (`onError`
-   * for a stop at `RUN_ERROR`, `onFinish` for one at `RUN_FINISHED`). This loop stops on both —
-   * deliberately, so it can retry/continue without feeding the failure to the pump — so those hooks
-   * would settle an attempt the run is about to replace. The status middleware consults this flag and stands down; the
-   * recovery layer clears it when the next attempt starts.
+   * TanStack >= 1.4.1 runs a middleware terminal hook when the consumer stops iterating
+   * (`onFinish` for a stop at `RUN_FINISHED`; `onAbort` is a genuine cancel). This loop stops on a
+   * `length` finish deliberately, so the continuation can run — that hook would settle an attempt
+   * the run is about to replace, so `status-middleware` consults this flag and stands down. The
+   * failure verdict is NOT taken from such a hook at all: `status-middleware` has no `onError`, and
+   * `runManagedSpan` / `run-subagent` settle a failure only after recovery gave up (the engine's
+   * error hook fires while the iterator unwinds, i.e. BEFORE the retry decision).
+   * The recovery layer clears this flag when the next attempt starts.
    */
   private attemptRecovering = false;
   /**

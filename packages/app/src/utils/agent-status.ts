@@ -93,10 +93,16 @@ export interface AgentStatusDisplayInput {
  * What the footer's status cluster says for the current agent status, or `null` when the line is
  * deliberately silent.
  *
- * `null` has exactly one cause: a live retry owns the line. `RetryStatus` renders its own spinner
- * and countdown there, and two spinners side by side read as two competing activities — so the
- * status mark steps aside, EXCEPT for a `reactive_compact` retry: that one compacts *inside* the
- * run, and hiding the mark left the line with only backoff text while the agent was still running.
+ * `null` has three causes, and only one of them is "nothing is happening right now":
+ *
+ *   1. a live retry owns the line — `RetryStatus` renders its own spinner and countdown there, and
+ *      two spinners side by side read as two competing activities. The status mark steps aside,
+ *      EXCEPT for a `reactive_compact` retry: that one compacts *inside* the run, and hiding the
+ *      mark left the line with only backoff text while the agent was still running;
+ *   2. an `error` with no message — the retry paths clear the error text *before* the attempt is
+ *      replaced, so an `error` status with an empty message is a real, if brief, state. Drawing a
+ *      danger-coloured empty box left the footer looking blank; and
+ *   3. nothing to do (`idle` renders "Ready" instead — this case never fires for it).
  *
  * The switch is exhaustive with no `default`, so a new `AgentStatus` member fails to compile here
  * instead of silently rendering nothing (the same rule as {@link agentActivity}).
@@ -129,6 +135,10 @@ export function resolveAgentStatusDisplay(input: AgentStatusDisplayInput): Agent
     case "idle":
       return { text: "Ready", tone: "muted", dim: true, spinning: false };
     case "error":
-      return { text: error, tone: "danger", spinning: false };
+      // The error status carries the message itself — the transcript's row may be scrolled away.
+      // An empty message draws NOTHING: `error` with the text already cleared is the ordinary
+      // ordering while a retry is being prepared (see the framework's attempt-recovery seam), and a
+      // danger-coloured empty box read as "the footer is broken".
+      return error.trim() ? { text: error, tone: "danger", spinning: false } : null;
   }
 }

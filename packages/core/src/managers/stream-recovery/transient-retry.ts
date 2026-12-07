@@ -69,6 +69,21 @@ const NETWORK_FAILURE_PATTERN =
   /connection error|econnreset|econnrefused|etimedout|enotfound|eai_again|ehostunreach|enetunreach|epipe|socket hang up|network error|fetch failed|other side closed|terminated/i;
 
 /**
+ * A request that ran out of time, in the spellings providers actually emit.
+ *
+ * Separate from the network sentinels because `timed out` is a *phrase*, not a code: a bare
+ * `/timeout/` substring also matches ids and paths, so each branch is anchored on the words that
+ * carry the meaning. `ETIMEDOUT` appears in both patterns deliberately — the socket code and the
+ * phrase describe the same failure, and which one arrives depends on the layer that reports it.
+ *
+ * Deliberately absent: `aborted` (that is the user's Esc or an upstream cancel, and the cancel
+ * classifier owns it — retrying there would resurrect a run somebody stopped). Measured gap this
+ * closes: two real turns in one 9.5k-line log ended with `Stream error: Request timed out.` and no
+ * retry, because the timeout phrase matched nothing in the sentinel list.
+ */
+const TIMEOUT_FAILURE_PATTERN = /\btime[sd]?\s?out\b|\btimeout\b|request timed out|deadline exceeded|context deadline/i;
+
+/**
  * Whether the failure is likely transient (429 / overload / gateway / network).
  * Used by {@link runStreamWithRecovery} before giving up.
  */
@@ -82,6 +97,7 @@ export function isTransientRetryableError(error: unknown): boolean {
 
   if (/\b429\b|rate[_\s-]?limit|too many requests|overloaded|server_busy/i.test(text)) return true;
   if (/\b503\b|service unavailable|\b502\b|bad gateway|\b504\b|gateway timeout/i.test(text)) return true;
+  if (TIMEOUT_FAILURE_PATTERN.test(text)) return true;
   return NETWORK_FAILURE_PATTERN.test(text);
 }
 

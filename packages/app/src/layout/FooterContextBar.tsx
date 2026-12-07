@@ -97,9 +97,15 @@ export const FooterContextBar = ({
 
           {/* LLM retry visibility — attempt counts + triggering error. Hidden for
               terminal statuses and for the interactive pauses (a stale retry must
-              never render over an approval prompt / ask_user question). */}
+              never render over an approval prompt / ask_user question).
+
+              `error` is deliberately NOT in that list: a failure that arrives as a THROWN error
+              settles the attempt as `error` (and emits `agent:stream-error`) before the recovery
+              layer decides to retry it — the engine's terminal hook runs while the iterator is
+              unwinding, which is earlier than the decision. So "error status + live retry" is the
+              ordinary ordering for that shape, and hiding the row there left the recovery
+              invisible (the status line had already cleared its error text). */}
           {retry &&
-            status !== "error" &&
             status !== "aborted" &&
             status !== "completed" &&
             status !== "idle" &&

@@ -1563,10 +1563,11 @@ export class AgentChatController {
         this.managed.statusController.onRunError(message);
       },
       onError: (message) => {
-        // `error` is the middleware's own verdict: `status-middleware.onError` runs first inside the
-        // engine and already called `onRunError` (status + `agent:stream-error`). Without this guard
-        // the rethrow path emitted a second identical "Stream error" row for one failure — the same
-        // dedupe `onEmpty` and `applyRunOutcome` already do.
+        // The one writer of a failed turn: `status-middleware` has no `onError` on purpose (the
+        // engine's terminal hook runs while the stream unwinds, i.e. BEFORE the recovery loop decides
+        // whether to retry, so a settle there reported a recovered attempt as failed). This handler
+        // only ever sees a failure recovery gave up on. The guard below keeps a superseded or
+        // already-settled run from being relabelled (`aborted`/`error` are terminal).
         if (
           isStaleSession() ||
           !token.isCurrent ||
