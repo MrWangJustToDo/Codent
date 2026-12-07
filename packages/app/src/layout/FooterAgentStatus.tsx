@@ -4,7 +4,7 @@ import { Spinner } from "../components/Spinner.js";
 import { useMemoryActivity } from "../hooks/use-memory-activity.js";
 import { COLORS } from "../theme/colors.js";
 import { resolveAgentStatusDisplay } from "../utils/agent-status.js";
-import { STATUS_SEGMENT_SEPARATOR, composeFooterStatusLine, describeMemoryActivity } from "../utils/memory-activity.js";
+import { composeStatusLineText, isMemoryActive } from "../utils/memory-activity.js";
 
 import type { StatusTone } from "../utils/agent-status.js";
 import type { AgentRetryState, AgentStatus } from "@codent/core";
@@ -26,15 +26,13 @@ function toneColor(tone: StatusTone): string {
 }
 
 /**
- * The footer's status cluster: what the run is doing, with memory activity merged into the same
- * line (`⠋ Running... · 🧠 Recalling…`, `Completed in 1.2s · 🧠 2 recalled`).
+ * The footer's status cluster: what the run is doing, prefixed with a `🧠` mark while memory works
+ * (`🧠 ⠋ Running...`).
  *
- * One line rather than two marks because both answer "what is the agent doing right now?", and the
- * two overlap in time — memory selection runs ahead of the first model call, extraction runs after
- * the turn was already reported completed. A single `Spinner` covers either side being in flight;
- * two spinners side by side read as two competing activities. (During a live LLM retry the retry
- * mark owns the line and memory animates beside it — both really are running there, unlike a
- * finished run with work still going on.)
+ * The mark is one glyph and no text: memory selection runs ahead of the first model call and
+ * extraction runs after the turn was reported completed, so the only thing the run status cannot
+ * say is that memory is busy — and that is all this needs to say. The counts and failures stay in
+ * `.agents/logs/agent.log`.
  */
 export const FooterAgentStatus = ({
   status,
@@ -48,27 +46,20 @@ export const FooterAgentStatus = ({
   lastRunDurationMs: number;
   retry?: AgentRetryState | null;
 }) => {
-  const line = composeFooterStatusLine(
-    resolveAgentStatusDisplay({ status, error: error ?? "", lastRunDurationMs, retry }),
-    describeMemoryActivity(useMemoryActivity())
-  );
-  if (!line) return null;
+  const memoryActive = isMemoryActive(useMemoryActivity());
+  const display = resolveAgentStatusDisplay({ status, error: error ?? "", lastRunDurationMs, retry });
+  // A live retry owns the line (`RetryStatus` renders it), and an empty error message draws nothing.
+  if (!display) return null;
+
+  const text = composeStatusLineText(display, memoryActive);
 
   // The in-flight form goes through the shared `Spinner`: a side query is seconds of work with no
-  // transcript row, and a static label reads as a stuck line rather than as progress. One node
-  // rather than a row of them keeps the `truncate-end` guarantee for the settle line, and the
-  // trade-off is deliberate: while anything is in flight the whole line wears the spinner's
-  // gradient, so `Completed` is no longer green for the seconds memory is still writing — the
-  // animation is the truer signal there (the turn is not finished).
-  if (line.spinning) return <Spinner text={line.text} />;
+  // transcript row, and a static label reads as a stuck line rather than as progress.
+  if (display.spinning) return <Spinner text={text} />;
 
   return (
-    <Text wrap="truncate-end">
-      {line.segments.map((segment, index) => (
-        <Text key={index} color={toneColor(segment.tone)} dimColor={segment.dim} bold={segment.bold}>
-          {index === 0 ? segment.text : `${STATUS_SEGMENT_SEPARATOR}${segment.text}`}
-        </Text>
-      ))}
+    <Text color={toneColor(display.tone)} dimColor={display.dim} bold={display.bold} wrap="truncate-end">
+      {text}
     </Text>
   );
 };

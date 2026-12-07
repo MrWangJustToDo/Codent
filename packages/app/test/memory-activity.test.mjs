@@ -1,12 +1,12 @@
 /**
- * Validates the footer's memory activity state machine.
+ * Validates the footer's memory mark state machine.
  *
  * Why it needs a test: the mark shows work that has no transcript row and no agent status of its
  * own — selection runs before the turn's first model call, extraction after the turn finalized — so
  * the only thing that can be wrong is invisible. Three behaviours are asserted here:
  *
- *   1. which `memory:*` statuses are in-flight (the spinner) and which settle into a note;
- *   2. that a settled note reaches the user with a count, and that a failure says which stage died;
+ *   1. which `memory:*` statuses put the mark on the line, and which take it off;
+ *   2. that the mark is a PREFIX in front of the run status, and that nothing is drawn without it;
  *   3. that every OTHER lifecycle event returns the state by reference — the context bar re-renders
  *      from this reducer, and a fresh object per tool call would repaint the whole footer.
  *
@@ -16,90 +16,69 @@ import assert from "node:assert/strict";
 
 import {
   MEMORY_ACTIVITY_ICON,
-  MEMORY_ACTIVITY_LINGER_MS,
-  describeMemoryActivity,
+  composeStatusLineText,
   emptyMemoryActivity,
+  isMemoryActive,
   reduceMemoryActivity,
 } from "../dist/utils/memory-activity.mjs";
 
 /** A lifecycle frame as it arrives from the `lifecycle` channel. */
 const frame = (type, payload) => ({ type, payload, ts: 0, agentId: "agent-1" });
 
-// ============================================================================
-// Empty state
-// ============================================================================
-assert.equal(describeMemoryActivity(emptyMemoryActivity()), null, "an idle session draws nothing");
-assert.ok(MEMORY_ACTIVITY_LINGER_MS > 0, "a settled note has a linger window");
+/** Fold a list of frames over the empty state. */
+const fold = (...events) => events.reduce(reduceMemoryActivity, emptyMemoryActivity());
 
 // ============================================================================
-// Selection: start → in-flight, selected → count
+// Empty state: no mark
 // ============================================================================
-const recalling = reduceMemoryActivity(emptyMemoryActivity(), frame("memory:prefetch", { status: "start" }));
-assert.equal(recalling.working, "recall", "the start status puts the mark in flight");
-assert.deepEqual(describeMemoryActivity(recalling), {
-  text: `${MEMORY_ACTIVITY_ICON} Recalling…`,
-  tone: "primary",
-  spinning: true,
-});
+assert.equal(isMemoryActive(emptyMemoryActivity()), false, "an idle session draws no mark");
+assert.equal(composeStatusLineText({ text: "Ready" }, false), "Ready", "no mark, no separator");
+
+// ============================================================================
+// Selection: `start` puts the mark up, every outcome takes it down
+// ============================================================================
+const recalling = fold(frame("memory:prefetch", { status: "start" }));
+assert.equal(recalling.working, "recall", "the start status is the in-flight stage");
+assert.equal(isMemoryActive(recalling), true);
+assert.equal(
+  composeStatusLineText({ text: "Running..." }, isMemoryActive(recalling)),
+  `${MEMORY_ACTIVITY_ICON} Running...`,
+  "the mark goes in FRONT of the run status"
+);
 
 const recalled = reduceMemoryActivity(recalling, frame("memory:prefetch", { status: "selected", count: 2 }));
-assert.equal(recalled.working, null, "the outcome ends the spinner");
-assert.deepEqual(recalled.note, { kind: "recall", count: 2 });
-assert.deepEqual(describeMemoryActivity(recalled), {
-  text: `${MEMORY_ACTIVITY_ICON} 2 recalled`,
-  tone: "success",
-  spinning: false,
-});
+assert.equal(recalled.working, null, "the outcome ends the mark");
+assert.equal(isMemoryActive(recalled), false, "no count is shown — the number lives in the log");
 
-// A query that selected nothing is not news: the spinner ends, nothing replaces it.
-for (const status of ["empty", "aborted", "skip-no-query", "skip-budget", "skip-no-manager"]) {
+// Nothing selected, skipped, aborted, failed: all end the mark and say nothing else.
+for (const status of ["empty", "aborted", "error", "skip-no-query", "skip-budget", "skip-no-manager"]) {
   const cleared = reduceMemoryActivity(recalling, frame("memory:prefetch", { status }));
-  assert.equal(cleared.working, null, `"${status}" ends the spinner`);
-  assert.equal(cleared.note, null, `"${status}" reports nothing to the user`);
+  assert.equal(cleared.working, null, `"${status}" ends the mark`);
 }
 
 // ============================================================================
-// Extraction: start / queued → in-flight, complete → saved count
+// Extraction: start / queued in flight, everything else off
 // ============================================================================
-const saving = reduceMemoryActivity(recalled, frame("memory:extract", { status: "start" }));
-assert.equal(saving.working, "save", "extraction runs its own stage label");
-assert.equal(describeMemoryActivity(saving).spinning, true, "the in-flight stage outranks a lingering note");
-assert.deepEqual(describeMemoryActivity(saving), {
-  text: `${MEMORY_ACTIVITY_ICON} Saving…`,
-  tone: "primary",
-  spinning: true,
-});
+const saving = fold(frame("memory:extract", { status: "start" }));
+assert.equal(saving.working, "save", "extraction is its own in-flight stage");
+assert.equal(isMemoryActive(saving), true);
 
 assert.equal(
-  reduceMemoryActivity(emptyMemoryActivity(), frame("memory:extract", { status: "queued" })).working,
+  fold(frame("memory:extract", { status: "queued" })).working,
   "save",
   "a queued extraction means the previous one is still running"
 );
 
-const saved = reduceMemoryActivity(saving, frame("memory:extract", { status: "complete", count: 1 }));
-assert.deepEqual(saved.note, { kind: "saved", count: 1 });
-assert.deepEqual(describeMemoryActivity(saved), {
-  text: `${MEMORY_ACTIVITY_ICON} 1 saved`,
-  tone: "success",
-  spinning: false,
-});
-
-// A turn too short to extract from, or a session with no provider, was never working.
-assert.equal(
-  reduceMemoryActivity(emptyMemoryActivity(), frame("memory:extract", { status: "skip-short", count: 3 })).working,
-  null
-);
+for (const status of ["complete", "empty", "error", "skip-short", "skip-no-adapter"]) {
+  const cleared = reduceMemoryActivity(saving, frame("memory:extract", { status, count: 1 }));
+  assert.equal(cleared.working, null, `"${status}" ends the mark`);
+}
 
 // ============================================================================
-// Consolidation: in flight only (its before/after numbers are log-level facts)
+// Consolidation: in flight only
 // ============================================================================
-const consolidating = reduceMemoryActivity(emptyMemoryActivity(), frame("memory:consolidate", { status: "start" }));
+const consolidating = fold(frame("memory:consolidate", { status: "start" }));
 assert.equal(consolidating.working, "consolidate");
-assert.deepEqual(describeMemoryActivity(consolidating), {
-  text: `${MEMORY_ACTIVITY_ICON} Consolidating…`,
-  tone: "primary",
-  spinning: true,
-});
 assert.equal(
   reduceMemoryActivity(consolidating, frame("memory:consolidate", { status: "complete", before: 25, after: 9 }))
     .working,
@@ -107,45 +86,38 @@ assert.equal(
 );
 
 // ============================================================================
-// Failures name the stage that failed — "memory failed" alone is not actionable
-// ============================================================================
-for (const [type, stage] of [
-  ["memory:prefetch", "recall"],
-  ["memory:extract", "save"],
-]) {
-  const failed = reduceMemoryActivity(emptyMemoryActivity(), frame(type, { status: "error", error: "boom" }));
-  assert.deepEqual(failed.note, { kind: "failed", stage });
-  assert.deepEqual(describeMemoryActivity(failed), {
-    text: `${MEMORY_ACTIVITY_ICON} ${stage === "recall" ? "Recall" : "Save"} failed`,
-    tone: "danger",
-    spinning: false,
-  });
-}
-
-// ============================================================================
 // Everything else is reference-identical (no repaint)
 // ============================================================================
 // The `lifecycle` channel carries tool starts/ends, message boundaries, compaction outcomes… The
 // mark must ignore all of them WITHOUT allocating, or the footer repaints several times a turn.
-const settled = reduceMemoryActivity(emptyMemoryActivity(), frame("memory:prefetch", { status: "selected", count: 3 }));
+const idle = emptyMemoryActivity();
 for (const [type, payload] of [
   ["agent:tool-start", { tool_call_id: "c1", tool_name: "read_file" }],
   ["agent:tool-end", { tool_call_id: "c1" }],
   ["turn:end", {}],
   ["compaction:auto-complete", {}],
 ]) {
-  assert.equal(reduceMemoryActivity(settled, frame(type, payload)), settled, `"${type}" leaves the mark untouched`);
+  assert.equal(reduceMemoryActivity(idle, frame(type, payload)), idle, `"${type}" leaves the state untouched`);
 }
 
-// A repeat terminal status must not restart the linger window by allocating a new state either.
-const idle = clearToIdle();
-assert.equal(reduceMemoryActivity(idle, frame("memory:prefetch", { status: "empty" })), idle);
-
-function clearToIdle() {
-  return reduceMemoryActivity(
-    reduceMemoryActivity(emptyMemoryActivity(), frame("memory:prefetch", { status: "start" })),
-    frame("memory:prefetch", { status: "empty" })
-  );
+// A terminal status that finds nothing in flight must not allocate a fresh object either: the
+// reducer used to rebuild `{ working: null }` per event.
+for (const [type, payload] of [
+  ["memory:prefetch", { status: "empty" }],
+  ["memory:extract", { status: "complete", count: 0 }],
+  ["memory:consolidate", { status: "complete", before: 3, after: 3 }],
+]) {
+  assert.equal(reduceMemoryActivity(idle, frame(type, payload)), idle, `"${type}" is a no-op when idle`);
 }
+
+// In-flight work IS a new object; a repeat of the stage already in flight is not.
+const working = fold(frame("memory:prefetch", { status: "start" }));
+assert.notEqual(working, idle, "going in flight allocates");
+assert.deepEqual(working, { working: "recall" }, "the state carries the stage and nothing else");
+assert.equal(
+  reduceMemoryActivity(working, frame("memory:prefetch", { status: "start" })),
+  working,
+  "a repeat start does not allocate"
+);
 
 console.log("memory-activity validation passed");

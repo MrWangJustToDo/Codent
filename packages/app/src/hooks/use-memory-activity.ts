@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { toRaw } from "reactivity-store";
 
-import { MEMORY_ACTIVITY_LINGER_MS, emptyMemoryActivity, reduceMemoryActivity } from "../utils/memory-activity.js";
+import { emptyMemoryActivity, reduceMemoryActivity } from "../utils/memory-activity.js";
 
 import { useAgent } from "./use-agent.js";
 
@@ -12,7 +12,10 @@ import type { MemoryActivityState } from "../utils/memory-activity.js";
  *
  * Session-scoped React state rather than a module store: the mark describes the conversation being
  * watched, so a `/new` or `/resume` must start from empty instead of carrying the previous
- * session's "2 recalled" over.
+ * session's activity over.
+ *
+ * No timer: the mark is drawn only while work is in flight, so every state change already comes from
+ * an event.
  */
 export const useMemoryActivity = (): MemoryActivityState => {
   const session = toRaw(useAgent((s) => s.session));
@@ -32,16 +35,6 @@ export const useMemoryActivity = (): MemoryActivityState => {
       { channels: ["lifecycle"] }
     );
   }, [session]);
-
-  // A settled outcome is news, not state: it lingers a beat and then clears itself. Keyed on the
-  // note's identity so a fresh outcome restarts the window instead of inheriting the old timer.
-  useEffect(() => {
-    if (!state.note) return;
-    const timer = setTimeout(() => {
-      setState((prev) => (prev.note === state.note ? { ...prev, note: null } : prev));
-    }, MEMORY_ACTIVITY_LINGER_MS);
-    return () => clearTimeout(timer);
-  }, [state.note]);
 
   return state;
 };
