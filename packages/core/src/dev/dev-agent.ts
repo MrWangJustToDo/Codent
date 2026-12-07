@@ -498,7 +498,6 @@ export {
 export { lspTextToModelOutput, throwLspFailure } from "../agent/lsp/shared/tool-output.js";
 export { truncateHead } from "../agent/lsp/tools/tool-shared.js";
 export { createMemoryExtension, type MemoryExtensionConfig } from "../agent/memory";
-export { BUILTIN_EXTENSION_ORDER } from "../agent/dispatch-order.js";
 export {
   COMMIT_ATTRIBUTION_EXTENSION_ID,
   COMMIT_ATTRIBUTION_TRAILER,
