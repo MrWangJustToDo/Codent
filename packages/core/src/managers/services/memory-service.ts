@@ -174,6 +174,10 @@ export class MemoryService implements MemorySelectionPort {
         this.emitEvent?.("memory:prefetch", { status: "skip-budget" });
         return;
       }
+      // Announced BEFORE the query, not only after it: the selection is a side completion that runs
+      // ahead of the turn's first model call, and a host renders it as live activity (the footer
+      // badge). A terminal status alone could only report it once nobody was waiting any more.
+      this.emitEvent?.("memory:prefetch", { status: "start" });
       const relevant = await findRelevantMemories(
         query,
         manager,

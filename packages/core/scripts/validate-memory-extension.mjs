@@ -486,9 +486,13 @@ assert.equal((noContextProvider.sections ?? []).length, 0, "both disabled leaves
   const input = { messages: [{ role: "user", content: "tabs" }], complete };
 
   await service.prefetchRelevantMemories(input);
-  assert.equal(events.length, 1, "the service emits memory:prefetch through its own sink");
-  assert.equal(events[0][0], "memory:prefetch");
-  assert.equal(events[0][1].status, "selected");
+  // Two rows per turn: `start` while the side query is in flight (a host renders it as live
+  // activity) and the terminal outcome.
+  assert.deepEqual(
+    events.map(([type, data]) => `${type}:${data.status}`),
+    ["memory:prefetch:start", "memory:prefetch:selected"],
+    "the service announces the selection and its outcome through its own sink"
+  );
   assert.ok(service.getRelevantContent().includes("user-prefers-tabs"));
 
   // The extension never carries an emitter; the agent's sink is injected at construction.
@@ -498,7 +502,7 @@ assert.equal((noContextProvider.sections ?? []).length, 0, "both disabled leaves
   service.commitSurfacedMemories();
   await service.prefetchRelevantMemories(input);
   assert.equal(calls, 2, "clearTurnContext discards the pending commit (the memory is selected again)");
-  assert.equal(events.length, 2, "the second turn emits its own selection event");
+  assert.equal(events.length, 4, "the second turn emits its own start/outcome pair");
 }
 
 // Cleanup

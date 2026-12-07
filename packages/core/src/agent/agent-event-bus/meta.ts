@@ -78,9 +78,16 @@ export const AGENT_EVENT_META = {
   // ==========================================================================
   // Memory
   // ==========================================================================
-  "memory:prefetch": { mode: "emit", visibility: "observable" },
-  "memory:extract": { mode: "emit", visibility: "observable" },
-  "memory:consolidate": { mode: "emit", visibility: "observable" },
+  // Routed onto `lifecycle` so a host can show the work while it happens. Memory activity sits
+  // OUTSIDE the run it belongs to — selection runs before the turn's first model call, extraction
+  // runs after the turn finalized — so the agent status is exactly what cannot describe it
+  // ("thinking" while a side query runs, "completed" while memories are still being written).
+  // Same rule as the terminal compaction results. The payloads are one-shot facts (`status` +
+  // counts), so nothing here needs a retained slot; a host that joins mid-query just misses a
+  // seconds-long mark on the footer's status line, not state.
+  "memory:prefetch": { mode: "emit", channel: "lifecycle", visibility: "observable" },
+  "memory:extract": { mode: "emit", channel: "lifecycle", visibility: "observable" },
+  "memory:consolidate": { mode: "emit", channel: "lifecycle", visibility: "observable" },
 
   // ==========================================================================
   // LLM

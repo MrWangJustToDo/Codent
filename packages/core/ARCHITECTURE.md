@@ -936,7 +936,7 @@ memoryService.prefetchRelevantMemories({
   run:     findRelevantMemories(query, manager, complete, alreadySurfaced)
              → one structured completion (or keyword fallback), max ~5 memories
   store:   relevantContent + pendingSurfacedFilenames, emit memory:prefetch
-             { status: selected | empty | aborted | skip-no-query | error }
+             { status: start | selected | empty | aborted | skip-no-query | error }
 assistant message:start(firstOutput) → memoryService.commitSurfacedMemories()
 agent:abort / agent:stream-error    → memoryService.discardPendingSurfaced()
 turn finalize                       → memoryService.clearTurnContext()
@@ -948,7 +948,17 @@ closure; the extension only supplies live turn facts and publishes `getRelevantC
 section. The section is admitted independently, so a changed selection re-injects without
 touching the index. `selectionDisabled` turns the query off. The service emits `memory:prefetch`
 through the agent's telemetry sink (it is constructed by `ManagedAgent`; an extension cannot emit
-bus events).
+bus events). `start` is announced BEFORE the side query and every terminal status after it, because
+the query runs ahead of the turn's first model call: the agent status is still `thinking`, so
+"memory is working" is only expressible as an event (the app renders it from the `lifecycle`
+channel — see §8.2).
+
+All three memory events (`memory:prefetch` / `memory:extract` / `memory:consolidate`) are declared
+with `channel: "lifecycle"`. They describe work that sits OUTSIDE the run it belongs to — selection
+before the first model call, extraction after the turn finalized — so the agent status is exactly
+what cannot carry it ("completed" while memories are still being written). Same rule as the
+terminal compaction results; the payloads are one-shot facts (`status` + counts), so no retained
+slot is involved and a host that joins mid-query only misses a seconds-long indicator.
 
 ### 7.3 Per-iteration injection
 
@@ -1120,7 +1130,7 @@ Command output, task summaries and compact summaries share the per-agent `AgentS
 | Iteration progress | `agent:iteration` → retained `iteration` channel + `AgentSessionSnapshot.iteration` (`{ current, max }`, 1-based **per `chat()`** — a chat pump restarts it per tool phase, so it reads `1/max` on each; `max` is that chat's budget). Deliberately a different scale from `turn:start.turnIndex` / `llm:*` `turnIndex` (run-scoped); never pair them. Projection-only: deliberately not written to the log |
 | Turn rollup       | `turn:summary` — one per pump, at the end of `AgentChatController.pumpToolPhases` (outcome, tool phases / settled tool calls, tokens, cost, duration — all deltas for THAT pump) |
 | Tools             | `agent:tool-start`, `agent:tool-approval-request`, `agent:tool-approval-resolved`, `agent:tool-end`, `agent:tool-error`                |
-| Memory            | `memory:prefetch`, `memory:extract`, `memory:consolidate`                                                                              |
+| Memory            | `memory:prefetch` (start/selected/empty/aborted/skip-*/error), `memory:extract`, `memory:consolidate` — all three project onto the `lifecycle` channel: the work runs outside the run it belongs to (selection before the first model call, extraction/consolidation after the turn finalized), so a host can only show it as an event |
 | Compaction        | `compaction:auto-*`, `compaction:reactive-*` (start kind matches path)                                                                 |
 | Subagent          | `subagent:created`, `subagent:started`, `subagent:completed` (`summary` + `iterations`/`maxIterations`/`durationMs`/`usage`), `subagent:error`, `subagent:destroyed`, `subagent:phase`, `subagent:progress-summary-error` |
 

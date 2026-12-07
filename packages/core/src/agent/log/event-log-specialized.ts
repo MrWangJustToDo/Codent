@@ -133,7 +133,7 @@ function logMemoryPrefetch(log: AgentLog, event: AgentEvent): void {
   if (status === "error") {
     entry(log, event, "warn", "memory", `Memory prefetch failed: ${p(event).error ?? "unknown"}`);
   }
-  // selected/empty/skip outcomes are silent — not actionable per-entry.
+  // start/selected/empty/skip outcomes are silent — not actionable per-entry.
 }
 
 function logMemoryExtract(log: AgentLog, event: AgentEvent): void {
