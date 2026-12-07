@@ -323,6 +323,7 @@
     "validate:read-file-size": "pnpm run build && node scripts/validate-read-file-size.mjs",
     "validate:webfetch-size": "pnpm run build && node scripts/validate-webfetch-size.mjs",
     "validate:memory-merge-selfdelete": "pnpm run build && node scripts/validate-memory-merge-selfdelete.mjs",
+    "validate:memory-boundaries": "pnpm run build && node scripts/validate-memory-boundaries.mjs",
     "validate:model-output-idempotency": "pnpm run build && node scripts/validate-model-output-idempotency.mjs",
     "validate:file-mutation-queue": "pnpm run build && node scripts/validate-file-mutation-queue.mjs",
     "validate:lsp-restart-cleanup": "pnpm run build && node scripts/validate-lsp-restart-cleanup.mjs",

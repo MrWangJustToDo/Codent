@@ -25,12 +25,15 @@ import { truncateToUtf8Bytes } from "../../utils/bytes.js";
 import { compareCodeUnits } from "../../utils/code-unit-order.js";
 import { splitFrontmatter } from "../../utils/frontmatter.js";
 import { slugifyName } from "../../utils/slug.js";
+import { truncateText } from "../../utils/text-truncation.js";
 
 import { isExpiredMemory } from "./memory-expiry.js";
 import {
   DEFAULT_CONSOLIDATE_THRESHOLD,
   DEFAULT_MAX_INDEX_BYTES,
   DEFAULT_MAX_INDEX_LINES,
+  DEFAULT_MAX_MEMORY_BODY_BYTES,
+  DEFAULT_MAX_MEMORY_DESCRIPTION_CHARS,
   DEFAULT_MEMORY_DIR,
   MEMORY_INDEX_FILENAME,
   memoryMetadataSchema,
@@ -48,6 +51,13 @@ export interface WriteMemoryOptions {
   importance?: number;
   /** ISO timestamp after which this memory should no longer be surfaced. */
   expiresAt?: string;
+}
+
+/** What {@link MemoryManager.writeMemory} persisted, and whether a boundary clamped it. */
+export interface WriteMemoryResult {
+  filename: string;
+  /** True when the body or the description exceeded its cap and was truncated before the write. */
+  truncated: boolean;
 }
 
 /** Quote a YAML scalar value to prevent injection from colons, newlines, etc. */
@@ -70,6 +80,8 @@ export class MemoryManager {
   private consolidateThreshold: number;
   private maxIndexLines: number;
   private maxIndexBytes: number;
+  private maxBodyBytes: number;
+  private maxDescriptionChars: number;
 
   /** Cached index content for synchronous access in buildSystemPrompt() */
   private cachedIndex: string = "";
@@ -92,6 +104,8 @@ export class MemoryManager {
     this.consolidateThreshold = config.consolidateThreshold ?? DEFAULT_CONSOLIDATE_THRESHOLD;
     this.maxIndexLines = config.maxIndexLines ?? DEFAULT_MAX_INDEX_LINES;
     this.maxIndexBytes = config.maxIndexBytes ?? DEFAULT_MAX_INDEX_BYTES;
+    this.maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_MEMORY_BODY_BYTES;
+    this.maxDescriptionChars = config.maxDescriptionChars ?? DEFAULT_MAX_MEMORY_DESCRIPTION_CHARS;
   }
 
   /** The owning runtime's env (for callers that need to thread it onward). */
@@ -208,6 +222,12 @@ export class MemoryManager {
 
   /**
    * Write a memory file with YAML frontmatter, then rebuild the index.
+   *
+   * Both variable-length fields are clamped HERE, at the boundary: the body to {@link maxBodyBytes}
+   * (line boundary, with a marker the reader can see) and the description to
+   * {@link maxDescriptionChars}. The caps cannot live on the read side alone — by then the bytes are
+   * already on disk, and an oversized body or description silently pushed every other memory out of
+   * the index.
    */
   async writeMemory(
     name: string,
@@ -215,10 +235,13 @@ export class MemoryManager {
     description: string,
     body: string,
     options: WriteMemoryOptions = {}
-  ): Promise<string> {
+  ): Promise<WriteMemoryResult> {
     const slug = slugifyName(name, { unicode: true, fallbackPrefix: "memory" });
     const filename = `${slug}.md`;
     const filePath = this.env.path.join(this.memoryPath, filename);
+
+    const { description: safeDescription, body: safeBody } = this.clampFields(description, body);
+    const truncated = safeDescription !== description || safeBody !== body;
 
     const now = new Date().toISOString();
 
@@ -249,7 +272,7 @@ export class MemoryManager {
       "---",
       `name: ${yamlQuote(name)}`,
       `type: ${type}`,
-      `description: ${yamlQuote(description)}`,
+      `description: ${yamlQuote(safeDescription)}`,
       `createdAt: "${createdAt}"`,
       `updatedAt: "${now}"`,
     ];
@@ -259,14 +282,36 @@ export class MemoryManager {
     if (expiresAt) {
       lines.push(`expiresAt: "${expiresAt}"`);
     }
-    lines.push("---", "", body, "");
+    lines.push("---", "", safeBody, "");
 
     const content = lines.join("\n");
 
     await this.env.fs.writeFile(filePath, content);
 
     this.scheduleRefreshIndex();
-    return filename;
+    return { filename, truncated };
+  }
+
+  /**
+   * Clamp the two fields whose length is unbounded by construction.
+   *
+   * The body notice lives INSIDE the file, so a reader (or a human opening the markdown) can tell the
+   * tail was never stored instead of assuming the memory simply ends there.
+   */
+  private clampFields(description: string, body: string): { description: string; body: string } {
+    const byteLength = (value: string) => this.env.byteLength(value, "utf-8");
+    const notice = "\n\n[truncated: memory body exceeded the write limit]";
+    const clampedBody =
+      byteLength(body) > this.maxBodyBytes
+        ? truncateToUtf8Bytes(body, Math.max(0, this.maxBodyBytes - byteLength(notice)), {
+            lineBoundary: true,
+            byteLength,
+          }).text + notice
+        : body;
+    return {
+      description: truncateText(description, this.maxDescriptionChars),
+      body: clampedBody,
+    };
   }
 
   /**
@@ -374,26 +419,7 @@ export class MemoryManager {
    */
   async refreshIndex(): Promise<void> {
     const memories = (await this.listMemories()).filter((m) => !isExpiredMemory(m));
-    const lines: string[] = [];
-
-    for (const mem of memories) {
-      lines.push(`- [${mem.name}](${mem.filename}) — ${mem.description}`);
-      if (lines.length >= this.maxIndexLines) break;
-    }
-
-    const indexContent = lines.length > 0 ? lines.join("\n") + "\n" : "";
-
-    const bytes = this.env.byteLength(indexContent, "utf-8");
-    if (bytes > this.maxIndexBytes) {
-      // Byte budget, not a character slice: `maxIndexBytes` is bytes, and a CJK index sliced at
-      // that character count is up to ~3× the documented budget injected every turn.
-      this.cachedIndex = truncateToUtf8Bytes(indexContent, this.maxIndexBytes, {
-        lineBoundary: true,
-        byteLength: (text) => this.env.byteLength(text, "utf-8"),
-      }).text;
-    } else {
-      this.cachedIndex = indexContent;
-    }
+    this.cachedIndex = this.buildIndex(memories.map((mem) => `- [${mem.name}](${mem.filename}) — ${mem.description}`));
 
     // Write the index file atomically: two roots over one workspace may refresh concurrently, and
     // a reader must never observe a half-written `MEMORY.md` (it is injected into the prompt).
@@ -402,6 +428,38 @@ export class MemoryManager {
     } catch {
       // Failed to write MEMORY.md index
     }
+  }
+
+  /**
+   * Fit the index into the line and byte budgets WITHOUT hiding that it was cut.
+   *
+   * The index is the only view a model gets by default (`memory_list` is lazy), so a silent cut is the
+   * worst outcome: the memory stays on disk and becomes unreachable. Both caps therefore go through
+   * one marker line naming how many entries are missing.
+   *
+   * Whole lines only — a half-line would leave a broken `[name](file.md)` link that a model cannot
+   * resolve. That is also why the byte cap is applied by dropping entries rather than by slicing the
+   * rendered text (which is what it used to do, on a byte budget with a character slice).
+   */
+  private buildIndex(all: string[]): string {
+    const byteLength = (value: string) => this.env.byteLength(value, "utf-8");
+    // Reserve one line for the marker when the LINE cap is what truncates.
+    let keep = all.length > this.maxIndexLines ? Math.max(0, this.maxIndexLines - 1) : all.length;
+    let omitted = all.length - keep;
+
+    const render = (): string => {
+      const lines = all.slice(0, keep);
+      if (omitted > 0) lines.push(`- … +${omitted} more (memory_list shows the rest)`);
+      return lines.length > 0 ? lines.join("\n") + "\n" : "";
+    };
+
+    let content = render();
+    while (keep > 0 && byteLength(content) > this.maxIndexBytes) {
+      keep -= 1;
+      omitted += 1;
+      content = render();
+    }
+    return content;
   }
 
   // ============================================================================

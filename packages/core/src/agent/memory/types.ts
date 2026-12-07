@@ -46,6 +46,42 @@ export const DEFAULT_MAX_MEMORY_BYTES_PER_FILE = 4096;
 /** Max total bytes of injected memory content per session */
 export const DEFAULT_MAX_SESSION_MEMORY_BYTES = 60 * 1024; // 60 KB
 
+/**
+ * Max UTF-8 bytes of one memory body, enforced at the WRITE boundary.
+ *
+ * Twice the injection cap on purpose: the reader truncates at {@link DEFAULT_MAX_MEMORY_BYTES_PER_FILE},
+ * so a body past this could never be surfaced in full anyway, while a body that only exceeds the READ
+ * cap still round-trips through `memory_read`. Without a write-side limit the only ceiling was on read,
+ * and `memory_write` could put arbitrarily large text on disk.
+ */
+export const DEFAULT_MAX_MEMORY_BODY_BYTES = DEFAULT_MAX_MEMORY_BYTES_PER_FILE * 2;
+
+/**
+ * Max characters of a memory `description` — the only variable-length field of an index line.
+ *
+ * Without it one long description could consume the whole `MEMORY.md` budget and hide every other
+ * memory behind the index byte cap.
+ */
+export const DEFAULT_MAX_MEMORY_DESCRIPTION_CHARS = 200;
+
+/**
+ * Max UTF-8 bytes of the selection manifest sent to the LLM each turn.
+ *
+ * The manifest lists every candidate, so it grew with the store while the number of slots it feeds
+ * stayed fixed: past this budget the candidates are ordered (importance, then newest) and the tail is
+ * dropped with a marker line naming how many were not shown. Unbounded, it was paid on every turn of
+ * every session.
+ */
+export const DEFAULT_MAX_MANIFEST_BYTES = 8 * 1024; // 8 KB
+
+/**
+ * Importance assumed for a memory that declares none.
+ *
+ * ONE definition: retrieval ranking and consolidation eviction both fall back to it, and they used to
+ * disagree (0.5 in the evictor, "no weight" in the ranking).
+ */
+export const DEFAULT_MEMORY_IMPORTANCE = 0.5;
+
 // ============================================================================
 // Ports used by the memory queries (the extension's `ctx.llm`)
 // ============================================================================
@@ -165,4 +201,8 @@ export interface MemoryManagerConfig {
   maxIndexLines?: number;
   /** Max bytes in MEMORY.md index. Default: 25KB */
   maxIndexBytes?: number;
+  /** Max UTF-8 bytes of one memory body written to disk. Default: 8KB */
+  maxBodyBytes?: number;
+  /** Max characters of a memory description (one index line). Default: 200 */
+  maxDescriptionChars?: number;
 }

@@ -246,6 +246,9 @@ creating a duplicate (check memory_list first).`,
       outputSchema: z.object({
         filename: z.string(),
         ok: z.boolean(),
+        // True when the write boundary clamped the body or the description: the model should know
+        // that the tail it sent is not on disk.
+        truncated: z.boolean(),
       }),
       execute: async (input) => {
         const { name, type, description, body } = (input ?? {}) as {
@@ -254,17 +257,20 @@ creating a duplicate (check memory_list first).`,
           description?: string;
           body?: string;
         };
-        const filename = await memoryManager.writeMemory(
+        const { filename, truncated } = await memoryManager.writeMemory(
           String(name),
           String(type) as "user" | "feedback" | "project" | "reference",
           String(description),
           String(body)
         );
-        return { filename, ok: true };
+        return { filename, ok: true, truncated };
       },
       toModelOutput({ output }) {
         if (isProjectedModelContent(output)) return output;
-        return `Memory saved to ${(output as { filename: string }).filename}.`;
+        const { filename, truncated } = output as { filename: string; truncated?: boolean };
+        return truncated
+          ? `Memory saved to ${filename} (clamped to the write limit — the stored body or description is shorter than what was sent).`
+          : `Memory saved to ${filename}.`;
       },
     });
   }

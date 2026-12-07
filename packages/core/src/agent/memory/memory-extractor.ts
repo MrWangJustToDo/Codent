@@ -25,7 +25,7 @@ import { runSideTextQuery } from "../../models/adapter/side-text-query.js";
 import { extractTextFromContent } from "../../utils/message-content.js";
 
 import { isExpiredMemory } from "./memory-expiry.js";
-import { DEFAULT_HARD_MAX_MEMORIES, memoryTypeSchema } from "./types.js";
+import { DEFAULT_HARD_MAX_MEMORIES, DEFAULT_MEMORY_IMPORTANCE, memoryTypeSchema } from "./types.js";
 
 import type { MemoryManager } from "./memory-manager.js";
 import type { Memory } from "./types.js";
@@ -504,7 +504,7 @@ async function llmConsolidate(
   // what the delete step below must compare against).
   const writtenFilenames = new Set<string>();
   for (const merge of merged) {
-    const filename = await memoryManager.writeMemory(merge.name, merge.type, merge.description, merge.body, {
+    const { filename } = await memoryManager.writeMemory(merge.name, merge.type, merge.description, merge.body, {
       importance: merge.importance,
       expiresAt: merge.expiresAt,
     });
@@ -539,14 +539,14 @@ async function evictOldest(memories: Memory[], memoryManager: MemoryManager): Pr
 
   const now = Date.now();
 
-  // Sort: expired first, then by importance (ascending, unset treated as 0.5), then oldest.
+  // Sort: expired first, then by importance (ascending, unset uses the shared default), then oldest.
   const sorted = [...memories].sort((a, b) => {
     const aExpired = isExpiredMemory(a, now) ? 1 : 0;
     const bExpired = isExpiredMemory(b, now) ? 1 : 0;
     if (aExpired !== bExpired) return bExpired - aExpired;
 
-    const ia = typeof a.importance === "number" ? a.importance : 0.5;
-    const ib = typeof b.importance === "number" ? b.importance : 0.5;
+    const ia = typeof a.importance === "number" ? a.importance : DEFAULT_MEMORY_IMPORTANCE;
+    const ib = typeof b.importance === "number" ? b.importance : DEFAULT_MEMORY_IMPORTANCE;
     if (ia !== ib) return ia - ib;
 
     const ta = a.updatedAt ?? a.createdAt ?? "";

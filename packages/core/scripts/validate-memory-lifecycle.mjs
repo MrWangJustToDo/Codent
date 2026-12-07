@@ -85,7 +85,7 @@ registerCoreEnv({
 const manager = new MemoryManager({ rootPath: root });
 await manager.initialize();
 
-const file = await manager.writeMemory(
+const { filename: file } = await manager.writeMemory(
   "user-prefers-tabs",
   "user",
   "Prefers tabs over spaces",

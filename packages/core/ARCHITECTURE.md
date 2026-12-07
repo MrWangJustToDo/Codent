@@ -960,7 +960,22 @@ what cannot carry it ("completed" while memories are still being written). Same 
 terminal compaction results; the payloads are one-shot facts (`status` + counts), so no retained
 slot is involved and a host that joins mid-query only misses a seconds-long indicator.
 
-### 7.3 Per-iteration injection
+### 7.3 Write and read boundaries
+
+Every variable-length field on the memory plane has a cap, and each cap names what it hid: a silent cut
+leaves a file on disk that the model can no longer reach, which is the one failure the index exists to
+prevent.
+
+| Boundary | Cap | Behaviour |
+|---|---|---|
+| `writeMemory` body | `DEFAULT_MAX_MEMORY_BODY_BYTES` (2× the injection cap) | clamped on a line boundary with an in-file `[truncated: …]` marker; `writeMemory` returns `{ filename, truncated }` so `memory_write` can tell the model the tail was never stored |
+| `writeMemory` description | `DEFAULT_MAX_MEMORY_DESCRIPTION_CHARS` | clamped via `truncateText` before one line can own the whole index budget |
+| `MEMORY.md` | `DEFAULT_MAX_INDEX_LINES` / `DEFAULT_MAX_INDEX_BYTES` | whole entries only (a half line is an unresolvable link), plus `- … +N more (memory_list shows the rest)` |
+| selector manifest (§7.2) | `DEFAULT_MAX_MANIFEST_BYTES` (8 KB) | candidates ordered by importance (`DEFAULT_MEMORY_IMPORTANCE` when a memory declares none) then newest; the tail is dropped with `… +N more not shown` and one `info` line in `.agents/logs/agent.log` |
+
+Validate: `validate:memory-boundaries` (body/description clamps, both index caps, manifest budget).
+
+### 7.4 Per-iteration injection
 
 **`turn-context-middleware`** (runs `onConfig`, after compaction):
 
@@ -1058,14 +1073,14 @@ from `SUBAGENT_ALLOWED_KINDS`. There is no separate transcript archive: the whol
 | `openai` (and other Chat Completions) | `prompt_cache_key` = session id (or agent id), merged into `modelOptions`                                                                       |
 | all                                   | Tools sorted by name before each request (`toolsToArray` + middleware)                                                                          |
 
-### 7.4 Commit surfaced memories
+### 7.5 Commit surfaced memories
 
 The extension observes `message:start` and, on the turn's first assistant message
 (`firstOutput === true`, `event.agentId === ctx.agentId`), moves the pending filenames into
 `alreadySurfaced` so they are not re-injected in the same session. A turn aborted before any
 assistant message never consumes the set.
 
-### 7.5 Post-run extraction & consolidation
+### 7.6 Post-run extraction & consolidation
 
 **`MemoryService.runExtraction`** — async, fire-and-forget from `finalizeRun` when `reason === "finished"`:
 

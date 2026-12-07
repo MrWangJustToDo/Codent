@@ -23,7 +23,7 @@
 import { z } from "zod";
 
 import { getEnv, type ResolvedCoreEnv } from "../../env";
-import { truncateToUtf8Bytes } from "../../utils/bytes.js";
+import { truncateToUtf8Bytes, utf8ByteLength } from "../../utils/bytes.js";
 import { splitDisplayLines } from "../../utils/display-lines.js";
 import { errorMessage } from "../../utils/errors.js";
 import { extractTextFromContent } from "../../utils/message-content.js";
@@ -31,10 +31,12 @@ import { formatSectionTag, isContextText } from "../turn-context/turn-context-me
 
 import { isExpiredMemory } from "./memory-expiry.js";
 import {
+  DEFAULT_MAX_MANIFEST_BYTES,
   DEFAULT_MAX_MEMORY_BYTES_PER_FILE,
   DEFAULT_MAX_MEMORY_LINES_PER_FILE,
   DEFAULT_MAX_RELEVANT_MEMORIES,
   DEFAULT_MAX_SESSION_MEMORY_BYTES,
+  DEFAULT_MEMORY_IMPORTANCE,
 } from "./types.js";
 
 import type { MemoryManager } from "./memory-manager.js";
@@ -58,6 +60,8 @@ export interface FindRelevantMemoriesOptions {
   maxBytesPerFile?: number;
   maxLinesPerFile?: number;
   maxSessionBytes?: number;
+  /** Byte budget for the candidate manifest handed to the selector (see {@link formatManifest}). */
+  maxManifestBytes?: number;
 }
 
 // ============================================================================
@@ -181,16 +185,69 @@ const SELECTION_SCHEMA = z.preprocess(unwrapSingleKeyWrapper, SELECTION_RESULT) 
 /**
  * Format a memory catalog for the LLM selector.
  * Each line: `[type] filename (timestamp) [importance]: description`
+ *
+ * Ordered by importance then recency, and cut at `maxBytes`: the manifest listed every candidate,
+ * so its size grew with the store while the selector still had the same handful of slots — past the
+ * budget the tail was pure cost. The order makes the cut meaningful (the highest-weighted, newest
+ * memories are the ones kept) and deterministic, and the marker tells the model that entries exist
+ * beyond what it can see, so it can ask for `memory_list` instead of assuming the list is complete.
  */
-function formatManifest(memories: Memory[]): string {
-  return memories
-    .map((m) => {
-      const ts = m.updatedAt ?? m.createdAt ?? "";
-      const tsLabel = ts ? ` (${ts})` : "";
-      const imp = typeof m.importance === "number" ? ` [imp:${m.importance}]` : "";
-      return `[${m.type}] ${m.filename}${tsLabel}${imp}: ${m.description}`;
-    })
-    .join("\n");
+function formatManifest(
+  memories: Memory[],
+  maxBytes: number = DEFAULT_MAX_MANIFEST_BYTES,
+  byteLength: (value: string) => number = utf8ByteLength
+): string {
+  const ordered = orderForManifest(memories);
+  const lines = ordered.map(manifestLine);
+
+  // Always keep the first line, even when it alone busts the budget: a manifest with no candidate
+  // tells the selector nothing, and this is the highest-ranked one.
+  let keep = 0;
+  let used = 0;
+  while (keep < lines.length) {
+    const cost = byteLength(lines[keep]) + 1;
+    if (keep > 0 && used + cost > maxBytes) break;
+    used += cost;
+    keep += 1;
+  }
+
+  let omitted = lines.length - keep;
+  const render = (): string => {
+    const kept = lines.slice(0, keep);
+    if (omitted > 0) kept.push(`… +${omitted} more not shown (memory_list shows the rest)`);
+    return kept.join("\n");
+  };
+
+  let manifest = render();
+  // The marker's own bytes can push the result past the budget; drop entries until it fits.
+  while (keep > 1 && byteLength(manifest) > maxBytes) {
+    keep -= 1;
+    omitted += 1;
+    manifest = render();
+  }
+  return manifest;
+}
+
+function manifestLine(m: Memory): string {
+  const ts = m.updatedAt ?? m.createdAt ?? "";
+  const tsLabel = ts ? ` (${ts})` : "";
+  const imp = typeof m.importance === "number" ? ` [imp:${m.importance}]` : "";
+  return `[${m.type}] ${m.filename}${tsLabel}${imp}: ${m.description}`;
+}
+
+/** Importance first, then newest, then filename — a total order, so the cut is reproducible. */
+function orderForManifest(memories: Memory[]): Memory[] {
+  const timeOf = (m: Memory): number => {
+    const ts = m.updatedAt ?? m.createdAt;
+    const ms = ts ? Date.parse(ts) : Number.NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  return [...memories].sort(
+    (a, b) =>
+      (b.importance ?? DEFAULT_MEMORY_IMPORTANCE) - (a.importance ?? DEFAULT_MEMORY_IMPORTANCE) ||
+      timeOf(b) - timeOf(a) ||
+      (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0)
+  );
 }
 
 // ============================================================================
@@ -371,6 +428,7 @@ export async function findRelevantMemories(
     maxBytesPerFile = DEFAULT_MAX_MEMORY_BYTES_PER_FILE,
     maxLinesPerFile = DEFAULT_MAX_MEMORY_LINES_PER_FILE,
     maxSessionBytes = DEFAULT_MAX_SESSION_MEMORY_BYTES,
+    maxManifestBytes = DEFAULT_MAX_MANIFEST_BYTES,
   } = options;
 
   const allMemories = await memoryManager.listMemories();
@@ -384,7 +442,12 @@ export async function findRelevantMemories(
     return [];
   }
 
-  const manifest = formatManifest(candidates);
+  const manifest = formatManifest(candidates, maxManifestBytes, (value) => resolvedEnv.byteLength(value, "utf-8"));
+  if (candidates.length > 1 && manifest.includes("not shown")) {
+    // One line per truncated turn: a store that outgrew the budget must be visible in the log, or
+    // "the selector keeps missing memory X" has no trace to explain it.
+    logger?.info(`Selection manifest truncated (${candidates.length} candidates, ${maxManifestBytes} bytes)`);
+  }
 
   // Select relevant filenames — LLM with keyword fallback on throw or empty result
   let selectedFilenames: string[];
