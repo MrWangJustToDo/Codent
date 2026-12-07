@@ -169,4 +169,12 @@ export const ENTRIES = [
   // switch is asserted through `setTheme` rather than by calling `applyColorPalette` directly —
   // the point of the test is that consumers repaint, which needs the real store.
   "src/hooks/use-theme.ts",
+  // Emitted for `test/memory-activity.test.mjs`: the status line's memory segment (which
+  // `memory:*` statuses are in-flight, which settle into a note, which are ignored outright) and
+  // its label are policy, and the "ignored" half is only observable as reference identity — a
+  // frame cannot show a repaint that did not happen.
+  "src/utils/memory-activity.ts",
+  // Emitted for `test/footer-status-line.test.mjs`: the status wording, its tone and which statuses
+  // a live retry silences are the footer's contract, and none of it needs a terminal to assert.
+  "src/utils/agent-status.ts",
 ];

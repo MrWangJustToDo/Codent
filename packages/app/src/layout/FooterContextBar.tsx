@@ -8,9 +8,10 @@ import { useRetryTicker } from "../hooks/use-retry-ticker.js";
 import { useSize } from "../hooks/use-size.js";
 import { useUserInput } from "../hooks/use-user-input.js";
 import { COLORS } from "../theme/colors.js";
-import { formatDuration } from "../utils/format.js";
 import { approvalKeysHint, busyQueueHint, freeformSubmitHint, selectListHint } from "../utils/keyboard-labels.js";
 import { formatRetryStatus } from "../utils/retry-status.js";
+
+import { FooterAgentStatus } from "./FooterAgentStatus.js";
 
 import type { AgentRetryState, AgentStatus } from "@codent/core";
 
@@ -28,6 +29,9 @@ const RetryStatus = ({ retry }: { retry: AgentRetryState }) => {
  * Context info bar above the input — shows status, shortcuts, queue counts and
  * inline errors. Subscribes to the session `state` channel so duration / retry /
  * error from the live snapshot stay fresh.
+ *
+ * The run status and the memory activity are ONE line (see `FooterAgentStatus`): memory work
+ * overlaps the run status in time, so two marks side by side would read as two activities.
  */
 export const FooterContextBar = ({
   status,
@@ -88,43 +92,8 @@ export const FooterContextBar = ({
     <Box flexDirection="column" paddingX={1} gap={0}>
       <Box gap={2}>
         <Box gap={2} flexShrink={0} height={1}>
-          {/* Status indicator */}
-          {status === "running" && (!retry || retry.strategy === "reactive_compact") && <Spinner text="Running..." />}
-          {status === "thinking" && (!retry || retry.strategy === "reactive_compact") && <Spinner text="Thinking..." />}
-          {status === "responding" && (!retry || retry.strategy === "reactive_compact") && (
-            <Spinner text="Responding..." />
-          )}
-          {status === "awaiting_user" && (
-            <Text color={COLORS.primary} bold>
-              Waiting
-            </Text>
-          )}
-          {status === "compacting" && <Spinner text="Compacting..." />}
-          {status === "completed" && (
-            <Text color={COLORS.success}>
-              {`Completed${lastRunDurationMs > 0 ? ` in ${formatDuration(lastRunDurationMs)}` : ""}`}
-            </Text>
-          )}
-          {status === "aborted" && (
-            <Text color={COLORS.muted} dimColor>
-              Aborted
-            </Text>
-          )}
-          {status === "waiting" && (
-            <Text color={COLORS.warning} bold>
-              Waiting
-            </Text>
-          )}
-          {status === "idle" && (
-            <Text color={COLORS.muted} dimColor>
-              Ready
-            </Text>
-          )}
-          {status === "error" && (
-            <Text color={COLORS.danger} wrap="truncate-end">
-              {error}
-            </Text>
-          )}
+          {/* Run status + memory activity, one line. */}
+          <FooterAgentStatus status={status} error={error} lastRunDurationMs={lastRunDurationMs} retry={retry} />
 
           {/* LLM retry visibility — attempt counts + triggering error. Hidden for
               terminal statuses and for the interactive pauses (a stale retry must

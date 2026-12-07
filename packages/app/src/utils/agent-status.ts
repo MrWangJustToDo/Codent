@@ -1,6 +1,8 @@
 import { isBusyStatus } from "@codent/core";
 
-import type { AgentStatus } from "@codent/core";
+import { formatDuration } from "./format.js";
+
+import type { AgentRetryState, AgentStatus } from "@codent/core";
 
 /**
  * Whether the agent is actively working rather than idle, paused or waiting on the user.
@@ -57,5 +59,76 @@ export function agentActivity(status: AgentStatus): AgentActivity | null {
     case "error":
     case "aborted":
       return null;
+  }
+}
+
+// ============================================================================
+// Footer status line
+// ============================================================================
+
+/** Semantic tone of one status segment; the render layer maps it to the palette AT RENDER TIME. */
+export type StatusTone = "success" | "warning" | "danger" | "primary" | "muted";
+
+/** One run-status mark, as the footer's status line draws it. */
+export interface AgentStatusDisplay {
+  text: string;
+  tone: StatusTone;
+  /** The mark itself is in flight — the line renders through the shared `Spinner`. */
+  spinning: boolean;
+  dim?: boolean;
+  bold?: boolean;
+}
+
+export interface AgentStatusDisplayInput {
+  status: AgentStatus;
+  /** Last error text (session error, falling back to the input error). */
+  error: string;
+  /** Duration of the last stream; `0` when there is none to report. */
+  lastRunDurationMs: number;
+  /** A recoverable LLM failure is being retried (see `AgentRetryState`). */
+  retry?: AgentRetryState | null;
+}
+
+/**
+ * What the footer's status cluster says for the current agent status, or `null` when the line is
+ * deliberately silent.
+ *
+ * `null` has exactly one cause: a live retry owns the line. `RetryStatus` renders its own spinner
+ * and countdown there, and two spinners side by side read as two competing activities — so the
+ * status mark steps aside, EXCEPT for a `reactive_compact` retry: that one compacts *inside* the
+ * run, and hiding the mark left the line with only backoff text while the agent was still running.
+ *
+ * The switch is exhaustive with no `default`, so a new `AgentStatus` member fails to compile here
+ * instead of silently rendering nothing (the same rule as {@link agentActivity}).
+ */
+export function resolveAgentStatusDisplay(input: AgentStatusDisplayInput): AgentStatusDisplay | null {
+  const { status, error, lastRunDurationMs, retry } = input;
+  const retryOwnsLine = retry !== undefined && retry !== null && retry.strategy !== "reactive_compact";
+
+  switch (status) {
+    case "running":
+      return retryOwnsLine ? null : { text: "Running...", tone: "primary", spinning: true };
+    case "thinking":
+      return retryOwnsLine ? null : { text: "Thinking...", tone: "primary", spinning: true };
+    case "responding":
+      return retryOwnsLine ? null : { text: "Responding...", tone: "primary", spinning: true };
+    case "compacting":
+      return { text: "Compacting...", tone: "primary", spinning: true };
+    case "awaiting_user":
+      return { text: "Waiting", tone: "primary", bold: true, spinning: false };
+    case "waiting":
+      return { text: "Waiting", tone: "warning", bold: true, spinning: false };
+    case "completed":
+      return {
+        text: `Completed${lastRunDurationMs > 0 ? ` in ${formatDuration(lastRunDurationMs)}` : ""}`,
+        tone: "success",
+        spinning: false,
+      };
+    case "aborted":
+      return { text: "Aborted", tone: "muted", dim: true, spinning: false };
+    case "idle":
+      return { text: "Ready", tone: "muted", dim: true, spinning: false };
+    case "error":
+      return { text: error, tone: "danger", spinning: false };
   }
 }
