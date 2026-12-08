@@ -194,6 +194,10 @@ export function finalizeManagedAgentRun(
     });
   }
   const cause = host.run.getAbortReason?.();
+  // One emission, and it IS the hook surface: a configured `agent:stop` / `subagent:stop` hook is an
+  // extension OBSERVER of this event, not a second dispatch from here. The envelope already carries
+  // `agentId` / `parentId`, so a root's hook can tell its own stop from a child's (child scopes
+  // up-flow) — which is exactly what separates the two config points.
   host.emitEvent("agent:stop", {
     outcome: reason,
     ...(cause ? { cause } : {}),

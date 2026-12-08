@@ -484,12 +484,53 @@ export {
   parseStringifiedMultimodalContent,
   isStringifiedMultimodalContentParts,
 } from "../agent/media/repair-stringified-multimodal.js";
+export { emitPromptSubmitHook } from "../agent/extension/prompt-submit-hook.js";
+export {
+  STATIC_INTERCEPTOR_HOOKS,
+  TOOL_INTERCEPTOR_FAMILIES,
+} from "../agent/extension/interceptor-hooks.js";
+export { createHooksExtension, HOOKS_EXTENSION_ID } from "../agent/hooks/extension.js";
+export {
+  hooksFor,
+  loadHooksConfig,
+  PROJECT_HOOKS_PATH,
+  resolveHook,
+  USER_HOOKS_PATH,
+} from "../agent/hooks/config.js";
+export {
+  buildHookEnv,
+  buildHookPayload,
+  formatHookNote,
+  HOOK_NOTE_FIELD,
+  hookApplies,
+  matchesToolPattern,
+  serializeHookPayload,
+  workspaceRelativePath,
+} from "../agent/hooks/payload.js";
+export {
+  describeHookProblems,
+  hookFailurePolicy,
+  hookTimeoutMs,
+  compactionKindFromEvent,
+  hooksFileSchema,
+  HOOK_EVENTS,
+  OBSERVER_HOOK_POINTS,
+  OBSERVER_HOOK_SOURCES,
+  HOOK_DEFAULT_TIMEOUT_MS,
+  HOOK_GATE_MAX_TIMEOUT_MS,
+  HOOK_MAX_TIMEOUT_MS,
+  HOOK_PAYLOAD_MAX_BYTES,
+} from "../agent/hooks/types.js";
 export { createLspExtension } from "../agent/lsp";
 export { DEFAULT_DISABLED_LSP_TOOLS } from "../agent/lsp";
 export { LspManager } from "../agent/lsp/lsp-manager.js";
 export { findLombokJar } from "../agent/lsp/lombok.js";
 export { applyDiagnosticsToToolAfterPayload } from "../agent/lsp/shared/apply-tool-diagnostics.js";
-export { extractToolPath, parseToolCallArgs } from "../agent/lsp/shared/parse-tool-args.js";
+export {
+  extractToolCommand,
+  extractToolPath,
+  parseToolCallArgs,
+} from "../utils/parse-tool-arguments.js";
 export { insertDot, shouldSyntheticTrigger } from "../agent/lsp/shared/synthetic-dot.js";
 export {
   DIAGNOSTIC_SETTLE_DELAY_MS,

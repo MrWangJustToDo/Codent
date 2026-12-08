@@ -84,7 +84,7 @@ function toManagedConfig(options: AgentSessionCreateOptions): ManagedAgentConfig
   const { builtins, continueSession: _continueSession, resumeSessionId: _resumeSessionId, ...forwarded } = options;
   // `undefined` inside the alias group means "keep the built-in default", not "set undefined" —
   // spreading it directly would overwrite a `false` that a runtime default merged in.
-  const { lsp, skills, memory, mcp, codeMode, computerUse, commitAttribution } = builtins ?? {};
+  const { lsp, skills, memory, mcp, codeMode, computerUse, commitAttribution, hooks } = builtins ?? {};
   return {
     ...forwarded,
     // `AgentConfig` types this as required (the schema's `.default()` makes the parsed output
@@ -97,6 +97,7 @@ function toManagedConfig(options: AgentSessionCreateOptions): ManagedAgentConfig
     ...(codeMode !== undefined ? { codeMode } : {}),
     ...(computerUse !== undefined ? { computerUse } : {}),
     ...(commitAttribution !== undefined ? { commitAttribution } : {}),
+    ...(hooks !== undefined ? { hooks } : {}),
   };
 }
 

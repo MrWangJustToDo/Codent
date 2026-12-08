@@ -253,6 +253,28 @@ character. \`tool:before:*_command\` is refused, because a wildcard anywhere els
 An unknown hook name is refused at registration (the runtime logs a warning naming the valid hooks)
 rather than registering a handler that can never run.
 
+**Before writing an extension, check whether config already covers it.** If the user only wants to RUN
+a shell command at one of these points (format after an edit, lint before a commit, refuse a
+dangerous command, run tests when a turn ends), it is \`.agents/hooks.json\` — no extension, no loader
+flag, no rebuild:
+
+\`\`\`jsonc
+{ "version": 1, "hooks": [
+  { "event": "tool:after", "tools": ["edit_file", "write_file"], "paths": "\\.ts$",
+    "command": "pnpm exec prettier --write $CODENT_FILE" },
+  { "event": "tool:before", "commands": "^git commit", "onError": "deny",
+    "command": "pnpm -s lint", "timeoutMs": 10000 }
+] }
+\`\`\`
+
+Write an extension instead only when the hook must **read or rewrite the payload** (match on the
+parsed tool result, rewrite arguments, produce model-visible context) — the JSON surface can only
+observe, run a command, refuse a call (exit 2) and append a note.
+
+The rows below are the registerInterceptor surface. The last three (agent:stop,
+subagent:stop, compact:before) are **observer** points — subscribe with
+ctx.events.observe(type, handler), not registerInterceptor.
+
 | Hook | Payload / control |
 |---|---|
 | \`session:bootstrap\` | \`{ cwd, agentId, sessionId? }\` — awaited initialization hook, after bootstrap. |
@@ -261,6 +283,10 @@ rather than registering a handler that can never run.
 | \`tool:before:<name>\` | \`{ toolName, args, sessionId? }\` — \`sessionId\` is the disk session that owns the call (the parent session for a subagent) and is **omitted** when the host has no session store yet. Set \`event.skip = true\` to cancel (add \`event.reason\` to explain), or \`event.modifiedArgs = …\` to rewrite the arguments. The rewrite is **refused** for approval-gated tools and for \`task\`: their approval/safety decision (or the pre-forked child) was already made from the original arguments, so the call runs unchanged and the refusal is logged. |
 | \`tool:after:<name>\` | \`{ toolName, args, result, durationMs }\`. Set \`event.payload.modifiedResult = …\` to replace the result the model receives. |
 | \`tool:error:<name>\` | \`{ toolName, args, error }\`. Observe-only; use it to log or alert. |
+| \`prompt:submit\` | \`{ prompt, agentId, sessionId? }\` — a user message is about to be admitted. The ONE lifecycle veto: set \`event.skip = true\` (with \`event.reason\`) to refuse it. Fails OPEN on a throwing handler — unlike \`tool:before\` — because the message has not reached the transcript and a false block loses it for good. |
+| \`agent:stop\` | \`{ agentId, outcome, cause?, parentId?, sessionId? }\` — one settled turn, after the observer event of the same name. Observe-only, fire-and-forget: the turn is already over. |
+| \`subagent:stop\` | The same payload with \`parentId\` required, dispatched by a CHILD's finalize. In practice the root's observer receives it (extensions load for roots only). |
+| \`compact:before\` | \`{ agentId, kind, sessionId? }\` — a compaction was CLAIMED (a refused claim fires nothing). Observe-only, fire-and-forget; snapshots belong here, before the transcript is rewritten. |
 
 In all three per-tool hooks \`args\` is the **parsed** argument object (the same shape \`tool:before\`
 sees), not the raw JSON string. Only a truncated argument payload arrives as the original string —
@@ -275,7 +301,7 @@ similar-looking names, so mind which you want:
 |---|---|---|
 | Mode | async, ordered, awaited | sync, fire-and-forget |
 | Can change the run | yes — cancel, rewrite args, replace a result | no — read-only |
-| Names | the six hook names above | the agent's observer events (\`llm:response\`, \`subagent:completed\`, \`session:usage\`, …) |
+| Names | the interceptor names above | the agent's observer events (\`llm:response\`, \`subagent:completed\`, \`session:usage\`, …) |
 
 \`\`\`js
 const off = ctx.events.observe("llm:response", (event) => {
@@ -420,7 +446,7 @@ ctx.z                      // the host's zod — always use this, never \`import
 ctx.logger.info("…")       // / .warn / .error → the agent log
 ctx.registerFlush(async () => { await saveState(); })  // awaited before teardown releases resources
 ctx.registerExitFlush(() => saveStateSync())           // sync, for process exit / crash
-ctx.events.on("session:bootstrap", handler)            // intercept (the six hook names)
+ctx.events.on("session:bootstrap", handler)            // intercept (the interceptor hook names)
 ctx.events.observe("llm:response", handler)        // observe (observer events)
 ctx.events.retained("session:usage")               // current retained value
 \`\`\`

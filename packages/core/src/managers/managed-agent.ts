@@ -62,6 +62,7 @@ import { WireProjectionCache } from "../agent/compaction/wire-projection-cache.j
 import { projectWireFromChannel } from "../agent/compaction/wire-projection.js";
 import { readExtensionSummary } from "../agent/extension/extension-summary.js";
 import { scopeExtensionOwnerId } from "../agent/extension/owner-id.js";
+import { emitPromptSubmitHook } from "../agent/extension/prompt-submit-hook.js";
 import {
   emitToolBeforeHook,
   ToolBeforeHookLedger,
@@ -173,12 +174,14 @@ import type {
   ExtensionRunner,
   ExtensionToolDefinition,
 } from "../agent/extension";
+import type { PromptSubmitVerdict } from "../agent/extension/prompt-submit-hook.js";
 import type {
   ExtensionContext,
   ExtensionLlmRequest,
   ExtensionLlmResult,
   ExtensionRuntimeAccess,
 } from "../agent/extension/types.js";
+import type { HooksExtensionOptions } from "../agent/hooks/extension.js";
 import type { LspExtensionConfig } from "../agent/lsp";
 import type { LspManager } from "../agent/lsp/lsp-manager.js";
 import type { McpElicitHook, McpExtensionConfig, McpServerConfig } from "../agent/mcp";
@@ -368,6 +371,21 @@ export type ManagedAgentConfig<T = ManagedAgent> = AgentConfig & {
    * policy, not a technical requirement).
    */
   commitAttribution?: boolean;
+  /**
+   * Enable the built-in hooks extension (default: true). It reads `.agents/hooks.json` (plus the
+   * user-level `~/.codent/hooks.json`) and turns each entry into the interceptor it describes, so a
+   * user can run a formatter after an edit, a linter before a commit, or refuse a dangerous command
+   * without writing an extension.
+   *
+   * Set to `false` for a host that must not execute repo-controlled commands; pass
+   * `{ path }` to add a config file the CoreEnv can read (on the Node host: the workspace, `~/.agents`,
+   * or the read-only `~/.codent`).
+   *
+   * **Root agent only.** Extensions load for roots (`bootstrapRoot`), so a subagent's tool calls are
+   * NOT gated by hooks — the config is inherited into the child for completeness, but nothing there
+   * reads it.
+   */
+  hooks?: boolean | HooksExtensionOptions;
   /**
    * Extension model access limits (`ctx.llm`).
    *
@@ -3037,6 +3055,24 @@ export class ManagedAgent {
 
   getToolBeforeHooks(): ToolBeforeHookLedger {
     return this.toolBeforeHooks;
+  }
+
+  /**
+   * `prompt:submit` — the veto a hook gets over a user message (see
+   * `agent/extension/prompt-submit-hook.ts`).
+   *
+   * The identity (`agentId` / `sessionId`) is folded in here because no controller owns both. A host
+   * without extensions has no runner, and a subagent has none either — extensions load for roots — so
+   * it resolves to "no verdict", which admits the message.
+   */
+  async runPromptSubmitHook(input: { prompt: string }): Promise<PromptSubmitVerdict> {
+    const runner = this.getExtensionRunner();
+    if (!runner) return { skip: false };
+    return emitPromptSubmitHook(runner, {
+      prompt: input.prompt,
+      agentId: this.id,
+      ...(this.getEventSessionId() ? { sessionId: this.getEventSessionId() } : {}),
+    });
   }
 
   /**

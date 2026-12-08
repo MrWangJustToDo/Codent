@@ -185,6 +185,10 @@ export class CompactionController {
         ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
       });
     }
+    // No hook dispatch here. `compaction:<kind>-start` is emitted above, and a configured
+    // `compact:before` hook is an OBSERVER of that event (`agent/hooks/extension.ts`): the moment was
+    // already being published, so a hook subscribes to it instead of this controller knowing hooks
+    // exist. The claim is what the event reports — a refused claim emits nothing, so nothing fires.
     return lease;
   }
 

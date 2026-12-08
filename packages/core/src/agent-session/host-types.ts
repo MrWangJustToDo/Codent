@@ -10,6 +10,7 @@
  */
 
 import type { AgentSession, DiskSessionId } from "./types.js";
+import type { HooksExtensionOptions } from "../agent/hooks/extension.js";
 import type { SessionMeta } from "../agent/persistence/types.js";
 import type { CoreEnv } from "../env";
 import type { ManagedAgentConfig } from "../managers/managed-agent.js";
@@ -38,6 +39,7 @@ export interface AgentSessionBuiltins {
   codeMode?: boolean;
   computerUse?: boolean;
   commitAttribution?: boolean;
+  hooks?: boolean | HooksExtensionOptions;
 }
 
 /**

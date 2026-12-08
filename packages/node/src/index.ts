@@ -240,9 +240,14 @@ export function createNodeEnv(options: CreateNodeEnvOptions): CoreEnv {
   const { rootPath } = options;
   const useOsSandbox = resolveLocalEnvironmentMode(options) === "os";
   const homeAgents = path.join(os.homedir(), AGENT_DATA_DIR);
+  const homeCodent = path.join(os.homedir(), ".codent");
   const { filesystem, resolvePath } = createNativeFilesystem(rootPath, {
-    // Allow reading user-global skills / extensions under ~/.agents
+    // `~/.agents` is an extra root (readable and writable, as before): user-global skills and
+    // extensions live there. `~/.codent` is a READ-ONLY root — it holds the user-level hooks config,
+    // and a `hooks.json` the agent could write is command execution that survives into the next
+    // session.
     extraReadRoots: [homeAgents],
+    readOnlyRoots: [homeCodent],
   });
 
   // Probed once, at env creation, so "can this host drive a screen?" has one answer for the whole

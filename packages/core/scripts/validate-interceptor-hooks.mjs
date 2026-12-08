@@ -19,6 +19,7 @@ const valid = [
   "before_agent_start",
   "session:bootstrap",
   "session:shutdown",
+  "prompt:submit",
   "tool:before:run_command",
   "tool:before:*",
   "tool:before:run_*",
@@ -32,6 +33,19 @@ for (const hook of valid) {
   // least one concrete name. `interceptorMatches` is the only matcher, so it is the oracle here.
   const probe = hook.endsWith("*") ? `${hook.slice(0, -1)}probe_tool` : hook;
   assert.equal(interceptorMatches(hook, probe), true, `"${hook}" is accepted and must match "${probe}"`);
+}
+
+// `agent:stop` / `subagent:stop` / `compact:before` are deliberately absent from `valid`: they are
+// config points backed by events the run already emits (`validate:hooks-config` pins that mapping),
+// not interceptor names. Registering them here would be the parallel mechanism this design removes.
+const observationOnly = ["agent:stop", "subagent:stop", "compact:before"];
+
+for (const hook of observationOnly) {
+  assert.equal(
+    isInterceptorHook(hook),
+    false,
+    `"${hook}" is observer-backed; an interceptor name for it would need a second dispatch call`
+  );
 }
 
 const invalid = [

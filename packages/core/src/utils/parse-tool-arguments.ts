@@ -52,3 +52,39 @@ export function parseToolArguments(raw: unknown): unknown {
 export function parseToolInput(part: { input?: unknown; arguments?: unknown }): unknown {
   return parseToolArguments(part.input ?? part.arguments);
 }
+
+// ============================================================================
+// Field projections
+// ============================================================================
+//
+// Two seams read a field out of the arguments and they are not both about LSP: `tool:after:*`
+// interceptors read `path`, and the hooks extension matches its `paths` / `commands` filters.
+// Built on the SAME parser for the reason above — a second one would let "truncated payload" and
+// "no path" disagree between the two callers.
+
+/** The arguments as a record, or `null` when they are not an object (arrays and scalars included). */
+export function parseToolCallArgs(args: unknown): Record<string, unknown> | null {
+  const parsed = parseToolArguments(args);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return null;
+}
+
+/** Extract a non-empty `path` field from raw tool args. */
+export function extractToolPath(args: unknown): string | undefined {
+  const path = parseToolCallArgs(args)?.path;
+  return typeof path === "string" && path.length > 0 ? path : undefined;
+}
+
+/**
+ * Extract a non-empty `command` field from raw tool args (`run_command` and friends).
+ *
+ * Its own function rather than a generic `extractToolString` because the field name belongs to that
+ * tool's input schema — a second spelling would let a hook silently stop matching when the field is
+ * renamed.
+ */
+export function extractToolCommand(args: unknown): string | undefined {
+  const command = parseToolCallArgs(args)?.command;
+  return typeof command === "string" && command.length > 0 ? command : undefined;
+}

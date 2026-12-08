@@ -78,7 +78,9 @@ const count = (events, type) => events.filter((event) => event === type).length;
     pumps += 1;
   };
 
-  chat.forceSubmit("hello");
+  // `forceSubmit` is async since `prompt:submit` gained a veto: the message must be admitted (and a
+  // hook may refuse it) before the pump it starts becomes observable.
+  await chat.forceSubmit("hello");
   await chat.runChain;
 
   assert.equal(pumps, 1, "the message still starts a turn");
@@ -120,7 +122,7 @@ const count = (events, type) => events.filter((event) => event === type).length;
     },
   ]);
 
-  chat.forceSubmit("next");
+  await chat.forceSubmit("next");
   await chat.runChain;
 
   assert.equal(count(events, "agent:abort"), 1, "the parked turn is interrupted once");
@@ -170,7 +172,7 @@ const count = (events, type) => events.filter((event) => event === type).length;
 
   events.length = 0;
   chat.pumpToolPhases = async () => {};
-  chat.forceSubmit("next");
+  await chat.forceSubmit("next");
   await chat.runChain;
 
   assert.equal(count(events, "agent:abort"), 0, "an idle force-submit does not abort a settled turn");

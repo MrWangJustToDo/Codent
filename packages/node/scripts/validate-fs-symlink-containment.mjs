@@ -12,7 +12,8 @@
  *      resolved) — including a DANGLING in-root symlink whose out-of-root target is only created by
  *      the write;
  *   4. a legitimate in-root read (real file, or a symlink pointing back inside the root) is NOT
- *      blocked.
+ *      blocked;
+ *   5. a `readOnlyRoots` extra root is readable but every write into it is rejected.
  *
  * Also exercises the symlinked-root case implicitly: `os.tmpdir()` is a symlink on some platforms
  * (macOS `/var` -> `/private/var`), so the root itself is realpathed before comparison.
@@ -131,6 +132,24 @@ try {
   await filesystem.writeFile(path.join("nested", "fresh.txt"), "fresh-content");
   assert.equal(await readFs(path.join(root, "nested", "fresh.txt"), "utf-8"), "fresh-content");
   console.log("ok  a new in-root write target is still allowed");
+
+  // ---- 4. A read-only extra root is readable but never writable ----
+  // The hooks layer reads `~/.codent/hooks.json`; that root must not be agent-writable, or the
+  // config becomes command execution the agent can install for the next session.
+  const readOnly = path.join(base, "read-only");
+  await mkdir(readOnly, { recursive: true });
+  await writeFs(path.join(readOnly, "hooks.json"), "{}", "utf-8");
+  const scoped = createNativeFilesystem(root, { readOnlyRoots: [readOnly] });
+  assert.equal(await scoped.filesystem.readFile(path.join(readOnly, "hooks.json")), "{}", "read-only root is readable");
+  await denied("read-only root direct write", () => scoped.filesystem.writeFile(path.join(readOnly, "x.json"), "{}"));
+  await denied("read-only root append", () => scoped.filesystem.appendFile(path.join(readOnly, "hooks.json"), "{}"));
+  await denied("read-only root mkdir", () => scoped.filesystem.mkdir(path.join(readOnly, "nested")));
+  await denied("read-only root remove", () => scoped.filesystem.remove(path.join(readOnly, "hooks.json")));
+  await denied("read-only root rename target", () =>
+    scoped.filesystem.rename(path.join(root, "nested", "fresh.txt"), path.join(readOnly, "moved.txt"))
+  );
+  await scoped.filesystem.writeFile(path.join("nested", "still-writable.txt"), "ok");
+  console.log("ok  a read-only extra root is readable and refuses every write");
 } finally {
   await rm(base, TEMP_RM_OPTIONS);
 }

@@ -16,6 +16,7 @@ import { createComputerUseExtension } from "../agent/computer-use/extension.js";
 import { ExtensionLoader, ExtensionRunner, getDefaultExtensionDirs } from "../agent/extension";
 import { markBuiltinExtension } from "../agent/extension/builtin-origin.js";
 import { readExtensionSummary } from "../agent/extension/extension-summary.js";
+import { createHooksExtension, HOOKS_EXTENSION_ID } from "../agent/hooks/extension.js";
 import { createJobsExtension } from "../agent/jobs/extension.js";
 import { createLspExtension } from "../agent/lsp";
 import { createMcpExtension, mcpConfigFromServers, type McpElicitHook, type McpExtensionConfig } from "../agent/mcp";
@@ -627,6 +628,25 @@ export class AgentBootstrap {
         this.extensionError("config", errorMessage(err), "codent-computer-use");
       }
     }
+    // Built-in hooks extension (enabled unless explicitly disabled). The config is read inside
+    // `activate` through the workspace's own `CoreEnv`, so a remote workspace loads the file that
+    // lives beside the files it will format — not the one on the client.
+    if (config.hooks !== false) {
+      try {
+        const hooksOptions = configObject(config.hooks);
+        recordExtensionResult(
+          report,
+          HOOKS_EXTENSION_ID,
+          await extensionRunner.loadExtension(
+            markBuiltinExtension(createHooksExtension(hooksOptions ? { ...hooksOptions } : {}))
+          )
+        );
+      } catch (err) {
+        recordExtensionError(report, HOOKS_EXTENSION_ID, err);
+        this.extensionError("config", errorMessage(err), HOOKS_EXTENSION_ID);
+      }
+    }
+
     // Built-in commit-attribution extension (enabled unless explicitly disabled). Pure turn-context
     // policy: no tools, no commands, no resources of its own, so it also cannot fail at activation.
     if (config.commitAttribution !== false) {

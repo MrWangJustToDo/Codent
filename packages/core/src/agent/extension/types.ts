@@ -35,6 +35,7 @@ export type {
   ModelCapabilityFlags,
 } from "./message-transform-types.js";
 export { MODEL_CAPABILITY_FLAGS, buildModelCapabilityFlags } from "./message-transform-types.js";
+export type { PromptSubmitEvent, PromptSubmitPayload } from "./lifecycle-event-types.js";
 
 // ============================================================================
 // Tool registration

@@ -160,6 +160,11 @@ const createBodySchema = z.object({
       // Same rule: a remote client's `commitAttribution: false` must reach the server's agent, or the
       // trailer is silently added to commits a host had turned off.
       commitAttribution: z.boolean().optional(),
+      // Hooks run repo-controlled shell commands, so only the ENABLE/DISABLE flag crosses the wire.
+      // `hooks.path` is deliberately not accepted: a client that could name the server's config file
+      // would gain command execution on the server that skips approval entirely — a strictly wider
+      // capability than the agent's own `run_command`, whose calls the client at least sees.
+      hooks: z.boolean().optional(),
     })
     .optional(),
   modelInfo: z.record(z.string(), z.unknown()).optional(),

@@ -49,6 +49,7 @@ import type { ToolCallRef } from "../../runtime-types/agent-event-payloads.js";
 import type { AgentChatHost } from "../../runtime-types/chat-host.js";
 import type { AgentManager } from "../../runtime-types/hosts.js";
 import type { QueuedMessageContent, QueuedMessagesSnapshot } from "../../runtime-types/session-payloads.js";
+import type { PromptSubmitVerdict } from "../extension/prompt-submit-hook.js";
 import type { SessionSaveReason } from "../persistence/session-sync-tracker.js";
 import type { ContentPart, UIMessage } from "@tanstack/ai";
 
@@ -111,6 +112,8 @@ export class AgentChatController {
   private runChain: Promise<void> = Promise.resolve();
   /** Currency token of the pump in flight — superseded/interrupted tokens go stale. */
   private currentToken: RunToken | null = null;
+  /** Why the last direct admission was refused, so the command receipt can name the hook. */
+  private promptRefusal: string | undefined;
   /** Nested-safe depth; reset only by the single interrupt owner (see interruptCurrentRun). */
   private pumpDepth = 0;
   /**
@@ -759,7 +762,7 @@ export class AgentChatController {
    * (manual compact, pending question) nothing is interrupted, so the message joins the FIFO behind
    * whatever was already queued.
    */
-  forceSubmit(content: string | ContentPart[]): boolean {
+  async forceSubmit(content: string | ContentPart[]): Promise<boolean> {
     assertNotCompactionSummaryInput(content);
     // A switch is unload → load. The message is about the session being left, so it is dropped
     // here — queueing it would either be cleared by the unload or delivered to a transcript the
@@ -776,12 +779,20 @@ export class AgentChatController {
       this.followUp(content);
       return true;
     }
+    // Gate the NEW message before the interrupt: a refusal must not also abort the run the user is
+    // watching (and the app restores the text). The `followUp` branch above is the documented
+    // "queued input is not gated yet" boundary.
+    const refusal = await this.admitPrompt(content);
+    if (refusal !== null) return false;
+    // The gate awaits a shell command; a switch that started in that window owns the transcript now.
+    // Re-check before writing (the same rule the pre-await `dropIfSwitching` enforced).
+    if (this.dropIfSwitching("force-submit")) return false;
     // Only a live run is interrupted. On an idle agent `interruptCurrentRun` emitted `agent:abort`
     // and finalized an "aborted" turn that never existed (`agent:stop` with no `turn:start`), which
     // inflates any consumer that counts runs by `agent:stop`.
     //
-    // Interrupt FIRST, then decide where the message goes: an approval wait is denied here (that is
-    // what force-submit means), while a client question is preserved by design.
+    // Interrupt after the gate, then decide where the message goes: an approval wait is denied here
+    // (that is what force-submit means), while a client question is preserved by design.
     if (this.isRunActive() || this.managed.run.isCurrentRunValid()) {
       this.interruptCurrentRun("force-submit", { keepQueue: true });
     }
@@ -825,6 +836,12 @@ export class AgentChatController {
       this.steer(content);
       return "queued";
     }
+    // Gate the incoming message BEFORE draining the older queue: a refusal must not leave those
+    // already-accepted messages in the transcript with no pump to answer them.
+    const refusal = await this.admitPrompt(content);
+    if (refusal !== null) return "dropped";
+    // The gate awaits a shell command; a switch that started in that window owns the transcript now.
+    if (this.dropIfSwitching("send")) return "dropped";
     // Only strips truncated/invalid leftover tools — never approval-responded / valid queues.
     // Settle them BEFORE releasing queued user text, or the message lands ahead of the tool result
     // it was written after.
@@ -1099,6 +1116,52 @@ export class AgentChatController {
    */
   private startRun(options: { continuesTurn?: boolean } = {}): void {
     void this.enqueueRunOnce(options).catch(() => undefined);
+  }
+
+  /**
+   * `prompt:submit` — the veto a config hook gets over a user message, before it reaches the
+   * transcript.
+   *
+   * Returns a refusal reason, or `null` to admit. Failure is FAIL-OPEN by contract
+   * (`agent/extension/interceptor-hook.ts`): a hook that crashed must not swallow what a human typed,
+   * and unlike a tool call nothing can replay it — the row would never exist.
+   *
+   * Boundary: this gates the two paths that write the message directly (`sendMessage`, `forceSubmit`).
+   * A message queued as a steer/follow-up is admitted later by a synchronous drain
+   * (`drainSteerIntoChannel` / `drainFollowUpIntoChannel`), which cannot await a hook; gating those
+   * belongs with an async drain (tracked, not silently covered).
+   */
+  private async admitPrompt(content: string | ContentPart[]): Promise<string | null> {
+    this.promptRefusal = undefined;
+    let verdict: PromptSubmitVerdict;
+    try {
+      verdict = await this.managed.runPromptSubmitHook({ prompt: queuedContentText(content) });
+    } catch (error) {
+      // Fail OPEN by contract: a broken hook surface must not swallow the user's message.
+      this.managed.emitDiagnostic?.("session", `prompt hook failed; admitting (${toError(error).message})`, {
+        level: "warn",
+      });
+      return null;
+    }
+    if (!verdict.skip) return null;
+    const reason = verdict.reason ?? "A prompt:submit hook refused this message.";
+    this.promptRefusal = reason;
+    this.managed.emitDiagnostic?.("session", `prompt blocked: ${reason}`);
+    this.managed.setError(reason);
+    return reason;
+  }
+
+  /**
+   * The reason the most recent direct admission was refused, consumed once.
+   *
+   * `sendMessage` returns `"dropped"` for both "session switching" and "a hook refused", and the
+   * command receipt must name the real cause instead of telling the user to retry a switch that is
+   * not happening.
+   */
+  consumePromptRefusal(): string | undefined {
+    const reason = this.promptRefusal;
+    this.promptRefusal = undefined;
+    return reason;
   }
 
   private drainSteerIntoChannel(): boolean {

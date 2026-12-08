@@ -190,6 +190,8 @@
     "validate:extension-disable-notice": "pnpm run build && node scripts/validate-extension-disable-notice.mjs",
     "validate:extension-ui-notices": "pnpm run build && node scripts/validate-extension-ui-notices.mjs",
     "validate:incomplete-tool-calls": "pnpm run build && node scripts/validate-incomplete-tool-calls.mjs",
+    "validate:hooks-config": "pnpm run build && node scripts/validate-hooks-config.mjs",
+    "validate:lifecycle-hooks": "pnpm run build && node scripts/validate-lifecycle-hooks.mjs",
     "validate:truncated-tool-call-settlement": "pnpm run build && node scripts/validate-truncated-tool-call-settlement.mjs",
     "validate:tool-compact": "pnpm run build && node scripts/validate-tool-compact.mjs",
     "validate:tool-denial-reason": "pnpm run build && node scripts/validate-tool-denial-reason.mjs",

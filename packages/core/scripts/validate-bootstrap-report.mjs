@@ -149,10 +149,17 @@ assert.deepEqual(
 
     const report = built.bootstrap.report;
     assert.ok(report, "root bootstrap returns a report");
-    // The two built-ins with no resource gate (Jobs, commit attribution) still load: every other
+    // The built-ins with no resource gate (Jobs, commit attribution) still load: every other
     // built-in above is switched off deliberately, so this count is the small, stable number.
-    assert.equal(report.extensions.attempted, 3, "Jobs + commit attribution (active) + config factory (failed)");
+    // `codent-hooks` is attempted too but reports itself inactive — this workspace has no
+    // `.agents/hooks.json`, and "configured nothing" is not "loaded and idle".
+    assert.equal(
+      report.extensions.attempted,
+      4,
+      "Jobs + commit attribution (active) + codent-hooks (inactive) + config factory (failed)"
+    );
     assert.equal(report.extensions.active, 2);
+    assert.equal(report.extensions.disabled, 1, "codent-hooks is inactive without a config file");
     assert.equal(report.extensions.failed, 1);
     assert.equal(report.extensions.failures[0].id, "config");
     assert.match(report.extensions.failures[0].error, /factory boom/);

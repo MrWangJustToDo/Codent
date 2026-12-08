@@ -1,8 +1,8 @@
+import { extractToolPath } from "../../utils/parse-tool-arguments.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 
 import { applyDiagnosticsToToolAfterPayload } from "./shared/apply-tool-diagnostics.js";
 import { MAX_AUTO_DIAGNOSTIC_LINES } from "./shared/constants.js";
-import { extractToolPath } from "./shared/parse-tool-args.js";
 import { AUTO_DIAG_SETTLE_POLL_MS, AUTO_DIAG_SETTLE_TIMEOUT_MS } from "./shared/timing.js";
 
 import type { FileSync } from "./file-sync.js";

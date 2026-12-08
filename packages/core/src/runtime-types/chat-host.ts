@@ -14,6 +14,7 @@ import type { ApprovalRequirement } from "../agent/approval/approval-requirement
 import type { ToolApprovalTable } from "../agent/approval/tool-approval-table.js";
 import type { CompactionController } from "../agent/compaction/compaction-controller.js";
 import type { ToolCompactCache } from "../agent/compaction/tool-compact/tool-compact-cache.js";
+import type { PromptSubmitVerdict } from "../agent/extension/prompt-submit-hook.js";
 import type { ToolBeforeHookOutcome } from "../agent/extension/tool-before-hook.js";
 import type { BackgroundWakeCause } from "../agent/jobs/background-work.js";
 import type { ModeState } from "../agent/mode/mode-state.js";
@@ -90,5 +91,14 @@ export interface AgentChatHost {
   markNextPreparePromptRowsEmitted(): void;
   maybeSaveSessionUIMessages(messages: UIMessage[], reason: SessionSaveReason): void;
   runToolBeforeHook(toolCallId: string, toolName: string, args: unknown): Promise<ToolBeforeHookOutcome>;
+  /**
+   * `prompt:submit` — the veto a hook gets over a user message, before it reaches the transcript.
+   *
+   * The same shape as `runToolBeforeHook` above and for the same reason: the loop needs an extension
+   * interceptor, so it asks the host by the name of the moment. Deliberately NOT a generic
+   * `dispatchHook(name, payload)`: a port that offers "dispatch any hook point" is a second authority
+   * on which points exist, and it lets a controller promise a hook the run does not emit.
+   */
+  runPromptSubmitHook(input: { prompt: string }): Promise<PromptSubmitVerdict>;
   wakeForBackgroundWork(cause?: BackgroundWakeCause): Promise<void>;
 }

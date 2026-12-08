@@ -9,6 +9,7 @@ export * from "./dev/dev-models.js";
 
 // Command safety (internal validation exports — not part of public API)
 export { analyzeCommand, createAnalysisContext } from "./agent/tools/builtin/shell/safety/command-analyzer.js";
+export { FileError } from "./env/types.js";
 export { isAbortError, isTimeoutError } from "./runtime-types/abort.js";
 export { createEpoch } from "./runtime-types/epoch.js";
 export { SessionLease } from "./agent/session/session-lease.js";

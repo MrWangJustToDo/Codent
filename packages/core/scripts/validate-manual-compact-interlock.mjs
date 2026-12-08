@@ -406,7 +406,9 @@ function observeRunEvents(events) {
     "a manual compaction is active work — it has no pump, which is exactly why the old test missed it"
   );
 
-  chat.forceSubmit("forced during compaction");
+  // `forceSubmit` is async (`prompt:submit` can veto), so awaiting it is also what makes the two
+  // assertions below meaningful: without the await they would pass before the interlock ran at all.
+  await chat.forceSubmit("forced during compaction");
 
   assert.equal(
     hasUserText(chat, "forced during compaction"),

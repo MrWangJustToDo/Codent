@@ -118,7 +118,10 @@ export async function dispatchLocalAgentSessionCommand(
         // `awaitTurn: false`: the command receipt is "accepted". The resumed pump streams over the
         // session channels; awaiting it here made a remote `POST /command` hang until the turn ended.
         const outcome = await chat.sendMessage(command.content, { awaitTurn: false });
-        if (outcome === "dropped") return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
+        if (outcome === "dropped") {
+          // "dropped" covers both a switch and a prompt-hook refusal; name the real cause.
+          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+        }
         return { ok: true };
       }
       case "steer": {
@@ -137,7 +140,9 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "forceSubmit": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (!chat.forceSubmit(command.content)) return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
+        if (!(await chat.forceSubmit(command.content))) {
+          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+        }
         return { ok: true };
       }
       case "stop": {

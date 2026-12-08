@@ -20,10 +20,20 @@ export interface NativeFilesystemHandle {
  */
 export function createNativeFilesystem(
   rootPath: string,
-  options?: { extraReadRoots?: string[]; caseInsensitive?: boolean }
+  options?: { extraReadRoots?: string[]; readOnlyRoots?: string[]; caseInsensitive?: boolean }
 ): NativeFilesystemHandle {
   const resolvedRoot = path.resolve(rootPath);
   const extraRoots = (options?.extraReadRoots ?? []).map((p) => path.resolve(p));
+  /**
+   * Extra roots that may be READ but never written.
+   *
+   * `extraReadRoots` was documented as read-only but is in fact part of the write surface (every
+   * operation shares `resolvePath`). A user-level CONFIG root must not be agent-writable: a
+   * `~/.codent/hooks.json` the agent can edit is repo-controlled command execution that persists into
+   * the next session. Writes still use only the workspace root (plus the pre-existing writable
+   * `~/.agents` read root).
+   */
+  const readOnlyRoots = (options?.readOnlyRoots ?? []).map((p) => path.resolve(p));
 
   /**
    * Whether the host filesystem compares paths case-insensitively, so the lexical prefix test
@@ -103,7 +113,8 @@ export function createNativeFilesystem(
   // `/tmp` -> `/private/tmp`, or any symlinked checkout), so containment must be judged in the
   // real filesystem. Comparing a real path against a lexical (symlinked) root would reject every
   // legitimate access.
-  const realRoots = [resolvedRoot, ...extraRoots].map((root) => realpathAllowMissing(root));
+  const realRoots = [resolvedRoot, ...extraRoots, ...readOnlyRoots].map((root) => realpathAllowMissing(root));
+  const realReadOnlyRoots = readOnlyRoots.map((root) => realpathAllowMissing(root));
 
   /**
    * Real-path containment gate — the lexical check above is pure string math (`path.resolve`
@@ -130,7 +141,9 @@ export function createNativeFilesystem(
   const resolvePath = (inputPath: string): string => {
     const resolved = path.isAbsolute(inputPath) ? path.resolve(inputPath) : path.resolve(resolvedRoot, inputPath);
     const lexicallyContained =
-      withinRoot(resolved, resolvedRoot) || extraRoots.some((extra) => withinRoot(resolved, extra));
+      withinRoot(resolved, resolvedRoot) ||
+      extraRoots.some((extra) => withinRoot(resolved, extra)) ||
+      readOnlyRoots.some((extra) => withinRoot(resolved, extra));
     if (!lexicallyContained) {
       throw new FileError(
         "permission_denied",
@@ -140,6 +153,21 @@ export function createNativeFilesystem(
     }
     // Second gate: the lexical check cannot see symlinks — see `assertRealContained`.
     return assertRealContained(resolved, inputPath);
+  };
+
+  /**
+   * Write gate: the same containment as a read, minus the read-only roots.
+   *
+   * Writes must never land in a user-level config root the hooks layer reads; otherwise the agent
+   * can install command execution that survives the session.
+   */
+  const resolveWritePath = (inputPath: string): string => {
+    const resolved = resolvePath(inputPath);
+    const real = realpathAllowMissing(resolved);
+    if (realReadOnlyRoots.some((root) => withinRoot(real, root))) {
+      throw new FileError("permission_denied", `Write blocked: "${inputPath}" is inside a read-only root`, inputPath);
+    }
+    return resolved;
   };
 
   const filesystem: CoreEnvFs = {
@@ -195,7 +223,7 @@ export function createNativeFilesystem(
     },
 
     chmod: async (filePath: string, mode: number) => {
-      const fullPath = resolvePath(filePath);
+      const fullPath = resolveWritePath(filePath);
       await fs.chmod(fullPath, mode);
     },
 
@@ -204,7 +232,7 @@ export function createNativeFilesystem(
     realpath: async (filePath: string) => realpathAllowMissing(resolvePath(filePath)),
 
     writeFile: async (filePath: string, content: string | Uint8Array) => {
-      const fullPath = resolvePath(filePath);
+      const fullPath = resolveWritePath(filePath);
       await fs.mkdir(path.dirname(fullPath), { recursive: true });
       if (typeof content === "string") {
         await fs.writeFile(fullPath, content, "utf-8");
@@ -243,7 +271,7 @@ export function createNativeFilesystem(
     },
 
     mkdir: async (dirPath: string) => {
-      const fullPath = resolvePath(dirPath);
+      const fullPath = resolveWritePath(dirPath);
       await fs.mkdir(fullPath, { recursive: true });
     },
 
@@ -258,7 +286,7 @@ export function createNativeFilesystem(
     },
 
     remove: async (filePath: string) => {
-      const fullPath = resolvePath(filePath);
+      const fullPath = resolveWritePath(filePath);
       const stats = await fs.stat(fullPath);
       if (stats.isDirectory()) {
         await fs.rm(fullPath, { recursive: true, force: true });
@@ -268,27 +296,27 @@ export function createNativeFilesystem(
     },
 
     appendFile: async (filePath: string, content: string) => {
-      const fullPath = resolvePath(filePath);
+      const fullPath = resolveWritePath(filePath);
       await fs.mkdir(path.dirname(fullPath), { recursive: true });
       await fs.appendFile(fullPath, content, "utf-8");
     },
 
     rename: async (oldPath: string, newPath: string) => {
-      const fullOldPath = resolvePath(oldPath);
-      const fullNewPath = resolvePath(newPath);
+      const fullOldPath = resolveWritePath(oldPath);
+      const fullNewPath = resolveWritePath(newPath);
       await fs.mkdir(path.dirname(fullNewPath), { recursive: true });
       await fs.rename(fullOldPath, fullNewPath);
     },
 
     // Synchronous pair — for crash/exit paths that cannot await (see AgentLog).
     appendFileSync: (filePath: string, content: string) => {
-      const fullPath = resolvePath(filePath);
+      const fullPath = resolveWritePath(filePath);
       fsSync.mkdirSync(path.dirname(fullPath), { recursive: true });
       fsSync.appendFileSync(fullPath, content, "utf-8");
     },
 
     mkdirSync: (dirPath: string) => {
-      fsSync.mkdirSync(resolvePath(dirPath), { recursive: true });
+      fsSync.mkdirSync(resolveWritePath(dirPath), { recursive: true });
     },
 
     existsSync: (filePath: string) => {

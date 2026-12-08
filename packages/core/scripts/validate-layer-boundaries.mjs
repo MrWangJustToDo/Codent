@@ -189,6 +189,7 @@ const ALLOWED_EDGES = {
       "approval/tool-approval-table",
       "compaction/compaction-controller",
       "compaction/tool-compact/tool-compact-cache",
+      "extension/prompt-submit-hook",
       "extension/tool-before-hook",
       "jobs/background-work",
       "mode/mode-coordinator",
