@@ -180,6 +180,7 @@ export { extractTextFromContent } from "../utils/message-content.js";
 export { createConfiguredProviderManager } from "../agent/tools/builtin/web/search/provider-manager.js";
 export { ProviderManager, hashToIndex } from "../agent/tools/builtin/web/search/provider.js";
 export { filterResultsByDomain } from "../agent/tools/builtin/web/search/domain-filter.js";
+export { applySearchResultOptions } from "../agent/tools/builtin/web/search/domain-filter.js";
 export { PROVIDER_KEY_FIELDS } from "../agent/tools/builtin/web/search/key-fields.js";
 export { PROVIDER_REGISTRY } from "../agent/tools/builtin/web/search/registry.js";
 export { createTimeoutAbort, withTimeoutAbort } from "../agent/tools/shared/abort-timeout.js";

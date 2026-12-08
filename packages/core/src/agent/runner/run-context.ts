@@ -14,7 +14,3 @@ export interface ToolRunContext {
   /** Workspace CoreEnv (filesystem, shell, fetch) of the runtime that owns this run */
   coreEnv: ResolvedCoreEnv;
 }
-
-export function createToolRunContext(agentId: string, coreEnv: ResolvedCoreEnv): ToolRunContext {
-  return { agentId, coreEnv };
-}

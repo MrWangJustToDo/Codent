@@ -438,6 +438,10 @@ export class RunCoordinator {
     this.cancelAbortController();
     this.currentAbortController = null;
     this.maxOutputTokensOverride = undefined;
+    // A new session inherits no wire decision: a strip widened for the previous model/conversation
+    // must not suppress media in the first turn of the next one (the "first action is answering a
+    // restored approval" path is a chained pump, so the pump's own turn clear is skipped there).
+    this.resetWireOverrideForTurn();
   }
 
   /**
@@ -501,10 +505,26 @@ export class RunCoordinator {
   }
 
   /**
-   * Clear both overrides. Called once per run, before the first wire build, so
-   * recovery state from a previous turn can never leak into the next one.
+   * Clear the attempt-scoped override, before an attempt's first wire build.
+   *
+   * The multimodal drop set is deliberately NOT cleared here: it is a TURN decision, and a widened
+   * strip (armed after a multimodal rejection) must survive into the next tool phase. Clearing it per
+   * phase re-sent the media, got rejected again and paid for another widened retry — once per phase.
+   * {@link resetWireOverrideForTurn} owns that clear.
    */
   resetWireOverride(): void {
+    this.wireContinuationArmed = false;
+  }
+
+  /**
+   * Clear every wire override, including the multimodal drop set. Called once per turn/pump before
+   * its first wire build, so a strip armed by an earlier turn (or an earlier model) cannot leak in.
+   *
+   * A worker (subagent) has no chat pump and therefore no turn boundary: one task is one turn on one
+   * model, and `armCapabilityStrip` only widens the set, so the missing clear there can never narrow
+   * what a live run needs.
+   */
+  resetWireOverrideForTurn(): void {
     this.wireDropPartTypes = null;
     this.wireContinuationArmed = false;
   }

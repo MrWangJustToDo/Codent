@@ -131,6 +131,20 @@ function formatMemoryWriteDisplay(output: unknown): string | undefined {
   return typeof result?.filename === "string" ? `Memory saved to ${result.filename}` : undefined;
 }
 
+/**
+ * Resolve a memory by display name, filename or filename without `.md`.
+ *
+ * One definition for the three callers (tool, `/memory`, injected message): they used to repeat
+ * the same `find ?? find ?? find` chain, so accepting a new spelling meant editing all three.
+ */
+function findMemory<T extends { name: string; filename: string }>(memories: T[], name: string): T | undefined {
+  return (
+    memories.find((m) => m.name === name) ??
+    memories.find((m) => m.filename === name) ??
+    memories.find((m) => m.filename.replace(/\.md$/, "") === name)
+  );
+}
+
 async function activateMemory(
   ctx: ExtensionContext,
   memoryManager: MemoryManager,
@@ -208,10 +222,7 @@ memory. Returns the memory wrapped in <memory> tags.`,
       execute: async (input) => {
         const { name } = (input ?? {}) as { name?: string };
         const memories = await memoryManager.listMemories();
-        const match =
-          memories.find((m) => m.name === String(name)) ??
-          memories.find((m) => m.filename === String(name)) ??
-          memories.find((m) => m.filename.replace(/\.md$/, "") === String(name));
+        const match = findMemory(memories, String(name));
         if (!match) {
           const available =
             memories.length > 0
@@ -391,10 +402,7 @@ creating a duplicate (check memory_list first).`,
         if (memories.length === 0) return "No memories are currently stored.";
         return memories.map((m) => `- [${m.type}] ${m.name}: ${m.description}`).join("\n");
       }
-      const match =
-        memories.find((m) => m.name === name) ??
-        memories.find((m) => m.filename === name) ??
-        memories.find((m) => m.filename.replace(/\.md$/, "") === name);
+      const match = findMemory(memories, name);
       if (!match) {
         const available =
           memories.length > 0 ? `Available memories: ${memories.map((m) => m.name).join(", ")}` : "none";
@@ -409,10 +417,7 @@ creating a duplicate (check memory_list first).`,
       const name = args[0]?.trim();
       if (!name) return undefined;
       const memories = await memoryManager.listMemories();
-      const match =
-        memories.find((m) => m.name === name) ??
-        memories.find((m) => m.filename === name) ??
-        memories.find((m) => m.filename.replace(/\.md$/, "") === name);
+      const match = findMemory(memories, name);
       if (!match) return undefined;
       const followup = args.slice(1).join(" ").trim();
       const body = `<memory name="${match.name.replace(/"/g, "&quot;")}" type="${match.type}">\n${match.description}\n\n${match.body}\n</memory>`;

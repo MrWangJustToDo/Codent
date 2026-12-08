@@ -15,6 +15,7 @@
  */
 
 import { DefaultExtensionUI } from "./default-extension-ui.js";
+import { detachRegistration } from "./registration-ledger.js";
 
 import type { PendingExtensionNotice } from "./default-extension-ui.js";
 import type { ExtensionRegistrations, ExtensionRenderPayload, ExtensionUI, ExtensionUiContext } from "./types.js";
@@ -182,13 +183,9 @@ export function createExtensionUiBridge(options: ExtensionUiBridgeOptions): Exte
         return () => {
           if (isLive && !isLive()) return;
           unsub();
-          // A self-retired subscription is no longer an artifact. Leaving it in the ledger made
-          // `hasLiveArtifacts()` true forever, so the "already disabled" fast path never ran and
-          // every disable did a full teardown round. Same rule as `createObserverSurface`.
-          if (list) {
-            const index = list.indexOf(unsub);
-            if (index >= 0) list.splice(index, 1);
-          }
+          // A self-retired subscription is no longer an artifact; same rule as
+          // `createObserverSurface`.
+          detachRegistration(list, unsub);
         };
       },
       render: (surface, key, payload) => {

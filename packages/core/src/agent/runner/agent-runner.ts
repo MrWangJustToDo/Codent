@@ -6,7 +6,7 @@ import { toTanStackReasoningLevel } from "../../models/types.js";
 import { DEFAULT_AGENT_MAX_ITERATIONS } from "../../runtime-types/agent-limits.js";
 import { assertAsyncIterable } from "../stream/assert-async-iterable.js";
 
-import { createToolRunContext, type ToolRunContext } from "./run-context.js";
+import { type ToolRunContext } from "./run-context.js";
 
 import type { ResolvedCoreEnv } from "../../env";
 import type { ModelStyle } from "../../models/config/model-connection.js";
@@ -152,7 +152,7 @@ export class AgentRunner {
   run(input: AgentRunnerRunInput): AsyncIterable<StreamChunk> {
     const abortController = AgentRunner.resolveAbortController(input);
 
-    const toolContext = createToolRunContext(input.agentId, this.config.coreEnv ?? getEnv());
+    const toolContext: ToolRunContext = { agentId: input.agentId, coreEnv: this.config.coreEnv ?? getEnv() };
 
     const stream = chat({
       adapter: this.config.adapter,

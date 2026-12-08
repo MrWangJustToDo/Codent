@@ -12,6 +12,7 @@ import {
   clearCoreEnv,
   createConfiguredProviderManager,
   createTimeoutAbort,
+  applySearchResultOptions,
   filterResultsByDomain,
   hashToIndex,
   normalizeRawGlobalToolConfig,
@@ -680,6 +681,28 @@ const minimalEntry = { type: "direct", style: "openai", baseURL: "https://api.ex
   // No legacy key → identity (so the write path can cheaply skip a rebuild).
   const untouched = { toolConfig: { provider: "exa" } };
   assert.equal(normalizeRawGlobalToolConfig(untouched) === untouched, true, "nothing to rename → same reference");
+}
+
+// `applySearchResultOptions` is the one place a provider applies the caller's domain filter and
+// result cap. Order matters: filtering AFTER the cap returns fewer rows than requested (and can
+// return a blocked row that displaced an allowed one).
+{
+  const rows = [
+    { title: "blocked", snippet: "", url: "https://blocked.example/a" },
+    { title: "ok-1", snippet: "", url: "https://ok.example/1" },
+    { title: "ok-2", snippet: "", url: "https://ok.example/2" },
+    { title: "ok-3", snippet: "", url: "https://ok.example/3" },
+  ];
+  const filtered = applySearchResultOptions(rows, { blockedDomains: ["blocked.example"], maxResults: 2 });
+  assert.equal(filtered.length, 2, "the cap applies after the filter");
+  assert.ok(
+    filtered.every((row) => row.url.startsWith("https://ok.example/")),
+    "no blocked row survives when the cap follows the filter"
+  );
+  assert.equal(new Set(filtered.map((row) => row.url)).size, 2, "two distinct allowed rows are kept");
+  assert.equal(applySearchResultOptions(rows, {}).length, 4, "no options returns every row");
+  assert.equal(applySearchResultOptions(rows, { maxResults: undefined }).length, 4, "an undefined cap is no cap");
+  assert.equal(applySearchResultOptions(rows, { maxResults: 0 }).length, 4, "0 means 'no cap' (falsy), as before");
 }
 
 console.log("websearch-providers validation passed");

@@ -213,6 +213,36 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
   );
   assert.match(drainHelper, /markNextPreparePromptRowsEmitted\(\)/, "the drain marks its prompt rows once");
 
+  // The wire override's drop set is a TURN fact. A `chained` pump continues the same turn (an
+  // approval / `ask_user` answer, a phase-budget continuation), so clearing it there re-sent the
+  // media the previous phase had just had rejected — and paid for another widened retry.
+  assert.match(
+    src,
+    /if \(!chained\)\s*this\.managed\.run\.resetWireOverrideForTurn\(\)/,
+    "only a new turn clears the widened multimodal drop set"
+  );
+  const turnResetAt = src.indexOf("resetWireOverrideForTurn(");
+  assert.ok(turnResetAt > 0, "the pump clears the turn-scoped wire override");
+  assert.ok(
+    turnResetAt < src.indexOf("for (let toolPhase"),
+    "the turn boundary is before the phase loop, not inside it"
+  );
+
+  // Queue admission's order is the rule: a manual compaction owns the agent before the stale-token
+  // shortcut, a parked run outranks a stale pump, and a stale pump outranks a queued one. Any
+  // reordering is a behaviour change, so pin it rather than the individual conditions.
+  const defer = src.slice(src.indexOf("private shouldDeferQueue"), src.indexOf("private notifyQueueListeners"));
+  const order = [
+    "activity.compaction || activity.compactionProjection",
+    "activity.parked",
+    "activity.stalePump",
+    "activity.queuedPump",
+  ].map((token) => defer.indexOf(token));
+  assert.ok(
+    order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1])),
+    `queue admission order must be compaction → parked → stale pump → queued pump (got ${order.join(", ")})`
+  );
+
   // Esc is a turn outcome: it goes through the shared finalizer (status + finalizeRun + summary),
   // not a hand-rolled sequence that skipped `turn:summary`.
   const start = src.indexOf("private interruptCurrentRun");

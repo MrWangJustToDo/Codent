@@ -19,8 +19,10 @@ export { resolveAgentPolicyFacts } from "./agent/mode/policy-facts.js";
 // State axes + projection; the matrix asserts the round-trip and the transition table.
 export {
   deriveAgentState,
+  hasVerdict,
   INITIAL_AGENT_STATE,
   isActiveState,
+  isFaultOutcome,
   isTerminalState,
   projectAgentStatus,
   transition,

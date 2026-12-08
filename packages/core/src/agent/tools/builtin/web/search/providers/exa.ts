@@ -12,7 +12,7 @@
  * @see https://exa.ai
  */
 
-import { filterResultsByDomain } from "../domain-filter.js";
+import { applySearchResultOptions } from "../domain-filter.js";
 
 import { callMcpTool } from "./mcp-client.js";
 
@@ -109,13 +109,6 @@ export const exaProvider: SearchProvider = {
       coreEnv: options?.coreEnv,
     });
 
-    let results = parseExaResults(text);
-    results = filterResultsByDomain(results, options?.allowedDomains, options?.blockedDomains);
-
-    if (options?.maxResults && results.length > options.maxResults) {
-      results = results.slice(0, options.maxResults);
-    }
-
-    return results;
+    return applySearchResultOptions(parseExaResults(text), options);
   },
 };

@@ -151,19 +151,19 @@ export class SessionLifecycleService {
     return queued;
   }
 
-  /**
-   * Stop producers and clear all transient session state.
-   *
-   * This is the reset half of the session transaction. `newSession()` and `resume()` compose it
-   * with transcript rotation / restore, ownership and log-sink rebinding.
-   */
+  /** Stop producers and clear all transient state (the reset half of a session transaction). */
   reset(reason: SessionLifecycleReason = "session-switch"): void {
     this.rt.transcript.beginStateBatch?.();
     try {
       this.stop(reason);
-      this.resetTransientState(reason, "full");
     } finally {
-      this.rt.transcript.endStateBatch?.();
+      // The transient reset runs even when a critical unload step throws: leaving the old
+      // mode/approvals/usage/todos behind is the half-unloaded state this transaction prevents.
+      try {
+        this.resetTransientState(reason, "full");
+      } finally {
+        this.rt.transcript.endStateBatch?.();
+      }
     }
   }
 

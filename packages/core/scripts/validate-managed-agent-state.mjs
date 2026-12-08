@@ -328,6 +328,36 @@ registerCoreEnv({
 }
 
 // ---------------------------------------------------------------------------
+// 4b. The no-op vs refusal distinction is observable (diagnostics)
+// ---------------------------------------------------------------------------
+// The decision table (`resolveStatusWrite`) collapsed seven interleaved guards. Pin the observable
+// difference: a write that lands on the wait it already has records NOTHING, while a write that
+// would drop a pending prompt records exactly one warning that names the wait.
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "set-status-diagnostics", model: "test-model" });
+  const diagnostics = [];
+  agent.getEventBus().on("session:diagnostic", (event) => diagnostics.push(event.payload));
+
+  agent.transitionStatus({ type: "pause", wait: "approval" });
+  assert.equal(agent.getStatus(), "waiting");
+  const before = { ...agent.getAgentState() };
+  agent.setStatus("waiting");
+  assert.equal(diagnostics.length, 0, "re-asserting the current wait is a no-op, not a refusal");
+  assert.deepEqual(agent.getAgentState(), before, "…and it writes nothing (not even the same pause again)");
+
+  agent.transitionStatus({ type: "resume" });
+  agent.transitionStatus({ type: "pause", wait: "question" });
+  diagnostics.length = 0;
+  agent.setStatus("idle");
+  assert.equal(agent.getStatus(), "awaiting_user", "the prompt still owns the projection");
+  assert.equal(diagnostics.length, 1, "the refused write records exactly one diagnostic");
+  assert.match(diagnostics[0].message, /would drop a pending question/);
+  assert.equal(diagnostics[0].level, "warn");
+  assert.equal(diagnostics[0].details?.wait, "question", "the diagnostic names the wait it protected");
+}
+
+// ---------------------------------------------------------------------------
 // 5. The L1 frame has ONE authority for the error message
 // ---------------------------------------------------------------------------
 // `AgentState` used to MIRROR the run's fault string (`errorMessage`), and the mirror had its own sync

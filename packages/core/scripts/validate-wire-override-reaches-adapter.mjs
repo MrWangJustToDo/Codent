@@ -197,9 +197,8 @@ class TestRun {
   continuation = false;
   maxOutputTokensOverride = undefined;
   resetWireOverride() {
-    this.drop = null;
+    // Attempt-scoped only: the multimodal drop set belongs to the turn (see RunCoordinator).
     this.continuation = false;
-    this.maxOutputTokensOverride = undefined;
   }
   getMaxOutputTokensOverride() {
     return this.maxOutputTokensOverride;

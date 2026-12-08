@@ -27,6 +27,7 @@
  * auto attempt is invalidated when a newer one starts.
  */
 
+import { isFaultOutcome } from "../../runtime-types/agent-state.js";
 import { isTerminalStatus } from "../../runtime-types/agent-status.js";
 
 import type { EmitAgentTelemetryFn } from "../../runtime-types/agent-events.js";
@@ -341,7 +342,7 @@ export class CompactionController {
     // never restores the phase — nobody would then publish `compaction-end`, and the agent stays
     // wedged in `compacting` forever. This is the one case where a user stop must restore.
     const outcome = this.deps.getAgentState?.()?.outcome;
-    if (outcome === "error" || outcome === "aborted") {
+    if (outcome !== undefined && isFaultOutcome(outcome)) {
       this.abortForTeardown(reason);
       return;
     }

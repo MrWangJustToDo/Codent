@@ -123,6 +123,7 @@ import { DEFAULT_AGENT_MAX_ITERATIONS } from "../runtime-types/agent-limits.js";
 import {
   coerceSettledOutcome,
   deriveAgentState,
+  isFaultOutcome,
   isSettledCompletion,
   projectAgentStatus,
   transition,
@@ -1182,116 +1183,123 @@ export class ManagedAgent {
    */
   setStatus(status: AgentStatus, event?: AgentStateEventType): void {
     if (this.destroyed) return;
+    const decision = this.resolveStatusWrite(status, event);
+    switch (decision.kind) {
+      case "noop":
+        return;
+      case "transition":
+        this.transitionStatus(decision.event);
+        return;
+      case "ignore":
+        this.emitDiagnostic("session", decision.reason, { level: "warn", data: decision.data });
+        return;
+      case "rebuild":
+        this.agentState = decision.next;
+        this.applyStatus(status, event);
+        return;
+      default: {
+        // Exhaustive: a new decision kind must be handled here instead of silently doing nothing.
+        const exhaustive: never = decision;
+        return exhaustive;
+      }
+    }
+  }
+
+  /**
+   * What a legacy status write means in AXIS terms — the one place that decides.
+   *
+   * `AgentStatus` is a lossy projection of `AgentState`, so three things cannot be rebuilt from it:
+   * a pending wait, a live compaction lease, and "verdict + pending question". The writer therefore
+   * drives the transition that expresses the intent, refuses the write with a diagnostic, or
+   * rebuilds the axes from the projection. Keeping the decision here (instead of interleaved with
+   * the write) makes the precedence order readable; `setStatus` only applies the verdict.
+   *
+   * A rebuild is still needed for `running` / `thinking` / `responding`: the transition table has no
+   * event that produces `run: "streaming", stream: "none"` (only `prepare`, which parks at
+   * `preparing`, and `stream-chunk`, which records a stream phase), so `deriveAgentState` remains
+   * the only faithful mapping for those three.
+   */
+  private resolveStatusWrite(
+    status: AgentStatus,
+    event?: AgentStateEventType
+  ):
+    | { kind: "noop" }
+    | { kind: "ignore"; reason: string; data: Record<string, string | number | null> }
+    | { kind: "transition"; event: AgentTransitionEvent }
+    | { kind: "rebuild"; next: AgentState } {
     // A wait is an AXIS, not a rebuildable projection. `deriveAgentState("waiting")` produces
     // `busy/streaming/wait:approval`, and the `resume` that clears the wait leaves `streaming`
     // behind — a phantom `running` with no pump (Esc, `/compact` and background wake all refuse
-    // it). Routing through the transition keeps the axes legal and makes the clear a real
-    // `resume`.
+    // it). Routing through the transition keeps the axes legal and makes the clear a real `resume`.
     // A pending QUESTION keeps precedence — the same rule `syncApprovals` / `reconcileFromUIMessages`
-    // apply. Without this guard a late approval write replaced the question the user is looking at;
-    // the question guard below then refuses it with its diagnostic, as it did before this branch.
+    // apply; falling through lets the question guard below refuse it with its own diagnostic.
     if (status === "waiting" && this.agentState.wait !== "question") {
-      if (this.agentState.wait !== "approval") this.transitionStatus({ type: "pause", wait: "approval" });
-      return;
+      if (this.agentState.wait === "approval") return { kind: "noop" };
+      return { kind: "transition", event: { type: "pause", wait: "approval" } };
     }
     if (status === "awaiting_user") {
-      if (this.agentState.wait !== "question") this.transitionStatus({ type: "pause", wait: "question" });
-      return;
+      if (this.agentState.wait === "question") return { kind: "noop" };
+      return { kind: "transition", event: { type: "pause", wait: "question" } };
     }
-    // `compacting` is a LEASE state, not a projection a legacy writer may invent. The phase is
-    // ended only by the lease owner (`finish` / `release` / `cancel`), and every recovery path is
-    // lease-preconditioned — `begin()` supersedes only when an active lease exists, `stop()` has no
-    // run to interrupt, and `isParkedStatus("compacting")` is false. A write that named the phase
-    // without a claim therefore produced an agent nothing could un-stick except `/new` / `/resume`.
-    // `compaction-start` is the one sanctioned writer, and it must still find the claimed lease:
-    // the event name alone is host-supplied.
+    // `compacting` is a LEASE state, not a projection a legacy writer may invent. The phase ends
+    // only through the lease owner, and every recovery path is lease-preconditioned, so a write
+    // that named it without a claim produced an agent nothing could un-stick. `compaction-start`
+    // is the one sanctioned writer, and it must still find the claimed lease.
     if (status === "compacting" && (event !== "compaction-start" || !this.compactions.isRunning())) {
-      this.emitDiagnostic("session", "Ignored a status write outside the compaction lease", {
-        level: "warn",
-        data: {
-          status,
-          event: event ?? null,
-          reason: "compacting requires a claimed lease",
-        },
-      });
-      return;
+      return {
+        kind: "ignore",
+        reason: "Ignored a status write outside the compaction lease",
+        data: { status, event: event ?? null, reason: "compacting requires a claimed lease" },
+      };
     }
-    // Two refusals, both "the projection is lossy" artifacts rather than policy:
-    //
-    // 1. A live compaction lease owns `run`, `outcome` and the three `resume*` fields, and
-    //    `deriveAgentState` cannot express them. Rebuilding the axes here stranded the lease: its
-    //    `compaction-end` then read as an illegal transition, so the phase was never restored and
-    //    the agent stayed `compacting` forever. A write that NAMES `compaction-end` IS the end of
-    //    the lease, so its rebuild is the intended exit (the restore fields are spent there).
-    // 2. A wait belongs to the interaction the host is showing. `waiting`/`awaiting_user` are the
-    //    only projections that carry it, and an approval dies only with a verdict — so a write to
-    //    `running`/`idle` while a prompt is pending reported `run: streaming, wait: none` with the
-    //    prompt still on screen and the input queue admitted against a parked session.
+    // A live compaction lease owns `run`, `outcome` and the `resume*` fields, which
+    // `deriveAgentState` cannot express. A write that NAMES `compaction-end` IS the end of the
+    // lease, so its rebuild is the intended exit (the restore fields are spent there).
     if (this.agentState.run === "compacting" && status !== "compacting" && event !== "compaction-end") {
-      this.emitDiagnostic("session", "Ignored a status write during compaction", {
-        level: "warn",
+      return {
+        kind: "ignore",
+        reason: "Ignored a status write during compaction",
         data: { status, reason: "compaction lease owns the run phase" },
-      });
-      return;
+      };
     }
-    // A question outlives a verdict by design (`fail`/`interrupt` keep the wait), and
-    // `deriveAgentState` cannot express "verdict + pending question". Applying the outcome through
-    // the state machine preserves both; rebuilding the axes would either drop the prompt (plain
-    // run/idle write) or lose the verdict (the old guard refused the whole write).
-    // (`awaiting_user` is already handled above, so no exclusion is needed here.)
+    // A question outlives a verdict by design (`fail`/`interrupt` keep the wait), and the rebuild
+    // cannot express "verdict + pending question". Applying the outcome through the state machine
+    // preserves both; rebuilding would drop the prompt or lose the verdict.
     if (this.agentState.wait === "question") {
-      if (status === "error") {
-        this.transitionStatus({ type: "fail", error: this.getError() });
-        return;
-      }
-      if (status === "aborted") {
-        this.transitionStatus({ type: "interrupt" });
-        return;
-      }
-      if (status === "completed") {
-        // `settle` keeps the wait unless `clearWait`: the turn is over, the prompt is still owed.
-        this.transitionStatus({ type: "settle", result: "completed" });
-        return;
-      }
-      this.emitDiagnostic("session", "Ignored a status write that would drop a pending question", {
-        level: "warn",
+      if (status === "error") return { kind: "transition", event: { type: "fail", error: this.getError() } };
+      if (status === "aborted") return { kind: "transition", event: { type: "interrupt" } };
+      // `settle` keeps the wait unless `clearWait`: the turn is over, the prompt is still owed.
+      if (status === "completed") return { kind: "transition", event: { type: "settle", result: "completed" } };
+      return {
+        kind: "ignore",
+        reason: "Ignored a status write that would drop a pending question",
         data: { status, wait: this.agentState.wait },
-      });
-      return;
+      };
     }
     const next = deriveAgentState(status);
     if (this.agentState.wait === "approval" && next.wait === "none" && next.outcome === "none") {
-      this.emitDiagnostic("session", "Ignored a status write that would drop a pending wait", {
-        level: "warn",
+      return {
+        kind: "ignore",
+        reason: "Ignored a status write that would drop a pending wait",
         data: { status, wait: this.agentState.wait },
-      });
-      return;
+      };
     }
     // A settled fault is final — the rule `coerceSettledOutcome` enforces on the transition path,
-    // which rebuilding the axes from a projection cannot see. A write that would REPLACE it is
-    // ignored outright, like the guards above: the axes a rebuild produces for `running`/`thinking`
-    // are `busy + streaming`, a combination `transition` never creates beside an outcome, and
-    // keeping it left a pure-`setStatus` host unable to start a turn after a failure. `reset` (a
-    // new conversation) and `compaction-end` after `setError("")` (the manual repair the compaction
-    // controller performs) are the explicit escapes.
+    // which a projection rebuild cannot see. `reset` and a `compaction-end` after `setError("")`
+    // (the manual repair the compaction controller performs) are the explicit escapes.
     const repaired = event === "reset" || event === "teardown" || (event === "compaction-end" && !this.getError());
-    // A completed turn's VERDICT is final: a projection rebuild must not rewrite it as a fault or a
-    // cancel (the transition path's `interrupt` already refuses). Same shared predicate, so the two
-    // write paths cannot disagree. A NON-terminal write (`running` for the next turn) is a new run
-    // and stays allowed after a normal completion; after a settled FAULT (`error`/`aborted`) even a
-    // bare `running`/`idle` carries no outcome, `coerceSettledOutcome` keeps the fault, and the only
-    // escape is `event: "reset"` (the `repaired` escape above).
-    const rewritesCompletion =
-      isSettledCompletion(this.agentState) && (next.outcome === "error" || next.outcome === "aborted");
+    // A completed turn's verdict is final too: a rebuild must not rewrite it as a fault or cancel.
+    // A NON-terminal write (`running` for the next turn) stays allowed after a normal completion;
+    // after a settled fault the only escape is `event: "reset"`.
+    const rewritesCompletion = isSettledCompletion(this.agentState) && isFaultOutcome(next.outcome);
     if (!repaired && (rewritesCompletion || coerceSettledOutcome(this.agentState, next.outcome) !== next.outcome)) {
-      this.emitDiagnostic("session", "Ignored a status write that would rewrite a settled verdict", {
-        level: "warn",
+      return {
+        kind: "ignore",
+        reason: "Ignored a status write that would rewrite a settled verdict",
         data: { status, outcome: this.agentState.outcome },
-      });
-      return;
+      };
     }
-    this.agentState = next;
-    this.applyStatus(status, event);
+    return { kind: "rebuild", next };
   }
 
   /**
@@ -2098,6 +2106,11 @@ export class ManagedAgent {
       this.usage.setCapabilities(undefined);
     }
 
+    // The strip was armed for the PREVIOUS model's capabilities (or widened after its endpoint
+    // rejected media). The next wire build re-derives it for the new model, so drop the old decision
+    // rather than carrying a rejection the new model may not share.
+    this.run.resetWireOverrideForTurn();
+
     // A reasoning level belongs to the model it was chosen for: an explicit `high` carried onto a
     // model that advertises no levels is forwarded to the adapter anyway (`run-agent` passes
     // `config.reasoningEffort ?? defaultEffort`), so the request either fails upstream or silently
@@ -2876,7 +2889,7 @@ export class ManagedAgent {
     if (!this.commandService) {
       this.commandService = new AgentCommandService({
         env: () => this.getCoreEnv(),
-        ownerSessionId: () => this.getSessionData?.()?.id,
+        ownerSessionId: () => this.getSessionData()?.id,
       });
     }
     return this.commandService;
@@ -3246,7 +3259,7 @@ export class ManagedAgent {
     // would then read a settled turn and drop the `agent:abort` row — the signal `agent:abort`
     // observers (memory selection discard) run on. A manual `/compact` has no run of its own, so
     // its cancel must not mint one.
-    const settledBefore = this.agentState.outcome === "error" || this.agentState.outcome === "aborted";
+    const settledBefore = isFaultOutcome(this.agentState.outcome);
     const manualCompaction = this.compactions.ownsManual();
     const hadLiveRun = options.hadLiveRun ?? (!settledBefore && !manualCompaction && isActiveStatus(this.getStatus()));
     // A user stop leaves the terminal verdict to `interrupt` below; a teardown restores the phase

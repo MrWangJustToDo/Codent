@@ -5,6 +5,8 @@
  * Default event → AgentLog mapping for {@link bridgeTelemetryToAgentLog}.
  */
 
+import { utf8ByteLength } from "../../utils/bytes.js";
+
 import { readEventPayload as p, redactedPreview } from "./payload.js";
 
 import type { TelemetryEventType } from "../../runtime-types/agent-events.js";
@@ -309,6 +311,19 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
   "prompt:submit": {
     level: "info",
     category: "chat",
+    // The message already carries a bounded, redacted preview. Without this hook the generic
+    // summary ALSO wrote `promptPreview` (≤200 chars) into `data`, so every prompt reached disk
+    // twice and the `data` copy was 2.5× the length the policy allows.
+    data: (event) => {
+      const prompt = p(event).prompt as string | undefined;
+      return {
+        promptBytes: prompt ? utf8ByteLength(prompt) : 0,
+        // Conditional: `undefined` would be dropped by `JSON.stringify` at the sink, so an absent
+        // field must be absent here too (the log's "undefined = unknown, no key" rule).
+        ...(p(event).source !== undefined ? { source: p(event).source } : {}),
+        ...(p(event).contextMessageCount !== undefined ? { contextMessageCount: p(event).contextMessageCount } : {}),
+      };
+    },
     formatMessage: (event) => {
       const prompt = p(event).prompt as string | undefined;
       const preview = prompt ? redactedPreview(prompt, 80) : "";
@@ -321,6 +336,15 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
   "prompt:before": {
     level: "debug",
     category: "chat",
+    // This payload carries the FULL prompt but the row only reports the hook outcome; the generic
+    // summary turned that into a 200-char user-prompt preview on every turn with extensions.
+    data: (event) => {
+      const prompt = p(event).prompt as string | undefined;
+      return {
+        promptBytes: prompt ? utf8ByteLength(prompt) : 0,
+        hasTurnContext: p(event).hasTurnContext,
+      };
+    },
     formatMessage: (event) => {
       const hasTurn = p(event).hasTurnContext ? "turn+ctx" : "no-turn-ctx";
       return `Extension prompt hooks (${hasTurn})`;

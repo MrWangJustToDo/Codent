@@ -17,6 +17,7 @@
  *     its observers.
  */
 
+import { detachRegistration } from "./registration-ledger.js";
 import { observableExtensionEvents } from "./types.js";
 
 import type {
@@ -81,13 +82,8 @@ export function createObserverSurface(
       // This is cleanup, not a new registration, so it does not report a refusal.
       if (deps.isLive && !deps.isLive()) return;
       unsub();
-      // A self-retired observer is no longer an artifact. Leaving it in the ledger made
-      // `hasLiveArtifacts()` true forever, so the "already disabled" fast path never ran and every
-      // disable did a full teardown round.
-      if (list) {
-        const index = list.indexOf(unsub);
-        if (index >= 0) list.splice(index, 1);
-      }
+      // A self-retired observer is no longer an artifact.
+      detachRegistration(list, unsub);
     };
   };
 

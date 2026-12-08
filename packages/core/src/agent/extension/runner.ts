@@ -1762,37 +1762,50 @@ export class ExtensionRunner {
 
     // Now that the lease is revoked and the registrations are gone, harvest the notices. A producer
     // that hangs costs this extension's OWN notice (bounded), never the ability to disable it.
-    const custom = await this.turnContextSections.captureDisabledNotice(
-      instance.api.id,
-      "context provider",
-      customProducer,
-      providerTimeoutMs
-    );
+    //
+    // The base notice and the named sections are harvested CONCURRENTLY. Running the base first and
+    // the sections after it made the worst case `2 × timeout` — 120 s at the default ceiling — even
+    // though each producer is individually bounded, and `pendingToggles` is held for that whole
+    // window, so the user's next toggle answers `already being toggled`. A `disabledContent`
+    // producer therefore runs concurrently with its siblings and must not share mutable state.
+    const [custom, harvested] = await Promise.all([
+      this.turnContextSections.captureDisabledNotice(
+        instance.api.id,
+        "context provider",
+        customProducer,
+        providerTimeoutMs
+      ),
+      Promise.all(
+        pendingSectionNotices.map(async (pending) => {
+          const body = await this.turnContextSections.captureDisabledNotice(
+            instance.api.id,
+            pending.label,
+            pending.produce,
+            pending.timeoutMs
+          );
+          // A named section only announces a disabled notice when it declares `disabledContent` (an
+          // empty string opts out). The base provider has a generic fallback; named sections do not,
+          // by contract — but every registered name is still recorded below so the ENABLE retraction
+          // can cover a section that produced content earlier.
+          return body?.trim() ? ([pending.name, body.trim()] as [string, string]) : undefined;
+        })
+      ),
+    ]);
     const sectionNotices: Array<[string, string]> = [];
-    // Harvested CONCURRENTLY. Each producer is bounded on its own, but running them one after
-    // another made the user's next toggle wait `(1 + N) × timeout` — with N named sections and the
-    // 60s ceiling that is minutes of `already being toggled` for an extension being turned back on.
-    // The producers write nothing shared: each contributes its own `[name, body]` pair.
-    const harvested = await Promise.all(
-      pendingSectionNotices.map(async (pending) => {
-        const body = await this.turnContextSections.captureDisabledNotice(
-          instance.api.id,
-          pending.label,
-          pending.produce,
-          pending.timeoutMs
-        );
-        // A named section only announces a disabled notice when it declares `disabledContent` (an
-        // empty string opts out). The base provider has a generic fallback; named sections do not,
-        // by contract — but every registered name is still recorded below so the ENABLE retraction
-        // can cover a section that produced content earlier.
-        return body?.trim() ? ([pending.name, body.trim()] as [string, string]) : undefined;
-      })
-    );
     for (const entry of harvested) if (entry) sectionNotices.push(entry);
     // `destroyAll()` can land inside the await above (it clears the notice maps and the instance
     // list). Writing a notice onto a destroyed runner would outlive the destroy's own invariant
     // that nothing survives it; the extension is already gone, so report success and stop.
-    if (this.destroyed) return { ok: true, message: `Extension "${id}" disabled` };
+    //
+    // A newer incarnation is the other way this write-back goes stale: a duplicate `loadExtension`
+    // of the same id does not wait for `pendingToggles`, so it can activate while this disable is
+    // still harvesting. It replaces the INSTANCE object, so `instance.context` is unchanged on the
+    // old one — the registry identity is what catches it. Writing then advertised an ACTIVE
+    // extension as disabled, and the notice became that kind's current block when its provider
+    // produced nothing.
+    if (this.destroyed || instance.context !== incarnation || !this.extensions.includes(instance)) {
+      return { ok: true, message: `Extension "${id}" disabled` };
+    }
     const notice = custom === undefined ? genericNotice : custom.trim();
     if (notice !== genericNotice) {
       this.turnContextSections.setDisabledNotice(instance.api.id, notice);

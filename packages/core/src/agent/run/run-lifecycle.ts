@@ -4,6 +4,7 @@
 
 import { type UIMessage as TanStackUIMessage, type ModelMessage } from "@tanstack/ai";
 
+import { isFaultOutcome } from "../../runtime-types/agent-state.js";
 import { isActiveStatus } from "../../runtime-types/agent-status.js";
 import { isToolContinuationPrepare } from "../stream/tool-phase-utils.js";
 import { lastGenuineUserText } from "../turn-context/turn-context-message.js";
@@ -246,7 +247,7 @@ export function abortManagedAgentRun(
   // `ask_user` keeps projecting `awaiting_user`; reading only the projection filed an abort row
   // for a turn that had failed before the user pressed Esc.
   const axes = host.getAgentState?.();
-  const alreadySettled = axes?.outcome === "error" || axes?.outcome === "aborted";
+  const alreadySettled = axes ? isFaultOutcome(axes.outcome) : false;
   // `hadLiveRun` is supplied by a teardown that had to project `idle` BEFORE aborting (a destroyed
   // agent must stay destroyed for the unwinding pump). Reading the status then is too late, and the
   // teardown cancel of a genuinely running turn produced no `agent:abort` row at all.

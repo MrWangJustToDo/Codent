@@ -17,6 +17,7 @@ import { registerExtensionExitFlush } from "../agent-log/lifecycle-guards.js";
 
 import { ExtensionLlmError } from "./extension-llm-error.js";
 import { z } from "./extension-zod.js";
+import { detachRegistration } from "./registration-ledger.js";
 
 import type { DispatchRank } from "../dispatch-order.js";
 import type {
@@ -251,12 +252,8 @@ export function createExtensionContext(
         if (!host.isLive(context)) return;
         unsub();
         // A self-retired interceptor is no longer an artifact — same rule as
-        // `createObserverSurface` / `ExtensionUiBridge.subscribe`. Leaving it in the ledger made
-        // `hasLiveArtifacts()` true forever, so the "already disabled" fast path never ran.
-        if (list) {
-          const index = list.indexOf(unsub);
-          if (index >= 0) list.splice(index, 1);
-        }
+        // `createObserverSurface` / `ExtensionUiBridge.subscribe`.
+        detachRegistration(list, unsub);
       };
     },
 
@@ -271,12 +268,7 @@ export function createExtensionContext(
       return () => {
         if (!host.isLive(context)) return;
         unsub();
-        // Same ledger rule as `registerInterceptor`: a provider the extension retired itself is no
-        // longer an artifact that a teardown still has to release.
-        if (list) {
-          const index = list.indexOf(unsub);
-          if (index >= 0) list.splice(index, 1);
-        }
+        detachRegistration(list, unsub);
       };
     },
 
@@ -386,10 +378,7 @@ export function createExtensionContext(
         return () => {
           if (!host.isLive(context)) return;
           unsub();
-          if (list) {
-            const index = list.indexOf(unsub);
-            if (index >= 0) list.splice(index, 1);
-          }
+          detachRegistration(list, unsub);
         };
       },
       off: (type, handler) => {

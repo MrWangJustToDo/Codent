@@ -90,8 +90,9 @@ export interface ExtensionRuntimeAccess {
   /**
    * Whether NO run is active.
    *
-   * True for an idle/completed/failed/cancelled/destroyed agent. FALSE for a run parked on an
-   * approval or `ask_user` (that is an active wait, not idle) — do not read it as "safe to write".
+   * True for an idle/completed/failed/cancelled agent. FALSE for a run parked on an approval or
+   * `ask_user` (that is an active wait, not idle) and FALSE for a destroyed agent — its teardown
+   * projects `idle`, so the status alone cannot answer this; do not read it as "safe to write".
    */
   isIdle(): boolean;
   /** Session mode as the runtime reports it (`normal` / `auto` / plan phase). */

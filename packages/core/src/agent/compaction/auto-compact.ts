@@ -18,7 +18,7 @@
 import { errorMessage } from "../../utils/errors.js";
 import { generateId } from "../../utils/generate-id.js";
 import { extractTextFromContent } from "../../utils/message-content.js";
-import { sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
+import { appendTruncationMarker, sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
 import { runSubagent } from "../subagent/run-subagent.js";
 import { EMPTY_SUMMARY } from "../subagent/subagent-output.js";
 import { isContextModelMessage } from "../turn-context/turn-context-message.js";
@@ -396,7 +396,7 @@ function mergeInputText(summaries: string[]): string {
  */
 export function truncateMergeInput(text: string, maxChars: number): string {
   const sliced = sliceAtCodePoint(text, maxChars);
-  return sliced.length === text.length ? text : `${sliced}\n[... ${text.length - sliced.length} chars truncated]`;
+  return sliced.length === text.length ? text : appendTruncationMarker(text, sliced);
 }
 
 /**

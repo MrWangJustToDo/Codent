@@ -17,6 +17,8 @@ import {
   deriveCancelVerdict,
   INITIAL_AGENT_STATE,
   isActiveState,
+  hasVerdict,
+  isFaultOutcome,
   isParkedStatus,
   isStickyStatus,
   isTerminalState,
@@ -134,6 +136,16 @@ assert.equal(projectAgentStatus(transition(idle, { type: "reset" })), "idle");
   assert.equal(isTerminalState(question), false);
   assert.equal(isTerminalState(deriveAgentState("error")), true);
   assert.equal(isActiveState(deriveAgentState("completed")), false);
+  // The two verdict predicates are deliberately different: `completed` is a verdict but NOT a
+  // fault, and `none` is neither. `coerceSettledOutcome` / `interrupt` / the `setStatus` guard all
+  // read the fault predicate, so pin the distinction instead of re-spelling it at each site.
+  assert.equal(isFaultOutcome("completed"), false, "a settled completion is not a fault");
+  assert.equal(isFaultOutcome("error"), true);
+  assert.equal(isFaultOutcome("aborted"), true);
+  assert.equal(isFaultOutcome("none"), false);
+  assert.equal(hasVerdict({ outcome: "none" }), false, "no verdict yet");
+  assert.equal(hasVerdict({ outcome: "completed" }), true);
+  assert.equal(hasVerdict({ outcome: "error" }), true);
 }
 
 // --- pause/resume keeps the run phase --------------------------------------

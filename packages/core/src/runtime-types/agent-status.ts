@@ -6,7 +6,7 @@
 // Status predicates (shared — importable from agent/ domain modules)
 // ============================================================================
 
-import { deriveAgentState, isActiveState, isTerminalState } from "./agent-state.js";
+import { deriveAgentState, hasVerdict, isActiveState, isTerminalState } from "./agent-state.js";
 
 export type AgentStatus =
   | "idle"
@@ -112,7 +112,7 @@ export function isBusyStatus(status: AgentStatus): boolean {
 export const STICKY_STATUSES: ReadonlySet<AgentStatus> = new Set(
   ALL_STATUSES.filter((status) => {
     const state = deriveAgentState(status);
-    return state.wait !== "none" || state.outcome !== "none" || state.run === "compacting";
+    return state.wait !== "none" || hasVerdict(state) || state.run === "compacting";
   })
 );
 

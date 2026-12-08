@@ -186,7 +186,7 @@ export function createBackgroundMiddleware(deps: BackgroundMiddlewareDeps): Chat
             source: "background",
             kinds: [JOBS_KIND],
             bytes: utf8ByteLength(content),
-            reason: "changed",
+            reason: admission.isUpdate ? "changed" : "missing",
           });
         }
       }

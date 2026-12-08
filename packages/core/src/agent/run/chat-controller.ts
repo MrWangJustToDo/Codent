@@ -306,6 +306,39 @@ export class AgentChatController {
     return this.pumpDepth > 0 || this.runPending();
   }
 
+  /**
+   * The fields the "is there work?" predicates read, in one place.
+   *
+   * They are deliberately NOT one boolean, and the composition differs per caller:
+   *
+   * | predicate        | pump | queued pump | parked | compaction | stale pump |
+   * |------------------|------|-------------|--------|------------|------------|
+   * | isPumpLive       |  ✓   |      ✓      |   –    |     –      |     ✓      |
+   * | isRunActive      |  ✓   |      ✓      |   ✓*   |     ✓      |     ✓      |
+   * | shouldDeferQueue |  ✓   |      ✓      |   ✓    |     ✓      |  stops it  |
+   *
+   * (* `isRunActive` reads the transcript's pending interaction, not the status projection, and
+   * the compaction term there is the LEASE — a `fail`/`interrupt` inside a compaction records the
+   * verdict while `run` still says `compacting`, so the projection alone would admit a turn.)
+   *
+   * Queue admission additionally treats a STALE pump (interrupted, still unwinding) as idle: new
+   * input must execute immediately rather than queue behind a pump that is already gone. That is
+   * the only reader of `stalePump`: `pump`/`isRunActive` still see the unwinding pump (it holds
+   * `pumpDepth`), which is correct — the run has not been finalized yet.
+   */
+  private activity() {
+    const status = this.managed.getStatus();
+    return {
+      status,
+      pump: this.isPumpLive(),
+      queuedPump: this.runPending(),
+      parked: isParkedStatus(status),
+      compaction: this.managed.compactions.isRunning(),
+      compactionProjection: status === "compacting",
+      stalePump: this.currentToken != null && !this.currentToken.isCurrent,
+    };
+  }
+
   stop(): void {
     // A switch is unload → load: the run being abandoned there already has its stop (the unload
     // half), and a late Esc must not cancel an approval the target session restored after commit.
@@ -331,18 +364,17 @@ export class AgentChatController {
     // `setClientToolWaiting(true)` can outlive the part it asserted (stale host UI, a switch that
     // dropped the question); clearing it here is the only recovery short of `/new`. Only when no
     // pump/pre-fork is live: with a live run the stale wait is a symptom, and Esc must still abort.
-    const messages = this.channel.getMessages();
-    const pending = hasPendingInteraction(messages, this.classifyClientTool);
-    if (!pending && !this.isPumpLive() && registeredPrefork === 0) {
-      const status = this.managed.getStatus();
-      if (isParkedStatus(status)) {
+    const activity = this.activity();
+    const pending = hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool);
+    if (!pending && !activity.pump && registeredPrefork === 0) {
+      if (activity.parked) {
         // Esc also drops queued input, matching the normal abort path.
         this.clearQueuedMessages();
         this.managed.statusController.clearUnbackedWait();
         return;
       }
     }
-    if (!this.isPumpLive() && registeredPrefork === 0 && !pending) return;
+    if (!activity.pump && registeredPrefork === 0 && !pending) return;
     // A pump that is QUEUED but has not started has opened no turn — cancel it quietly. See
     // `cancelQueuedWake` for why the pump's own intent, not the wake cause, is the discriminator.
     if (this.cancelQueuedWake()) return;
@@ -386,10 +418,14 @@ export class AgentChatController {
    * Anything that promises "the transcript is settled" (`/clone`, `/fork`) must see it.
    */
   isRunActive(): boolean {
+    const activity = this.activity();
     return (
-      this.isPumpLive() ||
+      activity.pump ||
       hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool) ||
-      this.managed.compactions.isRunning()
+      // The LEASE, not the projection: a `fail`/`interrupt` inside a compaction records the verdict
+      // while `run` keeps `compacting`, so the status reads error/aborted with the summarizer still
+      // writing its checkpoint.
+      activity.compaction
     );
   }
 
@@ -960,33 +996,20 @@ export class AgentChatController {
   }
 
   private shouldDeferQueue(): boolean {
-    const status = this.managed.getStatus();
-    // A manual `/compact` owns the agent with NO pump, and it must be honoured before the
-    // stale-token shortcut below: `interruptCurrentRun` invalidates the token and zeroes
-    // `pumpDepth` while the aborted pump is still unwinding, so a token check first would let a
-    // message typed in that window open a turn BESIDE the summarizer — exactly the race
-    // `shouldDeferMidRunQueue`'s `compacting` clause exists to prevent. Deferring here is released
-    // by `resumeAfterCompaction` like any other message queued during compaction.
-    //
-    // The LEASE is the ownership fact, not the projection: a `fail`/`interrupt` that lands inside a
-    // compaction records the verdict while `run` keeps `compacting`, so the status reads
-    // `error`/`aborted` with the summarizer still writing its checkpoint. Reading only the status
-    // admitted a new turn in exactly that window.
-    if (this.managed.compactions.isRunning() || status === "compacting") return true;
-    // A PARKED run stays parked regardless of a stale token. The abort path invalidates the token
-    // and zeroes `pumpDepth` while the old pump is still unwinding, so a message typed in that
-    // window used to take the shortcut below, start a pump that immediately broke on the pending
-    // question, and leave the user's text unanswered in the transcript until they answered it.
-    // Queueing it releases with the answer, like any other mid-run input.
-    if (isParkedStatus(status)) return true;
-    // A stale (interrupted/superseded) pump still unwinding must not swallow new
-    // input into the queues — new submissions execute immediately.
-    if (this.currentToken && !this.currentToken.isCurrent) return false;
-    // `runPending` closes the same-tick window `pumpDepth` misses: a pump is queued
-    // but has not started, so `pumpDepth` is still 0 while the status is already
-    // waiting. Deferring here queues the message for that pump instead of enqueueing
-    // a second one that would find nothing to do.
-    return this.runPending() || shouldDeferMidRunQueue({ pumpDepth: this.pumpDepth, status });
+    const activity = this.activity();
+    // A manual `/compact` owns the agent with NO pump and must be honoured before the stale-token
+    // shortcut below, or a message typed while the aborted pump unwinds opens a turn beside the
+    // summarizer. The LEASE is the ownership fact, the projection is the fallback.
+    if (activity.compaction || activity.compactionProjection) return true;
+    // A PARKED run stays parked regardless of a stale token: input queues and releases with the
+    // answer, instead of starting a pump that immediately breaks on the pending question.
+    if (activity.parked) return true;
+    // A stale (interrupted/superseded) pump still unwinding must not swallow new input into the
+    // queues — new submissions execute immediately.
+    if (activity.stalePump) return false;
+    // `queuedPump` closes the same-tick window `pumpDepth` misses: a pump is queued but has not
+    // started, so the message belongs to that pump rather than a second one that finds nothing.
+    return activity.queuedPump || shouldDeferMidRunQueue({ pumpDepth: this.pumpDepth, status: activity.status });
   }
 
   private notifyQueueListeners(): void {
@@ -1242,6 +1265,12 @@ export class AgentChatController {
       };
 
       this.managed.resetTurnLifecycle();
+      // The TURN boundary for wire overrides: a widened multimodal strip must survive every tool
+      // phase of this turn, but not cross into the next one (`runStreamWithRecovery` only clears the
+      // attempt-scoped half). A `chained` pump CONTINUES the same turn (an approval / `ask_user`
+      // answer, or a phase-budget continuation), so it must not clear the widened set — doing so made
+      // the next phase re-send the media that had just been rejected.
+      if (!chained) this.managed.run.resetWireOverrideForTurn();
       this.managed.clearPrepareAsContinuation();
       // A stale wake mark must not survive a pump that ends before its first model call.
       this.managed.clearPrepareAsNewTurn();

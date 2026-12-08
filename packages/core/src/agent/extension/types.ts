@@ -471,7 +471,7 @@ export interface ExtensionContext {
 
   /** Active disk session id, or null when none is bound. */
   readonly sessionId: string | null;
-  /** Whether a run is in flight. */
+  /** Whether NO run is active (false for a parked wait and for a destroyed agent). */
   isIdle(): boolean;
   /** Session mode the runtime reports (`normal` / `auto` / plan phase). */
   readonly mode: string;

@@ -343,6 +343,8 @@
     "validate:extension-model-access": "pnpm run build && node scripts/validate-extension-model-access.mjs",
     "validate:extension-turn-events": "pnpm run build && node scripts/validate-extension-turn-events.mjs",
     "validate:extension-context-sections": "pnpm run build && node scripts/validate-extension-context-sections.mjs",
+    "validate:wire-override-scope": "pnpm run build && node scripts/validate-wire-override-scope.mjs",
+    "validate:status-write-decisions": "pnpm run build && node scripts/validate-status-write-decisions.mjs",
     "validate:session-lock": "pnpm run build && node scripts/validate-session-lock.mjs"
   },
   "dependencies": {

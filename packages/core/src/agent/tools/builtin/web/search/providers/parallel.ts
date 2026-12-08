@@ -13,7 +13,7 @@
  * @see https://parallel.ai
  */
 
-import { filterResultsByDomain } from "../domain-filter.js";
+import { applySearchResultOptions } from "../domain-filter.js";
 
 import { callMcpTool } from "./mcp-client.js";
 
@@ -100,12 +100,7 @@ export const parallelProvider: SearchProvider = {
       ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
     });
 
-    let results = parseParallelResults(text);
-    results = filterResultsByDomain(results, options?.allowedDomains, options?.blockedDomains);
-
-    if (options?.maxResults && results.length > options.maxResults) {
-      results = results.slice(0, options.maxResults);
-    }
+    const results = applySearchResultOptions(parseParallelResults(text), options);
     return results.slice(0, maxResults);
   },
 };

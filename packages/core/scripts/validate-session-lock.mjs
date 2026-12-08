@@ -16,6 +16,11 @@
  *    a later one even when no lock file has been written yet.
  * 8. A fresh lock whose HOLDER PROCESS is gone is free at once (a host that exited without draining
  *    leaves exactly that), while a remote env — which cannot inspect the pid it reads — still refuses.
+ * 9. A re-acquire of the id refreshes the lock, but must NOT overwrite a peer that took it over
+ *    during a heartbeat stall (the idempotent fast path inspects before writing).
+ * 10. A concurrent release must not be undone by that refresh: the read yields, and the write is
+ *    skipped when the lock no longer holds the id (a sidecar with no heartbeat would block the id
+ *    for a full TTL).
  *
  * Run: pnpm --filter @codent/core run validate:session-lock
  */
@@ -432,6 +437,76 @@ assert.throws(() => sessionLockPath("../escape"), /Invalid session id/, "the loc
   );
   remoteContender.dispose();
   rmSync(lockPath("ses-remote-pid"), { force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 9. A re-acquire of the held id must not steal a lock a peer took over during a stall
+// ---------------------------------------------------------------------------
+// The idempotent fast path used to rewrite the file without inspecting it. A heartbeat stall
+// longer than the TTL lets another process take the id over; the next commit then overwrote that
+// lock and `release(previous)` deleted it, so one stall silently split the session between two
+// writers. The refresh must notice the foreign owner and stand down instead.
+{
+  const owner = new SessionLock(env, "stalled-agent");
+  assert.deepEqual(await owner.acquire("ses-takeover"), { ok: true }, "precondition: held");
+  // A fresh foreign lock for the same id, exactly as a peer's takeover leaves it.
+  writeForeignLock("ses-takeover", { instance: "peer-instance", ageMs: 0 });
+  const verdict = await owner.acquire("ses-takeover");
+  assert.equal(verdict.ok, false, "a refresh must not overwrite a peer's fresh lock");
+  assert.equal(verdict.held?.owner, "peer-instance:main", "the refusal names the holder");
+  const onDisk = JSON.parse(readFileSync(lockPath("ses-takeover"), "utf8"));
+  assert.equal(onDisk.instance, "peer-instance", "the peer's lock is left intact");
+  owner.dispose();
+  rmSync(lockPath("ses-takeover"), { force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 10. A concurrent release must not be undone by the fast-path refresh
+// ---------------------------------------------------------------------------
+// The idempotent fast path reads the lock before rewriting it. That read yields: a `release()` /
+// stop that lands in the window used to be followed by the write, recreating a sidecar for a lock
+// this object no longer holds — with no heartbeat, so the id stayed blocked for the whole TTL.
+{
+  let blockStat = false;
+  let reachedStat;
+  let unblock;
+  const reached = new Promise((resolve) => {
+    reachedStat = resolve;
+  });
+  const slowEnv = {
+    ...env,
+    fs: {
+      ...env.fs,
+      stat: async (rel) => {
+        if (blockStat) {
+          reachedStat();
+          await new Promise((resolve) => {
+            unblock = resolve;
+          });
+        }
+        return env.fs.stat(rel);
+      },
+    },
+  };
+
+  const owner = new SessionLock(slowEnv, "race-agent");
+  await owner.acquire("ses-race");
+
+  blockStat = true;
+  const pending = owner.acquire("ses-race");
+  await reached;
+  // The pending refresh is parked inside `inspect` now. Clear the gate BEFORE `releaseAll()`: the
+  // release itself reads the lock, and blocking it would hang this test rather than fail it.
+  blockStat = false;
+  await owner.releaseAll();
+  unblock();
+
+  const verdict = await pending;
+  assert.equal(verdict.ok, true, "the refresh reports that it has nothing left to hold");
+  // The controller must not read `ok` as "held": a release landed, so the lock holds nothing.
+  assert.equal(owner.getSessionId(), undefined, "the re-check leaves the lock holding no session");
+  assert.equal(existsSync(lockPath("ses-race")), false, "a released lock must not be resurrected");
+  owner.dispose();
 }
 
 rmSync(root, TEMP_RM_OPTIONS);

@@ -21,7 +21,7 @@ import { defineServerTool, isProjectedModelContent } from "../../../runtime/defi
 import { toolOutputBaseSchema } from "../../../shared/schemas.js";
 import { withDuration } from "../../../shared/tool-result.js";
 
-import { filterResultsByDomain } from "./domain-filter.js";
+import { applySearchResultOptions } from "./domain-filter.js";
 import { createConfiguredProviderManager } from "./provider-manager.js";
 
 import type { AgentToolContext } from "../../../runtime/tool-context.js";
@@ -170,11 +170,11 @@ Use the current year from <current_date> in turn context for time-sensitive quer
             });
           });
 
-          const filteredResults = filterResultsByDomain(rawResults, allowedDomains, blockedDomains);
+          const results = applySearchResultOptions(rawResults, { allowedDomains, blockedDomains, maxResults: limit });
 
           return {
             query,
-            results: filteredResults.slice(0, limit),
+            results,
             provider,
           };
         } catch (err) {

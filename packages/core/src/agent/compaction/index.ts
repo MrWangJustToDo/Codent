@@ -64,7 +64,7 @@ export {
   type KeepPolicy,
 } from "./keep-policy.js";
 
-export { applyToolCompact, type ApplyToolCompactOptions } from "./tool-compact";
+export { applyToolCompact, type ApplyToolCompactOptions } from "./tool-compact/apply-tool-compact.js";
 export { ToolCompactCache, toolCompactCacheKey } from "./tool-compact/tool-compact-cache.js";
 
 // Message-chain projection (summary-first wire)

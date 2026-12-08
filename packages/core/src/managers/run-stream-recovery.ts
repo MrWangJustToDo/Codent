@@ -193,8 +193,9 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
   // seconds), and a session switch can commit inside that window: the channel then belongs to a NEW
   // transcript, whose own last row must not be mistaken for this attempt's aborted prefix.
   const ownsTranscript = options.managed.getUI?.()?.getSessionGeneration?.();
-  // Strip the capability state of any previous turn before the first wire build, so
-  // a strip armed by an earlier run cannot leak into this one.
+  // Clear the attempt-scoped override before the first wire build. The multimodal drop set is a
+  // TURN fact and is cleared by the pump instead: this function runs once per tool phase, and
+  // clearing the widened set here made every phase re-send rejected media.
   options.managed.run.resetWireOverride();
   // Arm the pre-send capability strip for this run. The drop set is applied by the
   // `wire-recovery` middleware on every wire build — see `armCapabilityStrip`.

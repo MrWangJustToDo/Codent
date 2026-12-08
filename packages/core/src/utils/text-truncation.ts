@@ -11,6 +11,17 @@
 export const OMISSION_MARKER = "...";
 
 /**
+ * The `[... N chars truncated]` notice appended when a segment was clipped.
+ *
+ * Three compaction paths wrote the same sentence and computed the lost count themselves; one
+ * definition keeps the wording and the count in step (and the subagent prompt that names the marker
+ * cannot drift from it).
+ */
+export function appendTruncationMarker(text: string, kept: string): string {
+  return `${kept}\n[... ${text.length - kept.length} chars truncated]`;
+}
+
+/**
  * `text.slice(0, end)` that never splits a surrogate pair.
  *
  * A cut between the halves of an astral character (an emoji, a rare CJK glyph) leaves a lone

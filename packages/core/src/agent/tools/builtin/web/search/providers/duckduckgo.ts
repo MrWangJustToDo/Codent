@@ -8,7 +8,7 @@
 import { getEnv } from "../../../../../../env";
 import { createTimeoutAbort } from "../../../../shared/abort-timeout.js";
 import { DEFAULT_MAX_BODY_BYTES, readBodyTextBounded } from "../../fetch/bounded-body.js";
-import { filterResultsByDomain } from "../domain-filter.js";
+import { applySearchResultOptions } from "../domain-filter.js";
 
 import type { SearchProvider, SearchResult, SearchOptions } from "../types.js";
 
@@ -172,14 +172,8 @@ export const duckduckgoProvider: SearchProvider = {
       }
 
       const html = await readBodyTextBounded(response, DEFAULT_MAX_BODY_BYTES);
-      let results = parseDuckDuckGoResults(html);
-      results = filterResultsByDomain(results, options?.allowedDomains, options?.blockedDomains);
-
-      if (options?.maxResults && results.length > options.maxResults) {
-        results = results.slice(0, options.maxResults);
-      }
-
-      return results;
+      const results = parseDuckDuckGoResults(html);
+      return applySearchResultOptions(results, options);
     } finally {
       cleanup();
     }

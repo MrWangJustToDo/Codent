@@ -12,7 +12,7 @@
 import { getEnv } from "../../../../../../env";
 import { createTimeoutAbort } from "../../../../shared/abort-timeout.js";
 import { DEFAULT_MAX_BODY_BYTES, readBodyTextBounded } from "../../fetch/bounded-body.js";
-import { filterResultsByDomain } from "../domain-filter.js";
+import { applySearchResultOptions } from "../domain-filter.js";
 
 import type { SearchProvider, SearchResult, SearchOptions } from "../types.js";
 
@@ -84,7 +84,7 @@ export const tavilyProvider: SearchProvider = {
 
       // `JSON.parse` over a BOUNDED body, not `response.json()` (see `readBodyBounded`).
       const data = JSON.parse(await readBodyTextBounded(response, DEFAULT_MAX_BODY_BYTES)) as TavilySearchResponse;
-      let results: SearchResult[] = (data.results ?? [])
+      const results: SearchResult[] = (data.results ?? [])
         .map((r) => ({
           title: r.title?.trim() || r.url || "",
           url: r.url?.trim() || "",
@@ -92,12 +92,7 @@ export const tavilyProvider: SearchProvider = {
         }))
         .filter((r) => r.title && r.url);
 
-      results = filterResultsByDomain(results, options?.allowedDomains, options?.blockedDomains);
-
-      if (options?.maxResults && results.length > options.maxResults) {
-        results = results.slice(0, options.maxResults);
-      }
-      return results;
+      return applySearchResultOptions(results, options);
     } finally {
       cleanup();
     }

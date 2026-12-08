@@ -97,6 +97,9 @@ export async function dispatchLocalAgentSessionCommand(
   // able to list sessions/plans and read global usage), and `stop`, which is a no-op on a dead agent
   // and used to be an idempotent success. Answering "Agent has been destroyed" there turns an ordinary
   // "cancel after close" race into a failure a host may surface.
+  //
+  // This guard runs before dispatch and before any await, so the switch branches do NOT re-check
+  // `isDestroyed` — every case below is either in the safe set or already refused here.
   if (managed.isDestroyed?.() === true) {
     if (command.type === "stop") return { ok: true };
     if (!DESTROYED_SAFE_COMMANDS.has(command.type)) {
@@ -112,9 +115,6 @@ export async function dispatchLocalAgentSessionCommand(
     switch (command.type) {
       case "send": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        // `dropped` also covers a destroyed agent; name that cause instead of telling the host to
-        // retry after a switch that will never happen.
-        if (managed.isDestroyed?.() === true) return { ok: false, code: "failed", error: "Agent has been destroyed" };
         // `awaitTurn: false`: the command receipt is "accepted". The resumed pump streams over the
         // session channels; awaiting it here made a remote `POST /command` hang until the turn ended.
         const outcome = await chat.sendMessage(command.content, { awaitTurn: false });
@@ -123,13 +123,11 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "steer": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (managed.isDestroyed?.() === true) return { ok: false, code: "failed", error: "Agent has been destroyed" };
         if (!chat.steer(command.content)) return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
         return { ok: true };
       }
       case "followUp": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (managed.isDestroyed?.() === true) return { ok: false, code: "failed", error: "Agent has been destroyed" };
         if (!chat.followUp(command.content)) return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
         return { ok: true };
       }
@@ -139,7 +137,6 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "forceSubmit": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (managed.isDestroyed?.() === true) return { ok: false, code: "failed", error: "Agent has been destroyed" };
         if (!chat.forceSubmit(command.content)) return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
         return { ok: true };
       }
@@ -153,7 +150,6 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "respondApproval": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (managed.isDestroyed?.() === true) return { ok: false, code: "failed", error: "Agent has been destroyed" };
         const accepted = await chat.respondToToolApproval(command.approvalId, command.approved, command.reason);
         if (accepted === "switching") return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
         if (accepted === "not-pending") {
@@ -167,7 +163,6 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "addToolResult": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (managed.isDestroyed?.() === true) return { ok: false, code: "failed", error: "Agent has been destroyed" };
         const accepted = await chat.addToolResult(command.toolCallId, command.output, { awaitTurn: false });
         if (accepted === "switching") return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
         if (accepted === "rejected") {
@@ -180,7 +175,6 @@ export async function dispatchLocalAgentSessionCommand(
         return { ok: true };
       }
       case "setClientToolWaiting": {
-        if (managed.isDestroyed?.() === true) return { ok: false, code: "failed", error: "Agent has been destroyed" };
         const outcome = managed.setClientToolWaiting(command.active);
         if (outcome === "switching") return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
         if (outcome === "compacting") {
@@ -325,9 +319,6 @@ export async function dispatchLocalAgentSessionCommand(
         return { ok: true, data: { options } };
       }
       case "session.resume": {
-        if (managed.isDestroyed?.() === true) {
-          return { ok: false, code: "failed", error: "Agent has been destroyed" };
-        }
         const data = await managed.restoreSession(command.sessionId);
         return {
           ok: true,

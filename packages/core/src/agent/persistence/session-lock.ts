@@ -260,6 +260,29 @@ export class SessionLock {
    */
   async acquire(sessionId: string): Promise<SessionLockAcquisition> {
     if (!this.lost && this.current === sessionId) {
+      // Re-verify ownership before refreshing. This path skips `contest`, so it is the only guard
+      // against a peer that took over during a heartbeat stall longer than the TTL: rewriting the
+      // file then stole the session back, and the later `release(previous)` deleted the peer's lock.
+      // Mirror `refreshOwnership`: a read failure is not evidence of a takeover, a foreign owner is.
+      let held: SessionLockRecord | null | undefined;
+      try {
+        held = await this.inspect(sessionId);
+      } catch {
+        held = undefined;
+      }
+      // The read above yielded: a concurrent `release()` / `releaseAll()` (or a heartbeat that
+      // found a peer takeover) must win. Without this re-check the write below recreated the sidecar
+      // of a lock this object no longer holds — and with no heartbeat, blocking the id for a full
+      // TTL. Same rule `refreshOwnership` applies after its own inspect.
+      if (this.current !== sessionId || this.lost) return { ok: true };
+      if (held && held.owner !== this.owner && !this.isSameProcess(held)) {
+        this.lost = true;
+        this.current = undefined;
+        this.currentSince = undefined;
+        this.stopHeartbeat();
+        this.onLost?.(sessionId);
+        return { ok: false, held };
+      }
       // Preserve the acquisition time: this is a refresh, not a new hold.
       await this.write(sessionId, this.currentSince ?? Date.now());
       return { ok: true };
@@ -581,8 +604,11 @@ export class SessionLockController {
     }
     if (!acquired.ok) throw new SessionLockedError(sessionId, acquired.held);
     // Re-acquiring is how a lost holder legitimately recovers (the other process closed, the TTL
-    // expired): stop refusing writes for that id.
-    if (this.lostSessionId === sessionId) this.lostSessionId = undefined;
+    // expired): stop refusing writes for that id. Only a lock that ACTUALLY holds the id qualifies —
+    // a fast-path refresh that the post-`inspect` re-check short-circuited (a concurrent release)
+    // returns `ok` while holding nothing, and clearing here would resume writes against a lock this
+    // process does not own.
+    if (this.lostSessionId === sessionId && lock.getSessionId() === sessionId) this.lostSessionId = undefined;
   }
 
   /**
@@ -612,6 +638,8 @@ export class SessionLockController {
     try {
       const acquired = await lock.acquire(sessionId);
       if (!acquired.ok) return false;
+      // Same rule as `lockSession`: only a lock that actually holds the id clears the marker.
+      if (lock.getSessionId() !== sessionId) return false;
       this.lostSessionId = undefined;
       return true;
     } catch {

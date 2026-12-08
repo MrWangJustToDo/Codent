@@ -118,6 +118,16 @@ export interface AgentBootstrapOptions {
   mcpElicit?: McpElicitHook;
 }
 
+/**
+ * The object form of a `boolean | object` config knob, or `undefined` when it is a boolean/absent.
+ *
+ * Every built-in extension option accepts `false` to disable and an object to configure; the
+ * `typeof x === "object" && x !== null` spelling was copied seven times in this file.
+ */
+function configObject<T>(value: T | boolean | undefined): T | undefined {
+  return typeof value === "object" && value !== null ? value : undefined;
+}
+
 export class AgentBootstrap {
   constructor(private readonly deps: AgentBootstrapOptions) {}
 
@@ -232,7 +242,7 @@ export class AgentBootstrap {
    */
   private async createSkillRegistry(report: BootstrapReport): Promise<SkillRegistry> {
     const { managed, config, env, rootPath } = this.deps;
-    const skillsConfig = typeof config.skills === "object" && config.skills !== null ? config.skills : undefined;
+    const skillsConfig = configObject(config.skills);
 
     const skillRegistry = new SkillRegistry({
       rootPath,
@@ -456,7 +466,7 @@ export class AgentBootstrap {
         // The manager is also handed to the agent: teardown kills language servers synchronously
         // (a host that exits without settling the async teardown must not orphan them), and only the
         // extension used to hold the handle. Chain a caller-supplied hook instead of overwriting it.
-        const configured = typeof config.lsp === "object" && config.lsp !== null ? config.lsp : undefined;
+        const configured = configObject(config.lsp);
         const lspOptions = {
           ...(configured ?? {}),
           onManager: (manager: LspManager) => {
@@ -479,7 +489,7 @@ export class AgentBootstrap {
     // a host that turns skills off never scans the directories at all (and then reports none).
     if (config.skills !== false) {
       try {
-        const skillsConfig = typeof config.skills === "object" && config.skills !== null ? config.skills : undefined;
+        const skillsConfig = configObject(config.skills);
         recordExtensionResult(
           report,
           "codent-skills",
@@ -502,7 +512,7 @@ export class AgentBootstrap {
       const memoryManager = await this.createMemoryManager(report);
       if (memoryManager) {
         try {
-          const memoryConfig = typeof config.memory === "object" && config.memory !== null ? config.memory : undefined;
+          const memoryConfig = configObject(config.memory);
           recordExtensionResult(
             report,
             "codent-memory",
@@ -548,8 +558,7 @@ export class AgentBootstrap {
     if (config.mcp !== false) {
       try {
         const mcpManager = this.createMcpManager();
-        const mcpConfig: McpExtensionConfig | undefined =
-          typeof config.mcp === "object" && config.mcp !== null ? config.mcp : undefined;
+        const mcpConfig: McpExtensionConfig | undefined = configObject(config.mcp);
         recordExtensionResult(
           report,
           "codent-mcp",
@@ -573,8 +582,7 @@ export class AgentBootstrap {
     // Built-in Code Mode extension (enabled unless explicitly disabled).
     if (config.codeMode !== false) {
       try {
-        const codeModeConfig =
-          typeof config.codeMode === "object" && config.codeMode !== null ? config.codeMode : undefined;
+        const codeModeConfig = configObject(config.codeMode);
         recordExtensionResult(
           report,
           "codent-code-mode",
@@ -606,8 +614,7 @@ export class AgentBootstrap {
     // refuses it even on a capable host.
     if (config.computerUse !== false && env.computer) {
       try {
-        const computerUseConfig =
-          typeof config.computerUse === "object" && config.computerUse !== null ? config.computerUse : undefined;
+        const computerUseConfig = configObject(config.computerUse);
         recordExtensionResult(
           report,
           "codent-computer-use",

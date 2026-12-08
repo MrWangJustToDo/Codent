@@ -218,8 +218,10 @@ function makeRunCoordinatorStub() {
     },
     getRecoveringMarks: () => recoveringMarks,
     getRecoveringClears: () => recoveringClears,
+    // Same contract as `RunCoordinator`: the attempt-scoped clear leaves the TURN's multimodal drop
+    // set alone (the pump clears that at its own boundary). Clearing `drop` here would resurrect the
+    // per-phase re-send the split fixed.
     resetWireOverride() {
-      drop = null;
       continuation = false;
     },
     getMaxOutputTokensOverride: () => undefined,

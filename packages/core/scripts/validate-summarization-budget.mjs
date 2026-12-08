@@ -152,9 +152,27 @@ for (const [label, window, tokenThreshold, defaultMaxTokens] of [
   const parts = Array.from({ length: 6 }, (_, i) => `segment-${i}-TAIL`);
   const joined = parts.map((p, i) => `## Segment ${i + 1}\n\n${p}`).join("\n\n");
   assert.equal(truncateMergeInput(joined, 10_000), joined, "a request inside the bound is sent verbatim");
+  assert.equal(truncateMergeInput(joined, joined.length), joined, "no marker when nothing is lost");
   const over = truncateMergeInput(joined, 60);
   assert.ok(!over.includes("segment-5-TAIL"), "a request past the bound is cut");
   assert.match(over, /chars truncated/, "…and names the loss");
+  // The marker is one definition (`appendTruncationMarker`): pin the exact count and wording so a
+  // fourth call site cannot spell it slightly differently.
+  assert.equal(
+    over,
+    `${joined.slice(0, 60)}\n[... ${joined.length - 60} chars truncated]`,
+    "the marker counts the exact loss"
+  );
+  // The count is UTF-16 code units (the kept length), not code points — a surrogate-safe cut must
+  // still report the same number the old inline expression did.
+  const surrogateText = `${"a".repeat(59)}😀TAIL`;
+  const surrogateCut = truncateMergeInput(surrogateText, 60);
+  assert.equal(
+    surrogateCut,
+    `${"a".repeat(59)}\n[... ${surrogateText.length - 59} chars truncated]`,
+    "the loss count follows the code-unit length of the kept text"
+  );
+  assert.doesNotMatch(surrogateCut, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/, "…without splitting the pair");
 
   // A cut exactly between the halves of an astral character leaves a lone surrogate, which is
   // invalid UTF-8 on the wire. `slice` was the only thing standing between the two, and the cap is

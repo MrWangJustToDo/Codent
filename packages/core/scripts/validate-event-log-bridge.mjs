@@ -983,6 +983,34 @@ console.log("approval request + resolution bridged: OK");
   console.log("formatter previews redact before truncating — ok");
 }
 
+// The formatter's preview is bounded (80), but the GENERIC payload summary also wrote a second,
+// 200-char `promptPreview` into `data` — so the prompt reached disk twice, and the `data` copy was
+// 2.5× the length the policy allows. The rule now owns its `data` shape: byte size, never the text.
+{
+  const before = (await readEntries()).length;
+  const long = "p".repeat(300);
+  bus.emit("prompt:submit", { prompt: long, contextMessageCount: 2, source: "user" }, { agentId: "agent-1" });
+  bus.emit("prompt:before", { prompt: long, hasTurnContext: true }, { agentId: "agent-1" });
+  bus.emit("prompt:submit", { contextMessageCount: 1 }, { agentId: "agent-1" });
+  const rows = await waitFor(readEntries, (snapshot) => snapshot.length >= before + 3);
+  const added = rows.slice(before);
+  const submit = added.find((entry) => entry.event === "prompt:submit" && entry.data?.promptBytes === 300);
+  const hooks = added.find((entry) => entry.event === "prompt:before");
+  const missingPrompt = added.find((entry) => entry.event === "prompt:submit" && entry.data?.promptBytes === 0);
+  assert.ok(submit, "the prompt row carries the byte size");
+  assert.ok(hooks, "the extension-hook row is written");
+  assert.ok(missingPrompt, "an absent prompt is 0 bytes");
+  for (const entry of [submit, hooks]) {
+    assert.equal("promptPreview" in entry.data, false, "no second preview of the user prompt reaches data");
+    assert.ok(JSON.stringify(entry.data).length < 200, `data stays small (got ${JSON.stringify(entry.data).length})`);
+  }
+  assert.equal(hooks.data.hasTurnContext, true, "the hook outcome is kept");
+  // The old generic summary wrote `String(undefined)` → `promptBytes: 9, promptPreview: "undefined"`.
+  assert.equal(missingPrompt.data.promptBytes, 0, "a missing prompt is 0 bytes, not the string 'undefined'");
+  assert.equal("promptPreview" in missingPrompt.data, false);
+  console.log("prompt rows carry byte size, not a second preview — ok");
+}
+
 // The bridge's OWN 400-char cut must also redact first: several formatters splice raw payload text
 // into the message (`agent:stream-error`, `agent:tool-error`, `subagent:error`), so a credential
 // straddling that boundary reached the seam as a fragment it could no longer recognize.

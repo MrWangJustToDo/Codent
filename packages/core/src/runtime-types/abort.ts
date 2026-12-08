@@ -26,9 +26,8 @@ export function isAbortError(err: unknown, signal?: AbortSignal | null): boolean
   if (!(err instanceof Error)) return false;
   if (err.name === "AbortError") return true;
   // A remote CoreEnv serializes `ExecutionError` as `{ name, code, message }` and rebuilds it
-  // host-side; `instanceof` survives that, but the plain-object path does not, so match both.
+  // host-side; the plain-object shape is why this reads `code` instead of relying on `instanceof`.
   if ((err as { code?: unknown }).code === "aborted") return true;
-  if (err.name === "ExecutionError" && (err as { code?: unknown }).code === "aborted") return true;
   return /\babort(?:ed)?\b/i.test(err.message);
 }
 

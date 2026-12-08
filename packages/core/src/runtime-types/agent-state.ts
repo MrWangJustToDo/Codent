@@ -110,9 +110,19 @@ export function projectAgentStatus(state: AgentState): AgentStatus {
   return "idle";
 }
 
-/** Terminal = the last run failed or was aborted. `completed` is a settled result, not a fault. */
+/** A fault verdict (`error` / `aborted`). `completed` is a settled result, not a fault. */
+export function isFaultOutcome(outcome: RunOutcome): boolean {
+  return outcome === "error" || outcome === "aborted";
+}
+
+/** Terminal = the last run failed or was aborted. */
 export function isTerminalState(state: AgentState): boolean {
-  return state.outcome === "error" || state.outcome === "aborted";
+  return isFaultOutcome(state.outcome);
+}
+
+/** Any verdict at all (`completed` / `error` / `aborted`); the complement of `none`. */
+export function hasVerdict(state: Pick<AgentState, "outcome">): boolean {
+  return state.outcome !== "none";
 }
 
 /**
@@ -160,7 +170,7 @@ class IllegalTransition extends Error {}
  * leaving the phase) still applies, so reconcile keeps its escape hatch.
  */
 export function coerceSettledOutcome(state: AgentState, next: RunOutcome): RunOutcome {
-  if (state.outcome !== "error" && state.outcome !== "aborted") return next;
+  if (!isFaultOutcome(state.outcome)) return next;
   return next === "error" ? "error" : state.outcome;
 }
 
@@ -341,7 +351,7 @@ function applyTransition(state: AgentState, event: AgentTransitionEvent, options
       // `isActiveStatus` would otherwise rewrite a provider failure into "user cancelled" the
       // moment the user pressed Esc while the question was still open — and the failure became
       // unrecoverable once `resume` cleared the wait.
-      if (state.outcome === "error" || state.outcome === "aborted") {
+      if (isFaultOutcome(state.outcome)) {
         // Keep the verdict, but the old "an approval gate dies with the run" rule still holds.
         return state.wait === "approval" ? { ...state, wait: "none" } : state;
       }

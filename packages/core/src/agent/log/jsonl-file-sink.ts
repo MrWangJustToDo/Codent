@@ -31,7 +31,8 @@ import type { AgentLogFileSinkOptions, LogEntry, LogPersistErrorInfo } from "../
 /** Rotate when the active file exceeds this size (5 MiB). */
 export const DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024;
 /** Keep at most this many rotated segments (including the active file). */
-export const DEFAULT_LOG_MAX_FILES = 5; /** Coalesce writes for this long before flushing (ms). */
+export const DEFAULT_LOG_MAX_FILES = 5;
+/** Coalesce writes for this long before flushing (ms). */
 export const DEFAULT_LOG_FLUSH_INTERVAL_MS = 250;
 /**
  * Cap on the failed-batch retry buffer.
@@ -40,8 +41,12 @@ export const DEFAULT_LOG_FLUSH_INTERVAL_MS = 250;
  * a directory that stays unwritable (read-only, disk full, deleted) requeued every batch forever:
  * the log then grew without limit in memory — the one thing a non-fatal log write must not do —
  * and the run died from logging. Oldest lines are dropped first and the loss is reported.
+ *
+ * Never BELOW `MAX_LIVE_BUFFER_LINES`: the first failed write re-queues a batch the live buffer was
+ * allowed to grow to, and a smaller retry bound dropped lines that were already accepted because of
+ * one transient failure.
  */
-const MAX_RETRY_BUFFER_LINES = 2_000;
+const MAX_RETRY_BUFFER_LINES = 5_000;
 /**
  * Cap on the LIVE buffer, including a write that is slow rather than failing.
  *

@@ -12,7 +12,7 @@
  */
 
 import { extractTextFromContent } from "../../utils/message-content.js";
-import { sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
+import { appendTruncationMarker, sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
 
 import { serializeToolMessageContent } from "./message-utils.js";
 import { estimateCharUnits } from "./token-estimator.js";
@@ -42,8 +42,7 @@ export const TEXT_BLOCK_MAX_CHARS = 8_000;
 
 function truncateTextBlock(text: string): string {
   if (text.length <= TEXT_BLOCK_MAX_CHARS) return text;
-  const kept = sliceAtCodePoint(text, TEXT_BLOCK_MAX_CHARS);
-  return kept + `\n[... ${text.length - kept.length} chars truncated]`;
+  return appendTruncationMarker(text, sliceAtCodePoint(text, TEXT_BLOCK_MAX_CHARS));
 }
 
 function truncateToolArgs(args: string): string {
@@ -52,8 +51,7 @@ function truncateToolArgs(args: string): string {
 
 function truncateToolResult(text: string): string {
   if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
-  const kept = sliceAtCodePoint(text, TOOL_RESULT_MAX_CHARS);
-  return kept + `\n[... ${text.length - kept.length} chars truncated]`;
+  return appendTruncationMarker(text, sliceAtCodePoint(text, TOOL_RESULT_MAX_CHARS));
 }
 
 /**

@@ -199,6 +199,9 @@ export class AgentStatusController {
     // text has one owner, the run coordinator, and only a new run may clear it).
     this.deps.setError("");
     const status = this.deps.getStatus();
+    // `aborted`/`compacting` keep their verdict: a stream that starts after a cancel (or while a
+    // compaction lease owns the phase) must not resurrect `running`. The chat pump prepares the
+    // phase explicitly (`prepareRunPhase`), so a real new turn is still visible.
     if (status === "aborted" || status === "compacting") return;
     if (!isParkedStatus(status)) {
       this.dispatch({ type: "prepare" });
@@ -384,11 +387,27 @@ export class AgentStatusController {
     const messages = this.deps.getMessages?.() ?? [];
     if (firstPendingInteraction(messages, this.clientToolClassifier)) return;
     const outcome = this.deps.getAgentState?.()?.outcome;
-    this.dispatch({
-      type: "settle",
-      result: outcome === "error" ? "error" : outcome === "aborted" ? "aborted" : "completed",
-      clearWait: true,
-    });
+    if (outcome === undefined || outcome === "none") {
+      // No verdict exists, so there is no turn to settle: a `settle` here fabricated a `completed`
+      // for a wait that never started — one with no `turn:start`, no `agent:stop` and no finalize.
+      // A wait with NO run behind it is what `reset` describes.
+      //
+      // But a LIVE run may have asserted the question before its part reached the transcript
+      // (`setClientToolWaiting(true)`); resetting would clear `run`/`stream` underneath a streaming
+      // turn. `resume` clears only the wait there.
+      //
+      // `run !== "idle"` is a proxy for "a pump is live", not an exact one. Today every finalize
+      // path records a verdict, so "non-idle run + no verdict" cannot arise; if that ever changes,
+      // this branch would leave a `running` projection where the old code settled `completed`.
+      const state = this.deps.getAgentState?.();
+      if (state && state.run !== "idle") {
+        this.dispatch({ type: "resume" });
+        return;
+      }
+      this.dispatch({ type: "reset" });
+      return;
+    }
+    this.dispatch({ type: "settle", result: outcome, clearWait: true });
   }
 
   reconcileFromUIMessages(messages: UIMessage[], options?: ReconcileFromUIMessagesOptions): void {

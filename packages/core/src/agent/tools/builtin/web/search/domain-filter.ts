@@ -48,3 +48,19 @@ export function filterResultsByDomain(
     return true;
   });
 }
+
+/**
+ * Apply the caller's domain filters and result cap in one step.
+ *
+ * Every provider ended with the same pair of lines (`filterResultsByDomain` + a `maxResults` slice).
+ * Keeping them together means a new provider cannot apply only half of it, which is how an
+ * unfiltered result set would ship.
+ */
+export function applySearchResultOptions(
+  results: SearchResult[],
+  options?: { allowedDomains?: string[]; blockedDomains?: string[]; maxResults?: number }
+): SearchResult[] {
+  const filtered = filterResultsByDomain(results, options?.allowedDomains, options?.blockedDomains);
+  if (!options?.maxResults || filtered.length <= options.maxResults) return filtered;
+  return filtered.slice(0, options.maxResults);
+}
