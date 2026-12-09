@@ -308,7 +308,7 @@ assert.equal(enoentError.kind, "command_missing", "…and so is an ENOENT from t
 }
 
 // 9b. Re-applying the SAME record must keep the running client. Regression: the drop above was
-// unconditional, so a no-op re-configuration (the same record re-applied — `/lsp-config <lang> <the same
+// unconditional, so a no-op re-configuration (the same record re-applied — `/lsp config <lang> <the same
 // command>`) detached the id from a live shared server and started a duplicate beside it. The duplicate
 // was also an orphan: `shutdownAll` dedupes over `clients`, so it could never shut the abandoned process
 // down, and the child outlived the session.
@@ -353,7 +353,7 @@ assert.equal(enoentError.kind, "command_missing", "…and so is an ENOENT from t
   assert.equal(connections.length, 1, "the two ids share one server");
 
   const live = sameRecordManager.getRunningClient("typescript");
-  // The same values, a newly constructed object — what `/lsp-config` builds from a re-typed command.
+  // The same values, a newly constructed object — what `/lsp config` builds from a re-typed command.
   sameRecordManager.setServerConfig("javascript", { command: "tsc-ls", args: ["--stdio"] });
 
   assert.equal(

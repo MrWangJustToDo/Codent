@@ -59,7 +59,7 @@ export type LspFailureKind = "command_missing" | "start_abandoned" | "restart_pe
 /**
  * `JSON.stringify` with object keys sorted, so two equal values in a different field order serialize
  * identically. Records are built by three different paths (the default table, `.lsp.json` via
- * `JSON.parse`, `/lsp-config`), which do not agree on field order.
+ * `JSON.parse`, `/lsp config`), which do not agree on field order.
  */
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, val: unknown) => {
@@ -152,7 +152,7 @@ export class LspManager {
    * matters), and a record differing in any field — settings, initializationOptions — gets its own.
    *
    * Canonical, because equal records do NOT necessarily serialize equally: `.lsp.json` keeps the text's
-   * field order while `/lsp-config` builds `{ command, args }` and `loadProjectConfig` adds `env`. Field
+   * field order while `/lsp config` builds `{ command, args }` and `loadProjectConfig` adds `env`. Field
    * order must not decide whether a process is shared — a mismatch would only cost an extra server, but it
    * would cost it silently.
    */
@@ -223,7 +223,7 @@ export class LspManager {
     const nextKey = this.serverKeyOf(languageId);
     // Only when the RECORD actually changed is the running client no longer this id's server. Dropping the
     // alias unconditionally would be wrong for a no-op re-configuration (the same record re-applied, the
-    // realistic trigger being `/lsp-config <lang> <the same command>`): the connection is still the one
+    // realistic trigger being `/lsp config <lang> <the same command>`): the connection is still the one
     // this id resolves, and it is still in use by the sibling ids — the id would start a duplicate process
     // beside it, and the original would become an orphan that `shutdownAll` (which dedupes over
     // `clients`) could never shut down, so the child would outlive the session.
@@ -520,7 +520,7 @@ export class LspManager {
         clearStarting();
         this.callbacks.onServerError?.(
           languageId,
-          `LSP server '${config.command}' was not found on PATH. Install it or configure a different command in .lsp.json (or /lsp-config).`,
+          `LSP server '${config.command}' was not found on PATH. Install it or configure a different command in .lsp.json (or /lsp config <language> <command>).`,
           "command_missing"
         );
         return false;
@@ -596,7 +596,7 @@ export class LspManager {
       // clear, actionable hint instead of a raw "spawn ... ENOENT" error.
       const notFound = /ENOENT|not found|No such file/i.test(message);
       const reason = notFound
-        ? `Failed to start LSP server for ${languageId}: command '${config.command}' was not found on PATH. Install it or configure a different command in .lsp.json (or /lsp-config).`
+        ? `Failed to start LSP server for ${languageId}: command '${config.command}' was not found on PATH. Install it or configure a different command in .lsp.json (or /lsp config <language> <command>).`
         : `Failed to start LSP server for ${languageId} (${config.command}): ${message}`;
       this.callbacks.onServerError?.(languageId, reason, notFound ? "command_missing" : "start_failed");
       return false;
