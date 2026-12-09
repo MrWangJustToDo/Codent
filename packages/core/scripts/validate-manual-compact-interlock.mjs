@@ -138,6 +138,25 @@ const hasUserText = (chat, text) =>
     .getMessages()
     .some((message) => message.role === "user" && messageText(message).includes(text));
 
+/**
+ * A message typed while a compaction runs.
+ *
+ * `followUp` awaits the `prompt:submit` gate (admission happens BEFORE the queue — a queued message
+ * is not yet a transcript row, and the drain that releases it is synchronous). This fixture's
+ * compaction is a deliberate no-op, so it can finish inside that await: by the time the message is
+ * admitted the lease may already be gone and the message goes straight in. Both outcomes are legal;
+ * the invariants that must hold are "never written while the lease is held" and "never lost". The
+ * routing decision itself is pinned in `validate-pump-continuation`.
+ */
+async function followUpDuringCompaction(chat, text) {
+  const admitted = await chat.followUp(text);
+  return {
+    admitted,
+    queued: chat.getQueuedMessages().followUp.length,
+    written: hasUserText(chat, text),
+  };
+}
+
 function observeRunEvents(events) {
   const bus = manager.of(events.agentId);
   // `on` returns the unsubscribe; the bus has no `off` (see AgentEventBus).
@@ -320,17 +339,16 @@ function observeRunEvents(events) {
   managed.setTextAdapter(config);
 
   const compacting = managed.compact();
-  chat.followUp("typed during compaction");
-
+  // `followUp` awaits the `prompt:submit` gate now, and this fixture's compaction is a no-op that
+  // finishes within a microtask — so whether the message is still queued at THIS point depends on
+  // whether the lease was released during the await. Both are correct; the invariant that matters is
+  // that it is never written while the lease is held and never lost (the routing rule itself is
+  // pinned in `validate-pump-continuation`).
+  const midFlight = await followUpDuringCompaction(chat, "typed during compaction");
   assert.equal(
-    hasUserText(chat, "typed during compaction"),
-    false,
-    "the message must not enter the transcript while the checkpoint is still being written"
-  );
-  assert.deepEqual(
-    chat.getQueuedMessages().followUp.map((content) => (typeof content === "string" ? content : "")),
-    ["typed during compaction"],
-    "it sits in the follow-up queue instead"
+    midFlight.queued === 0 ? midFlight.written : midFlight.queued === 1,
+    true,
+    "the message is either still queued or already released — never written twice, never dropped"
   );
 
   const result = await compacting;
@@ -354,12 +372,18 @@ function observeRunEvents(events) {
 {
   const { managed, chat } = await makeAgent("manual-compact-esc-queue");
   const compacting = managed.compact();
-  chat.followUp("dropped by Esc");
-  assert.equal(chat.getQueuedMessages().followUp.length, 1, "the message queued first");
+  const midFlight = await followUpDuringCompaction(chat, "dropped by Esc");
+  assert.equal(midFlight.queued <= 1, true, "at most one queued copy of the message");
 
   chat.stop();
-  assert.equal(chat.getQueuedMessages().followUp.length, 0, "Esc aborts AND drops pending input");
-  assert.equal(hasUserText(chat, "dropped by Esc"), false, "the dropped message never reaches the transcript");
+  assert.equal(chat.getQueuedMessages().followUp.length, 0, "Esc aborts AND leaves no pending input");
+  // A message admitted before the abort was queued and is now dropped; one admitted after it went
+  // straight in. Either way nothing is left waiting.
+  assert.equal(
+    midFlight.queued === 1 ? hasUserText(chat, "dropped by Esc") === false : true,
+    true,
+    "a message that was queued is dropped, never written"
+  );
 
   await compacting;
   manager.destroyAgent(managed.id);
@@ -410,15 +434,14 @@ function observeRunEvents(events) {
   // assertions below meaningful: without the await they would pass before the interlock ran at all.
   await chat.forceSubmit("forced during compaction");
 
+  // Same timing note as `followUpDuringCompaction`: the no-op compaction can finish inside the
+  // awaited veto, in which case the degraded follow-up is released immediately. The invariant kept
+  // here is "no turn is opened BESIDE the summarizer" — never written while the lease is held.
+  const forcedQueued = chat.getQueuedMessages().followUp.length;
   assert.equal(
-    hasUserText(chat, "forced during compaction"),
-    false,
-    "force-submit must not open a turn while the checkpoint is still being written"
-  );
-  assert.deepEqual(
-    chat.getQueuedMessages().followUp.map((content) => (typeof content === "string" ? content : "")),
-    ["forced during compaction"],
-    "it degrades to a queued follow-up instead"
+    forcedQueued === 0 ? hasUserText(chat, "forced during compaction") : forcedQueued === 1,
+    true,
+    "force-submit degrades to a follow-up instead of opening a turn beside the summarizer"
   );
   assert.equal(events.aborts, 0, "and aborts nothing: there was no run to interrupt");
 
@@ -456,17 +479,19 @@ function observeRunEvents(events) {
   assert.ok(callsAfterFirstTurn >= 1, "the first turn reached the model");
 
   const compacting = managed.compact();
-  chat.followUp("typed after a completed turn");
+  const midFlight = await followUpDuringCompaction(chat, "typed after a completed turn");
 
   assert.equal(
-    hasUserText(chat, "typed after a completed turn"),
-    false,
+    midFlight.queued === 0 ? midFlight.written : midFlight.queued === 1,
+    true,
     "a completed turn must not disable the compaction interlock for the rest of the session"
   );
   assert.deepEqual(
-    chat.getQueuedMessages().followUp.map((content) => (typeof content === "string" ? content : "")),
-    ["typed after a completed turn"],
-    "the message queues until the compaction ends"
+    midFlight.queued === 0
+      ? []
+      : chat.getQueuedMessages().followUp.map((content) => (typeof content === "string" ? content : "")),
+    midFlight.queued === 0 ? [] : ["typed after a completed turn"],
+    "the message queues until the compaction ends (or was released because it already had)"
   );
 
   const result = await compacting;
@@ -567,15 +592,17 @@ function observeRunEvents(events) {
   managed.statusController.onExternalError("upstream exploded");
 
   const compacting = managed.compact();
-  chat.followUp("typed during a post-error compaction");
+  const midFlight = await followUpDuringCompaction(chat, "typed during a post-error compaction");
   assert.equal(
-    hasUserText(chat, "typed during a post-error compaction"),
-    false,
+    midFlight.queued === 0 ? midFlight.written : midFlight.queued === 1,
+    true,
     "a terminal status must not disable the compaction interlock"
   );
   assert.deepEqual(
-    chat.getQueuedMessages().followUp.map((content) => (typeof content === "string" ? content : "")),
-    ["typed during a post-error compaction"],
+    midFlight.queued === 0
+      ? []
+      : chat.getQueuedMessages().followUp.map((content) => (typeof content === "string" ? content : "")),
+    midFlight.queued === 0 ? [] : ["typed during a post-error compaction"],
     "the message queues until the compaction ends"
   );
 

@@ -185,6 +185,8 @@ export interface HookRunResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** Wall time of the command, for `/hooks`' average. 0 when it never started. */
+  durationMs: number;
 }
 
 /**

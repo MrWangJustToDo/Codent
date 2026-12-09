@@ -679,17 +679,33 @@ export class AgentChatController {
    * drops pending input, exactly as it does for a run), so this is a no-op there.
    */
   resumeAfterCompaction(): void {
+    this.releaseQueuedInputIfIdle();
+  }
+
+  /**
+   * Hand queued input over and start the turn it was written for, when nothing else owns the agent.
+   *
+   * Two callers, one rule: the compaction's completion, and the enqueue itself. The second is not
+   * redundant anymore — admission is awaited (`prompt:submit` runs a shell command), so a message can
+   * be queued AFTER the compaction it was typed during has already finished, and its `finally` has
+   * nothing left to release. Without this, that message sat in the queue until the user typed again.
+   */
+  private releaseQueuedInputIfIdle(): void {
     // A switch is unload → load: the queues belong to the session being left and are cleared by
     // the unload half, so there is nothing to release into the target.
-    if (this.dropIfSwitching("resume-after-compaction")) return;
-    // A late `compact()` finally (its lease superseded by a NEW compaction) must not drain input
-    // that belongs to the new compaction's turn into a pump beside its summarizer.
-    if (this.managed.compactions.isRunning()) return;
-    // A late finally can also land after the whole switch transaction settled: `dropIfSwitching`
-    // is false again, the compaction lease is gone, and the only remaining evidence is that the
-    // target already has a pump or is parked on an interaction. Draining then injects the new
-    // conversation's queued input ahead of a gated tool result and starts a second pump.
+    if (this.dropIfSwitching("release-queued")) return;
+    // The SAME admission rule the queue itself was filled by, not a hand-rolled subset of it. A
+    // narrower guard ("no pump, no transcript interaction") released input into a run parked on an
+    // approval whose interaction is not in the transcript yet — the pump then broke on the wait
+    // immediately and the message sat unanswered behind a turn nobody could finish.
+    if (shouldDeferMidRunQueue({ pumpDepth: this.pumpDepth, status: this.managed.getStatus() })) return;
+    // The queue rule above is status-derived; a pump that is queued or an interaction already in the
+    // transcript is not visible through the projection in every window, so keep both checks too.
     if (this.isPumpLive() || hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) return;
+    // A late `compact()` finally (its lease superseded by a NEW compaction) must not drain input
+    // that belongs to the new compaction's turn into a pump beside its summarizer. The lease, not
+    // the status projection, is the authority here.
+    if (this.managed.compactions.isRunning()) return;
     if (!this.hasQueuedMessages()) return;
     if (this.drainQueuedInputIntoChannel()) void this.enqueueRunOnce();
   }
@@ -706,7 +722,8 @@ export class AgentChatController {
    * `steer` is kept for programmatic use where you want the message to be
    * delivered within the same turn (before the next LLM call).
    */
-  steer(content: QueuedMessageContent): boolean {
+  async steer(content: QueuedMessageContent): Promise<boolean> {
+    this.promptRefusal = undefined;
     // Same integrity rule as follow-up / force-submit: a forged checkpoint marker would make the
     // next compaction treat a user message as the summary of the window.
     assertNotCompactionSummaryInput(content);
@@ -715,11 +732,22 @@ export class AgentChatController {
     // deliver input they wrote about the old conversation.
     if (this.dropIfSwitching("steer")) return false;
     if (!this.shouldDeferQueue()) {
-      void this.sendMessage(content);
-      return true;
+      // Await the direct-send path (without waiting for the turn): `sendMessage` runs the same
+      // admission gate, so a refusal must reach the caller instead of being discarded by `void`.
+      return (await this.sendMessage(content, { awaitTurn: false })) !== "dropped";
     }
+    // Admission happens BEFORE the queue, not at the drain: the drain runs synchronously (it is
+    // reached from the pump's continuation phase and from finalize), so it cannot await a hook, and
+    // "queued" is not "written to the transcript" anyway. Gating here is what makes the veto cover
+    // every path into the transcript with one rule instead of three.
+    const refusal = await this.admitPrompt(content);
+    if (refusal !== null) return false;
+    // The gate awaited a shell command; a switch that started in that window owns the transcript.
+    if (this.dropIfSwitching("steer")) return false;
     this.steeringQueue.enqueue(content);
     this.notifyQueueListeners();
+    // The gate may have outlived the reason we deferred (a compaction that ended while the hook ran).
+    this.releaseQueuedInputIfIdle();
     return true;
   }
 
@@ -731,7 +759,8 @@ export class AgentChatController {
    * the message is delivered only after the current turn completes, then
    * starts a new LLM turn.
    */
-  followUp(content: QueuedMessageContent): boolean {
+  async followUp(content: QueuedMessageContent): Promise<boolean> {
+    this.promptRefusal = undefined;
     // Reject forged compaction markers before they can be queued or land on
     // the channel (marker matching drives compaction checkpoint detection).
     assertNotCompactionSummaryInput(content);
@@ -739,12 +768,29 @@ export class AgentChatController {
     // the unload half is about to clear.
     if (this.dropIfSwitching("follow-up")) return false;
     if (!this.shouldDeferQueue()) {
-      void this.sendMessage(content);
-      return true;
+      // Same rule as `steer`: the idle path is a direct send and its gate verdict is the receipt.
+      return (await this.sendMessage(content, { awaitTurn: false })) !== "dropped";
     }
+    // Same admission rule as `steer` (see the note there): the queue is not the transcript, and the
+    // drain that releases it cannot await a hook.
+    const refusal = await this.admitPrompt(content);
+    if (refusal !== null) return false;
+    if (this.dropIfSwitching("follow-up")) return false;
+    this.enqueueFollowUp(content);
+    // Same handover as `steer`: the awaited gate can outlive the compaction it was queued during.
+    this.releaseQueuedInputIfIdle();
+    return true;
+  }
+
+  /**
+   * Queue an ALREADY-ADMITTED follow-up (the caller ran the `prompt:submit` gate).
+   *
+   * Used by `forceSubmit`, which gates once before deciding to interrupt or queue — calling
+   * `followUp` there would run the hook a second time. The caller releases the queue when idle.
+   */
+  private enqueueFollowUp(content: QueuedMessageContent): void {
     this.followUpQueue.enqueue(content);
     this.notifyQueueListeners();
-    return true;
   }
 
   /**
@@ -764,6 +810,8 @@ export class AgentChatController {
    */
   async forceSubmit(content: string | ContentPart[]): Promise<boolean> {
     assertNotCompactionSummaryInput(content);
+    // Clear before any early return: a switch rejection must not consume a previous refusal reason.
+    this.promptRefusal = undefined;
     // A switch is unload → load. The message is about the session being left, so it is dropped
     // here — queueing it would either be cleared by the unload or delivered to a transcript the
     // user has not seen yet.
@@ -776,12 +824,12 @@ export class AgentChatController {
     // `ownsManual()`, not `isRunning()`: auto/reactive compaction runs INSIDE a live pump, and
     // there the interrupt is exactly what the user asked for (`isRunActive()` below handles it).
     if (this.managed.compactions.ownsManual()) {
-      this.followUp(content);
-      return true;
+      // Awaited: `followUp` now runs the `prompt:submit` gate, so the receipt must reflect it.
+      return this.followUp(content);
     }
     // Gate the NEW message before the interrupt: a refusal must not also abort the run the user is
-    // watching (and the app restores the text). The `followUp` branch above is the documented
-    // "queued input is not gated yet" boundary.
+    // watching (and the app restores the text). The degrade path above gates too — it awaits
+    // `followUp`, which admits before queueing.
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return false;
     // The gate awaits a shell command; a switch that started in that window owns the transcript now.
@@ -800,7 +848,13 @@ export class AgentChatController {
     // message now would show it in the transcript with no pump able to send it. Queue it as a
     // follow-up — it is released when the question is answered.
     if (hasPendingAskUser(this.channel.getMessages(), this.classifyClientTool)) {
-      this.followUp(content);
+      // Already admitted above; re-running `followUp` would run the hook twice.
+      this.enqueueFollowUp(content);
+      // NO `releaseQueuedInputIfIdle()` here. The pending question owns the release — answering it
+      // resumes the pump and drains the queue. Releasing on "looks idle" relies on the parked
+      // projection already being current; if that assertion ever lands later, this would push the
+      // message into a pump that immediately breaks on the question and leaves it unanswered
+      // (`validate-managed-agent-state` case 8).
       return true;
     }
     this.channel.addUserMessage(content);
@@ -822,6 +876,8 @@ export class AgentChatController {
     // User-authored text must not forge compaction checkpoint markers (see
     // assertNotCompactionSummaryInput in agent/compaction).
     assertNotCompactionSummaryInput(content);
+    // Clear before any early return, same rule as `forceSubmit`.
+    this.promptRefusal = undefined;
     if (this.managed.isDestroyed()) return "dropped";
     // A stale QUESTION with no transcript backing must not swallow the input into a queue nothing
     // will drain. Scoped to `question`: an approval wait is set from the engine batch and the part
@@ -833,7 +889,9 @@ export class AgentChatController {
     // sees `ok` would clear the user's input on a message nothing accepted.
     if (this.dropIfSwitching("send")) return "dropped";
     if (this.shouldDeferQueue()) {
-      this.steer(content);
+      // `steer` now runs the admission gate, so a refusal reported here is the same one a direct
+      // send would report — the message never reaches the queue.
+      if (!(await this.steer(content))) return "dropped";
       return "queued";
     }
     // Gate the incoming message BEFORE draining the older queue: a refusal must not leave those
@@ -1123,13 +1181,12 @@ export class AgentChatController {
    * transcript.
    *
    * Returns a refusal reason, or `null` to admit. Failure is FAIL-OPEN by contract
-   * (`agent/extension/interceptor-hook.ts`): a hook that crashed must not swallow what a human typed,
+   * (`agent/extension/prompt-submit-hook.ts`): a hook that crashed must not swallow what a human typed,
    * and unlike a tool call nothing can replay it — the row would never exist.
    *
-   * Boundary: this gates the two paths that write the message directly (`sendMessage`, `forceSubmit`).
-   * A message queued as a steer/follow-up is admitted later by a synchronous drain
-   * (`drainSteerIntoChannel` / `drainFollowUpIntoChannel`), which cannot await a hook; gating those
-   * belongs with an async drain (tracked, not silently covered).
+   * Coverage: every path into the transcript — `sendMessage`, `forceSubmit`, and the steer /
+   * follow-up queues (admitted at ENQUEUE, because the drain that releases them is synchronous and a
+   * queued message is not yet a transcript row). There is no ungated way in.
    */
   private async admitPrompt(content: string | ContentPart[]): Promise<string | null> {
     this.promptRefusal = undefined;

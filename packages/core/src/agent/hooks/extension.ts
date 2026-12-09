@@ -35,6 +35,8 @@ import { createContextSink, registerNotes, withHookNote } from "./hook-notes.js"
 import { registerEventBacked } from "./observer-points.js";
 import { formatHookNote, hookApplies } from "./payload.js";
 import { executeHook, gateReason, logFailure } from "./run-hook.js";
+import { HookRunStats } from "./run-stats.js";
+import { registerHooksCommand } from "./status-command.js";
 import { hookFailurePolicy, hookInjection } from "./types.js";
 
 import type { HooksConfig } from "./config.js";
@@ -96,14 +98,29 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
               : "hooks: no .agents/hooks.json entry configured",
         };
       }
-      ctx.logger.debug(`hooks: ${config.hooks.length} entry(ies) active`);
+      // One line at LOAD, not only on failure: "did my file load at all?" is the first question, and
+      // a workspace where the file was silently ignored (wrong directory, project vs ~/.codent) used
+      // to be indistinguishable from one with no hooks.
+      const perPoint = new Map<string, number>();
+      for (const hook of config.hooks) perPoint.set(hook.entry.event, (perPoint.get(hook.entry.event) ?? 0) + 1);
+      const breakdown = [...perPoint].map(([event, count]) => `${event} x${count}`).join(", ");
+      ctx.logger.info(
+        `hooks: ${config.hooks.length} entr${config.hooks.length === 1 ? "y" : "ies"} active` +
+          ` (${breakdown})${config.sources.length > 0 ? ` from ${config.sources.join(", ")}` : ""}`
+      );
 
       const path = env.path ?? defaultPath;
       const cwd = await resolveCwd(env);
       const runCommand = options.runCommand ?? ((command, runOptions) => env.runCommand(command, runOptions));
 
-      const runHook = (hook: ResolvedHook, context: HookEventContext) =>
-        executeHook({ hook, context, env, path, cwd, runCommand, logger: ctx.logger });
+      // Every point goes through this one wrapper, so `/hooks` sees gates, tool observers and
+      // event-backed points without each of them remembering to record.
+      const stats = new HookRunStats();
+      const runHook = async (hook: ResolvedHook, context: HookEventContext) => {
+        const result = await executeHook({ hook, context, env, path, cwd, runCommand, logger: ctx.logger });
+        stats.record(hook, result);
+        return result;
+      };
       // `inject: "context"` is the ONLY channel the non-tool points may write to: a turn-context
       // section is delivered with the next turn and cannot break the wire's tool-call pairing, which
       // a synthesised message (or a rewrite of an existing one) can.
@@ -113,6 +130,9 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
       registerObservers(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger });
       registerEventBacked(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger });
       registerNotes(ctx, config);
+      // Diagnostics for the user, not just the log: a config that loads 8 entries where 3 never
+      // match (or one that always exits 1) looks identical to a working setup from the outside.
+      registerHooksCommand(ctx, { config, stats });
     },
   };
 }

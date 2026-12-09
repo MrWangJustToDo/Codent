@@ -68,9 +68,16 @@ export async function executeHook(
 
   try {
     const result = await runCommand(hook.entry.command, { cwd, env: hookEnv, timeout });
-    return { hook, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, timedOut: false };
+    return {
+      hook,
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      timedOut: false,
+      durationMs: result.durationMs,
+    };
   } catch (error) {
-    return { hook, exitCode: -1, stdout: "", stderr: errorMessage(error), timedOut: isTimeout(error) };
+    return { hook, exitCode: -1, stdout: "", stderr: errorMessage(error), timedOut: isTimeout(error), durationMs: 0 };
   } finally {
     if (wrote) {
       await env.fs.remove(payloadPath).catch(() => {

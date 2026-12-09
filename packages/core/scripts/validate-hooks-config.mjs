@@ -91,14 +91,16 @@ function createFakeExtensionContext(env) {
   const decorators = new Map();
   const providers = [];
   const observers = new Map();
+  const extensionCommands = new Map();
   const warnings = [];
+  const infos = [];
   return {
     coreEnv: env,
     agentId: "agent-1",
     sessionId: "sess-1",
     logger: {
       debug: () => {},
-      info: () => {},
+      info: (message) => infos.push(message),
       warn: (message) => warnings.push(message),
       error: () => {},
     },
@@ -106,7 +108,13 @@ function createFakeExtensionContext(env) {
     decorators,
     providers,
     observers,
+    extensionCommands,
     warnings,
+    infos,
+    registerCommand: (cmd) => {
+      extensionCommands.set(cmd.name, cmd);
+      return () => extensionCommands.delete(cmd.name);
+    },
     events: {
       observe: (type, handler) => {
         const list = observers.get(type) ?? [];
@@ -732,6 +740,98 @@ async function activateWith(hooks, { runCommand } = {}) {
     "inject:result is rejected off tool:after"
   );
   pass("inject:result on a non-tool point is a named problem");
+}
+
+// ============================================================================
+// 9. Visibility: the load line, `/hooks`, and the queue admission path
+// ============================================================================
+
+{
+  const { ctx, activation } = await activateWith([
+    { event: "tool:before", commands: "^git commit", command: "lint" },
+    { event: "tool:after", tools: ["edit_file"], command: "prettier" },
+  ]);
+  assert.equal(activation?.inactive, undefined, "a config with entries loads");
+  const loadLine = ctx.infos.join("\n");
+  assert.match(loadLine, /hooks: 2 entries active/, "the load summary says how many entries are live");
+  assert.match(loadLine, /tool:before x1/, "…and per point, so a silently ignored file is visible");
+  assert.match(loadLine, /from \.agents\/hooks\.json/, "…and from which file");
+  pass("loading reports entry count, per-point breakdown and the source file");
+
+  const command = ctx.extensionCommands.get("hooks");
+  assert.ok(command, "the extension registers a `hooks` command");
+  const before = await command.execute([]);
+  assert.match(before, /2 entries/, "the table counts the configured entries");
+  assert.match(before, /never ran/, "an entry that never matched is named as such, not hidden");
+  pass("`/hooks` lists every configured entry before anything runs");
+
+  // Run the gate once, then read the table again: the counters come from the single `runHook`
+  // wrapper, so no point can forget to record.
+  const gate = ctx.interceptors.get("tool:before:*");
+  const event = {
+    type: "tool:before:run_command",
+    payload: { toolName: "run_command", args: { command: "git commit -m x" } },
+    defaultReturn: undefined,
+  };
+  await gate(event);
+  const afterRun = await command.execute([]);
+  assert.match(afterRun, /1 ok/, "a successful run is counted");
+  assert.match(afterRun, /prettier/, "…and the entry that never ran is still listed");
+  pass("`/hooks` counts runs per entry (configured-but-never-matched stays visible)");
+}
+
+{
+  // A failing entry must be visible as a failure, with its output, not only as a log line.
+  const { ctx } = await activateWith([{ event: "tool:after", tools: ["edit_file"], command: "prettier" }], {
+    runCommand: () => ({ stdout: "", stderr: "Parse error: unexpected token", exitCode: 1, durationMs: 7 }),
+  });
+  const interceptor = ctx.interceptors.get("tool:after:*");
+  const event = {
+    type: "tool:after:edit_file",
+    payload: {
+      toolName: "edit_file",
+      args: { path: "src/a.ts" },
+      result: { content: "x" },
+      modifiedResult: { content: "x" },
+    },
+    defaultReturn: undefined,
+  };
+  await interceptor(event);
+  const table = await ctx.extensionCommands.get("hooks").execute([]);
+  assert.match(table, /1 failed/, "a failed run is counted as a failure");
+  assert.match(table, /last exit 1/, "the last exit code is shown beside the failure");
+  assert.match(table, /Parse error/, "the last failure's output is shown in the table");
+  pass("`/hooks` shows the last failure and its output");
+}
+
+{
+  // The steer / follow-up queues must be admitted BEFORE they are queued: the drain that releases
+  // them is synchronous, so a queued message never meets the gate otherwise. Asserted on the source
+  // because the controller needs a full channel/engine to exercise.
+  const { readFile } = await import("node:fs/promises");
+  const controller = await readFile(new URL("../src/agent/run/chat-controller.ts", import.meta.url), "utf8");
+  for (const method of ["steer", "followUp"]) {
+    const from = controller.indexOf(`async ${method}(`);
+    assert.notEqual(from, -1, `${method} must be async (it awaits the admission gate)`);
+    const body = controller.slice(from, controller.indexOf("\n  }\n", from));
+    assert.match(body, /await this\.admitPrompt\(content\)/, `${method} must admit the message before queuing`);
+    assert.match(
+      body,
+      /dropIfSwitching\("(steer|follow-up)"\)/,
+      `${method} must re-check a switch that started during the awaited gate`
+    );
+    assert.match(
+      body,
+      /await this\.sendMessage\(content, \{ awaitTurn: false \}\)/,
+      `${method} must await the idle direct-send path, so a refusal is the receipt`
+    );
+    assert.doesNotMatch(body, /void this\.sendMessage/, `${method} must not discard the gate verdict`);
+  }
+  const dispatch = await readFile(new URL("../src/agent-session/local-session-dispatch.ts", import.meta.url), "utf8");
+  assert.match(dispatch, /await chat\.steer\(/, "the dispatch awaits the now-async steer");
+  assert.match(dispatch, /await chat\.followUp\(/, "the dispatch awaits the now-async followUp");
+  assert.match(dispatch, /consumePromptRefusal/, "a refusal names the hook's reason, not session switching");
+  pass("the steer / follow-up queues are admitted before they are queued");
 }
 
 console.log("validate:hooks-config — all assertions passed");

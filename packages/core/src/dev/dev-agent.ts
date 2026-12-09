@@ -521,6 +521,8 @@ export {
   HOOK_MAX_TIMEOUT_MS,
   HOOK_PAYLOAD_MAX_BYTES,
 } from "../agent/hooks/types.js";
+export { renderHooksStatus } from "../agent/hooks/status-command.js";
+export { HookRunStats } from "../agent/hooks/run-stats.js";
 export { createLspExtension } from "../agent/lsp";
 export { DEFAULT_DISABLED_LSP_TOOLS } from "../agent/lsp";
 export { LspManager } from "../agent/lsp/lsp-manager.js";

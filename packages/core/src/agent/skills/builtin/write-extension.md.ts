@@ -266,6 +266,8 @@ flag, no rebuild:
     "command": "pnpm -s lint", "timeoutMs": 10000 }
 ] }
 \`\`\`
+Full reference (payload environment variables, exit codes, limits, three recipes): \`docs/hooks.md\`.
+Already configured? \`/hooks\` lists each entry with its run count and last failure.
 
 Write an extension instead only when the hook must **read or rewrite the payload** (match on the
 parsed tool result, rewrite arguments, produce model-visible context) — the JSON surface can only

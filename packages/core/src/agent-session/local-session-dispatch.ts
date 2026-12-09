@@ -126,12 +126,17 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "steer": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (!chat.steer(command.content)) return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
+        if (!(await chat.steer(command.content))) {
+          // "false" covers a switch AND a prompt-hook refusal; name the real cause.
+          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+        }
         return { ok: true };
       }
       case "followUp": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (!chat.followUp(command.content)) return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
+        if (!(await chat.followUp(command.content))) {
+          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+        }
         return { ok: true };
       }
       case "queue.pop": {
