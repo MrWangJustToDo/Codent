@@ -42,6 +42,7 @@
     "dev:server": "pnpm --filter @codent/server dev",
     "dev:mcp-server": "pnpm --filter @codent/mcp-server dev",
     "start:cli": "NODE_ENV=production node ./main.mjs",
+    "start:cli-dev": "NODE_ENV=development DEV=true node ./main.mjs",
     "start:server": "NODE_ENV=production node ./server.mjs",
     "start:mcp-server": "cd packages/mcp-server && NODE_ENV=production node ./dist/index.mjs",
     "publish": "pnpm run build:codent && pnpm --filter codent-cli run publish:beta",
