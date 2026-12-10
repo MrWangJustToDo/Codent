@@ -71,6 +71,7 @@ import { Content } from "./dist/layout/Content.mjs";
 import { Header } from "./dist/layout/Header.mjs";
 import { WelcomePanel, LOADING_STATUS_TEXT } from "./dist/layout/WelcomePanel.mjs";
 import { CompactionSummaryView } from "./dist/messages/CompactionSummaryView.mjs";
+import { TextPartView } from "./dist/messages/TextPartView.mjs";
 import { countSourceMessages, getMessages } from "./dist/utils/get-messages.mjs";
 import { flattenNamespaceFor, getStaticFlattenSnapshot } from "./dist/utils/message-flat-cache.mjs";
 
@@ -1141,6 +1142,151 @@ instance.unmount();
     "and it passes the streamParse options that incremental parsing needs",
     /parseOptions=\{STREAMING_PARSE_OPTIONS\}/.test(code),
     {}
+  );
+}
+
+// ── a live text part freezes its completed markdown blocks ──────────────────
+// `TextPartView` renders a live text part as one `<StaticRender>` per completed top-level
+// markdown block plus a single live tail (`MarkdownBlocks`), so a streaming message stops
+// re-laying out and re-emitting its whole body on every chunk.
+//
+// Two things have to hold for that to be a pure optimization, and neither is visible in the
+// source:
+//   1. the painted frame must be IDENTICAL to the single-Text render it replaces — including the
+//      blank row `renderNodesToString` spends on each `"\n\n"` join. That is why this compares
+//      RAW frames (internal blank rows kept): `frameLines` drops empty lines, so a missing block
+//      spacer would compare equal and the regression would only appear at a scroll boundary.
+//   2. an appended chunk must still reach the screen, i.e. the last node really is live and not
+//      silently frozen with the rest.
+{
+  const MARKDOWN = [
+    "# Frozen blocks",
+    "A paragraph long enough to wrap at the pane width, so a wrong theme width would show up here.",
+    "- alpha\n- beta\n  - nested",
+    "| key | value |\n| --- | --- |\n| row | 1 |",
+    "> quoted",
+    "```js\nconst value = { a: 1 };\n```",
+  ].join("\n\n");
+
+  const painted = (stdout) => {
+    const lines = rawFrameLines(stdout);
+    while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    return lines;
+  };
+
+  const mountProbe = async (element, stdout) => {
+    const instance = render(element, {
+      stdout,
+      stdin: fakeStdin(),
+      exitOnCtrlC: false,
+      patchConsole: false,
+      maxFps: 30,
+    });
+    await settle(400);
+    return instance;
+  };
+
+  // The reference: the same component with `staticMessage: true`, which is the single-Text
+  // `StreamMarkdown` path the app has always rendered — and which the static region uses today.
+  const referenceStdout = new FakeStdout();
+  const referenceInstance = await mountProbe(
+    createElement(
+      StaticContext,
+      { value: { staticMessage: true } },
+      createElement(TextPartView, { part: { type: "text", content: MARKDOWN }, role: "assistant" })
+    ),
+    referenceStdout
+  );
+  const reference = painted(referenceStdout);
+  referenceInstance.unmount();
+
+  // The live path, driven through a setter so content can be pushed into the same instance.
+  const liveProbe = (initial) => {
+    let push = null;
+    const LiveProbe = () => {
+      const [content, setContent] = useState(initial);
+      push = setContent;
+      useSize.getActions().useInitTerminalSize();
+      return createElement(
+        StaticContext,
+        { value: { staticMessage: false } },
+        createElement(TextPartView, { part: { type: "text", content }, role: "assistant" })
+      );
+    };
+    return { element: createElement(LiveProbe, {}), push: (value) => push(value) };
+  };
+
+  const liveStdout = new FakeStdout();
+  const live = liveProbe(MARKDOWN);
+  const liveInstance = await mountProbe(live.element, liveStdout);
+  const livePainted = painted(liveStdout);
+
+  record(
+    "a live text part paints the same frame as the single-Text render",
+    livePainted.join("\n") === reference.join("\n"),
+    {
+      liveLines: livePainted.length,
+      referenceLines: reference.length,
+      firstDifference: livePainted.findIndex((line, index) => line !== reference[index]),
+    }
+  );
+
+  // A new block: the previous tail freezes and the new node becomes the live tail.
+  live.push(`${MARKDOWN}\n\nappended paragraph`);
+  await settle(400);
+  const appended = painted(liveStdout);
+
+  // A width change has to re-wrap: `width` is part of every leaf's deps, so a stale cache would
+  // keep painting the wide rows (clipped, or overflowing the narrower pane).
+  await resizeAndPaint(liveStdout, 80);
+  const narrow = painted(liveStdout);
+  record(
+    "a width change re-wraps the frozen blocks instead of keeping the cached layout",
+    narrow.length > appended.length &&
+      narrow.join("\n").includes("Frozen blocks") &&
+      narrow.join("\n").includes("appended paragraph"),
+    { wide: appended.length, narrow: narrow.length, head: narrow.slice(0, 2) }
+  );
+  // Leave the shared `useSize` store at the width the rest of the harness mounts at.
+  await resizeAndPaint(liveStdout, 120);
+  liveInstance.unmount();
+
+  record(
+    "an appended chunk still reaches the live tail",
+    appended.some((line) => line.includes("appended paragraph")),
+    {
+      tail: appended.slice(-3),
+    }
+  );
+  record(
+    "and the frozen prefix is untouched by it (one blank row + the new line)",
+    appended.length === livePainted.length + 2 && appended[0] === livePainted[0],
+    { before: livePainted.length, after: appended.length }
+  );
+
+  // A growing block: the stream keeps writing INSIDE the last node, which is the common case (a
+  // paragraph that wraps onto more rows). The leaf above it must not shift, or every chunk would
+  // repaint the whole message through a scroll.
+  const GROWING = "# Title\n\nfirst paragraph";
+  const grownStdout = new FakeStdout();
+  const growing = liveProbe(GROWING);
+  const grownInstance = await mountProbe(growing.element, grownStdout);
+  const before = painted(grownStdout);
+
+  growing.push(
+    `${GROWING} that keeps going and keeps going and keeps going until the paragraph wraps past the pane width on its own, which reflows only the live tail`
+  );
+  await settle(400);
+  const after = painted(grownStdout);
+  grownInstance.unmount();
+
+  record(
+    "a growing last block reflows in place and leaves the frozen prefix alone",
+    after.length > before.length &&
+      after[0].includes("# Title") &&
+      after[1] === "" &&
+      after.at(-1).includes("live tail"),
+    { before: before.length, after: after.length, head: after.slice(0, 3) }
   );
 }
 

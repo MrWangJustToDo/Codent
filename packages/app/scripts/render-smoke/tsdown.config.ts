@@ -26,6 +26,9 @@ export default defineConfig({
   plugins: [rewriteRendererSpecifiers()],
   entry: [
     `${src}/messages/MessageView.tsx`,
+    // Mounted directly by the smoke to pin that a live text part's frozen markdown blocks paint
+    // the same frame as the single-Text render they replace.
+    `${src}/messages/TextPartView.tsx`,
     // Mounted directly by the smoke to pin the compact summary's fold window.
     `${src}/messages/CompactionSummaryView.tsx`,
     `${src}/components/MessageList.tsx`,
