@@ -62,14 +62,27 @@ export const WorkspaceFileMode = () => {
   const editorNotice = useEditorHandoff((s) => s.notice);
   /** Whether this host can hand the terminal to an editor; browser hosts cannot, and hide the key. */
   const canEdit = typeof adapter?.openInEditor === "function";
-  const paneFocus = useWorkspacePanel((s) => s.paneFocus);
-  const mode = useWorkspacePanel((s) => s.mode);
-  const selectedPath = useWorkspacePanel((s) => s.selectedPath);
-  const quickOpen = useWorkspacePanel((s) => s.quickOpen);
-  const imageZoom = useWorkspacePanel((s) => s.imageZoom);
   const screenReader = useIsScreenReaderEnabled();
-  const { close, openQuickOpen, selectFile, setPaneFocus, toggleMode, clearSelection } = useWorkspacePanel.getActions();
-  const { zoomImage, panImage, resetImageView } = useWorkspacePanel.getActions();
+
+  const { imageZoom, quickOpen, selectedPath, mode, paneFocus } = useWorkspacePanel((s) => ({
+    imageZoom: s.imageZoom,
+    quickOpen: s.quickOpen,
+    selectedPath: s.selectedPath,
+    mode: s.mode,
+    paneFocus: s.paneFocus,
+  }));
+
+  const {
+    close,
+    openQuickOpen,
+    selectFile,
+    setPaneFocus,
+    toggleMode,
+    clearSelection,
+    zoomImage,
+    panImage,
+    resetImageView,
+  } = useWorkspacePanel.getActions();
 
   const previewRef = useRef<CodeViewRef>(null);
   const diffRef = useRef<DiffViewRef>(null);
