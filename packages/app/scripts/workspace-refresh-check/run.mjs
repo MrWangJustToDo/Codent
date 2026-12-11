@@ -16,8 +16,11 @@
  *      back to the selected file and discarded wherever ↑/↓ had put it.
  *
  * The evidence is read from the component's own state, not from a screenshot: the cursor's row is
- * read back by pressing `Enter`, which selects `items[cursorIndex]`. No frame scraping, so this is
- * headless — unlike `validate:render-smoke`, which needs the renderer's erase/repaint path.
+ * read back by pressing `Enter`, which selects `items[cursorIndex]`. That is why most of this is
+ * headless — unlike `validate:render-smoke`, which needs the renderer's erase/repaint path. Two
+ * sections DO read the painted frame (2b, 8), because their subject is a ROW and "is this panel still
+ * loading": neither is part of the store's contract, and the same `FakeStdout` that makes the mount
+ * possible captures the rows without a TTY.
  *
  * Section 6 is not a refresh behaviour but needs the same fixture: it is the one horizontal binding
  * that must NOT go through the panel's swipe guard (panning a zoomed image), asserted by pressing
@@ -40,6 +43,7 @@ import { InputScopeProvider } from "./dist/context/input-scope-context.mjs";
 import { useSize } from "./dist/hooks/use-size.mjs";
 import { useWorkspaceGit } from "./dist/hooks/use-workspace-git.mjs";
 import { useWorkspacePanel } from "./dist/hooks/use-workspace-panel.mjs";
+import { workspacePanelHint } from "./dist/utils/keyboard-labels.mjs";
 import { parseGitStatusZ } from "./dist/utils/workspace-git-paths.mjs";
 
 configureEnv({ allowNonBrowserUpdates: true });
@@ -89,9 +93,27 @@ const statusPayload = () =>
     .join("\0")
     .concat("\0");
 
+/**
+ * How many `git status` reads the panel started.
+ *
+ * The manual refresh key has no other observable: it clears caches and re-fetches, and "the caches
+ * were cleared" is not readable from outside. Counting the read is what tells a bound key from an
+ * advertised one.
+ */
+let gitStatusReads = 0;
+
+/** Opt-in stall for the status read (section 8's in-flight window). */
+let statusDelayMs = 0;
+
 const runCommand = async (cmd) => {
   const ok = (stdout) => ({ stdout, stderr: "", exitCode: 0, durationMs: 1 });
-  if (cmd.startsWith("git status --porcelain -z")) return ok(statusPayload());
+  if (cmd.startsWith("git status --porcelain -z")) {
+    gitStatusReads++;
+    // Section 8 looks at the panel while a read is still in flight; every other section wants it
+    // back promptly, so the delay is opt-in.
+    if (statusDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, statusDelayMs));
+    return ok(statusPayload());
+  }
   if (cmd.startsWith("git status --porcelain")) return ok([...files.keys()].map((rel) => ` M ${rel}`).join("\n"));
   if (cmd.startsWith("git status -sb")) return ok("## main\n");
   if (cmd.startsWith("git diff HEAD --numstat -z")) {
@@ -186,6 +208,8 @@ useSize.getReactiveState().state.screenWidth = 120;
 useSize.getReactiveState().state.screenHeight = 32;
 
 const stdin = fakeStdin();
+// Kept in scope, not passed inline: sections 2b/8 read the painted rows out of it.
+const stdout = new FakeStdout();
 // `WorkspaceFileMode` answers keys through `useWorkspacePanelInput`, which subscribes only inside a
 // `workspace` scope — without the provider the panel renders but ignores every keystroke.
 const instance = render(
@@ -195,7 +219,7 @@ const instance = render(
     createElement(InputScopeProvider, { value: "workspace" }, createElement(WorkspaceFileMode, null))
   ),
   {
-    stdout: new FakeStdout(),
+    stdout,
     stdin,
     exitOnCtrlC: false,
     patchConsole: false,
@@ -207,6 +231,27 @@ const press = async (seq, wait = 250) => {
   stdin.push(seq);
   await settle(wait);
 };
+
+/**
+ * The visible rows of the LAST painted frame.
+ *
+ * Frames are parsed from the last substantial write, the way `render-smoke` does it: a repaint is
+ * one erase block followed by the rows it draws, so concatenating instead would count every frame
+ * ever painted.
+ */
+const ESC = String.fromCharCode(27);
+const ANSI = new RegExp(`${ESC}\\[[0-9;?]*[A-Za-z]`, "g");
+const frameRows = (target = stdout) => {
+  const substantial = target.chunks.filter((chunk) => chunk.length > 20);
+  const last = substantial.length ? substantial[substantial.length - 1] : "";
+  return last
+    .replace(ANSI, "")
+    .split("\n")
+    .map((row) => row.replace(/\s+$/, ""));
+};
+
+/** The TREE pane's half of a row — the preview repeats the same file name in its header. */
+const inTreeColumn = (row) => row.split("││")[0] ?? "";
 
 const selected = () => useWorkspacePanel.getReadonlyState().selectedPath;
 const paneFocus = () => useWorkspacePanel.getReadonlyState().paneFocus;
@@ -284,6 +329,49 @@ record("`r` keeps the same reachable row set", jumpAfterR && Boolean(cursorAfter
   selection: selected(),
   cursor: cursorAfterR,
   mode: mode(),
+});
+
+// ── 2b. `r` re-reveals the selection, and the hint names the key it binds ──
+//
+// `reload()` empties the expand state, so a NESTED selection has no row afterwards — and the reveal
+// machinery expands only on a REQUEST (`decideReveal` refuses a bare missing row, which is the rule
+// that keeps a user's own collapse shut). So the refresh itself has to raise it. Without that, `r`
+// left the tree collapsed under a highlighted row that was no longer the file the preview kept
+// showing. The row is the only observable here: rows are not part of the store's contract.
+//
+// The other half is the hint. `workspacePanelHint` is the only place the refresh chord is
+// advertised, and it printed `R` while the panel binds lower case `r` — a key nobody could press.
+const rowsInTree = () => frameRows().map(inTreeColumn);
+
+await settle(200);
+const revealedBeforeR = selected() === newFile && rowsInTree().some((row) => row.includes("new.md"));
+
+gitStatusReads = 0;
+await press("r", 900);
+const rowsAfterRefresh = rowsInTree();
+record(
+  "`r` re-reveals the selected nested file instead of collapsing the tree under it",
+  revealedBeforeR && rowsAfterRefresh.some((row) => row.includes("new.md")),
+  {
+    revealedBeforeR,
+    rows: rowsAfterRefresh.filter((row) => row.includes("docs") || row.includes(".md")),
+    selected: selected(),
+  }
+);
+const readsFromRefresh = gitStatusReads;
+
+// Negative half — ONE spelling. `R` is what the hint used to print; it must stay inert, or the copy
+// and the handler are describing different keys.
+gitStatusReads = 0;
+await press("R", 500);
+const readsFromUpperCase = gitStatusReads;
+
+record("the refresh hint names the key the panel binds (lower case `r`)", workspacePanelHint().includes(" r refresh"), {
+  hint: workspacePanelHint(),
+});
+record("the advertised refresh key really refreshes", readsFromRefresh > 0, { gitStatusReads: readsFromRefresh });
+record("upper case `R` is not a second spelling of it", readsFromUpperCase === 0, {
+  gitStatusReads: readsFromUpperCase,
 });
 
 // ── 3. a tick that rebuilds the rows keeps the cursor where the user put it ──
@@ -460,6 +548,53 @@ record("a burst of ← (a trackpad swipe) pans instead of being swallowed", afte
 });
 
 panInstance.unmount();
+
+// ── 8. the diff pane does not answer before the status read ────────
+//
+// The status read is an async git call (an HTTP round trip over a remote env), so there is a window
+// after the panel opens in which the changed-file tree has no rows because nothing has been READ
+// yet. That is not the same fact as "the worktree is clean", and the panel already knows the
+// difference elsewhere (`defaultDiffSelection` is only trusted once `statusVersion > 0`). The tree's
+// own `loading` flag comes from the FS listing, which lands first, so it cannot stand in for git.
+{
+  statusDelayMs = 1200;
+  const slowStdin = fakeStdin();
+  const slowStdout = new FakeStdout();
+  const slowInstance = render(
+    createElement(
+      CoreEnvProvider,
+      { value: env },
+      createElement(InputScopeProvider, { value: "workspace" }, createElement(WorkspaceFileMode, null))
+    ),
+    { stdout: slowStdout, stdin: slowStdin, exitOnCtrlC: false, patchConsole: false, maxFps: 30 }
+  );
+  await settle(300);
+  useWorkspacePanel.getActions().open();
+  await settle(250);
+  slowStdin.push("\t"); // Tab → the changed-file view, while the first read is still in flight
+  await settle(250);
+
+  const inFlight = frameRows(slowStdout);
+  const inFlightRow = inFlight.find((row) => row.includes("(no changes)") || row.includes("Loading")) ?? "";
+  record(
+    'the diff pane does not call a worktree with no read yet "(no changes)"',
+    inFlightRow.length > 0 && !inFlightRow.includes("(no changes)"),
+    { row: inFlightRow, mode: mode() }
+  );
+
+  await settle(1400);
+  const settledRows = frameRows(slowStdout).map(inTreeColumn);
+  record(
+    "...and it paints the changed files once the read lands",
+    settledRows.some((row) => row.includes("a.ts")),
+    {
+      rows: settledRows.filter((row) => row.includes(".ts") || row.includes(".md")),
+    }
+  );
+
+  slowInstance.unmount();
+  statusDelayMs = 0;
+}
 
 const pass = results.every((result) => result.pass);
 console.log(JSON.stringify({ results, pass }, null, 2));

@@ -32,6 +32,9 @@ export default defineConfig({
     `${src}/hooks/use-workspace-panel.ts`,
     `${src}/hooks/use-workspace-git.ts`,
     `${src}/hooks/use-size.ts`,
+    // The hint strings are the app's only advertisement of the panel's keys, so the check asserts
+    // the copy and the binding through the real function rather than a copy of the string.
+    `${src}/utils/keyboard-labels.ts`,
     `${src}/utils/workspace-git-paths.ts`,
   ],
   outDir: resolve(here, "dist"),

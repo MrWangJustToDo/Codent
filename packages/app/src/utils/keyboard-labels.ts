@@ -61,7 +61,12 @@ export const KeyLabel = {
   y: "y",
   n: "n",
   p: "p",
-  r: "R",
+  /**
+   * Lower case, because that is the byte the workspace panel binds
+   * (`WorkspaceFileMode`'s refresh key). It used to read `R`, which no handler answers to: the
+   * footer advertised a chord nobody could press.
+   */
+  r: "r",
   x: "x",
   ctrlA: "Ctrl+A",
   ctrlC: "Ctrl+C",

@@ -62,6 +62,7 @@ export const WorkspaceFileMode = () => {
   const editorNotice = useEditorHandoff((s) => s.notice);
   /** Whether this host can hand the terminal to an editor; browser hosts cannot, and hide the key. */
   const canEdit = typeof adapter?.openInEditor === "function";
+
   const screenReader = useIsScreenReaderEnabled();
 
   const { imageZoom, quickOpen, selectedPath, mode, paneFocus } = useWorkspacePanel((s) => ({
@@ -431,10 +432,17 @@ export const WorkspaceFileMode = () => {
     // cursor on the selected file again — otherwise `r` would leave the cursor wherever the row
     // indices happened to land after the re-list.
     alignedSelectionRef.current = null;
+    // ...and the reveal has to be RAISED again, not just re-allowed: `reload()` empties the expand
+    // state, so a nested selection has no row left, and `decideReveal` deliberately does not expand
+    // for a bare missing row (that rule is what keeps a user's own collapse shut). The effect above
+    // only re-runs when the selection changes, which a refresh does not do — so without this `r`
+    // collapsed the tree under a highlighted row that was no longer the file in the preview.
+    // The diff tree needs nothing here: `resetDiffCollapsed` re-expands every directory.
+    if (!isDiffMode && selectedPath) void revealPath(selectedPath);
     scrollActivePane("top");
     setRefreshToken((t) => t + 1);
     void refreshGit(rootPath);
-  }, [reload, scrollActivePane, refreshGit, rootPath, resetDiffCollapsed]);
+  }, [reload, scrollActivePane, refreshGit, rootPath, resetDiffCollapsed, isDiffMode, selectedPath, revealPath]);
 
   /**
    * Refresh what an edit can change, without touching the tree.
@@ -791,7 +799,7 @@ export const WorkspaceFileMode = () => {
                 selectedPath={selectedPath}
                 scrollTop={treeScrollTop}
                 visibleCount={paneBodyLines}
-                loading={isDiffMode ? gitStatus.size === 0 && treeLoading : treeLoading}
+                loading={isDiffMode ? statusVersion === 0 : treeLoading}
                 emptyLabel={isDiffMode ? "(no changes)" : undefined}
                 diffStats={diffStats?.files ?? null}
               />
