@@ -44,6 +44,7 @@ import { ConfigEditor } from "./dist/components/ConfigEditor.mjs";
 import { ExitSummary } from "./dist/components/ExitSummary.mjs";
 import { MessageList, selectVisibleRows, MAX_STATIC_LINES } from "./dist/components/MessageList.mjs";
 import { MultiLineInput } from "./dist/components/MultiLineInput.mjs";
+import { PreviewHeader } from "./dist/components/PreviewHeader.mjs";
 import { SessionPicker, MAX_VISIBLE_SESSIONS } from "./dist/components/SessionPicker.mjs";
 import { SubagentPanel } from "./dist/components/SubagentPanel.mjs";
 import { TextInput } from "./dist/components/TextInput.mjs";
@@ -2176,6 +2177,54 @@ console.error = realConsoleError;
   await settle(300);
 
   useWorkspacePanel.getActions().resetImageView();
+  instance.unmount();
+}
+
+// ── a preview header is ONE row: the name ellipsises, it does not wrap ───────
+//
+// The name and the summary used to be SIBLING `<Text>`s in the header row, and the renderer's
+// default `wrap` does not shorten an over-long name — it continues it on a second row. The header
+// grew, pushed the code view down and the pane's `overflow="hidden"` swallowed the last content
+// row, which is the reported symptom of a long file name in the preview pane. The assertion is on
+// the painted frame, because only the frame can tell a truncation from a wrap. `PreviewHeader` is
+// the one place all three previews (file / diff / image) draw that bar, so pinning it pins them.
+{
+  const NAME = "a-very-long-file-name-that-cannot-possibly-fit-into-the-preview-pane.tsx";
+  const DETAIL = "1234 lines · L42+";
+  const paneWidth = 40;
+
+  const Screen = () =>
+    createElement(
+      "ink-box",
+      { flexDirection: "column", width: paneWidth },
+      createElement("ink-box", { flexShrink: 0 }, createElement(PreviewHeader, { title: NAME, detail: DETAIL }))
+    );
+
+  const stdout = new FakeStdout();
+  stdout.columns = paneWidth;
+  const instance = render(createElement(Screen), {
+    stdout,
+    stdin: fakeStdin(),
+    exitOnCtrlC: false,
+    patchConsole: false,
+    maxFps: 30,
+  });
+  await settle(200);
+
+  // One text row, because that is the row the preview's own height budget reserves
+  // (`height - 1`). A second row is the name WRAPPED, which is the bug this pins.
+  const rows = frameLines(stdout);
+  record("a long preview file name stays on one header row", rows.length === 1, {
+    rows: rows.length,
+    painted: rows,
+  });
+  record("a long preview file name is ellipsised rather than silently clipped", rows[0]?.includes("…") === true, {
+    row: rows[0] ?? null,
+  });
+  record("a long preview file name keeps the summary off a row of its own", !rows[1]?.includes("lines"), {
+    rows,
+  });
+
   instance.unmount();
 }
 

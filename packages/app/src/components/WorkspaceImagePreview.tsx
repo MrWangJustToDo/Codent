@@ -22,6 +22,8 @@ import { COLORS } from "../theme/colors.js";
 import { loadImagePreview } from "../utils/image-preview-cache.js";
 import { imagePreviewBudget, imageViewRegion } from "../utils/image-viewport.js";
 
+import { PreviewHeader } from "./PreviewHeader.js";
+
 const IMAGE_PREVIEW_MESSAGE = "Image — preview not available for this file.";
 
 type PreviewState =
@@ -156,18 +158,10 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
 
   return (
     <Box flexDirection="column" flexShrink={0}>
-      <Box flexShrink={0} borderBottom>
-        <Text bold color={COLORS.primary}>
-          {fileName}
-        </Text>
-        {/* Truncated, never wrapped: a second line here would push a raster row out of the pane. */}
-        <Text color={COLORS.muted} dimColor wrap="truncate-end">
-          {" "}
-          — image
-          {zoom > 1 ? ` ${formatZoom(zoom)}×` : ""}
-          {" · +/- zoom · arrows pan · 0 fit"}
-        </Text>
-      </Box>
+      <PreviewHeader
+        title={fileName}
+        detail={`image${zoom > 1 ? ` ${formatZoom(zoom)}×` : ""} · +/- zoom · arrows pan · 0 fit`}
+      />
 
       <Box flexDirection="column" flexShrink={0}>
         {shown.rows.map((line, index) => (

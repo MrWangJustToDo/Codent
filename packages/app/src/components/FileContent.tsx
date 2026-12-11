@@ -8,6 +8,7 @@ import { COLORS } from "../theme/colors.js";
 import { isImagePath, isLikelyBinaryPath } from "../utils/file-icons.js";
 import { clearImagePreviewCache } from "../utils/image-preview-cache.js";
 
+import { PreviewHeader } from "./PreviewHeader.js";
 import { WorkspaceImagePreview } from "./WorkspaceImagePreview.js";
 
 import type { CoreEnv } from "@codent/core";
@@ -175,19 +176,13 @@ export const FileContent = forwardRef<CodeViewRef, FileContentProps>(function Fi
     );
   }
 
+  const headerDetail = `${state.totalLines} line${state.totalLines === 1 ? "" : "s"}${
+    state.truncated ? " (preview truncated)" : ""
+  }${scrollState && scrollState.startLine > 1 ? ` · L${scrollState.startLine}+` : ""}`;
+
   return (
     <Box flexDirection="column" flexShrink={0}>
-      <Box flexShrink={0} paddingY={0} borderBottom>
-        <Text bold color={COLORS.primary}>
-          {fileName}
-        </Text>
-        <Text color={COLORS.muted} dimColor>
-          {" "}
-          — {state.totalLines} line{state.totalLines === 1 ? "" : "s"}
-          {state.truncated ? " (preview truncated)" : ""}
-          {scrollState && scrollState.startLine > 1 ? ` · L${scrollState.startLine}+` : ""}
-        </Text>
-      </Box>
+      <PreviewHeader title={fileName} detail={headerDetail} />
 
       <Box flexShrink={0} paddingY={0}>
         <CodeView

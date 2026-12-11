@@ -10,6 +10,8 @@ import { MIN_SPLIT_DIFF_WIDTH } from "../utils/diff-layout.js";
 import { isLikelyBinaryPath } from "../utils/file-icons.js";
 import { fetchWorkspaceFileDiff } from "../utils/workspace-git-diff.js";
 
+import { PreviewHeader } from "./PreviewHeader.js";
+
 type DiffPreviewState =
   | { status: "loading" }
   | { status: "error"; message: string }
@@ -141,19 +143,14 @@ export const FileDiffContent = forwardRef<DiffViewRef, FileDiffContentProps>(fun
   if (!diffFile) return null;
 
   const diffMode = width >= MIN_SPLIT_DIFF_WIDTH && diffPayload?.oldContent ? DiffModeEnum.Split : DiffModeEnum.Unified;
+  const headerTitle = state.renamedFrom ? `${state.renamedFrom} → ${state.relativePath}` : state.fileName;
+  const headerDetail = `${diffSummary(state)}${
+    scrollState && scrollState.startLine > 1 ? ` · L${scrollState.startLine}+` : ""
+  }`;
 
   return (
     <Box flexDirection="column" flexShrink={0}>
-      <Box flexShrink={0} paddingY={0} borderBottom>
-        <Text bold color={COLORS.primary} wrap="truncate">
-          {state.renamedFrom ? `${state.renamedFrom} → ${state.relativePath}` : state.fileName}
-        </Text>
-        <Text color={COLORS.muted} dimColor>
-          {" "}
-          — {diffSummary(state)}
-          {scrollState && scrollState.startLine > 1 ? ` · L${scrollState.startLine}+` : ""}
-        </Text>
-      </Box>
+      <PreviewHeader title={headerTitle} detail={headerDetail} />
 
       <Box flexShrink={0} paddingY={0}>
         <DiffView
