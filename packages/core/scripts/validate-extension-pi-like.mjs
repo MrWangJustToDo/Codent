@@ -447,4 +447,81 @@ registerCoreEnv({
   await runner.destroyAll();
 }
 
+// --- 7. A non-string id is refused ------------------------------------------------
+// `RegExp.test` coerces its argument, so `id: undefined` became the literal "undefined", PASSED the
+// grammar, activated, registered tools — and could never be disabled (`extensions.find(e => e.api.id
+// === id)` never matched), while a second id-less extension collided on the same context key.
+{
+  const runner = new ExtensionRunner({ onRegisterTool: () => {} });
+
+  for (const id of [undefined, "bad id", "", "9starts-with-digit"]) {
+    const instance = await runner.loadExtension({
+      id,
+      name: "No Id",
+      version: "1.0.0",
+      activate(ctx) {
+        ctx.registerTool({
+          name: `tool_${String(id)}`,
+          description: "should never register",
+          inputSchema: { type: "object", properties: {} },
+          execute: async () => ({}),
+        });
+      },
+    });
+    assert.equal(instance.state, "error", `a non-slug id (${JSON.stringify(id)}) is an errored instance`);
+  }
+  assert.equal(runner.getTool("tool_undefined"), undefined, "…and registers nothing");
+  assert.equal(
+    runner.getExtensionInfos().every((info) => info.state === "error"),
+    true,
+    "every invalid id is reported, not silently activated"
+  );
+  await runner.destroyAll();
+}
+
+// --- 8. A load-time failure does not announce itself as a runtime disable ----------
+// The notice exists so the model learns its tools VANISHED mid-session. An extension that never
+// activated in this session has nothing to explain away, and the section is pure per-turn cost.
+{
+  const runner = new ExtensionRunner({});
+
+  await runner.loadExtension({
+    id: "broken-at-load",
+    name: "Broken",
+    version: "1.0.0",
+    activate() {
+      throw new Error("boom");
+    },
+  });
+  const afterLoad = await runner.collectBeforeAgentStart("hi", "agent-1");
+  const loadIds = (afterLoad.turnContextSections ?? []).map((section) => section.id);
+  assert.equal(
+    loadIds.some((id) => id.includes("broken-at-load")),
+    false,
+    "a failed LOAD writes no disabled notice (the session never had those tools)"
+  );
+
+  // The same failure through a runtime ENABLE must announce: the tools were here and are now gone.
+  await runner.loadExtension(
+    {
+      id: "broken-on-enable",
+      name: "Broken on enable",
+      version: "1.0.0",
+      activate() {
+        throw new Error("boom");
+      },
+    },
+    { enabled: false }
+  );
+  const enableResult = await runner.setEnabled("broken-on-enable", true);
+  assert.equal(enableResult.ok, false, "the enable fails");
+  const afterEnable = await runner.collectBeforeAgentStart("hi", "agent-1");
+  const enableSection = (afterEnable.turnContextSections ?? []).find((section) =>
+    section.id.includes("broken-on-enable")
+  );
+  assert.ok(enableSection, "a failed RUNTIME enable announces the missing tools");
+  assert.match(JSON.stringify(enableSection.content), /failed to activate/);
+  await runner.destroyAll();
+}
+
 console.log("extension-pi-like validation passed");

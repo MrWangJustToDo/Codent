@@ -8,6 +8,7 @@
  */
 
 import { resolveRepeatReminder } from "../../agent/turn-context/reminder";
+import { captureSessionStaleness } from "../../agent/turn-context/session-staleness.js";
 import { injectSyntheticMessages, nextSyntheticNonce } from "../../agent/turn-context/synthetic-injection.js";
 import { TURN_CONTEXT_KINDS, formatContextSectionUserContent } from "../../agent/turn-context/turn-context-message.js";
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
@@ -44,6 +45,8 @@ export function createRepeatReminderMiddleware(deps: RepeatReminderMiddlewareDep
     name: "repeat-reminder",
     onConfig: async (_ctx, config) => {
       const messages = config.messages as ModelMessage[];
+      // Same staleness rule as the turn-context middleware (see the todo nag for why).
+      const isStaleSession = captureSessionStaleness(deps.getUIChannel());
       const resolved = resolveRepeatReminder(messages, {
         thresholds: deps.thresholds,
         excludeTools: deps.excludeTools,
@@ -56,6 +59,7 @@ export function createRepeatReminderMiddleware(deps: RepeatReminderMiddlewareDep
       // identical chain at the same count in a later turn still lands as a new message.
       const kind = TURN_CONTEXT_KINDS.reminder;
       const ui = deps.getUIChannel();
+      if (isStaleSession()) return {};
       if (!ui) {
         // No channel: transient wire-only injection (still a new array).
         deps.emitEvent?.("context:inject", {

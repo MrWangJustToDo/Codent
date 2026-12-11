@@ -9,6 +9,16 @@
 
 import { sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
 
+/**
+ * camelCase credential suffixes, defined once for the text rule and the key table.
+ *
+ * `Key` alone is deliberately absent: it matched `sortKey` / `cacheKey` / `publicKey`, erasing
+ * non-secret values (and for a public key, masking only the algorithm prefix). The compounds that
+ * do carry a credential are listed explicitly.
+ */
+const CAMEL_SECRET_SUFFIX =
+  "Token|Secret|Password|Passwd|apiKey|ApiKey|APIKey|accessKey|AccessKey|secretKey|SecretKey|privateKey|PrivateKey|signingKey|SigningKey";
+
 const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   // Private keys first: they span lines and would otherwise be partly consumed by later rules.
   [
@@ -31,6 +41,20 @@ const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
     /(\b[A-Za-z0-9_]*(?:_KEY|_TOKEN|_SECRET|_SECRET_ACCESS_KEY|_PASSWORD|_PASS|_PWD)\s*["']?\s*[:=]\s*)["']?[^\s"',;}]+/gi,
     "$1[redacted]",
   ],
+  // camelCase keys: `{"sessionToken":"…"}`, `idToken=…`, `clientSecret: …`, `apiKey: …`. The suffix
+  // rules above require an `_` separator, so the OAuth/device-flow spelling reached disk while the
+  // same value under `session_token` was masked.
+  //
+  // The suffix list is explicit rather than `Key`: a bare `Key` suffix also matched `sortKey`,
+  // `cacheKey` and `publicKey` and erased values that are not credentials (and for `publicKey` it
+  // masked only the `ssh-rsa` prefix, hiding nothing that mattered).
+  [
+    new RegExp(`(\\b[A-Za-z][A-Za-z0-9]*(?:${CAMEL_SECRET_SUFFIX})\\s*["']?\\s*[:=]\\s*)["']?[^\\s"',;}]+`, "g"),
+    "$1[redacted]",
+  ],
+  // Cookie headers. The key-name table already masks a `cookie` FIELD, but a header line or a
+  // `Set-Cookie:` echoed in a provider error is free text and had no rule at all.
+  [/(\b(?:set-)?cookie\s*[:=]\s*)[^\n"']+/gi, "$1[redacted]"],
   // Well-known token shapes even without a key name.
   [
     /\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})\b/g,
@@ -51,6 +75,15 @@ const SENSITIVE_KEY =
   /^(?:authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|pwd)$/i;
 const SENSITIVE_KEY_SUFFIX =
   /(?:^|_)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|secret_access_key|password|passwd|pwd)$/i;
+/**
+ * The same suffixes in camelCase (`sessionToken`, `idToken`, `clientSecret`, `APIKey`).
+ *
+ * JS/JSON clients spell them without the separator the rule above requires, and those values leaked
+ * past BOTH the key table and the free-text rules (which now cover the `key: value` shape too).
+ * `[A-Za-z]` on purpose: requiring a lowercase letter before the suffix missed the all-caps prefix
+ * spelling (`APIKey`), which is common in env-ish JSON.
+ */
+const SENSITIVE_KEY_CAMEL = new RegExp(`[A-Za-z](?:${CAMEL_SECRET_SUFFIX})$`);
 
 /** Mask credentials in free text. Idempotent (a redacted value no longer matches). */
 export function redactSecrets(text: string): string {
@@ -82,7 +115,7 @@ export function boundForRedaction(text: string, scanChars = REDACTION_SCAN_CHARS
 }
 
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY.test(key) || SENSITIVE_KEY_SUFFIX.test(key);
+  return SENSITIVE_KEY.test(key) || SENSITIVE_KEY_SUFFIX.test(key) || SENSITIVE_KEY_CAMEL.test(key);
 }
 
 const MAX_LOG_DATA_DEPTH = 8;

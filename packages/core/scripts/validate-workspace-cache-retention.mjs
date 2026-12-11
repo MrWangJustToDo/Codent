@@ -36,6 +36,8 @@ import {
   TOOL_OUTPUT_ORPHAN_GRACE_MS,
   MEDIA_DIR,
   MEDIA_MAX_AGE_MS,
+  HOOK_PAYLOAD_CACHE_DIR,
+  HOOK_PAYLOAD_MAX_AGE_MS,
   WORKSPACE_CACHE_RETENTION,
   resetAgentLogSweep,
   resetWorkspaceCacheSweeps,
@@ -91,9 +93,19 @@ const staleAge = (maxAgeMs) => maxAgeMs + 60_000;
   // explicit matcher. The assertion is that each artifact still has its OWN test: a `.log` written
   // into `.agents/media` must never be treated as a media file, and vice versa.
   const suffixed = Object.entries(WORKSPACE_CACHE_RETENTION).filter(([, spec]) => spec.suffix !== "");
+  // Identity is the (directory, suffix) PAIR, not the suffix alone: `.agents/cache/command-jobs/
+  // *.json` (job records) and `.agents/cache/hooks/*.json` (hook payloads) are different artifacts
+  // in different directories, and the sweepers walk by directory. What the guard must still forbid
+  // is two kinds claiming the same cells in the SAME directory, which is what would make one of
+  // them sweep the other's files.
+  const cells = suffixed.map(([, spec]) => `${spec.dir}\u0000${spec.suffix}`);
+  assert.equal(
+    new Set(cells).size,
+    cells.length,
+    "each artifact owns a distinct dir+suffix cell (the isolation guard)"
+  );
   const suffixes = suffixed.map(([, spec]) => spec.suffix);
-  assert.equal(new Set(suffixes).size, suffixes.length, "each artifact owns a distinct suffix (the isolation guard)");
-  assert.deepEqual([...suffixes].sort(), [".json", ".log", ".txt"], "the expected suffixed artifact kinds");
+  assert.deepEqual([...new Set(suffixes)].sort(), [".json", ".log", ".txt"], "the expected suffixed artifact kinds");
   assert.ok(WORKSPACE_CACHE_RETENTION.media.match, "media carries its content-addressed matcher");
   const mediaMatch = WORKSPACE_CACHE_RETENTION.media.match;
   assert.equal(mediaMatch(`${"a".repeat(64)}.png`), true, "a content-addressed media file matches");
@@ -129,11 +141,18 @@ const staleAge = (maxAgeMs) => maxAgeMs + 60_000;
     // pass. Without this row `.agents/media` was the one workspace artifact that never shrank.
     await writeAged(`${MEDIA_DIR}/${"b".repeat(64)}.png`, staleAge(MEDIA_MAX_AGE_MS)),
     await writeAged(`${MEDIA_DIR}/${"c".repeat(64)}.png`, 0),
+    // Hook payloads: the writer deletes its own file, so a survivor is an orphan from a crash.
+    await writeAged(`${HOOK_PAYLOAD_CACHE_DIR}/1-0-abc.json`, staleAge(HOOK_PAYLOAD_MAX_AGE_MS)),
+    await writeAged(`${HOOK_PAYLOAD_CACHE_DIR}/2-0-def.json`, 0),
   ];
 
   const result = await sweepWorkspaceCaches(env, { force: true });
-  assert.equal(result.removed, 4, `one call removes one stale file per kind, got ${JSON.stringify(result.byKind)}`);
-  assert.deepEqual(result.byKind, { toolOutput: 1, jobLog: 1, jobRecord: 1, media: 1 }, "each kind was swept");
+  assert.equal(result.removed, 5, `one call removes one stale file per kind, got ${JSON.stringify(result.byKind)}`);
+  assert.deepEqual(
+    result.byKind,
+    { toolOutput: 1, jobLog: 1, jobRecord: 1, media: 1, hookPayload: 1 },
+    "each kind was swept"
+  );
 
   const present = async (rel) =>
     fs.promises
@@ -148,7 +167,9 @@ const staleAge = (maxAgeMs) => maxAgeMs + 60_000;
   assert.equal(await present(fixtures[5]), true, "fresh job record kept");
   assert.equal(await present(fixtures[6]), false, "stale media removed");
   assert.equal(await present(fixtures[7]), true, "fresh media kept");
-  console.log("one sweep expires all four kinds — ok");
+  assert.equal(await present(fixtures[8]), false, "stale hook payload removed");
+  assert.equal(await present(fixtures[9]), true, "fresh hook payload kept");
+  console.log("one sweep expires every kind — ok");
 }
 
 // ---------------------------------------------------------------------------

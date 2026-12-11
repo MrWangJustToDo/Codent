@@ -38,6 +38,7 @@ import {
 import { peekTaskPreforkCoordinator } from "../subagent/subagent-runs.js";
 import { reconcileSettledTaskParts } from "../subagent/task-background.js";
 import { clientToolClassifier, type ClientToolClassifier } from "../tools/catalog/tool-names.js";
+import { assertNotSyntheticContextInput } from "../turn-context/turn-context-message.js";
 import { AgentUIChannel } from "../ui/ui-channel.js";
 
 import { runManagedSpan } from "./run-span.js";
@@ -97,6 +98,30 @@ function queuedContentText(content: QueuedMessageContent): string {
     })
     .filter((text) => text.length > 0)
     .join("\n");
+}
+
+/**
+ * The reserved-input rules every admission path shares (send / steer / follow-up / force-submit).
+ *
+ * User text must not be able to impersonate core's own control-plane messages: a compaction marker
+ * would be read as a checkpoint, and a `<ctx kind=…>` shell as synthetic context — the latter is
+ * hidden from the transcript, skipped by the "real prompt" scans, and counted as an already-admitted
+ * section (so a forged `current_date` froze the real injection and a forged `jobs="…"` made a
+ * background completion look delivered). Both refuse rather than rewrite what the user typed.
+ *
+ * Returns the refusal reason instead of throwing. A throw here leaves the four entry points as
+ * rejected promises, and the layers above have no receipt for that: the command plane never sets
+ * `promptRefusal`, and `POST /api/agent/:id/command` awaits the same promise — a user pasting a
+ * reserved marker got a 500 (or an unhandled rejection in the TUI) instead of "reword the message".
+ */
+function admitUserInput(content: string | ContentPart[]): string | null {
+  try {
+    assertNotCompactionSummaryInput(content);
+    assertNotSyntheticContextInput(content);
+    return null;
+  } catch (error) {
+    return toError(error).message;
+  }
 }
 
 /**
@@ -726,7 +751,11 @@ export class AgentChatController {
     this.promptRefusal = undefined;
     // Same integrity rule as follow-up / force-submit: a forged checkpoint marker would make the
     // next compaction treat a user message as the summary of the window.
-    assertNotCompactionSummaryInput(content);
+    const reserved = admitUserInput(content);
+    if (reserved !== null) {
+      this.promptRefusal = reserved;
+      return false;
+    }
     // The message belongs to the transcript that is being replaced. Do not queue it: the unload
     // half clears the queues, and re-targeting it at the session the user has not seen yet would
     // deliver input they wrote about the old conversation.
@@ -763,7 +792,11 @@ export class AgentChatController {
     this.promptRefusal = undefined;
     // Reject forged compaction markers before they can be queued or land on
     // the channel (marker matching drives compaction checkpoint detection).
-    assertNotCompactionSummaryInput(content);
+    const reserved = admitUserInput(content);
+    if (reserved !== null) {
+      this.promptRefusal = reserved;
+      return false;
+    }
     // Same policy as `steer`: input offered mid-switch is dropped, not queued for a transcript
     // the unload half is about to clear.
     if (this.dropIfSwitching("follow-up")) return false;
@@ -809,7 +842,11 @@ export class AgentChatController {
    * whatever was already queued.
    */
   async forceSubmit(content: string | ContentPart[]): Promise<boolean> {
-    assertNotCompactionSummaryInput(content);
+    const reserved = admitUserInput(content);
+    if (reserved !== null) {
+      this.promptRefusal = reserved;
+      return false;
+    }
     // Clear before any early return: a switch rejection must not consume a previous refusal reason.
     this.promptRefusal = undefined;
     // A switch is unload → load. The message is about the session being left, so it is dropped
@@ -873,11 +910,16 @@ export class AgentChatController {
     content: string | ContentPart[],
     options: { awaitTurn?: boolean } = {}
   ): Promise<SendMessageOutcome> {
-    // User-authored text must not forge compaction checkpoint markers (see
-    // assertNotCompactionSummaryInput in agent/compaction).
-    assertNotCompactionSummaryInput(content);
-    // Clear before any early return, same rule as `forceSubmit`.
+    // Clear before any early return, same rule as `forceSubmit`; the reserved-input rules then
+    // report a refusal through the same channel a `prompt:submit` veto uses.
     this.promptRefusal = undefined;
+    // User-authored text must not forge compaction checkpoint markers (see
+    // assertNotCompactionSummaryInput in agent/compaction) or a synthetic `<ctx>` block.
+    const reserved = admitUserInput(content);
+    if (reserved !== null) {
+      this.promptRefusal = reserved;
+      return "dropped";
+    }
     if (this.managed.isDestroyed()) return "dropped";
     // A stale QUESTION with no transcript backing must not swallow the input into a queue nothing
     // will drain. Scoped to `question`: an approval wait is set from the engine batch and the part
@@ -1023,6 +1065,18 @@ export class AgentChatController {
         level: "warn",
         message: `Ignored a tool result: ${why}.`,
         details: { toolCallId, ...(part?.name ? { toolName: part.name } : {}) },
+      });
+      return "rejected";
+    }
+    const schemaError = this.managed.validateClientToolResult?.(part.name, output);
+    if (schemaError && !schemaError.ok) {
+      // Server tools get this check from the engine's structured-output gate; a client tool's
+      // result comes from the host, so this is the only place it can be validated.
+      this.managed.emitEvent("session:diagnostic", {
+        area: "tool",
+        level: "warn",
+        message: `Ignored a tool result: "${part.name}" does not match its output schema (${schemaError.error}).`,
+        details: { toolCallId, toolName: part.name },
       });
       return "rejected";
     }
@@ -1203,8 +1257,14 @@ export class AgentChatController {
     if (!verdict.skip) return null;
     const reason = verdict.reason ?? "A prompt:submit hook refused this message.";
     this.promptRefusal = reason;
+    // Diagnostic only — deliberately NOT `setError`. The refusal is a fact about one MESSAGE, and
+    // `error` is also the verdict source (`AgentStatusController.onRunFinish` settles `error` when
+    // it is non-empty, and `reconcileAfterRun` / `forceDetachedTerminal` / the finalizer read it).
+    // Writing it here let a hook that vetoed a mid-run steer turn a healthy in-flight turn into a
+    // failed one — the tool rows parked beside it were then settled as "run interrupted" and the
+    // model's answer was discarded. The receipt names the refusal instead (`consumePromptRefusal`),
+    // which is the channel the command plane actually reads.
     this.managed.emitDiagnostic?.("session", `prompt blocked: ${reason}`);
-    this.managed.setError(reason);
     return reason;
   }
 
@@ -1351,7 +1411,17 @@ export class AgentChatController {
       this.pendingContinuesTurn = false;
       // The queued-pump intent dies when the pump it described actually starts (or is refused).
       this.pendingStartsNewTurn = false;
-      if (!chained) this.turnPhases = 0;
+      if (!chained) {
+        this.turnPhases = 0;
+        // A new turn's provider call ids are not the previous turn's. Provider ids are
+        // request-scoped and reused (`call_0`), and the ledger is only cleared at the middleware's
+        // phase boundaries — an Esc on a turn parked on an approval reaches none of them, so the
+        // next turn's first call would inherit that turn's `skip`/`modifiedArgs` (a hook that
+        // denied `write_file` would deny the new `read_file`, and `modifiedArgs` would rewrite a
+        // DIFFERENT tool's arguments). A CHAINED pump must NOT clear: it resumes a call whose gate
+        // already produced an outcome, and dropping it re-runs the hook at execution time.
+        this.managed.clearToolBeforeHooks();
+      }
 
       // Admission. A pump queued while another one was live can arrive AFTER that pump finished the
       // turn — an approval answered during `applyCommandSafetyPolicy` (an awaited CoreEnv call), or

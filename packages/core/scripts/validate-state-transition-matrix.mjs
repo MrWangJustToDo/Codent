@@ -386,6 +386,8 @@ assert.equal(projectAgentStatus(transition(idle, { type: "reset" })), "idle");
 {
   let state = deriveAgentState("idle");
   const rejected = [];
+  const emitted = [];
+  let pendingCount = 0;
   let runError = "";
   const controller = createAgentStatusController({
     getStatus: () => projectAgentStatus(state),
@@ -398,23 +400,39 @@ assert.equal(projectAgentStatus(transition(idle, { type: "reset" })), "idle");
     setError: (error) => {
       runError = error;
     },
-    setPendingApprovalCount: () => {},
+    setPendingApprovalCount: (count) => {
+      pendingCount = count;
+    },
     setFinishReason: () => {},
-    emitEvent: () => {},
+    emitEvent: (type) => emitted.push(type),
+    // The recount reads the transcript; an empty one means nothing is pending.
+    getMessages: () => [],
   });
   const approval = { toolCallId: "call-1", toolName: "run_command", approvalId: "approval-1", input: {} };
 
   controller.onRunStart();
   controller.onRunFinish("stop");
   assert.equal(projectAgentStatus(state), "completed");
-  controller.syncApprovals([approval]);
+  const parked = controller.syncApprovals([approval]);
+  assert.equal(parked, false, "a refused pause reports that the batch is not answerable");
   assert.equal(projectAgentStatus(state), "completed", "a settled turn is not parked by a late approval");
   assert.equal(rejected.length, 1, "the rejected pause is reported, not silently dropped");
+  assert.equal(
+    emitted.filter((type) => type === "agent:tool-approval-request").length,
+    0,
+    "no request row is published for a gate the status never entered"
+  );
+  assert.equal(pendingCount, 0, "the count is recounted from the transcript, not taken from the batch");
 
   // The same call on a LIVE run still parks it: this is the gate the pause exists for.
   controller.onRunStart();
-  controller.syncApprovals([approval]);
+  assert.equal(controller.syncApprovals([approval]), true);
   assert.equal(projectAgentStatus(state), "waiting");
+  assert.equal(
+    emitted.filter((type) => type === "agent:tool-approval-request").length,
+    1,
+    "a landed pause publishes the request"
+  );
 
   // A failed turn is equally closed to a late approval, and stays `error` rather than `waiting`.
   controller.onRunError("provider down");

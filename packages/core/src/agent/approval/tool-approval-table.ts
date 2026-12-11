@@ -6,6 +6,7 @@
  */
 
 import { isSettledToolCallPart, isToolCallPart } from "../stream/message-parts.js";
+import { collectPendingApprovals } from "../stream/tool-phase-utils.js";
 
 import type { ToolApprovalSource } from "../../runtime-types/agent-event-payloads.js";
 import type { ToolApprovalRecord, ToolApprovalStatus } from "../persistence/types.js";
@@ -33,6 +34,19 @@ export interface UpsertToolApprovalInput {
    * replaces. Literal `"deny"` — there is no way to express "override a denial with an approval".
    */
   overwrite?: "deny";
+  /**
+   * Let a new decision replace an answered row: the caller established (from the transcript, or
+   * from the engine asking again) that this approval identity now names a live, unanswered
+   * question.
+   *
+   * Provider ids are request-scoped and reused, and the SDK derives the approval id from them
+   * (`approval_${toolCall.id}`), so a NEW question can arrive under an identity the table already
+   * holds an answer for. Refusing it there made the user's answer inert (`recordDecision` saw
+   * `status !== status` and returned before projecting) while the command plane still reported
+   * success — the turn parked forever on a question it had "already answered". The transcript is
+   * the tie-breaker, so only a caller holding that evidence may pass this.
+   */
+  resetAnswered?: boolean;
 }
 
 /** One real pending → approved/denied transition, as reported to `onResolved`. */
@@ -61,6 +75,11 @@ function statusRank(status: ToolApprovalStatus): number {
  * the session unanswerable. `toolCallId` is still stored, and a row belonging to a DIFFERENT
  * approval for the same call is dropped when the newer one arrives (the transcript keeps the older
  * decision; the table is only the live decision store).
+ *
+ * The identity is not enough on its own: the SDK derives the approval id from the call id
+ * (`approval_${toolCall.id}`), so a new question can arrive under an identity that already holds an
+ * answer. The default stays first-decision-wins; a caller that has established from the transcript
+ * that the question is unresolved passes `resetAnswered`.
  */
 export class ToolApprovalTable {
   private readonly byApprovalId = new Map<string, ToolApprovalRecord>();
@@ -96,18 +115,20 @@ export class ToolApprovalTable {
     for (const [id, row] of this.byApprovalId) {
       if (row.toolCallId === input.toolCallId && id !== input.id) this.byApprovalId.delete(id);
     }
-    // A command-safety denial may replace an approval that raced it (see `overwrite`). Only
-    // approved → denied, and only when the caller asks for it explicitly.
-    const forcedDeny = input.overwrite === "deny" && existing?.status === "approved" && input.status === "denied";
+    // A command-safety denial may replace an approval that raced it (see `overwrite`), and a
+    // re-asked question may replace a stale answer (see `resetAnswered`). Only approved → denied,
+    // and only when the caller asks for it explicitly.
+    const current = input.resetAnswered === true && existing && existing.status !== "pending" ? undefined : existing;
+    const forcedDeny = input.overwrite === "deny" && current?.status === "approved" && input.status === "denied";
     // First decision wins. An answered row is final: a second answer (late client response, or a
     // deny racing an auto-approval batch) used to overwrite it because approved and denied have
     // the same rank, which let a late `allow` contradict a denial already written to the channel.
-    if (existing && existing.status !== "pending" && !forcedDeny) {
-      return { ...existing };
+    if (current && current.status !== "pending" && !forcedDeny) {
+      return { ...current };
     }
     // Do not downgrade an answered decision back to pending.
-    if (existing && statusRank(input.status) < statusRank(existing.status)) {
-      return { ...existing };
+    if (current && statusRank(input.status) < statusRank(current.status)) {
+      return { ...current };
     }
 
     const record: ToolApprovalRecord = {
@@ -121,7 +142,7 @@ export class ToolApprovalTable {
 
     // Resolution event: only on a real pending → approved/denied transition (or the forced
     // approval → denial above, which is a real change of verdict and must be visible).
-    const resolves = input.status !== "pending" && (!existing || existing.status === "pending" || forcedDeny);
+    const resolves = input.status !== "pending" && (!current || current.status === "pending" || forcedDeny);
     if (resolves && this.onResolved) {
       this.onResolved({
         approvalId: input.id,
@@ -185,6 +206,37 @@ export function recordFromToolCallPart(part: ToolCallPart, now = Date.now()): Up
     return { id: approval.id, toolCallId: part.id, status: "denied", reason, updatedAt: now };
   }
   return null;
+}
+
+/**
+ * Whether the transcript still shows `approvalId` as an unanswered question.
+ *
+ * The evidence rule for "this is a NEW question, not a re-announcement of an answered one". Both the
+ * coordinator (before replacing a stale row) and the engine-request hook (before minting a `pending`
+ * row for a reused id) need it, so it lives once, next to the table it protects.
+ */
+export function isApprovalUnanswered(messages: readonly UIMessage[], approvalId: string): boolean {
+  return collectPendingApprovals([...messages]).some((approval) => approval.approvalId === approvalId);
+}
+
+/**
+ * The `pending` row to write when the engine asks about a call.
+ *
+ * A NEW question may reuse an answered row's identity (the SDK derives the approval id from the
+ * request-scoped tool-call id), and resetting that row is what lets the answer land. The reset is
+ * only allowed on transcript evidence — a re-announcement of an already-answered call (a retry, a
+ * host double, a resume-map miss) must not drop the recorded decision and ask again.
+ */
+export function approvalRequestRow(
+  messages: readonly UIMessage[],
+  input: { approvalId: string; toolCallId: string }
+): UpsertToolApprovalInput {
+  return {
+    id: input.approvalId,
+    toolCallId: input.toolCallId,
+    status: "pending",
+    ...(isApprovalUnanswered(messages, input.approvalId) ? { resetAnswered: true } : {}),
+  };
 }
 
 /**

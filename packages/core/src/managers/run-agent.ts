@@ -1,3 +1,4 @@
+import { approvalRequestRow } from "../agent/approval/tool-approval-table.js";
 import { getPlanModeToolExcludeSet } from "../agent/plan/plan-tools.js";
 import { AgentRunner } from "../agent/runner/agent-runner.js";
 import { peekTaskPreforkCoordinator } from "../agent/subagent/subagent-runs.js";
@@ -143,7 +144,10 @@ export function buildAgentRunner(
         getRunToken: () => run.getRunToken(),
         isAttemptRecovering,
         onApprovalRequested: (approvalId, toolCallId) => {
-          approvals.upsert({ id: approvalId, toolCallId, status: "pending" });
+          // The row rule (and its transcript-evidence gate) lives next to the table, where it is
+          // tested: see `approvalRequestRow`.
+          const messages = deps.getUIChannel()?.getMessages() ?? [];
+          approvals.upsert(approvalRequestRow(messages, { approvalId, toolCallId }));
         },
       }),
       createApprovalResumeMiddleware({

@@ -42,12 +42,35 @@ export interface ContextSink {
  * no such contract.
  */
 export function createContextSink(ctx: ExtensionContext, config: HooksConfig): ContextSink {
-  const pending: string[] = [];
+  let pending: string[] = [];
+  /**
+   * Session the queued notes belong to.
+   *
+   * The extension instance outlives a session (`/new`, `/resume`), so an untagged queue delivered
+   * the PREVIOUS conversation's notes into the new one's first model call — e.g. a `tool:after`
+   * context note queued by the turn the user just left. Tagging is the cheapest correct scope: the
+   * buffer is dropped as soon as the extension's live session id differs.
+   */
+  let pendingSession: string | null | undefined;
+  const resetIfSwitched = (): void => {
+    if (pendingSession === ctx.sessionId) return;
+    pending = [];
+    pendingSession = ctx.sessionId;
+  };
   const wantsContext = config.hooks.some((hook) => hookInjection(hook.entry) === "context");
   if (!wantsContext) return { push: () => {} };
 
   ctx.registerContextProvider({
+    // Delivered ONCE, then drained.
+    //
+    // `collect()` reads a provider exactly once per model call, so consume-on-read is what a one-shot
+    // note needs: keeping the rendered text to make the read "idempotent" made the SAME old note
+    // re-inject after every compaction that cut its block out of the wire (hash admission saw a
+    // missing kind and admitted it again, with the output of a hook that ran long ago). A standing
+    // section would be the wrong shape for this channel — the hook's own note is a moment, not a
+    // fact to restate.
     content: () => {
+      resetIfSwitched();
       if (pending.length === 0) return "";
       const text = pending.splice(0).join("\n\n");
       return `<hooks>\n${text}\n</hooks>`;
@@ -56,6 +79,7 @@ export function createContextSink(ctx: ExtensionContext, config: HooksConfig): C
 
   return {
     push(note) {
+      resetIfSwitched();
       if (note.trim().length === 0) return;
       // `formatHookNote` already emits `<hook event=…>` blocks; the provider adds the outer
       // `<hooks>` wrapper. Wrapping again here would nest the tag and mislabel the source.

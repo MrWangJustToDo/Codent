@@ -44,9 +44,11 @@ export type SessionDiagnosticArea =
  * Who answered a tool approval.
  *
  * The log needs this to separate a human decision from machinery: the same `resolved` row shape is
- * produced by a y/n answer, by auto/plan mode, and by the command-safety policy.
+ * produced by a y/n answer, by auto/plan mode, by the command-safety policy, and by an extension's
+ * `tool:before:*` refusal. The last two are separate on purpose — "a safety rule refused it" and
+ * "an extension refused it" are different diagnosis paths.
  */
-export type ToolApprovalSource = "user" | "auto" | "policy";
+export type ToolApprovalSource = "user" | "auto" | "policy" | "extension";
 
 /** The mode field that changed (see `mode:change`). */
 export type ModeChangeField = "auto" | "effort";

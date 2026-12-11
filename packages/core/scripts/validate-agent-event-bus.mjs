@@ -287,6 +287,25 @@ import { AGENT_EVENT_META, CallbackTimeoutError, createAgentEventBus } from "../
 }
 
 {
+  // `interceptorTimeoutMs: 0` means "no wall-clock bound" in the same vocabulary as every other
+  // extension timeout. It must reach the handler as "no timer", not as `Infinity`: Node CLAMPS an
+  // out-of-range `setTimeout` delay to 1ms, so a bounded helper handed `Infinity` timed out every
+  // interceptor slower than a millisecond and refused the tool call fail-closed.
+  const reported = [];
+  const bus = createAgentEventBus("root", (info) => reported.push(info), { interceptorTimeoutMs: 0 });
+  let finished = false;
+  bus.onIntercept("tool:before:read_file", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    finished = true;
+  });
+  const event = { type: "tool:before:read_file", payload: {}, defaultReturn: undefined };
+  await bus.intercept(event);
+  assert.equal(finished, true, "an unbounded chain actually waits for the handler");
+  assert.equal(reported.length, 0, "and reports no timeout");
+  assert.notEqual(event.skip, true, "the verdict is not overridden fail-closed");
+}
+
+{
   // A `CallbackTimeoutError` raised INSIDE a handler belongs to some other bounded call, not to this
   // chain. `instanceof` alone could not tell them apart: it took the "this handler is hung" branch,
   // which stops the rest of the chain (a later interceptor's deny/rewrite never runs) and marks the

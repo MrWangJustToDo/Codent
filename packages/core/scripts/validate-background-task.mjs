@@ -670,6 +670,32 @@ const runs = subagentRuns(managed);
   const frames = [];
   manager.of(victim.id).on("session:jobs", (event) => frames.push(event.payload.jobs.map((entry) => entry.jobId)));
   assert.ok(frames[0].includes("tc-switched-away"), "fixture: the retained snapshot replays the live row");
+
+  // A republished IDENTICAL snapshot is not news. Sources report on restore / evict / clear, so an
+  // unchanged list used to reach every subscriber (each remote SSE client, ACP) as a byte-identical
+  // `session:jobs` frame. A source that reports an empty "finished" list is the smallest real
+  // trigger: it publishes the CURRENT rows.
+  //
+  // The probe must run BEFORE the switch below — `reset()` closes the facade, after which `publish`
+  // is inert and the assertion would pass without testing anything (it did, in the first version).
+  const republisher = {
+    kind: "command",
+    list: () => [],
+    pending: async () => [],
+    markDelivered: async () => {},
+    reset: async () => {},
+    destroy: async () => {},
+    setChangeSink: (sink) => {
+      republisher.emit = sink;
+    },
+  };
+  victimWork.register(republisher);
+  const beforeRepublish = frames.length;
+  republisher.emit([]);
+  republisher.emit([]);
+  await drain();
+  assert.equal(frames.length, beforeRepublish, "an unchanged jobs snapshot is not republished");
+
   victim.reset();
   await drain();
   assert.deepEqual(
@@ -680,6 +706,7 @@ const runs = subagentRuns(managed);
   assert.equal(victimWork.list().length, 0, "a session switch reports no rows");
   assert.deepEqual(await victimWork.pending(), [], "and owes nothing — the conversation is over");
   assert.equal(victimRuns.prefork.isDetached("tc-switched-away"), false, "the detached seat was ended");
+
   manager.destroyAgent(victim.id);
 }
 

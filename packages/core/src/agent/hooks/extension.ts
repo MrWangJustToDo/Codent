@@ -57,7 +57,7 @@ export interface HooksExtensionOptions {
   /** Command runner; injected by the validator so a test never spawns a real shell. */
   runCommand?: (
     command: string,
-    options: { cwd: string; env: Record<string, string>; timeout: number }
+    options: { cwd: string; env: Record<string, string>; timeout: number; signal?: AbortSignal }
   ) => Promise<CommandResult>;
 }
 
@@ -73,6 +73,18 @@ function readStaticPayload(payload: unknown): { agentId?: string; sessionId?: st
 
 /** Create the built-in hooks extension. */
 export function createHooksExtension(options: HooksExtensionOptions = {}): ExtensionAPI {
+  /**
+   * Per-activation cancellation.
+   *
+   * Hook commands are fire-and-forget (`void runHook(...)`) on the observer points and awaited on
+   * the gates, so a command started by an older incarnation could still be running when the
+   * extension is disabled or the agent is torn down — writing into a log sink that is already
+   * closed (where the failure row is silently dropped). Aborting at deactivate stops it with the
+   * agent; `inFlight` is what makes `deactivate` wait for the ones that are already past the
+   * point of no return.
+   */
+  let lifecycle = new AbortController();
+  let inFlight = new Set<Promise<unknown>>();
   return {
     id: HOOKS_EXTENSION_ID,
     order: BUILTIN_EXTENSION_ORDER,
@@ -81,6 +93,10 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
     description:
       "Runs shell commands declared in .agents/hooks.json at agent lifecycle points (format after edit, lint before commit, refuse a command)",
     async activate(ctx) {
+      // A re-enable is a NEW incarnation: the previous controller was aborted by its deactivate,
+      // and reusing it would make every later hook fail instantly.
+      lifecycle = new AbortController();
+      inFlight = new Set();
       const env = ctx.coreEnv;
       const config = await loadHooksConfig(env, {
         rootPath: env.rootPath,
@@ -117,9 +133,24 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
       // event-backed points without each of them remembering to record.
       const stats = new HookRunStats();
       const runHook = async (hook: ResolvedHook, context: HookEventContext) => {
-        const result = await executeHook({ hook, context, env, path, cwd, runCommand, logger: ctx.logger });
-        stats.record(hook, result);
-        return result;
+        const run = executeHook({
+          hook,
+          context,
+          env,
+          path,
+          cwd,
+          runCommand,
+          signal: lifecycle.signal,
+          logger: ctx.logger,
+        });
+        inFlight.add(run);
+        try {
+          const result = await run;
+          stats.record(hook, result);
+          return result;
+        } finally {
+          inFlight.delete(run);
+        }
       };
       // `inject: "context"` is the ONLY channel the non-tool points may write to: a turn-context
       // section is delivered with the next turn and cannot break the wire's tool-call pairing, which
@@ -133,6 +164,16 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
       // Diagnostics for the user, not just the log: a config that loads 8 entries where 3 never
       // match (or one that always exits 1) looks identical to a working setup from the outside.
       registerHooksCommand(ctx, { config, stats });
+    },
+    /**
+     * Cancel what this activation started.
+     *
+     * Abort first, then wait: `CoreEnv.runCommand` resolves on the signal, and the contract already
+     * caps a hook at 10 s (gate) / 30 s (observer), so this cannot hang teardown.
+     */
+    async deactivate() {
+      lifecycle.abort();
+      await Promise.allSettled([...inFlight]);
     },
   };
 }

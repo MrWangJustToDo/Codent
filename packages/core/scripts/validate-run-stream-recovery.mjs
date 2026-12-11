@@ -337,6 +337,7 @@ assert.equal(
 );
 
 const out = [];
+const marksBeforeRetry = managed.run.getRecoveringMarks();
 for await (const chunk of runStreamWithRecovery({
   managed,
   manager: {},
@@ -359,6 +360,11 @@ assert.equal(retryStates[1], null);
 assert.equal(retryEvents.length, 1);
 assert.equal(retryEvents[0].strategy, "transient");
 assert.equal(retryEvents[0].attempt, 1);
+// `flakyThenOk` THROWS on the first attempt — the retry path that used to be the only one missing
+// the "attempt is being replaced" mark. TanStack runs the attempt's terminal hook while the
+// iterator unwinds (onError/onFinish), so without it the status middleware settled the retried
+// failure as the run's verdict before the retry started.
+assert.ok(managed.run.getRecoveringMarks() > marksBeforeRetry, "a retried THROW marks its attempt as replaced");
 // ONE retry = ONE row. The loop used to write a "Transient provider error — retrying" debug row and
 // a "Backoff before retry" row (with a pre-increment `attempt`, contradicting the "1/3" beside it)
 // on top of the `agent:retry` event — three lines for one fact, one of them self-contradictory.

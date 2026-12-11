@@ -10,6 +10,7 @@
  */
 
 import { resolveTodoReminder } from "../../agent/turn-context/reminder";
+import { captureSessionStaleness } from "../../agent/turn-context/session-staleness.js";
 import { injectSyntheticMessages, nextSyntheticNonce } from "../../agent/turn-context/synthetic-injection.js";
 import { TURN_CONTEXT_KINDS, formatContextSectionUserContent } from "../../agent/turn-context/turn-context-message.js";
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
@@ -43,12 +44,17 @@ export function createTodoReminderMiddleware(deps: TodoReminderMiddlewareDeps): 
     name: "todo-reminder",
     onConfig: async (_ctx, config) => {
       const messages = config.messages as ModelMessage[];
+      // Same staleness rule as the turn-context middleware: a stream that is still in flight when a
+      // session switch begins computed this for the session being unloaded, so writing it (channel
+      // append + persist) would drop the leaving conversation's reminder into the target.
+      const isStaleSession = captureSessionStaleness(deps.getUIChannel());
       const section = resolveTodoReminder(deps.getTodoManager(), messages);
       if (!section) return {};
 
       const content = formatContextSectionUserContent(section);
       const kind = TURN_CONTEXT_KINDS.reminder;
       const ui = deps.getUIChannel();
+      if (isStaleSession()) return {};
       if (!ui) {
         deps.emitEvent?.("context:inject", {
           source: "todo-reminder",

@@ -435,6 +435,53 @@ const read = (env, input) => tool.execute(input, { toolCallId: "t", context: { c
     assert.equal(log.resizeCalls, 0, "an image within budget is not resized");
   }
   console.log("ok  oversized declared image dimensions are refused before any decode");
+
+  // The other half of the same rule: the turn's VISION-TOKEN budget. A byte ceiling and a declared
+  // size both say nothing about how much of the window the part will occupy.
+  {
+    // Padded so a downscaled copy is genuinely SMALLER (the helper only accepts a smaller re-encode;
+    // a bare 33-byte header cannot shrink).
+    const content = Buffer.concat([pngHeader(1024, 768), Buffer.alloc(4000)]); // ~765 vision tokens
+    const usageFor = (used) => {
+      const usage = new UsageTracker();
+      usage.setTokenLimit(1000);
+      usage.setWindowUsage({ inputTokens: used, outputTokens: 0 });
+      return usage;
+    };
+    const readWith = (env, usage) =>
+      createReadFileTool({ usage }).execute({ path: "photo.png" }, { toolCallId: "t", context: { coreEnv: env } });
+
+    // 600 of 1000 used → ~320 tokens left. The full-size image costs ~765 (85 base + 2x2 tiles),
+    // so it does not fit; a 32x32 re-encode costs the 255-token floor and does.
+    // (The floor is why the budget here is not smaller: nothing below 255 can ever be inlined.)
+    {
+      const { env, log } = makeEnv({ content, mimeType: "image/png" });
+      await assert.rejects(
+        () => readWith(env, usageFor(600)),
+        /Skipping image to avoid context overflow: .* vision tokens/,
+        "an image over the remaining budget is refused, not sent"
+      );
+      assert.equal(log.resizeCalls, 1, "a downscale was attempted before giving up");
+    }
+
+    // With a working downscale the same read succeeds, and the part reports the re-encoded JPEG.
+    {
+      const smaller = pngHeader(32, 32);
+      const { env, log } = makeEnv({ content, mimeType: "image/png" });
+      let served = 0;
+      env.resizeImage = async (data) => {
+        log.resizeCalls++;
+        served = data.length;
+        return smaller;
+      };
+      const out = await readWith(env, usageFor(600));
+      assert.equal(log.resizeCalls, 1, "the oversized image is downscaled exactly once");
+      assert.equal(served, content.length, "…from the original bytes");
+      assert.equal(out.type, "image");
+      assert.equal(out.mimeType, "image/jpeg", "a downscaled payload is re-encoded as JPEG");
+      assert.equal(out.size, smaller.length, "the part carries the downscaled size");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

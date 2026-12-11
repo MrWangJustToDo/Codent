@@ -24,16 +24,22 @@ const INITIAL = { lifecycle: "ready", run: "idle", wait: "none", outcome: "none"
 function axesController(...events) {
   let state = INITIAL;
   for (const event of events) state = transition(state, event, { strict: false });
+  let pending = 0;
+  const frames = [];
   const controller = createAgentStatusController({
     getStatus: () => projectAgentStatus(state),
     getAgentState: () => state,
     transition: (event) => {
       state = transition(state, event, { strict: false });
-      return projectAgentStatus(state);
+      const status = projectAgentStatus(state);
+      frames.push(status);
+      return status;
     },
     getError: () => "",
     setError: () => {},
-    setPendingApprovalCount: () => {},
+    setPendingApprovalCount: (count) => {
+      pending = count;
+    },
     // No transcript interaction backs the wait in these cases — that is the whole point.
     getMessages: () => [],
   });
@@ -44,6 +50,13 @@ function axesController(...events) {
     },
     get status() {
       return projectAgentStatus(state);
+    },
+    get pending() {
+      return pending;
+    },
+    /** Every status the controller published, in order (each is one `agent:state` frame). */
+    get frames() {
+      return frames;
     },
   };
 }
@@ -58,6 +71,43 @@ function axesController(...events) {
   host.controller.clearUnbackedWait();
   assert.equal(host.status, "idle", "an unbacked wait resets to idle");
   assert.equal(host.state.outcome, "none", "no verdict was invented for a turn that never ran");
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Clearing an unbacked wait moves the badge with it.
+//
+// `clearUnbackedWait` clears the wait, so nothing is left to count: a stale `pendingApprovalCount`
+// made the footer show "1 approval" beside an idle agent whose question no longer exists.
+// ---------------------------------------------------------------------------
+{
+  const host = axesController({ type: "pause", wait: "approval" });
+  host.controller.syncApprovals([{ toolCallId: "c1", toolName: "run_command", approvalId: "a1", input: {} }]);
+  assert.equal(host.pending, 1, "precondition: the badge counts the engine's batch");
+  host.controller.clearUnbackedWait();
+  assert.equal(host.pending, 0, "clearing the wait zeroes the badge");
+  assert.equal(host.status, "idle");
+}
+
+// ---------------------------------------------------------------------------
+// 1d. A pump starting from a stale wait zeroes the badge WITHOUT publishing a terminal frame.
+//
+// `prepare` sets `wait: "none"` on its own; going through `clearUnbackedWait` first settled the
+// previous turn, so the parent/ACP read `completed` immediately before a live run (`end_turn` and
+// then streaming) — the transient frame this controller's batching exists to remove.
+// ---------------------------------------------------------------------------
+{
+  const host = axesController({ type: "pause", wait: "approval" });
+  host.controller.syncApprovals([{ toolCallId: "c1", toolName: "run_command", approvalId: "a1", input: {} }]);
+  assert.equal(host.pending, 1, "precondition: a badge with no backing question");
+  const before = host.frames.length;
+  host.controller.prepareRunPhase([]);
+  assert.equal(host.pending, 0, "…the badge does not outlive the wait the pump replaced");
+  assert.equal(host.status, "running");
+  assert.deepEqual(
+    host.frames.slice(before),
+    ["running"],
+    "exactly one frame: no `completed`/`idle` transient before the run"
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -7,7 +7,10 @@
  * testable one — `validate:hooks-config` injects `runCommand` and never spawns a shell.
  */
 
+import { resolveCoreEnv } from "../../env";
 import { errorMessage } from "../../utils/errors.js";
+import { HOOK_PAYLOAD_CACHE_DIR } from "../../utils/workspace-paths.js";
+import { sweepWorkspaceCache } from "../tools/shared/cache/workspace-cache.js";
 
 import { buildHookEnv, buildHookPayload, serializeHookPayload } from "./payload.js";
 import { hookTimeoutMs } from "./types.js";
@@ -17,17 +20,21 @@ import type { CoreEnv, CoreEnvPath } from "../../env";
 import type { CommandResult } from "../../env/types.js";
 import type { ExtensionContext } from "../extension/types.js";
 
-/** Payload file directory, under the (gitignored, safe-to-delete) agent cache root. */
-export const HOOK_PAYLOAD_DIR = ".agents/cache/hooks";
-
 export interface HookRunDeps {
   env: CoreEnv;
   path: CoreEnvPath;
   cwd: string;
   runCommand: (
     command: string,
-    options: { cwd: string; env: Record<string, string>; timeout: number }
+    options: { cwd: string; env: Record<string, string>; timeout: number; signal?: AbortSignal }
   ) => Promise<CommandResult>;
+  /**
+   * The activation's abort signal.
+   *
+   * Teardown aborts it so a hook still running when the extension is disabled/ destroyed stops
+   * with the rest of the agent, instead of outliving the log sink its continuation would write to.
+   */
+  signal?: AbortSignal;
   logger: ExtensionContext["logger"];
 }
 
@@ -41,9 +48,9 @@ export interface HookRunDeps {
 export async function executeHook(
   deps: HookRunDeps & { hook: ResolvedHook; context: HookEventContext }
 ): Promise<HookRunResult> {
-  const { hook, context, env, path, cwd, runCommand, logger } = deps;
+  const { hook, context, env, path, cwd, runCommand, signal, logger } = deps;
   const payload = buildHookPayload(context);
-  const payloadDir = path.join(env.rootPath, HOOK_PAYLOAD_DIR);
+  const payloadDir = path.join(env.rootPath, HOOK_PAYLOAD_CACHE_DIR);
   const payloadPath = path.join(
     payloadDir,
     `${Date.now()}-${hook.index}-${Math.random().toString(36).slice(2, 8)}.json`
@@ -54,6 +61,12 @@ export async function executeHook(
     await env.fs.mkdir(payloadDir);
     await env.fs.writeFile(payloadPath, `${JSON.stringify(payload, null, 2)}\n`);
     wrote = true;
+    // The sweep is once per workspace root per process (guarded), so this is a single `readdir`
+    // for the whole run — and it is the ONLY trigger this cache has. Without it the orphan left by
+    // a crash (the `finally` never ran) had a retention row but nothing that would ever apply it.
+    // `resolveCoreEnv` is cheap and pure (it fills the documented defaults: `path`, `cwd`,
+    // byteLength…) — the sweep walks `fs.readdir` on the workspace, which needs that shape.
+    void sweepWorkspaceCache(resolveCoreEnv(env), "hookPayload").catch(() => undefined);
   } catch (error) {
     // Non-fatal: `CODENT_HOOK_PAYLOAD` still carries the (clamped) payload.
     logger.debug(`hooks: could not write payload file (${errorMessage(error)})`);
@@ -67,7 +80,12 @@ export async function executeHook(
   };
 
   try {
-    const result = await runCommand(hook.entry.command, { cwd, env: hookEnv, timeout });
+    const result = await runCommand(hook.entry.command, {
+      cwd,
+      env: hookEnv,
+      timeout,
+      ...(signal ? { signal } : {}),
+    });
     return {
       hook,
       exitCode: result.exitCode,

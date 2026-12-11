@@ -145,25 +145,37 @@ export function isGitWorkTree(env: CoreEnv, signal?: AbortSignal): Promise<boole
       return result.isRepo;
     });
   }
-  const probe = (async () => {
-    try {
-      const result = await execArgs(env, "git", ["-P", "rev-parse", "--is-inside-work-tree"], {
-        cwd: env.rootPath,
-        timeout: 10_000,
-        ...(signal ? { signal } : {}),
-      });
-      if (result.missing) return { decided: true, isRepo: false };
-      return { decided: true, isRepo: result.code === 0 && result.stdout.trim() === "true" };
-    } catch {
-      // Aborted with the run: the answer is unknown, not "no".
-      return { decided: false, isRepo: false };
-    }
-  })();
+  // What the cache may retain: an expired entry is REPLACED by the probe below (same key), so the
+  // stale promise is released here. The map itself is keyed per env identity and never shrinks — a
+  // few dozen bytes per workspace a process has opened, which is the accepted bound; the retained
+  // CoreEnv was the real leak.
+  //
+  // The probe is a NAMED function taking `env`, not an IIFE closing over it: a closure keeps the
+  // whole CoreEnv (fs, shell, fetch) reachable from the cached promise forever, which defeats the
+  // WeakMap identity map's purpose — every env that ever ran grep/glob stayed permanently alive in
+  // a multi-runtime process (server, `--remote-env`, ACP per-session runtimes).
+  const probe = probeGitWorkTree(env, signal);
   gitWorkTreeCache.set(key, { probe, expiresAt: now + GIT_WORK_TREE_TTL_MS });
   return probe.then((result) => {
     if (!result.decided) gitWorkTreeCache.delete(key);
     return result.isRepo;
   });
+}
+
+/** Resolve whether `env`'s workspace is a git work tree (see {@link isGitWorkTree}). */
+async function probeGitWorkTree(env: CoreEnv, signal?: AbortSignal): Promise<{ decided: boolean; isRepo: boolean }> {
+  try {
+    const result = await execArgs(env, "git", ["-P", "rev-parse", "--is-inside-work-tree"], {
+      cwd: env.rootPath,
+      timeout: 10_000,
+      ...(signal ? { signal } : {}),
+    });
+    if (result.missing) return { decided: true, isRepo: false };
+    return { decided: true, isRepo: result.code === 0 && result.stdout.trim() === "true" };
+  } catch {
+    // Aborted with the run: the answer is unknown, not "no".
+    return { decided: false, isRepo: false };
+  }
 }
 
 /**

@@ -70,18 +70,37 @@ export async function generateAndApplySessionTitle(
       }
       return { ok: false, error: "Failed to generate title" };
     }
+    const previousName = session.name;
     session.name = generated;
     // The summarizer call is an await: a `/resume` or `/new` during it replaces the live session.
-    // The disk write below still belongs to `session` (the one the title describes), but the live
-    // display-name broadcast and the event would land on the TARGET session — the auto-title path
-    // already guards this (`SessionService`), and the command path must agree.
+    // The write below assembles its input from the CURRENT host, so it would save the TARGET's file;
+    // the display-name broadcast and the event would land there too. `epoch.isCurrent()` is what
+    // keeps a title generated for the leaving conversation from being claimed as a save of it.
     if (epoch.isCurrent()) {
       // Route through `setDisplayName` so the state channel broadcasts the new title (a raw
       // `managed.name = …` write never notified subscribers).
       managed.setDisplayName(generated);
-      managed.emitEvent("session:title", { ok: true, name: generated });
     }
-    await managed.persistSessionNow();
+    // The receipt must describe the WRITE, not the intent: during a switch the persistence gate
+    // refuses the write, and reporting `ok` left the user with a title that silently reverted on
+    // the next resume.
+    const persisted = await managed.persistSessionNow();
+    // Same rule as the rename path: the write lands on whichever session the host holds when it
+    // runs, so a switch during the await means this title never reached its own file.
+    const landed = persisted && epoch.isCurrent();
+    if (!landed) {
+      // The write did NOT land, so the new name must not survive in memory either: the panel would
+      // show a title that silently reverts on the next resume, beside an `ok:false` receipt.
+      if (previousName !== undefined) {
+        session.name = previousName;
+        if (epoch.isCurrent()) managed.setDisplayName(previousName);
+      }
+      if (epoch.isCurrent()) {
+        managed.emitEvent("session:title", { ok: false, error: "the session could not be saved" });
+      }
+      return { ok: false, error: "Title generated but the session could not be saved" };
+    }
+    if (epoch.isCurrent()) managed.emitEvent("session:title", { ok: true, name: generated });
     return { ok: true, name: generated };
   } catch (error) {
     const err = toError(error);
@@ -100,15 +119,41 @@ export async function applySessionRename(
   if (!trimmed) {
     return { ok: false, error: "Name is required" };
   }
+  // The persist below is an await, so a `/resume` or `/new` can replace the live session while it
+  // runs. The disk write (and `session.name`) belongs to the session the rename describes; the
+  // display-name write and the event belong to whatever session is CURRENT — the same split the
+  // auto-title path already applies.
+  const epoch = managed.captureEpoch();
   const session = managed.getSessionData();
+  const previousName = session?.name;
   managed.setDisplayName(trimmed);
   if (session) {
     session.name = trimmed;
-    await managed.persistSessionNow();
+    // Same rule as the auto-title path: report what the disk write did. `persistSessionNow`
+    // refuses while a session switch is in flight, so an unconditional `ok` was a false receipt.
+    const persisted = await managed.persistSessionNow();
+    // `persistSessionNow()` assembles its input from the CURRENT host, so a switch during the await
+    // writes the TARGET's file. That is not this rename landing: reporting `ok` claimed a save of a
+    // session whose file was never touched.
+    const landed = persisted && epoch.isCurrent();
+    if (!landed) {
+      // Undo the in-memory change, so the panel does not keep a name that reverts on resume — but
+      // only while this rename still owns the live session: after a switch the display name
+      // belongs to the TARGET, and writing the leaving session's old name over it left the panel
+      // and the persisted `SessionData` disagreeing.
+      if (previousName !== undefined) {
+        session.name = previousName;
+        if (epoch.isCurrent()) managed.setDisplayName(previousName);
+      }
+      if (epoch.isCurrent()) {
+        managed.emitEvent("session:title", { ok: false, error: "the session could not be saved" });
+      }
+      return { ok: false, error: "Rename could not be saved" };
+    }
   }
   // Same event as the auto-title path: both change the user-visible name, and a reader greps one
   // fact. (`setDisplayName` only re-emits `agent:state`.)
-  managed.emitEvent("session:title", { ok: true, name: trimmed });
+  if (epoch.isCurrent()) managed.emitEvent("session:title", { ok: true, name: trimmed });
   return { ok: true, name: trimmed };
 }
 

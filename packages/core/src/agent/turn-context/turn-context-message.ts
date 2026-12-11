@@ -23,7 +23,7 @@
 import { extractTextFromContent } from "../../utils/message-content.js";
 import { isCompactionSummaryText } from "../compaction/summary-marker.js";
 
-import type { ModelMessage, UIMessage } from "@tanstack/ai";
+import type { ContentPart, ModelMessage, UIMessage } from "@tanstack/ai";
 
 /** Shell prefix identifying a synthetic context message. */
 export const CONTEXT_OPEN_PREFIX = "<ctx kind=";
@@ -225,6 +225,33 @@ export function syntheticKindFromId(id: string | undefined): string | undefined 
 export function isContextText(text: string | undefined | null): boolean {
   if (!text) return false;
   return text.trimStart().startsWith(CONTEXT_OPEN_PREFIX);
+}
+
+/**
+ * Refuse user input that would be read as a synthetic `<ctx …>` injection.
+ *
+ * The shell is how core talks to the model (turn context, reminders, background pushes) and the
+ * readers identify it by TEXT alone (`isContextText`), because the wire projection drops message
+ * ids. So a user message starting with the tag was hidden from the transcript UI, skipped as "not a
+ * real prompt" by the reminder scans, and — worse — counted as the newest block of that kind, which
+ * suppressed the real injection: a message starting with `<ctx kind="current_date">` froze the date
+ * block, and one carrying `jobs="…"` made a real background notification look already delivered.
+ *
+ * Same contract as the compaction marker (`assertNotCompactionSummaryInput`): reject and ask for a
+ * reword rather than silently rewriting what the user typed.
+ */
+export function assertNotSyntheticContextInput(content: string | ContentPart[]): void {
+  // EVERY text part is checked, not the joined text: the classifier (`isContextUIMessage`) reads
+  // the FIRST text part alone, so `[image, {text:"<ctx …>"}]` passed a join-based guard and then
+  // had that message hidden from the transcript and skipped by the "real prompt" scans. Checking
+  // each part rejects it under either reader.
+  const texts =
+    typeof content === "string" ? [content] : content.flatMap((part) => (part.type === "text" ? [part.content] : []));
+  if (!texts.some((text) => isContextText(text))) return;
+  throw new Error(
+    `Input starts with the reserved synthetic-context tag "${CONTEXT_OPEN_PREFIX}" and would be ` +
+      "read as system-injected context instead of a message. Please reword the message."
+  );
 }
 
 /** Parsed `<ctx kind=… attr="…">body</ctx>` shell. `body` is absent when the close tag is missing. */

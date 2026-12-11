@@ -19,15 +19,18 @@ import { mediaPartTypeForMime } from "../../../../media/types.js";
 import { defineServerTool, isProjectedModelContent } from "../../../runtime/define-tool.js";
 import { createTimeoutAbort } from "../../../shared/abort-timeout.js";
 import { maybeCacheOutput } from "../../../shared/cache/tool-output-cache.js";
+import { admitImageForInline } from "../../../shared/image-admission.js";
 import { OUTPUT_LIMITS } from "../../../shared/output-limits.js";
 import { extractPdfText } from "../../../shared/pdf.js";
 import { toolOutputBaseSchema } from "../../../shared/schemas.js";
+import { remainingVisionTokenBudget } from "../../../shared/token-budget.js";
 import { withDuration } from "../../../shared/tool-result.js";
 
 import { readBodyBounded } from "./bounded-body.js";
 import { convertHTMLToMarkdown, extractHtmlTitle, extractTextFromHTML } from "./html.js";
 import { decodeBytes } from "./text-decoding.js";
 
+import type { UsageTracker } from "../../../../../runtime-types/hosts.js";
 import type { AgentToolContext } from "../../../runtime/tool-context.js";
 
 // ============================================================================
@@ -136,7 +139,7 @@ async function fetchWithValidatedRedirects(
  * const webfetchTool = createWebfetchTool();
  * ```
  */
-export const createWebfetchTool = ({ context }: { context?: AgentToolContext } = {}) => {
+export const createWebfetchTool = ({ context, usage }: { context?: AgentToolContext; usage?: UsageTracker } = {}) => {
   return defineServerTool({
     name: "webfetch",
     present: { category: "searches" },
@@ -250,13 +253,39 @@ Usage notes:
           // which excludes `image/svg+xml`: providers do not render it, so it keeps the text path.
           const isImage = mediaPartTypeForMime(mime) === "image";
           if (isImage) {
-            const base64Content = coreEnv.base64Encode(bytes);
+            // The same admission rule `read_file` applies: a 5 MB wire ceiling says nothing about
+            // DECODING cost, and a page (possibly prompt-injected) is as untrusted a source as a
+            // file. Rejected → answer in TEXT, because an image part is the unbounded thing.
+            const admission = await admitImageForInline({
+              data: bytes,
+              remainingTokens: remainingVisionTokenBudget(usage),
+              subject: "url",
+              ...(coreEnv.resizeImage
+                ? { resize: (image) => coreEnv.resizeImage!(image, { maxWidth: 1024, quality: 80 }) }
+                : {}),
+            });
+            if (!admission.ok) {
+              const note = `${admission.reason}\nImage URL: ${finalUrl}`;
+              return {
+                url,
+                finalUrl,
+                title: "",
+                contentType,
+                content: note,
+                contentLength: note.length,
+                isImage: false,
+                truncated: false,
+                cachedOutputPath: null,
+              };
+            }
+            const inlineMime = admission.mimeType ?? mime;
+            const base64Content = coreEnv.base64Encode(admission.data);
             return {
               url,
               finalUrl,
               title: "",
               contentType,
-              content: buildDataUrl(mime, base64Content),
+              content: buildDataUrl(inlineMime, base64Content),
               contentLength: base64Content.length,
               isImage: true,
               truncated: false,

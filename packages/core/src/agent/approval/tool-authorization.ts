@@ -7,6 +7,7 @@
  */
 
 import { parseToolInput } from "../../utils/parse-tool-arguments.js";
+import { findLiveApprovalPart, isToolCallPart } from "../stream/message-parts.js";
 import { analyzeCommand, createAnalysisContext } from "../tools/builtin/shell/safety/command-analyzer.js";
 import {
   evaluateCommandApproval,
@@ -60,7 +61,8 @@ export interface ToolAuthorizationDeps {
     toolName: string,
     args: unknown
   ) => Promise<{ skip: boolean; reason?: string }>;
-  recordDecision: (input: ToolAuthorizationRecord) => void;
+  /** @returns whether the decision landed (false = refused by first-decision-wins). */
+  recordDecision: (input: ToolAuthorizationRecord) => boolean;
   settle: () => void;
   reportDiagnostic?: (message: string, details?: Record<string, string>) => void;
 }
@@ -180,48 +182,76 @@ export class ToolAuthorizationService {
       if (persisted === "approved") {
         if (decision.action !== "deny") continue;
         if (live.approval?.approved === false) continue;
-        this.deps.recordDecision({
+        const recorded = this.deps.recordDecision({
           approvalId: approval.id,
           toolCallId: live.id,
           toolName: live.name,
           approved: false,
           reason: decision.reason,
-          source: "policy",
+          source: decision.source === "extension" ? "extension" : "policy",
           overwrite: "deny",
         });
-        this.deps.reportDiagnostic?.(
-          `Command safety policy denied "${live.name}" after it was approved; the approval was overridden.`,
-          {
-            approvalId: approval.id,
-            toolCallId: live.id,
-            ...(decision.reason ? { reason: decision.reason } : {}),
-          }
-        );
-        handled = true;
+        // Only report a replacement that actually happened: a refused write leaves the approval in
+        // place, and a diagnostic claiming otherwise sends the reader after a gate that never ran.
+        if (recorded) {
+          this.deps.reportDiagnostic?.(
+            `${decision.source === "extension" ? "An extension hook" : "The command safety policy"} denied ` +
+              `"${live.name}" after it was approved; the approval was overridden.`,
+            {
+              approvalId: approval.id,
+              toolCallId: live.id,
+              ...(decision.reason ? { reason: decision.reason } : {}),
+            }
+          );
+          handled = true;
+        }
         continue;
       }
 
       if (decision.action === "allow") {
         // Never turn an answered call into an approval: that verdict belongs to the user.
         if (live.approval?.approved !== undefined) continue;
-        this.deps.recordDecision({
-          approvalId: approval.id,
-          toolCallId: live.id,
-          toolName: live.name,
-          approved: true,
-          source: decision.source === "auto" ? "auto" : "policy",
-        });
-        handled = true;
+        if (
+          this.deps.recordDecision({
+            approvalId: approval.id,
+            toolCallId: live.id,
+            toolName: live.name,
+            approved: true,
+            source: decision.source === "auto" ? "auto" : "policy",
+          })
+        ) {
+          handled = true;
+        }
       } else if (decision.action === "deny") {
-        this.deps.recordDecision({
+        // The user may have approved WHILE the analyzer/extension hook was awaiting: `persisted`
+        // was snapshotted before it, so this branch is reached with a `pending` snapshot and an
+        // already-approved transcript. A plain deny is then discarded by first-decision-wins and
+        // the destructive command runs unchecked. The denial is strictly stricter than the approval
+        // it replaces, so it takes the same narrow overwrite the approved-snapshot branch uses.
+        const approvedSinceSnapshot = live.approval?.approved === true;
+        const recorded = this.deps.recordDecision({
           approvalId: approval.id,
           toolCallId: live.id,
           toolName: live.name,
           approved: false,
           reason: decision.reason ?? `Denied by ${decision.source}`,
-          source: "policy",
+          source: decision.source === "extension" ? "extension" : "policy",
+          ...(approvedSinceSnapshot ? { overwrite: "deny" as const } : {}),
         });
-        handled = true;
+        if (recorded) {
+          if (approvedSinceSnapshot) {
+            this.deps.reportDiagnostic?.(
+              `${decision.source === "extension" ? "An extension hook" : "The command safety policy"} denied ` +
+                `"${live.name}" after it was approved; the approval was overridden.`,
+              {
+                approvalId: approval.id,
+                toolCallId: live.id,
+                ...(decision.reason ? { reason: decision.reason } : {}),
+              }
+            );
+          }
+          handled = true;
+        }
       }
       // ask → keep pending so the user can approve/deny (y/n).
     }
@@ -240,8 +270,10 @@ export class ToolAuthorizationService {
     // workspace, and the tool runs the command from it — analysing from `rootPath` instead made
     // `run_command({ command: "cat ../README.md", cwd: "src" })` ask as an external read even
     // though the same call was allowed on the subagent path (which already resolved it this way).
-    const cwd = input.cwd ? env.path.resolve(env.rootPath, input.cwd) : undefined;
-    const ctx = await createAnalysisContext(env, cwd ? { cwd } : undefined);
+    //
+    // The RAW value goes in: `createAnalysisContext` is the one place that resolves a cwd against
+    // the workspace root (resolving here too left two copies of the rule).
+    const ctx = await createAnalysisContext(env, input.cwd ? { cwd: input.cwd } : undefined);
     const report = await analyzeCommand(input.command, ctx);
     // The verdict must use the SAME identity the call executes under. A delegated `general` child
     // can reach `run_command` but has no approval UI, so a root verdict (`ask`) would park a call
@@ -257,16 +289,14 @@ export class ToolAuthorizationService {
  * The live tool-call part carrying `approvalId`, re-read after an awaited analysis.
  *
  * The part object captured before the await can be stale (the user's answer rewrites it), so the
- * policy re-reads the current decision instead of acting on the snapshot it started from.
+ * policy re-reads the current decision instead of acting on the snapshot it started from. "Live" is
+ * positional — see {@link findLiveApprovalPart}: a reused provider id makes the approval id
+ * non-unique, and the first match is a previous turn's already-answered call.
  */
 export function findApprovalPart(messages: UIMessage[], approvalId: string): ToolCallPart | undefined {
-  for (const message of messages) {
-    if (message.role !== "assistant") continue;
-    for (const part of message.parts) {
-      if (part.type === "tool-call" && part.approval?.id === approvalId) return part as ToolCallPart;
-    }
-  }
-  return undefined;
+  const at = findLiveApprovalPart(messages, approvalId);
+  const part = at ? messages[at.messageIndex]?.parts[at.partIndex] : undefined;
+  return part && isToolCallPart(part) ? part : undefined;
 }
 
 /**

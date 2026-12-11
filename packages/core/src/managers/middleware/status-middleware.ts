@@ -105,7 +105,8 @@ export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddlewa
     },
     onToolPhaseComplete: async (ctx, info) => {
       if (isSuperseded(ctx)) return;
-      deps.status.syncApprovals(info.needsApproval);
+      const parked = deps.status.syncApprovals(info.needsApproval);
+      if (!parked) return;
       for (const approval of info.needsApproval) {
         if (!approval.approvalId || !approval.toolCallId) continue;
         deps.onApprovalRequested?.(approval.approvalId, approval.toolCallId);

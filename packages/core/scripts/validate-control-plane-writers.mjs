@@ -80,6 +80,14 @@ const PATTERNS = [
       ["agent/turn-context/session-staleness.ts", "definition — kept until the middlewares migrate"],
       ["managers/middleware/background-middleware.ts", "background delivery guard — migrate with the Epoch wave"],
       ["managers/middleware/turn-context-middleware.ts", "turn-context delivery guard — migrate with the Epoch wave"],
+      [
+        "managers/middleware/todo-reminder-middleware.ts",
+        "reminder delivery guard — same rule as turn-context (a channel append + persist must not land on the target session); migrate with the Epoch wave",
+      ],
+      [
+        "managers/middleware/repeat-reminder-middleware.ts",
+        "reminder delivery guard — same rule as turn-context; migrate with the Epoch wave",
+      ],
     ]),
   },
   {

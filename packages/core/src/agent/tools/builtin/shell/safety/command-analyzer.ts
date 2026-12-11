@@ -607,7 +607,22 @@ async function analyzeParsedCommands(
   let anyWriteOp = false;
   // Root once per report: a project root reached through a symlink must compare in the same
   // namespace as the resolved operands, or every in-root path reads as external.
-  const realRoot = (await realPathOf(ctx, ctx.rootPath)).path;
+  //
+  // The working directory is a path the command reads THROUGH, and the operand scan cannot see it:
+  // `ls` / `find` with no operands read `cwd`, and every relative operand resolves against it. So
+  // `run_command({ command: "ls", cwd: "/etc" })` was classified read-only and auto-approved while
+  // the same read spelled as an operand (`ls /etc`) asked. Judged on the REAL path, like operands —
+  // a workspace-internal cwd that is a symlink out must not pass either. Probed in parallel so a
+  // remote CoreEnv pays one round-trip, and skipped entirely for the default (cwd === rootPath).
+  const cwdIsRoot = ctx.path.normalize(ctx.cwd) === ctx.path.normalize(ctx.rootPath);
+  const [realRootProbe, realCwdProbe] = await Promise.all([
+    realPathOf(ctx, ctx.rootPath),
+    cwdIsRoot ? Promise.resolve(undefined) : realPathOf(ctx, ctx.cwd),
+  ]);
+  const realRoot = realRootProbe.path;
+  if (realCwdProbe && (realCwdProbe.escaped || !containsPath(realRoot, realCwdProbe.path, ctx.path))) {
+    anyExternalDir = true;
+  }
 
   for (const cmd of parsed) {
     const name = canonicalizeCommandName(commandName(cmd.tokens));
@@ -677,12 +692,18 @@ export async function createAnalysisContext(
   overrides?: Partial<CommandAnalysisContext>
 ): Promise<CommandAnalysisContext> {
   const [home, envVars] = await Promise.all([env.homedir(), env.getEnv()]);
+  const path = overrides?.path ?? env.path;
+  const rootPath = overrides?.rootPath ?? env.rootPath;
+  // A `cwd` override is resolved like the tool's own argument: relative means "under the root".
+  // Passing `{ cwd: "src" }` straight through made the containment check read it as an ABSOLUTE
+  // path outside the workspace, so a legitimate subdirectory diagnosed as a traversal.
+  const cwd = overrides?.cwd ? path.resolve(rootPath, overrides.cwd) : rootPath;
   return {
-    rootPath: overrides?.rootPath ?? env.rootPath,
-    cwd: overrides?.cwd ?? env.rootPath,
+    rootPath,
+    cwd,
     home: overrides?.home ?? home,
     env: overrides?.env ?? envVars,
-    path: overrides?.path ?? env.path,
+    path,
     coreEnv: env,
   };
 }

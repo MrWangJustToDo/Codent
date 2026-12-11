@@ -4,6 +4,7 @@ import { compareDispatchRank, resolveExtensionOrder } from "../dispatch-order.js
 import {
   EXTENSION_CALLBACK_TIMEOUT_MS,
   isCallbackTimeoutError,
+  normalizeCallbackTimeout,
   withCallbackTimeout,
 } from "../extension/callback-timeout.js";
 import { INTERNAL_EXTENSION_EVENTS } from "../extension/event-visibility.js";
@@ -479,7 +480,18 @@ export class DefaultAgentEventBus implements AgentEventBus {
    * chain stops, so a broken extension cannot freeze the tool call it wraps.
    */
   async intercept<T extends InterceptableEvent>(event: T): Promise<T["defaultReturn"] | undefined> {
-    const deadline = Date.now() + this.interceptorTimeoutMs;
+    // `0` means "no wall-clock bound" in the same vocabulary as every other extension timeout
+    // (`normalizeCallbackTimeout`), so it must NOT reach the arithmetic below: `Date.now() + 0` is
+    // already expired, which reported a timeout on the FIRST interceptor and refused every
+    // approval-gated tool fail-closed. NaN/negative expired the same way; both fall back to the
+    // default budget instead of silently disabling the gate.
+    const configured = normalizeCallbackTimeout(this.interceptorTimeoutMs);
+    const budgetMs = configured === 0 ? null : (configured ?? INTERCEPTOR_CHAIN_TIMEOUT_MS);
+    const deadline = budgetMs === null ? Number.POSITIVE_INFINITY : Date.now() + budgetMs;
+    // Both timeout paths below stop the chain fail-closed. They must return the SAME value a
+    // cancel does (`undefined`) instead of falling through to `defaultReturn`: a superseded attempt
+    // reads a default as an answer, and `defaultReturn` is typed to allow a real one.
+    let stopped = false;
     // Attribution for the budget-exhausted report: the handler that consumed it, not the next one
     // (which never ran). Pattern and scope are kept as a PAIR so the report cannot name one
     // agent's pattern on another scope.
@@ -513,7 +525,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
               pattern: lastPattern,
               event: event.type,
               scopeId: lastScopeId ?? node.id,
-              error: new Error(`interceptor chain exceeded ${this.interceptorTimeoutMs}ms`),
+              error: new Error(`interceptor chain exceeded ${budgetMs ?? this.interceptorTimeoutMs}ms`),
             })
           );
           // Same fail-closed verdict as a per-handler timeout: the chain stopped before later
@@ -532,6 +544,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
           };
           mutable.skip = true;
           mutable.handlerError = true;
+          stopped = true;
           break outer;
         }
         let result: unknown;
@@ -549,11 +562,15 @@ export class DefaultAgentEventBus implements AgentEventBus {
           // `registration.handler(event)` is evaluated EAGERLY: deferring it behind
           // `Promise.resolve().then(...)` put it on a microtask, so a fire-and-forget emitter
           // (`emitSessionShutdown` / `emitSessionBootstrap`) returned before the interceptor ran.
-          result = await withCallbackTimeout(
-            Promise.resolve(registration.handler(event as InterceptableEvent)),
-            handlerLabel,
-            remaining
-          );
+          //
+          // An unbounded chain (`budgetMs === null`, i.e. configured `0`) must NOT go through
+          // `withCallbackTimeout`: it would receive `Infinity`, and Node CLAMPS an out-of-range
+          // `setTimeout` delay to 1ms — every interceptor slower than a millisecond was then rolled
+          // back, marked `skip`+`handlerError`, and the tool call refused fail-closed, with a
+          // diagnostic reading "did not settle within Infinityms".
+          const invocation = Promise.resolve(registration.handler(event as InterceptableEvent));
+          result =
+            budgetMs === null ? await invocation : await withCallbackTimeout(invocation, handlerLabel, remaining);
         } catch (error) {
           reportContained(() =>
             this.reporter({
@@ -578,6 +595,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
             rollback();
             mutable.skip = true;
             mutable.handlerError = true;
+            stopped = true;
             break outer;
           }
           // Any other throw: the handler that threw produced no verdict. Mark the event so a
@@ -597,7 +615,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
         if (event.skip === true) return undefined;
       }
     }
-    return (event as { defaultReturn?: T["defaultReturn"] }).defaultReturn;
+    return stopped ? undefined : (event as { defaultReturn?: T["defaultReturn"] }).defaultReturn;
   }
 
   onIntercept<T extends InterceptableEvent>(

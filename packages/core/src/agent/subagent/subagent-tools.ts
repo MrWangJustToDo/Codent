@@ -56,7 +56,7 @@ export const createSubagentTools = (
     [BUILTIN_TOOL_NAMES.grep]: createGrepTool(),
     [BUILTIN_TOOL_NAMES.listFile]: createListFileTool(),
     [BUILTIN_TOOL_NAMES.tree]: createTreeTool(),
-    [BUILTIN_TOOL_NAMES.webfetch]: createWebfetchTool({ context }),
+    [BUILTIN_TOOL_NAMES.webfetch]: createWebfetchTool({ context, usage }),
     [BUILTIN_TOOL_NAMES.websearch]: createWebsearchTool({ context }),
     [BUILTIN_TOOL_NAMES.runCommand]: createRunCommandTool({ subagentSafe: true, context }),
     [BEGIN_SUMMARY_TOOL_NAME]: createBeginSummaryTool(),

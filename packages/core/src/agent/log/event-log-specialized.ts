@@ -131,7 +131,8 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
 function logMemoryPrefetch(log: AgentLog, event: AgentEvent): void {
   const status = p(event).status as string | undefined;
   if (status === "error") {
-    entry(log, event, "warn", "memory", `Memory prefetch failed: ${p(event).error ?? "unknown"}`);
+    const text = typeof p(event).error === "string" ? (p(event).error as string) : "unknown";
+    entry(log, event, "warn", "memory", `Memory prefetch failed: ${text}`, undefined, eventError(text));
   }
   // start/selected/empty/skip outcomes are silent — not actionable per-entry.
 }
@@ -139,7 +140,8 @@ function logMemoryPrefetch(log: AgentLog, event: AgentEvent): void {
 function logMemoryExtract(log: AgentLog, event: AgentEvent): void {
   const status = p(event).status as string | undefined;
   if (status === "error") {
-    entry(log, event, "warn", "memory", `Memory extraction failed: ${p(event).error ?? "unknown"}`);
+    const text = typeof p(event).error === "string" ? (p(event).error as string) : "unknown";
+    entry(log, event, "warn", "memory", `Memory extraction failed: ${text}`, undefined, eventError(text));
   }
   // start/complete/empty/queued/skip-short/skip-no-adapter are silent — not
   // actionable per-entry. LLM failures are not reported here either: the
@@ -149,7 +151,8 @@ function logMemoryExtract(log: AgentLog, event: AgentEvent): void {
 function logMemoryConsolidate(log: AgentLog, event: AgentEvent): void {
   const status = p(event).status as string | undefined;
   if (status === "error") {
-    entry(log, event, "warn", "memory", `Memory consolidation failed: ${p(event).error ?? "unknown"}`);
+    const text = typeof p(event).error === "string" ? (p(event).error as string) : "unknown";
+    entry(log, event, "warn", "memory", `Memory consolidation failed: ${text}`, undefined, eventError(text));
   }
   // complete/start/skip are silent — not actionable per-entry.
 }
@@ -172,13 +175,28 @@ function logJobChanged(log: AgentLog, event: AgentEvent): void {
   // A FAILED terminal state is the one worth `warn`: at the default `info` threshold a background
   // command that exited non-zero had no row at all once the level was raised to quieten the log.
   const level = status === "failed" ? "warn" : terminal ? "info" : "debug";
-  entry(log, event, level, "tool", `${what}${exit}${from}${label}`, {
-    jobId: d.jobId,
-    status,
-    kind,
-    ...(previous ? { previousStatus: previous } : {}),
-    ...(d.exitCode !== undefined ? { exitCode: d.exitCode } : {}),
-  });
+  // A failed background unit is a fault row: carry `entry.error` like every other fault, so a
+  // `level >= warn && error` filter (or a reader grepping for stack/error blocks) finds it. The
+  // fault is the exit code, not an exception, so the text names it instead of inventing a stack.
+  const failure =
+    status === "failed"
+      ? eventError(`${noun} ${typeof d.jobId === "string" ? d.jobId : "?"} failed${exit}`)
+      : undefined;
+  entry(
+    log,
+    event,
+    level,
+    "tool",
+    `${what}${exit}${from}${label}`,
+    {
+      jobId: d.jobId,
+      status,
+      kind,
+      ...(previous ? { previousStatus: previous } : {}),
+      ...(d.exitCode !== undefined ? { exitCode: d.exitCode } : {}),
+    },
+    failure
+  );
 }
 
 function logCompactionAutoStart(log: AgentLog, event: AgentEvent): void {
@@ -262,12 +280,24 @@ function logAgentStatus(log: AgentLog, event: AgentEvent): void {
     }
     // No `event`: a legacy `setStatus` transition is still worth a row.
   }
-  entry(log, event, "info", "agent", `Status: ${from} → ${to}`, {
-    from: d.from,
-    to,
-    ...(stateEvent ? { event: stateEvent } : {}),
-    ...(wait ? { wait } : {}),
-  });
+  // NOTABLE_STATUSES decides both retention AND loudness: "running → error" at `info` vanished at
+  // `AGENT_LOG_LEVEL=warn`, which is exactly the level a reader raises when they are looking for
+  // failures. A fault terminal is a fault row; everything else stays `info`.
+  const level = to === "error" ? "error" : to === "aborted" ? "warn" : "info";
+  entry(
+    log,
+    event,
+    level,
+    "agent",
+    `Status: ${from} → ${to}`,
+    {
+      from: d.from,
+      to,
+      ...(stateEvent ? { event: stateEvent } : {}),
+      ...(wait ? { wait } : {}),
+    },
+    to === "error" && typeof d.error === "string" ? eventError(d.error) : undefined
+  );
 }
 
 /**
@@ -319,7 +349,11 @@ function logSessionTitle(log: AgentLog, event: AgentEvent): void {
     entry(log, event, "info", "system", `Session title: ${typeof d.name === "string" ? d.name : "(unnamed)"}`);
     return;
   }
-  entry(log, event, "warn", "system", `Session title failed: ${typeof d.error === "string" ? d.error : "unknown"}`);
+  const text = typeof d.error === "string" ? d.error : "unknown";
+  // The structured `entry.error` is part of the contract for every fault row (`event-log-bridge.ts`
+  // states it explicitly): a reader filters failures by that field, and a specialized handler that
+  // only wrote the message made title failures invisible to exactly that filter.
+  entry(log, event, "warn", "system", `Session title failed: ${text}`, undefined, eventError(text));
 }
 
 function logExtensionLog(log: AgentLog, event: AgentEvent): void {

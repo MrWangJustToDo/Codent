@@ -64,14 +64,14 @@ function createManaged(log) {
 }
 
 /** Drive the policy the way the Event→Log bridge does: one envelope in, rows out. */
-function applyStatusPolicy(log, { from, to, event, wait }) {
+function applyStatusPolicy(log, { from, to, event, wait, error }) {
   SPECIALIZED_EVENT_LOG_HANDLERS["agent:status"](log, {
     type: "agent:status",
     ts: Date.now(),
     agentId: "agent-1",
     sessionId: "ses-1",
     runId: "run-1",
-    payload: { from, to, ...(event ? { event } : {}), ...(wait ? { wait } : {}) },
+    payload: { from, to, ...(event ? { event } : {}), ...(wait ? { wait } : {}), ...(error ? { error } : {}) },
   });
 }
 
@@ -85,9 +85,23 @@ for (const [to, event] of [
   const { written, log } = createCapture();
   applyStatusPolicy(log, { from: "running", to, event });
   assert.equal(written.length, 1, `a failure/abort is the line a reader scans for (${to}/${event})`);
-  assert.equal(written[0].level, "info");
+  // The level tracks the verdict: at `info` a "running → error" row disappeared entirely under
+  // `AGENT_LOG_LEVEL=warn`, which is the level a reader raises when they are looking for failures.
+  assert.equal(written[0].level, to === "error" ? "error" : "warn");
   assert.equal(written[0].eventType, "agent:status", "the row is filterable by event type");
   assert.equal(written[0].data.event, event);
+}
+
+// --- a fault row names its cause --------------------------------------------
+// `Status: running → error` with no reason was the only record of a failed session; the transition
+// event (`fail`) says a status moved, not why. The row carries the structured `entry.error` so a
+// reader (and any `error`-field filter) gets the message.
+{
+  const { written, log } = createCapture();
+  applyStatusPolicy(log, { from: "running", to: "error", event: "fail", error: "provider 401" });
+  assert.equal(written.length, 1);
+  assert.equal(written[0].level, "error");
+  assert.match(String(written[0].error?.message), /provider 401/, "the fault text rides the row");
 }
 
 // --- the approval bracket is mechanical: the approval events are the record ---
@@ -165,6 +179,28 @@ for (const [from, to, event] of [
   managed.setStatus("aborted", "user-cancel");
   assert.equal(events.at(-1).payload.to, "aborted");
   assert.equal(managed.getStatus(), "aborted");
+}
+
+// --- the EMITTED payload carries the failure text (only for `error`) ---
+// The log rule is fed by this payload; testing the rule with a hand-built payload proved only the
+// consumer. This pins the producer: `statusError` must put the current failure text on the row.
+{
+  const { log } = createCapture();
+  const failed = createManaged(log);
+  const events = [];
+  failed.dispatchEvent = (event) => events.push(event);
+
+  failed.setError("provider 401");
+  failed.setStatus("error", "fail");
+  assert.equal(events.at(-1).payload.to, "error");
+  assert.equal(events.at(-1).payload.error, "provider 401", "the failure text rides the transition");
+
+  // A different terminal keeps the field off: only a fault has a cause to name.
+  const aborted = createManaged(log);
+  const other = [];
+  aborted.dispatchEvent = (event) => other.push(event);
+  aborted.setStatus("aborted", "user-cancel");
+  assert.equal("error" in other.at(-1).payload, false, "an abort carries no failure text");
 }
 
 console.log("agent-status-log validation passed");

@@ -55,6 +55,33 @@ export function findLastToolCallPart(
 }
 
 /**
+ * The LIVE part carrying `approvalId`, with its position.
+ *
+ * Position, not identity: a provider tool-call id is request-scoped and the SDK derives the approval
+ * id from it, so a reused id makes the part id AND the approval id identical across turns. Filtering
+ * by either selects every occurrence — which is how a denial once landed on a call that had already
+ * been executed. Only the last occurrence is the call a decision is about (same rule as
+ * {@link findLastToolCallPart}).
+ *
+ * The position is returned because writers must rebuild exactly one message/part, not filter a set.
+ */
+export function findLiveApprovalPart(
+  messages: readonly { role?: string; parts?: readonly { type?: string; approval?: { id?: string } }[] }[],
+  approvalId: string
+): { messageIndex: number; partIndex: number } | undefined {
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex--) {
+    const message = messages[messageIndex];
+    const parts = message?.parts;
+    if (!message || message.role !== "assistant" || !parts?.length) continue;
+    for (let partIndex = parts.length - 1; partIndex >= 0; partIndex--) {
+      const part = parts[partIndex];
+      if (part?.type === "tool-call" && part.approval?.id === approvalId) return { messageIndex, partIndex };
+    }
+  }
+  return undefined;
+}
+
+/**
  * Whether a tool call reached a terminal outcome (ran, or failed) — the one definition of
  * "this call is done", shared by the cancellation predicates and the turn summary's tool count.
  *

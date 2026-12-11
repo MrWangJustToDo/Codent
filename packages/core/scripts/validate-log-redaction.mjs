@@ -22,6 +22,14 @@ const cases = [
   ["-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----", /MIIEowIBAAKCAQEA/],
   // A truncated tool-output preview cuts the END marker off; the header alone must redact the rest.
   ["-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA", /MIIEowIBAAKCAQEA/],
+  // Cookie headers are free text: the key-name table masks a `cookie` FIELD, and the echoed header
+  // in a provider error was the uncovered half.
+  ["Cookie: session=abc123; theme=dark", /abc123/],
+  ["Set-Cookie: sid=deadbeef; Path=/", /deadbeef/],
+  // camelCase keys: the suffix rules required an `_` separator, so the OAuth/device-flow spellings
+  // reached disk while `session_token` was masked.
+  ["sessionToken: eyJhbGciOiJIUzI1NiJ9abc", /eyJhbGciOiJIUzI1NiJ9abc/],
+  ["clientSecret=plainvalue456", /plainvalue456/],
 ];
 for (const [input, leak] of cases) {
   const out = redactSecrets(input);
@@ -39,10 +47,19 @@ const data = redactLogValue({
   nested: { access_token: "secret", ok: "visible" },
   items: [{ secret: "secret", name: "item" }],
   text: "Authorization: Bearer abcdefgh",
+  // camelCase / all-caps-prefix key spellings (JS + JSON clients), see `SENSITIVE_KEY_CAMEL`.
+  sessionToken: "secret",
+  idToken: "secret",
+  APIKey: "secret",
 });
 assert.equal(data.apiKey, "[redacted]");
 assert.equal(data.password, "[redacted]");
 assert.equal(data.nested.access_token, "[redacted]");
+assert.equal(data.sessionToken, "[redacted]", "camelCase token keys are masked");
+assert.equal(data.idToken, "[redacted]");
+assert.equal(data.APIKey, "[redacted]", "an all-caps prefix spelling is masked too");
+// …without swallowing ordinary readings of the word.
+assert.equal(redactSecrets("monkey: 3"), "monkey: 3");
 assert.equal(data.nested.ok, "visible");
 assert.equal(data.items[0].secret, "[redacted]");
 assert.equal(data.items[0].name, "item");

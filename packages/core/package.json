@@ -347,7 +347,10 @@
     "validate:extension-context-sections": "pnpm run build && node scripts/validate-extension-context-sections.mjs",
     "validate:wire-override-scope": "pnpm run build && node scripts/validate-wire-override-scope.mjs",
     "validate:status-write-decisions": "pnpm run build && node scripts/validate-status-write-decisions.mjs",
-    "validate:session-lock": "pnpm run build && node scripts/validate-session-lock.mjs"
+    "validate:session-lock": "pnpm run build && node scripts/validate-session-lock.mjs",
+    "validate:todo-manager": "pnpm run build && node scripts/validate-todo-manager.mjs",
+    "validate:extension-command-timeout": "pnpm run build && node scripts/validate-extension-command-timeout.mjs",
+    "validate:session-rename-persist": "pnpm run build && node scripts/validate-session-rename-persist.mjs"
   },
   "dependencies": {
     "@tanstack/ai": "^1.10.1",

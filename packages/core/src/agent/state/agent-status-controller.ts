@@ -162,6 +162,29 @@ export class AgentStatusController {
   private readonly clientToolClassifier: ClientToolClassifier;
 
   /**
+   * Run `fn` as ONE published state frame, when the host supports batching.
+   *
+   * The two halves are independently optional on the port, and a host that implemented only
+   * `beginStateBatch` would leave the depth raised forever — after which every `agent:state` frame
+   * is silently dropped. A half-implemented pair is therefore treated as "no batching", which
+   * publishes two frames instead of none.
+   */
+  private withStateBatch(fn: () => void): void {
+    const begin = this.deps.beginStateBatch;
+    const end = this.deps.endStateBatch;
+    if (!begin || !end) {
+      fn();
+      return;
+    }
+    begin();
+    try {
+      fn();
+    } finally {
+      end();
+    }
+  }
+
+  /**
    * Apply one state event. Production passes the agent's single transition writer; a legacy
    * fixture without one gets the same projection applied through `setStatus`.
    */
@@ -187,9 +210,22 @@ export class AgentStatusController {
     // Anything that is not actively working may start a pump: a settled verdict, a parked wait and
     // `idle` all need the same prepare. Derived (`!isBusyStatus`) so a new busy phase — or a new
     // parked kind — is classified once, in `agent-status.ts`, instead of in a literal list here.
-    if (!isBusyStatus(status)) {
-      this.dispatch({ type: "prepare" });
-    }
+    //
+    // A parked wait is cleared EXPLICITLY first — but only the COUNT, never through
+    // `clearUnbackedWait`: that helper settles/resets a finished turn, which publishes an extra
+    // `completed`/`idle` frame immediately before `prepare`. A pump starting from a stale wait put
+    // exactly the transient terminal frame back that this controller's batching removed (ACP read
+    // `end_turn` and then a live run). `prepare` already sets `wait: "none"` on its own; the badge
+    // is the only thing left to move.
+    //
+    // Batched, because `setPendingApprovalCount` publishes its own frame: without it a host read
+    // `{waiting, 0}` and then `running` for one pump start.
+    this.withStateBatch(() => {
+      if (isParkedStatus(status)) this.deps.setPendingApprovalCount(0);
+      if (!isBusyStatus(this.deps.getStatus())) {
+        this.dispatch({ type: "prepare" });
+      }
+    });
   }
 
   onRunStart(): void {
@@ -239,8 +275,13 @@ export class AgentStatusController {
   }
 
   onRunError(message: string, stack?: string): void {
-    this.deps.setError(message);
-    this.dispatch({ type: "fail", error: message });
+    // Batched: `setError` publishes a frame on its own (the signature includes the text), so the
+    // parent/ACP/SSE consumers read `running|thinking` beside the new fault before the terminal
+    // frame arrives — the same flicker the detached-abort branch below avoids by batching.
+    this.withStateBatch(() => {
+      this.deps.setError(message);
+      this.dispatch({ type: "fail", error: message });
+    });
     this.deps.emitEvent?.("agent:stream-error", {
       error: message,
       ...(stack ? { stack } : {}),
@@ -270,8 +311,10 @@ export class AgentStatusController {
    * one run.
    */
   onExternalError(message: string): void {
-    this.deps.setError(message);
-    this.dispatch({ type: "fail", error: message });
+    this.withStateBatch(() => {
+      this.deps.setError(message);
+      this.dispatch({ type: "fail", error: message });
+    });
   }
 
   onUserCancel(): void {
@@ -283,15 +326,26 @@ export class AgentStatusController {
     }
   }
 
-  syncApprovals(needsApproval: ToolPhaseCompleteInfo["needsApproval"]): void {
+  /**
+   * Record the engine's approval batch in the status projection.
+   *
+   * @returns whether the batch is a question a user can actually answer. `false` means the pause
+   * was REFUSED (a settled verdict, a compaction lease, a retry unwinding), so the caller must not
+   * publish `agent:tool-approval-request` nor persist a `pending` row: the timeline and the approval
+   * table would then claim a gate the status never entered.
+   */
+  syncApprovals(needsApproval: ToolPhaseCompleteInfo["needsApproval"]): boolean {
     const count = needsApproval.length;
-    this.deps.setPendingApprovalCount(count);
 
     if (count === 0) {
-      if (this.deps.getStatus() === "waiting") {
-        this.dispatch({ type: "resume" });
-      }
-      return;
+      // One batch: the badge and the resume describe the same change.
+      this.withStateBatch(() => {
+        this.deps.setPendingApprovalCount(0);
+        if (this.deps.getStatus() === "waiting") {
+          this.dispatch({ type: "resume" });
+        }
+      });
+      return true;
     }
 
     // Conversation order decides which wait the status names. The batch is authoritative for "an
@@ -299,10 +353,27 @@ export class AgentStatusController {
     // otherwise the status flips every time either side re-asserts itself.
     const messages = this.deps.getMessages?.();
     const first = messages ? firstPendingInteraction(messages, this.clientToolClassifier) : undefined;
-    if (first === undefined || first.kind === "approval") {
-      if (this.deps.getStatus() !== "waiting") {
-        this.dispatch({ type: "pause", wait: "approval" });
+    // A question owning the status does not invalidate the approval: both are real, and this batch
+    // is the approval's only record.
+    const questionOwnsStatus = first !== undefined && first.kind !== "approval";
+    let landed = questionOwnsStatus;
+    // The pause and the badge describe ONE change; publishing them separately showed
+    // `{waiting, 0}` and then `{waiting, 1}` while a single approval arrived.
+    this.withStateBatch(() => {
+      if (!questionOwnsStatus) {
+        if (this.deps.getStatus() !== "waiting") {
+          this.dispatch({ type: "pause", wait: "approval" });
+        }
+        landed = this.deps.getStatus() === "waiting";
       }
+      if (landed) this.deps.setPendingApprovalCount(count);
+    });
+    if (!landed) {
+      // Recount from the transcript: the status is not parked, so the batch's count (which came
+      // from the engine, not the parts) is the only thing claiming a question exists. Written once,
+      // with its FINAL value — setting the batch count first left a frame that the recount undid.
+      this.deps.setPendingApprovalCount(messages ? countPendingToolApprovals(messages) : count);
+      return false;
     }
 
     const auto = this.deps.shouldAutoApprove?.() ?? false;
@@ -315,6 +386,7 @@ export class AgentStatusController {
         ...(auto ? { auto: true } : {}),
       });
     }
+    return true;
   }
 
   onBeforeToolCall(): void {
@@ -386,6 +458,9 @@ export class AgentStatusController {
     if (!matches) return;
     const messages = this.deps.getMessages?.() ?? [];
     if (firstPendingInteraction(messages, this.clientToolClassifier)) return;
+    // Nothing backs the wait, so nothing should be counted either: a cleared wait beside a stale
+    // `pendingApprovalCount` is the badge/status disagreement this whole path exists to remove.
+    this.deps.setPendingApprovalCount(0);
     const outcome = this.deps.getAgentState?.()?.outcome;
     if (outcome === undefined || outcome === "none") {
       // No verdict exists, so there is no turn to settle: a `settle` here fabricated a `completed`

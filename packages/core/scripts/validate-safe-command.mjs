@@ -369,4 +369,43 @@ for (const command of MUTATING_COMMANDS) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// The command's WORKING DIRECTORY is a path it reads through
+//
+// `ls` / `find` with no operands read `cwd`, and every relative operand resolves against it — but
+// the operand scan only sees path ARGUMENTS, so `run_command({ command: "ls", cwd: "/etc" })` was
+// classified read-only and auto-approved while the same read spelled as an argument (`ls /etc`)
+// asked. The verdict must judge the cwd itself, on its real path.
+// ---------------------------------------------------------------------------
+{
+  const outside = await createAnalysisContext(getEnv(), { cwd: "/etc" });
+  const outsideReport = await analyzeCommand("ls", outside);
+  assert.equal(outsideReport.anyExternalDir, true, "an external cwd is an external read");
+  assert.notEqual(
+    evaluateCommandApproval(outsideReport, { agentKind: "root" }).action,
+    "allow",
+    "the root agent must not auto-approve a read outside the workspace"
+  );
+  assert.equal(
+    evaluateCommandApproval(outsideReport, { agentKind: "subagent" }).action,
+    "deny",
+    "…and the read-only child cannot reach it at all"
+  );
+
+  // A relative override means "under the root", exactly like the tool's own `cwd` argument.
+  // Passing it through unresolved made a legitimate subdirectory read as a traversal.
+  const subdir = await createAnalysisContext(getEnv(), { cwd: "src" });
+  const subdirReport = await analyzeCommand("ls", subdir);
+  assert.equal(subdirReport.anyExternalDir, false, "a relative cwd is resolved under the root");
+  assert.equal(
+    evaluateCommandApproval(subdirReport, { agentKind: "root" }).action,
+    "allow",
+    "…so an in-workspace subdirectory still auto-approves a read-only command"
+  );
+
+  // The default (no override) must not pay for a second probe or change any verdict.
+  const defaultReport = await analyzeCommand("ls", cmdCtx);
+  assert.equal(defaultReport.anyExternalDir, false, "the default cwd is the root");
+}
+
 console.log("validate:safe-command OK");

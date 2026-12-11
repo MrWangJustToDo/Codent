@@ -12,7 +12,13 @@
 
 import assert from "node:assert/strict";
 
-import { ToolApprovalTable, approvalsToResumeMap, backfillApprovalsFromUIMessages } from "../dist/dev.mjs";
+import {
+  ToolApprovalTable,
+  approvalRequestRow,
+  approvalsToResumeMap,
+  backfillApprovalsFromUIMessages,
+  isApprovalUnanswered,
+} from "../dist/dev.mjs";
 
 // ============================================================================
 // 1. First decision wins PER APPROVAL
@@ -64,9 +70,36 @@ import { ToolApprovalTable, approvalsToResumeMap, backfillApprovalsFromUIMessage
 }
 
 // ============================================================================
-// 3. Forced deny (command-safety) still replaces an approval of the SAME approval
+// 2b. A re-asked question may replace a stale answer (the SDK derives the approval
+//     id from the reused call id, so the identity is not unique on its own)
 // ============================================================================
 
+{
+  const table = new ToolApprovalTable();
+  table.upsert({ id: "approval_call_0", toolCallId: "call_0", status: "approved" });
+
+  // Default stays first-decision-wins: a bare `pending` does not undo an answer.
+  assert.equal(table.upsert({ id: "approval_call_0", toolCallId: "call_0", status: "pending" }).status, "approved");
+
+  // With transcript evidence, the caller may reset the stale row to the new question.
+  assert.equal(
+    table.upsert({ id: "approval_call_0", toolCallId: "call_0", status: "pending", resetAnswered: true }).status,
+    "pending"
+  );
+  // …and the answer to THAT question then lands instead of being refused.
+  const denied = table.upsert({
+    id: "approval_call_0",
+    toolCallId: "call_0",
+    status: "denied",
+    reason: "not this time",
+  });
+  assert.equal(denied.status, "denied");
+  assert.equal(denied.reason, "not this time");
+}
+
+// ============================================================================
+// 3. Forced deny (command-safety) still replaces an approval of the SAME approval
+// ============================================================================
 {
   const resolutions = [];
   const table = new ToolApprovalTable({ onResolved: (resolution) => resolutions.push(resolution) });
@@ -196,6 +229,86 @@ function toolPart(id, approvalId, approved, extra = {}) {
       .size,
     0
   );
+}
+
+// ============================================================================
+// 5. "Is this question still live?" — the evidence rule for replacing a stale row
+// ============================================================================
+// Both writers that may reset an answered row (the coordinator, and the engine-request hook that
+// mints a `pending` row for a reused id) ask this one question, so it is defined once.
+{
+  const part = (id, approvalId, extra = {}) => ({
+    type: "tool-call",
+    id,
+    name: "run_command",
+    arguments: "{}",
+    state: "input-complete",
+    approval: { id: approvalId, needsApproval: true, ...extra },
+  });
+  const message = (...parts) => ({ id: "m1", role: "assistant", parts });
+
+  assert.equal(isApprovalUnanswered([message(part("call_0", "ap"))], "ap"), true, "a pending part is a live question");
+  assert.equal(
+    isApprovalUnanswered([message(part("call_0", "ap", { approved: true }))], "ap"),
+    false,
+    "an answered part is not"
+  );
+  assert.equal(isApprovalUnanswered([message(part("call_0", "other"))], "ap"), false, "an absent id is not");
+
+  // The reused-id shape: an older answered part and the live pending one under the same id.
+  assert.equal(
+    isApprovalUnanswered(
+      [message(part("call_0", "ap", { approved: true })), { ...message(part("call_0", "ap")), id: "m2" }],
+      "ap"
+    ),
+    true,
+    "one unanswered occurrence is enough (the live turn asked)"
+  );
+}
+
+// ============================================================================
+// 6. The row written when the engine asks: reset ONLY on transcript evidence
+// ============================================================================
+// The SDK derives the approval id from the request-scoped tool-call id, so a new question can
+// arrive under an answered row's identity. Resetting lets the answer land; resetting blindly (a
+// retry re-announcing an answered call) drops a recorded decision and asks again.
+{
+  const pending = {
+    id: "m1",
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-call",
+        id: "call_0",
+        name: "run_command",
+        arguments: "{}",
+        state: "input-complete",
+        approval: { id: "ap", needsApproval: true },
+      },
+    ],
+  };
+  const answered = {
+    id: "m2",
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-call",
+        id: "call_0",
+        name: "run_command",
+        arguments: "{}",
+        state: "complete",
+        approval: { id: "ap", needsApproval: true, approved: true },
+      },
+    ],
+  };
+
+  const fresh = approvalRequestRow([pending], { approvalId: "ap", toolCallId: "call_0" });
+  assert.equal(fresh.status, "pending");
+  assert.equal(fresh.resetAnswered, true, "a live question may replace a stale answer");
+
+  const reannounced = approvalRequestRow([answered], { approvalId: "ap", toolCallId: "call_0" });
+  assert.equal(reannounced.status, "pending");
+  assert.equal(reannounced.resetAnswered, undefined, "a re-announcement of an answered call must not reset the row");
 }
 
 console.log("approval table validation passed");

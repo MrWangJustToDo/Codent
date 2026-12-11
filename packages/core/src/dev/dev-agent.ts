@@ -215,8 +215,10 @@ export { buildSkillsIndexContent, SKILL_INDEX_MAX_BYTES, SKILL_INDEX_MAX_LINES }
 export { DEFAULT_MAX_SESSION_MEMORY_BYTES } from "../agent/memory/types.js";
 export {
   ToolApprovalTable,
+  approvalRequestRow,
   approvalsToResumeMap,
   backfillApprovalsFromUIMessages,
+  isApprovalUnanswered,
   normalizeSessionApprovals,
 } from "../agent/approval/tool-approval-table.js";
 export {
@@ -426,6 +428,7 @@ export { sweepStaleJobLogs } from "../agent/tools/builtin/shell/jobs/output-log.
 export { sweepStaleJobRecords } from "../agent/tools/builtin/shell/jobs/store.js";
 export {
   COMMAND_JOB_CACHE_DIR,
+  HOOK_PAYLOAD_MAX_AGE_MS,
   MAX_JOB_LOG_AGE_MS,
   MAX_JOB_RECORD_AGE_MS,
   MEDIA_MAX_AGE_MS,
@@ -434,6 +437,8 @@ export {
   sweepWorkspaceCaches,
 } from "../agent/tools/shared/cache/workspace-cache.js";
 export { AGENT_LOG_DIR, LOG_MAX_AGE_MS, resetAgentLogSweep, sweepAgentLogs } from "../agent/log/log-retention.js";
+export { HOOK_PAYLOAD_CACHE_DIR } from "../utils/workspace-paths.js";
+export { applySessionRename } from "../agent-session/session-lifecycle-commands.js";
 export {
   CACHE_THRESHOLD,
   TOOL_OUTPUT_CACHE_DIR,

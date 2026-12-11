@@ -133,6 +133,14 @@ export type AgentEventPayloads = {
     event?: AgentStateEventType;
     /** The wait the transition established, when it is a pause. */
     wait?: "approval" | "question";
+    /**
+     * The failure text, when the status moved to `error`.
+     *
+     * Without it the timeline's only fault row was "Status: running → error" with no cause — the
+     * one fact a reader of a failed session needs, and the reason the log rule can attach a
+     * structured `entry.error`.
+     */
+    error?: string;
   };
   "agent:extension-error": {
     extensionId?: string;

@@ -138,14 +138,26 @@ export class TodoManager {
     const now = Date.now();
     this.title = title.trim();
 
-    // Convert inputs to TodoItems
-    this.items = inputs.map((input) => {
-      // Try to find existing item with same content to preserve id
-      const existing = this.items.find((item) => item.content === input.content);
+    // Convert inputs to TodoItems, preserving ids ONE-TO-ONE.
+    //
+    // Matching by `content` alone let two inputs with the same text (a model repeating a line is
+    // common) both claim the same existing item, so the output carried a DUPLICATE id — and rows
+    // are keyed by it in the UI, so the two overwrote each other. An id is consumed once; the item
+    // at the same index wins first so a reordered list keeps its identity.
+    const previous = this.items;
+    const claimed = new Set<string>();
+    this.items = inputs.map((input, index) => {
+      const content = input.content.trim();
+      const sameIndex = previous[index];
+      const existing =
+        sameIndex && sameIndex.content === content && !claimed.has(sameIndex.id)
+          ? sameIndex
+          : previous.find((item) => item.content === content && !claimed.has(item.id));
+      if (existing) claimed.add(existing.id);
 
       return {
         id: existing?.id ?? generateShortId(),
-        content: input.content.trim(),
+        content,
         status: input.status,
         priority: input.priority,
         createdAt: existing?.createdAt ?? now,

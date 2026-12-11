@@ -92,6 +92,21 @@ export interface AgentChatHost {
   maybeSaveSessionUIMessages(messages: UIMessage[], reason: SessionSaveReason): void;
   runToolBeforeHook(toolCallId: string, toolName: string, args: unknown): Promise<ToolBeforeHookOutcome>;
   /**
+   * Drop the cached `tool:before:*` verdicts at a turn boundary.
+   *
+   * Provider call ids are request-scoped and reused, so a verdict must never outlive the turn it
+   * was produced in. A chained pump (an approval / `ask_user` answer resuming the same call) must
+   * NOT call this — see the ledger.
+   */
+  clearToolBeforeHooks(): void;
+  /**
+   * Validate a host-submitted CLIENT-tool result against the tool's registered `outputSchema`.
+   *
+   * Optional so a host double without a registry keeps answering: absent = no check, never a
+   * rejection.
+   */
+  validateClientToolResult?(toolName: string, output: unknown): { ok: true } | { ok: false; error: string };
+  /**
    * `prompt:submit` — the veto a hook gets over a user message, before it reaches the transcript.
    *
    * The same shape as `runToolBeforeHook` above and for the same reason: the loop needs an extension

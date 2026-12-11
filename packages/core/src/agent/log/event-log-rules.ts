@@ -561,7 +561,7 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     suppress: (event) => p(event).source === "auto" && p(event).decision === "approved",
     formatMessage: (event) => {
       const d = p(event);
-      const by = d.source === "policy" ? ", by policy" : "";
+      const by = d.source === "policy" ? ", by policy" : d.source === "extension" ? ", by extension" : "";
       const reason = d.reason ? ` — ${d.reason}` : "";
       return `Approval resolved: ${d.tool_name ?? d.tool_call_id ?? "unknown"} (${d.decision ?? "?"}${by})${reason}`;
     },

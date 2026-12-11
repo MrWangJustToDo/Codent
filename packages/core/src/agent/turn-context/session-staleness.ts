@@ -17,7 +17,10 @@
 import type { AgentUIChannel } from "../ui/ui-channel.js";
 
 export function captureSessionStaleness(ui: AgentUIChannel | undefined, isSwitching?: () => boolean): () => boolean {
-  const generation = ui?.getSessionGeneration();
+  // Feature-detected, not assumed: the generation counter is newer than the port, and a host double
+  // (or an older custom channel) without it must degrade to the switching flag alone rather than
+  // throw on every model call. A throw here reached the middleware's `onConfig` and failed the turn.
+  const generation = typeof ui?.getSessionGeneration === "function" ? ui.getSessionGeneration() : undefined;
   return () => {
     if (isSwitching?.() === true) return true;
     return generation !== undefined && ui !== undefined && ui.getSessionGeneration() !== generation;

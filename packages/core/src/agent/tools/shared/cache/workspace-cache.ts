@@ -1,7 +1,7 @@
 /**
  * One retention table for the workspace artifacts under `.agents/`.
  *
- * Four artifacts, one rule shape — a directory, a suffix and an age, swept by the same walker
+ * Five artifacts, one rule shape — a directory, a suffix and an age, swept by the same walker
  * (`createStaleFileSweeper`): best-effort, at most once per workspace root per process, never
  * throwing. What differs is the number, because what outlives what differs:
  *
@@ -11,8 +11,9 @@
  * | `command-jobs/*.log` | 24 h    | full stdout is a debugging aid; the record below keeps status + tail, which is all a later notification needs. A log whose record still says `running` is EXEMPT (a silent dev server is live, not abandoned) |
  * | `command-jobs/*.json`| 7 days  | identity/status/notification flag must survive a restart, so an un-notified completion is delivered exactly once |
  * | `media/<hash>.<ext>` | 90 days | content-addressed session attachments; the longest horizon because losing one is user-visible (`mediaMissing`) |
+ * | `hooks/*.json`       | 24 h    | per-execution hook payloads; the writer deletes its own file, so a survivor is a crash/orphan |
  *
- * `sweepWorkspaceCaches(env)` runs all four, so any cache activity bounds every cache: a workspace
+ * `sweepWorkspaceCaches(env)` runs all five, so any cache activity bounds every cache: a workspace
  * that only runs background jobs still collects old spills, and a session that only spills tool
  * output still expires job records. Before this, each trigger had to remember which of the two
  * sweepers applied (the job registry called `sweepStaleJobLogs` and `sweepStaleJobRecords`
@@ -23,7 +24,7 @@
  * {@link TOOL_OUTPUT_ORPHAN_GRACE_MS}, which lives here because it is a retention number.
  */
 
-import { AGENT_CACHE_DIR } from "../../../../utils/workspace-paths.js";
+import { AGENT_CACHE_DIR, HOOK_PAYLOAD_CACHE_DIR } from "../../../../utils/workspace-paths.js";
 import { MEDIA_DIR } from "../../../media/types.js";
 
 import { createStaleFileSweeper } from "./stale-sweep.js";
@@ -83,6 +84,15 @@ export const MAX_JOB_RECORD_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  */
 export const MEDIA_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 
+/**
+ * Hook payload files: 24 hours.
+ *
+ * The writer deletes its own file in a `finally`, so a surviving file means the process died or
+ * the `remove` failed. A day is many times the lifetime of the hook that produced it (seconds),
+ * and it keeps a debugger able to read what a crashed hook was given.
+ */
+export const HOOK_PAYLOAD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 /** Content-addressed media filename: `<sha256>.<ext>` (see `agent/media/media-store.ts`). */
 const MEDIA_FILE_PATTERN = /^[0-9a-f]{64}\.[A-Za-z0-9]+$/;
 
@@ -90,7 +100,7 @@ const MEDIA_FILE_PATTERN = /^[0-9a-f]{64}\.[A-Za-z0-9]+$/;
 // Sweepers
 // ============================================================================
 
-export type WorkspaceCacheKind = "toolOutput" | "jobLog" | "jobRecord" | "media";
+export type WorkspaceCacheKind = "toolOutput" | "jobLog" | "jobRecord" | "media" | "hookPayload";
 
 /**
  * The table row is exactly the sweeper's spec, minus what the table never sets.
@@ -141,6 +151,11 @@ export const WORKSPACE_CACHE_RETENTION = {
   // `.agents/media` is not under `.agents/cache`, but it is a workspace artifact with the same
   // problem and the same answer: without a row here it was the only one that never shrank.
   media: { dir: MEDIA_DIR, suffix: "", maxAgeMs: MEDIA_MAX_AGE_MS, match: (name) => MEDIA_FILE_PATTERN.test(name) },
+  // Per-execution hook payloads (`<ts>-<index>-<rand>.json`). The writer removes each one in its
+  // `finally`, so only a crash or a failed `remove` leaves a file — which is exactly the case no
+  // other sweep covers. A short age on purpose: the file is meaningful for the seconds the hook
+  // runs, and keeping it longer only delays the collection of an orphan.
+  hookPayload: { dir: HOOK_PAYLOAD_CACHE_DIR, suffix: ".json", maxAgeMs: HOOK_PAYLOAD_MAX_AGE_MS },
 } as const satisfies Record<WorkspaceCacheKind, WorkspaceCacheSpec>;
 
 const SWEEPERS = {
@@ -148,6 +163,7 @@ const SWEEPERS = {
   jobLog: createStaleFileSweeper(WORKSPACE_CACHE_RETENTION.jobLog),
   jobRecord: createStaleFileSweeper(WORKSPACE_CACHE_RETENTION.jobRecord),
   media: createStaleFileSweeper(WORKSPACE_CACHE_RETENTION.media),
+  hookPayload: createStaleFileSweeper(WORKSPACE_CACHE_RETENTION.hookPayload),
 } as const satisfies Record<WorkspaceCacheKind, ReturnType<typeof createStaleFileSweeper>>;
 
 /**
@@ -175,7 +191,7 @@ export async function sweepWorkspaceCaches(
   env: ResolvedCoreEnv,
   options?: StaleSweepOptions
 ): Promise<{ removed: number; byKind: Record<WorkspaceCacheKind, number> }> {
-  const kinds: WorkspaceCacheKind[] = ["toolOutput", "jobLog", "jobRecord", "media"];
+  const kinds: WorkspaceCacheKind[] = ["toolOutput", "jobLog", "jobRecord", "media", "hookPayload"];
   const counts = await Promise.all(kinds.map((kind) => sweepWorkspaceCache(env, kind, options)));
   const byKind = Object.fromEntries(kinds.map((kind, i) => [kind, counts[i]])) as Record<WorkspaceCacheKind, number>;
   return { removed: counts.reduce((sum, n) => sum + n, 0), byKind };

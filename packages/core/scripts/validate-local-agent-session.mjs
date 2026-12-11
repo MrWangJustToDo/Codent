@@ -94,6 +94,14 @@ function createFake(id, parentId, { bus: busOverride, todoProvider = true } = {}
     setDisplayName(name) {
       managed.name = name;
     },
+    /** The switch guard `/rename` reads (a session switch during its awaited write). */
+    captureEpoch() {
+      return { isCurrent: () => true };
+    },
+    /** The write receipt: this double always "saves". */
+    async persistSessionNow() {
+      return true;
+    },
     /** Every recorded fact is an event now; the fake just needs a sink for them. */
     emitEvent() {},
     getL1State() {

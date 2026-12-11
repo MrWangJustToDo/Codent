@@ -85,6 +85,17 @@ assert.ok(
 );
 
 entries = await emitAndRead({
+  type: "memory:prefetch",
+  ts: Date.now(),
+  agentId: "agent-1",
+  payload: { status: "error", error: "index unavailable" },
+});
+const memoryFault = entries.find((entry) => entry.message.startsWith("Memory prefetch failed"));
+assert.ok(memoryFault, "a memory fault is a row");
+assert.equal(memoryFault.level, "warn");
+assert.match(String(memoryFault.error?.message), /index unavailable/, "…and carries the structured error");
+
+entries = await emitAndRead({
   type: "subagent:completed",
   ts: Date.now(),
   agentId: "sub-1",
@@ -585,6 +596,7 @@ console.log("approval request + resolution bridged: OK");
       level: "warn",
       category: "system",
       match: /^Session title failed: nope$/,
+      error: /nope/,
     },
     {
       label: "model:change",
@@ -770,6 +782,11 @@ console.log("approval request + resolution bridged: OK");
     assert.equal(entry.level, testCase.level, `${testCase.label}: level`);
     assert.equal(entry.category, testCase.category, `${testCase.label}: category`);
     assert.match(entry.message, testCase.match, `${testCase.label}: message, got ${entry.message}`);
+    // A fault row carries the structured `entry.error` too (the level says how loud, never whether
+    // the error block exists): a reader that filters failures by that field must find it.
+    if (testCase.error) {
+      assert.match(String(entry.error?.message), testCase.error, `${testCase.label}: structured error`);
+    }
   }
 
   // A diagnostic's `details` are summarized like any payload: an array becomes bytes+preview, so a
@@ -871,6 +888,28 @@ console.log("approval request + resolution bridged: OK");
   );
   await waitFor(rowsFor.bind(null, "agent:tool-approval-resolved"), (rows) => rows.length > before);
   assert.match((await rowsFor("agent:tool-approval-resolved")).at(-1).message, /by policy/);
+
+  // An EXTENSION refusal is a different diagnosis path from a safety-policy one ("a rule refused
+  // it" vs "an extension refused it"), so the row must name it. `resolved.source` is the only field
+  // that carries who answered.
+  before = (await rowsFor("agent:tool-approval-resolved")).length;
+  bus.emit(
+    "agent:tool-approval-resolved",
+    {
+      tool_name: "write_file",
+      tool_call_id: "tc-extension",
+      approval_id: "ap-extension",
+      decision: "denied",
+      source: "extension",
+      reason: "protected path",
+    },
+    { agentId: "agent-1" }
+  );
+  await waitFor(rowsFor.bind(null, "agent:tool-approval-resolved"), (rows) => rows.length > before);
+  const extensionRow = (await rowsFor("agent:tool-approval-resolved")).at(-1);
+  assert.match(extensionRow.message, /by extension/, "the row names the extension, not the command policy");
+  assert.doesNotMatch(extensionRow.message, /by policy/);
+  assert.match(extensionRow.message, /protected path/, "the refusal reason rides the row");
 
   // `mode:change` is the append-only counterpart of the suppressed `session:mode` projection.
   before = (await rowsFor("mode:change")).length;

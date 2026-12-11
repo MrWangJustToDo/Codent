@@ -38,7 +38,7 @@ const messages = [
   },
 ];
 
-function makeCoordinator({ messages: initial = messages, auto = false, evaluate, diagnostic } = {}) {
+function makeCoordinator({ messages: initial = messages, auto = false, evaluate, diagnostic, extensionHook } = {}) {
   const decisions = [];
   const upserts = [];
   let reconciles = 0;
@@ -68,6 +68,7 @@ function makeCoordinator({ messages: initial = messages, auto = false, evaluate,
     getCoreEnv: () => ({}),
     ...(evaluate ? { evaluateCommandSafety: evaluate } : {}),
     ...(diagnostic ? { reportDiagnostic: diagnostic } : {}),
+    ...(extensionHook ? { runToolBeforeHook: extensionHook } : {}),
   });
   return {
     coordinator,
@@ -197,6 +198,32 @@ function makeCoordinator({ messages: initial = messages, auto = false, evaluate,
   assert.equal(ctrl.upserts[0].overwrite, "deny");
   assert.equal(diagnostics.length, 1, "a replaced approval is reported, never silent");
   assert.deepEqual(ctrl.stats(), { reconciles: 1, persists: 1, pumps: 0 });
+}
+
+{
+  // The user approves WHILE the analyzer is awaiting. `persisted` was snapshotted as `pending`
+  // BEFORE the await, so the verdict reaches the pending branch — where a plain deny is refused by
+  // first-decision-wins and the destructive command would run. The deny is strictly stricter than
+  // the approval it replaces, so it takes the same narrow overwrite as the pre-approved branch.
+  const diagnostics = [];
+  const part = toolCall("call", "run_command", "rm -rf x", "ap");
+  const ctrl = makeCoordinator({
+    messages: [{ id: "a", role: "assistant", parts: [part] }],
+    evaluate: async () => {
+      // The human clicks "allow" during the awaited CoreEnv round-trip.
+      part.approval = { id: "ap", needsApproval: true, approved: true };
+      return { action: "deny", reason: "blocked by rules" };
+    },
+    diagnostic: (message, details) => diagnostics.push({ message, details }),
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions.length, 1, "the denial that resolved after the approval still lands");
+  assert.deepEqual(
+    { approved: ctrl.decisions[0].approved, overwrite: ctrl.decisions[0].overwrite },
+    { approved: false, overwrite: "deny" },
+    "an approval granted during the await must not shield a policy denial"
+  );
+  assert.equal(diagnostics.length, 1, "the replacement is reported, never silent");
 }
 
 {
@@ -370,7 +397,9 @@ console.log("approval-decisions validation passed");
 }
 
 {
-  // First decision wins in the STORE: a late deny must not rewrite a part to contradict it.
+  // First decision wins in the STORE — unless the transcript says the question is still live. The
+  // SDK derives the approval id from the reused call id, so a refused write for a live question
+  // means the stored row is stale; the answer is retried once with that evidence.
   const calls = [];
   const stored = { id: "ap", toolCallId: "call", status: "approved", updatedAt: 7 };
   const coordinator = new ApprovalDecisionCoordinator({
@@ -382,8 +411,8 @@ console.log("approval-decisions validation passed");
       },
     ],
     addToolApprovalResponse: () => 7,
-    upsertApproval: () => {
-      calls.push("table");
+    upsertApproval: (input) => {
+      calls.push(["table", input.status, input.resetAnswered === true]);
       return stored;
     },
     projectApproval: () => calls.push("part"),
@@ -395,8 +424,171 @@ console.log("approval-decisions validation passed");
     getCoreEnv: () => ({}),
   });
 
-  await coordinator.respondToToolApproval("ap", false, "too late");
-  assert.deepEqual(calls, ["table"], "a refused table write is not projected onto the transcript");
+  const recorded = await coordinator.respondToToolApproval("ap", false, "too late");
+  assert.deepEqual(
+    calls,
+    [
+      ["table", "denied", false],
+      ["table", "denied", true],
+    ],
+    "a live question retries once with resetAnswered; a store that still refuses is not projected"
+  );
+  assert.equal(recorded, false, "a write that never landed must not be reported as recorded");
+}
+
+{
+  // The reset is what makes the answer land: the stored row is replaced, and the part is projected
+  // from the replacement (not from the stale approval).
+  const calls = [];
+  let stored = { id: "ap", toolCallId: "call", status: "approved", updatedAt: 7 };
+  const coordinator = new ApprovalDecisionCoordinator({
+    getMessages: () => [
+      {
+        id: "a",
+        role: "assistant",
+        parts: [toolCall("call", "run_command", "git status", "ap")],
+      },
+    ],
+    addToolApprovalResponse: () => 7,
+    upsertApproval: (input) => {
+      calls.push(["table", input.status, input.resetAnswered === true]);
+      if (input.resetAnswered) {
+        stored = { id: "ap", toolCallId: "call", status: input.status, updatedAt: 9 };
+      }
+      return stored;
+    },
+    projectApproval: (input) => calls.push(["part", input.approved, input.decidedAt]),
+    shouldAutoApprove: () => false,
+    reconcile: () => {},
+    persist: () => {},
+    enqueueRun: async () => {},
+    isSessionSwitching: () => false,
+    getCoreEnv: () => ({}),
+  });
+
+  const recorded = await coordinator.respondToToolApproval("ap", false, "not this time");
+  assert.equal(recorded, true);
+  assert.deepEqual(calls, [
+    ["table", "denied", false],
+    ["table", "denied", true],
+    ["part", false, 9],
+  ]);
+}
+
+{
+  // A GENUINE late answer: the transcript already carries a decision by the time the table is
+  // consulted (a client retry, or an old dialog). The stored row must win and nothing is written.
+  //
+  // This is the safety valve for `resetAnswered`: without it, every refusal would be read as "the
+  // stored row is stale" and a late answer would overwrite a decision that was already acted on.
+  const pendingPart = toolCall("call", "run_command", "git status", "ap");
+  const answeredPart = toolCall("call", "run_command", "git status", "ap", {
+    approval: { id: "ap", needsApproval: true, approved: true },
+  });
+  let reads = 0;
+  const calls = [];
+  const coordinator = new ApprovalDecisionCoordinator({
+    getMessages: () =>
+      reads++ === 0
+        ? [{ id: "a", role: "assistant", parts: [pendingPart] }]
+        : [{ id: "a", role: "assistant", parts: [answeredPart] }],
+    addToolApprovalResponse: () => 7,
+    upsertApproval: (input) => {
+      calls.push(input.resetAnswered === true);
+      return { id: "ap", toolCallId: "call", status: "approved", updatedAt: 1 };
+    },
+    projectApproval: () => calls.push("part"),
+    shouldAutoApprove: () => false,
+    reconcile: () => {},
+    persist: () => {},
+    enqueueRun: async () => {},
+    isSessionSwitching: () => false,
+    getCoreEnv: () => ({}),
+  });
+
+  const recorded = await coordinator.respondToToolApproval("ap", false, "late");
+  assert.equal(recorded, false, "a late answer is inert once the transcript carries a decision");
+  assert.deepEqual(calls, [false], "one table read, no reset retry, and no transcript rewrite");
+}
+
+{
+  // The two defaults, wired together, with the REAL table: a provider id reused for a new question
+  // must accept the answer. Each side is unit-tested; this is the case the pair exists for, and a
+  // fake `upsertApproval` cannot prove it (it returns whatever the test hands it).
+  const table = new ToolApprovalTable();
+  table.upsert({ id: "approval_call_0", toolCallId: "call_0", status: "approved" });
+
+  const part = toolCall("call_0", "run_command", "rm -rf build", "approval_call_0");
+  const messages = [{ id: "a", role: "assistant", parts: [part] }];
+  const coordinator = new ApprovalDecisionCoordinator({
+    getMessages: () => messages,
+    addToolApprovalResponse: () => {
+      throw new Error("the channel-first path must not run when projectApproval is supplied");
+    },
+    upsertApproval: (input) => table.upsert(input),
+    projectApproval: (input) => {
+      part.approval = {
+        ...part.approval,
+        approved: input.approved,
+        ...(input.reason ? { reason: input.reason } : {}),
+      };
+    },
+    shouldAutoApprove: () => false,
+    reconcile: () => {},
+    persist: () => {},
+    enqueueRun: async () => {},
+    isSessionSwitching: () => false,
+    getCoreEnv: () => ({}),
+  });
+
+  const recorded = await coordinator.respondToToolApproval("approval_call_0", false, "not this time");
+  assert.equal(recorded, true, "the answer to the NEW question lands");
+  assert.deepEqual(
+    table.toArray().map((row) => [row.id, row.status]),
+    [["approval_call_0", "denied"]],
+    "the stored row is the new verdict, not the stale approval"
+  );
+  assert.equal(part.approval.approved, false, "and the transcript carries it");
+  assert.equal(part.approval.reason, "not this time");
+}
+
+{
+  // An extension refusal is recorded as `extension`, not `policy`: the log's `resolved.source` is
+  // the only field that says WHO refused, and "a safety rule refused it" vs "an extension refused
+  // it" are different diagnosis paths.
+  const ctrl = makeCoordinator({
+    messages: [{ id: "a", role: "assistant", parts: [toolCall("call", "run_command", "ls", "ap")] }],
+    // The analyzer is stubbed: this case is about the extension stage's attribution, and a real
+    // analysis would need a CoreEnv (the fixture). `ask` leaves the decision to the hook.
+    evaluate: async () => ({ action: "ask" }),
+    extensionHook: async () => ({ skip: true, reason: "no shell in this repo" }),
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions.length, 1);
+  assert.equal(ctrl.decisions[0].approved, false);
+  assert.equal(ctrl.upserts[0].status, "denied");
+  assert.equal(ctrl.upserts[0].source, "extension", "the audit field names the extension, not the policy");
+  assert.match(ctrl.upserts[0].reason, /no shell in this repo/);
+}
+
+{
+  // The override diagnostic must name the actor too: an extension that refused a call the user had
+  // just approved is not "the command safety policy".
+  const diagnostics = [];
+  const part = toolCall("call", "run_command", "rm -rf build", "ap");
+  const ctrl = makeCoordinator({
+    messages: [{ id: "a", role: "assistant", parts: [part] }],
+    evaluate: async () => ({ action: "ask" }),
+    extensionHook: async () => {
+      part.approval = { id: "ap", needsApproval: true, approved: true };
+      return { skip: true, reason: "protected path" };
+    },
+    diagnostic: (message) => diagnostics.push(message),
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions[0].overwrite, "deny");
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0], /^An extension hook denied/, "the row names the extension, not the policy");
 }
 
 console.log("approval table is the decision store");

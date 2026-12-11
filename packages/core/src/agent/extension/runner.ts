@@ -9,7 +9,7 @@ import { isBuiltinExtension } from "./builtin-origin.js";
 import { BusExtensionEventBus } from "./bus-extension-event-bus.js";
 import { EXTENSION_CALLBACK_TIMEOUT_MS, withCallbackTimeout } from "./callback-timeout.js";
 import { createExtensionContext, type ContextFactoryHost } from "./context-factory.js";
-import { EXTENSION_ID_RE } from "./extension-id.js";
+import { isExtensionId } from "./extension-id.js";
 import { ExtensionLlmError } from "./extension-llm-error.js";
 import { createExtensionUiBridge } from "./extension-ui-bridge.js";
 import { INTERCEPTOR_HOOK_HELP, isInterceptorHook } from "./interceptor-hooks.js";
@@ -869,7 +869,7 @@ export class ExtensionRunner {
     // used for tool/presentation scoping, and the disable/enable key. A non-slug id would corrupt
     // the turn-context envelope, so it is refused — registered as an errored instance (so the
     // catalog and the bootstrap report say why) but never activated and never given a context.
-    if (!EXTENSION_ID_RE.test(api.id)) {
+    if (!isExtensionId(api.id)) {
       const error = new Error(
         `Invalid extension id "${api.id}": ids must match [A-Za-z][A-Za-z0-9._/-]* (it becomes a <ctx kind> tag).`
       );
@@ -930,7 +930,22 @@ export class ExtensionRunner {
    * disabled notice, so the same activation failure looked different depending on which door it
    * came through.
    */
-  private async activateInstance(instance: ExtensionInstance, context: ExtensionContext): Promise<ActivationOutcome> {
+  private async activateInstance(
+    instance: ExtensionInstance,
+    context: ExtensionContext,
+    options: {
+      /**
+       * Whether a failure may write a model-facing "disabled" notice.
+       *
+       * Only a RUNTIME enable does: the extension was live in THIS session, so the model has to
+       * learn its tools vanished. A load that fails describes an extension this session never had,
+       * and the notice is then pure per-turn prompt cost — the same rule `enabled: false` at load
+       * already follows (see `loadExtension`).
+       */
+      announceDisabled?: boolean;
+    } = {}
+  ): Promise<ActivationOutcome> {
+    const announceOnFailure = options.announceDisabled === true;
     // All synchronous up to the first await: publish the context and mark the activation together,
     // so a toggle cannot observe "context exists, activating false" (or the reverse).
     instance.context = context;
@@ -1063,11 +1078,14 @@ export class ExtensionRunner {
           instance.state = "error";
           instance.error = error;
           // There is no section on a failed activation either, so without this the model sees the
-          // tools simply vanish — the same reason the runtime-disable path writes one.
-          this.turnContextSections.setDisabledNotice(
-            instance.api.id,
-            `Extension "${instance.api.id}" failed to activate (${error.message}); its tools and commands are unavailable.`
-          );
+          // tools simply vanish — the same reason the runtime-disable path writes one. Gated on the
+          // door: an initial load that never produced tools has nothing to explain away.
+          if (announceOnFailure) {
+            this.turnContextSections.setDisabledNotice(
+              instance.api.id,
+              `Extension "${instance.api.id}" failed to activate (${error.message}); its tools and commands are unavailable.`
+            );
+          }
         }
       }
       // Emitting is the record (and bootstrap reports it too); the direct logger row duplicated it.
@@ -1543,7 +1561,7 @@ export class ExtensionRunner {
       return { ok: true, message: `Extension "${id}" already disabled` };
     }
 
-    if (enabled && !EXTENSION_ID_RE.test(instance.api.id)) {
+    if (enabled && !isExtensionId(instance.api.id)) {
       return { ok: false, message: `Extension "${id}" has an invalid id and cannot be enabled` };
     }
 
@@ -1576,7 +1594,8 @@ export class ExtensionRunner {
       // tool/transformer in this one. The registrations object is shared on purpose — it is this
       // instance's bookkeeping, not the incarnation's.
       const context = this.createContext(instance.api, instance.config, instance.registrations);
-      const outcome = await this.activateInstance(instance, context);
+      // A runtime enable: the extension WAS in this session, so a failure must announce itself.
+      const outcome = await this.activateInstance(instance, context, { announceDisabled: true });
       if (outcome.kind === "active") {
         // Retract the disabled notice under the SAME kind. The provider may not produce a base
         // section (memory / jobs), and a named section may stay unchanged, so without this the

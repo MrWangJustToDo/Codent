@@ -2,6 +2,7 @@
  * Local AgentSession command dispatch against ManagedAgent.
  */
 
+import { withCallbackTimeout } from "../agent/extension/callback-timeout.js";
 import { describeToolPresentations } from "../agent/tools/presentation/describe.js";
 import { errorMessage } from "../utils/errors.js";
 
@@ -75,10 +76,23 @@ const PLAN_MUTATIONS = new Set<AgentSessionCommand["type"]>([
   "effort.set",
 ]);
 
+interface LocalSessionDispatchOptions {
+  /**
+   * Bound for one extension command callback (`execute` / `getOptions`).
+   *
+   * Injectable for the same reason the event bus takes `interceptorTimeoutMs`: the production value
+   * is 60s, so the only way to prove the bound exists is to run it with a small one. Defaults to
+   * `EXTENSION_CALLBACK_TIMEOUT_MS`.
+   */
+  extensionCommandTimeoutMs?: number;
+}
+
 export async function dispatchLocalAgentSessionCommand(
   managed: ManagedAgent,
-  command: AgentSessionCommand
+  command: AgentSessionCommand,
+  options: LocalSessionDispatchOptions = {}
 ): Promise<AgentSessionCommandResult> {
+  const commandTimeout = options.extensionCommandTimeoutMs;
   const isSubagent = Boolean(managed.parentId);
   if (isSubagent && !SUBAGENT_ALLOWED_COMMANDS.has(command.type)) {
     return {
@@ -176,10 +190,15 @@ export async function dispatchLocalAgentSessionCommand(
         const accepted = await chat.addToolResult(command.toolCallId, command.output, { awaitTurn: false });
         if (accepted === "switching") return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
         if (accepted === "rejected") {
+          // Three different reasons end here — not a client tool, already answered, or a shape that
+          // fails the tool's `outputSchema` (the specific fault is on `session:diagnostic`). Naming
+          // only the first two sent a host with a malformed answer looking for a settled call.
           return {
             ok: false,
             code: "failed",
-            error: "Tool result rejected: the call is not an unanswered client tool (or it was already answered).",
+            error:
+              "Tool result rejected: the call is not an unanswered client tool, it was already answered, " +
+              "or the result does not match the tool's output schema.",
           };
         }
         return { ok: true };
@@ -303,18 +322,49 @@ export async function dispatchLocalAgentSessionCommand(
         // Live context so a command can reach `ctx.llm` / the conversation, same as a tool or event
         // handler. Resolved per dispatch: a command may run after a session switch.
         const commandContext = managed.getExtensionContextForCommand(command.name);
-        const message = await cmd.execute(args, commandContext);
+        // Bounded like every other extension callback (`callback-timeout.ts`): a third-party
+        // `execute` that awaits a fetch nobody answers used to hang `/foo` forever — the TUI blocked,
+        // and a remote host hit its HTTP timeout with no way to cancel (Esc stops the RUN, not this).
+        let message: string | undefined;
+        try {
+          const raw = await withCallbackTimeout(
+            Promise.resolve(cmd.execute(args, commandContext)),
+            `extension command "${command.name}"`,
+            commandTimeout
+          );
+          message = typeof raw === "string" ? raw : undefined;
+        } catch (error) {
+          return { ok: false, code: "failed", error: errorMessage(error) };
+        }
         // Commands may opt into injecting a user message into the session,
         // driving the agent to act on the command (e.g. /skill <name>).
         if (cmd.injectMessage) {
-          const inject = await cmd.injectMessage(args, message, commandContext);
+          let inject: string | undefined;
+          try {
+            // Bounded like `execute`: this is the same third-party callback surface, one line later.
+            const rawInject = await withCallbackTimeout(
+              Promise.resolve(cmd.injectMessage(args, message, commandContext)),
+              `extension command "${command.name}" inject`,
+              commandTimeout
+            );
+            inject = typeof rawInject === "string" ? rawInject : undefined;
+          } catch (error) {
+            return { ok: false, code: "failed", error: errorMessage(error) };
+          }
           if (inject && inject.trim().length > 0) {
             if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
             // Same acceptance contract as the `send` command: the injected turn streams through the
             // session channels; awaiting it here made `/skill` / `/remember` over a remote session
             // block for the whole agent loop (and hit the HTTP header timeout the receipt fix removed).
             if ((await chat.sendMessage(inject, { awaitTurn: false })) === "dropped") {
-              return { ok: false, code: "failed", error: SESSION_SWITCHING_ERROR };
+              // Name the real cause: the message can be dropped by the switch guard OR by a
+              // `prompt:submit` veto (including a reserved `<ctx>` shell), and the refusal is the
+              // only place that reason exists.
+              return {
+                ok: false,
+                code: "failed",
+                error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR,
+              };
             }
           }
         }
@@ -325,7 +375,19 @@ export async function dispatchLocalAgentSessionCommand(
         if (!cmd) {
           return { ok: false, code: "not_found", error: `Extension command "/${command.name}" not found` };
         }
-        const options = cmd.getOptions ? await cmd.getOptions(command.args ?? []) : [];
+        // Same bound as `execute`: a menu level is also extension code on the command path.
+        let options: Awaited<ReturnType<NonNullable<typeof cmd.getOptions>>>;
+        try {
+          options = cmd.getOptions
+            ? await withCallbackTimeout(
+                Promise.resolve(cmd.getOptions(command.args ?? [])),
+                `extension command "${command.name}" options`,
+                commandTimeout
+              )
+            : [];
+        } catch (error) {
+          return { ok: false, code: "failed", error: errorMessage(error) };
+        }
         return { ok: true, data: { options } };
       }
       case "session.resume": {

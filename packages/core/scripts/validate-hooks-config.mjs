@@ -507,6 +507,33 @@ async function activateWith(hooks, { runCommand } = {}) {
     "the hook merges into an existing modifiedResult instead of replacing an earlier interceptor's work"
   );
 
+  {
+    let receivedSignal,
+      abortedByDeactivate = false;
+    const hang = (_command, options) =>
+      new Promise((resolve) => {
+        receivedSignal = options.signal;
+        options.signal?.addEventListener("abort", () => {
+          abortedByDeactivate = true;
+          resolve({ stdout: "", stderr: "aborted", exitCode: -1, durationMs: 1 });
+        });
+      });
+    const slow = await activateWith([{ event: "tool:after", tools: ["edit_file"], command: "slow-fmt" }], {
+      runCommand: hang,
+    });
+    const slowHandler = slow.ctx.interceptors.get("tool:after:*");
+    const pendingHook = slowHandler({
+      type: "tool:after:edit_file",
+      payload: { toolName: "edit_file", args: { path: "src/a.ts" }, result: {}, durationMs: 1 },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(receivedSignal, "the command receives the activation's abort signal");
+    assert.equal(receivedSignal.aborted, false, "…not aborted while the extension is live");
+    await slow.extension.deactivate();
+    assert.equal(abortedByDeactivate, true, "deactivate aborts the running hook command");
+    await pendingHook.catch(() => undefined);
+  }
+
   const decorator = afterCtx.decorators.get("edit_file");
   assert.ok(decorator, "the annotated tool gets a decorator, or the note is invisible to the model");
   const rendered = await decorator({ output: event.payload.modifiedResult }, async () => "Edited src/a.ts");
@@ -665,7 +692,10 @@ async function activateWith(hooks, { runCommand } = {}) {
   const injected = contextCtx.providers[0].content();
   assert.match(injected, /<hooks>/);
   assert.match(injected, /12 passed/);
-  assert.equal(contextCtx.providers[0].content(), "", "the queued note is delivered exactly once");
+  // Delivered EXACTLY ONCE (drained on read). Keeping the text to make the read idempotent made the
+  // same old note re-inject after every compaction that cut its block out of the wire — a hook's
+  // output is a moment, not a standing instruction.
+  assert.equal(contextCtx.providers[0].content(), "", "the note is delivered once and then drained");
   const stopPayload = JSON.parse(stopCalls[0].options.env.CODENT_HOOK_PAYLOAD);
   assert.equal(stopPayload.outcome, "aborted", "the settled outcome reaches the hook");
   assert.equal(stopPayload.cause, "user-cancelled", "…and its cause");

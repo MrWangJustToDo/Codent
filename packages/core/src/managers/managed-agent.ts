@@ -456,6 +456,16 @@ function copyIterationState(state: AgentIterationState | null): AgentIterationSt
 }
 
 /**
+ * The `error` field for an `agent:status` row.
+ *
+ * Only a fault carries it, and only when there is text: the log rule then attaches a structured
+ * `entry.error`, so the timeline's failure row names its cause instead of only the transition.
+ */
+function statusError(status: AgentStatus, error: string): { error?: string } {
+  return status === "error" && error.length > 0 ? { error } : {};
+}
+
+/**
  * Central runtime object. Owns composed services and orchestrates cross-service calls.
  * Individual services ({@link MemoryService}, {@link SessionService}, {@link RunCoordinator})
  * hold only their own state; they never reference each other.
@@ -668,6 +678,8 @@ export class ManagedAgent {
    * frame it suppresses.
    */
   private lastSubagentsSignature: string | null = null;
+  /** Last published `session:jobs` snapshot (see {@link publishBackgroundWork}). */
+  private lastJobsSignature: string | null = null;
   /**
    * Last published retained snapshot, for de-duplication.
    *
@@ -1381,6 +1393,7 @@ export class ManagedAgent {
           to: status,
           ...(stateEvent ? { event: stateEvent } : {}),
           ...(wait ? { wait } : {}),
+          ...statusError(status, this.getError()),
         });
       } else {
         // One NET status row is emitted by `endStateBatch`: intermediate transitions describe the
@@ -1687,6 +1700,7 @@ export class ManagedAgent {
         from: start,
         to: this.currentStatus,
         ...(stateEvent ? { event: stateEvent } : {}),
+        ...statusError(this.currentStatus, this.getError()),
       });
     }
     if (!this.stateBatchPending) return;
@@ -1910,6 +1924,7 @@ export class ManagedAgent {
     this.lastModeSignature = null;
     this.lastToolPresentationSignature = null;
     this.lastSubagentsSignature = null;
+    this.lastJobsSignature = null;
     this.jobTransitions.clear();
     this.interactionsRevision = -1;
     this.dispatchEvent = (event) => {
@@ -2766,6 +2781,32 @@ export class ManagedAgent {
     return this.toolService.getToolsRecord()[toolName]?.inputSchema;
   }
 
+  /**
+   * Validate a host-submitted CLIENT-tool result against the tool's declared `outputSchema`.
+   *
+   * Server tools are validated by the engine's own structured-output gate; a client tool's result
+   * arrives from the host instead, so nothing checked it. A third-party ACP client (or a remote
+   * `addToolResult`) could persist any shape and hand it to the model — `ask_user` declares
+   * `question` / `answer` / `hasOptions`, and a missing `answer` used to arrive as an empty answer
+   * with no diagnostic at all.
+   */
+  validateClientToolResult(toolName: string, output: unknown): { ok: true } | { ok: false; error: string } {
+    const schema = this.toolService.getToolsRecord()[toolName]?.outputSchema as
+      | {
+          safeParse?: (value: unknown) => {
+            success: boolean;
+            error?: { issues?: { path?: (string | number)[]; message?: string }[] };
+          };
+        }
+      | undefined;
+    if (!schema || typeof schema.safeParse !== "function") return { ok: true };
+    const parsed = schema.safeParse(output);
+    if (parsed.success) return { ok: true };
+    const first = parsed.error?.issues?.[0];
+    const path = first?.path?.length ? `${first.path.join(".")}: ` : "";
+    return { ok: false, error: `${path}${first?.message ?? "does not match the tool's output schema"}` };
+  }
+
   getSystemPrompt(): string | undefined {
     return this.turnContext.getSystemPrompt();
   }
@@ -2962,7 +3003,15 @@ export class ManagedAgent {
         startedIn ? { runId: startedIn } : undefined
       );
     }
-    this.eventBus?.emit("session:jobs", { jobs });
+    // Signature-deduped like every other retained channel (`session:subagents`,
+    // `agent:state`, `session:mode`): a source change can carry an unchanged snapshot (a restore,
+    // an evict, the empty reset on a session switch), and every subscriber — including each remote
+    // SSE client and ACP — used to receive a byte-identical frame for it.
+    const signature = JSON.stringify(jobs);
+    if (signature !== this.lastJobsSignature) {
+      this.lastJobsSignature = signature;
+      this.eventBus?.emit("session:jobs", { jobs });
+    }
     if (finished.length > 0) {
       // The kind of what just ended is known HERE (the rows carry it), while the pump-exit path only
       // sees what is still pending. Passing it keeps this publication exact; the other caller keeps
@@ -3055,6 +3104,11 @@ export class ManagedAgent {
 
   getToolBeforeHooks(): ToolBeforeHookLedger {
     return this.toolBeforeHooks;
+  }
+
+  /** Drop the `tool:before:*` verdict cache — a new turn's call ids are not the last turn's. */
+  clearToolBeforeHooks(): void {
+    this.toolBeforeHooks.clear();
   }
 
   /**

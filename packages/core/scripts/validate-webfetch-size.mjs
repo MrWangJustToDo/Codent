@@ -249,6 +249,70 @@ async function testPublicRedirectChain() {
 }
 
 // ============================================================================
+// 8. An image payload goes through the SAME admission rule as read_file
+// ============================================================================
+
+/** Minimal PNG (signature + IHDR) declaring the given size — a decompression bomb. */
+const pngHeader = (width, height) => {
+  const bytes = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
+  bytes.writeUInt32BE(13, 8); // IHDR length
+  bytes.write("IHDR", 12, "ascii");
+  bytes.writeUInt32BE(width, 16);
+  bytes.writeUInt32BE(height, 20);
+  return bytes;
+};
+
+async function testImageDecodeBombIsNotInlined() {
+  // 33 bytes on the wire, 2.5 gigapixels once decoded. A byte ceiling cannot see this, which is
+  // why `read_file` checks the DECLARED size — and `webfetch` used to skip that check entirely
+  // (a page, possibly prompt-injected, is as untrusted a source as a file).
+  const env = fakeEnv(
+    async () => new Response(pngHeader(50_000, 50_000), { status: 200, headers: { "content-type": "image/png" } })
+  );
+  const result = await run(env, "https://example.test/bomb.png");
+  assert.equal(result.isImage, false, "a decode bomb is not inlined as an image part");
+  assert.match(result.content, /Image too large to decode: 50000x50000/);
+  assert.doesNotMatch(result.content, /^data:image\//, "no data URL is produced");
+  assert.match(result.content, /Image URL: https:\/\/example\.test\/bomb\.png/, "the URL is still reported");
+  // The advice is written for the source: a fetched URL has no "smaller copy to read".
+  assert.match(result.content, /Fetch a smaller version of the image/, "the advice fits a URL");
+  assert.doesNotMatch(result.content, /read the smaller copy/, "…not the file-reading wording");
+  console.log("  ✓ an image that declares an enormous size degrades to text instead of inlining");
+}
+
+async function testImageOverVisionBudgetIsNotInlined() {
+  // The turn's vision-token budget is the second half of the rule. `usage` is read at call time;
+  // a spent budget must not inline a normal image either.
+  const usage = {
+    getTokenLimit: () => 100_000,
+    getContextFillTokens: () => 99_999,
+    // The rest of the UsageTracker surface is unused by webfetch.
+  };
+  const env = fakeEnv(
+    async () => new Response(pngHeader(10, 10), { status: 200, headers: { "content-type": "image/png" } })
+  );
+  const result = await createWebfetchTool({ usage }).execute(
+    { url: "https://example.test/small.png" },
+    { toolCallId: "t", context: { coreEnv: env } }
+  );
+  assert.equal(result.isImage, false, "a spent vision budget degrades to text");
+  assert.match(result.content, /Skipping image to avoid context overflow/);
+  assert.match(result.content, /Fetch fewer images per turn/, "the advice fits a URL");
+  console.log("  ✓ an image over the remaining vision budget degrades to text");
+}
+
+async function testSmallImageStillInlines() {
+  const env = fakeEnv(
+    async () => new Response(pngHeader(10, 10), { status: 200, headers: { "content-type": "image/png" } })
+  );
+  const result = await run(env, "https://example.test/ok.png");
+  assert.equal(result.isImage, true, "a normal image is still inlined");
+  assert.match(result.content, /^data:image\/png;base64,/, "the payload is a data URL");
+  console.log("  ✓ a normal image still inlines");
+}
+
+// ============================================================================
 // Run
 // ============================================================================
 
@@ -261,6 +325,9 @@ async function main() {
   await testRedirectToPrivateRejected();
   await testRedirectHopIsValidatedBeforeRequest();
   await testPublicRedirectChain();
+  await testImageDecodeBombIsNotInlined();
+  await testImageOverVisionBudgetIsNotInlined();
+  await testSmallImageStillInlines();
   console.log("\n✓ All webfetch size-bound validation tests passed");
 }
 

@@ -1,6 +1,5 @@
 import { z } from "zod";
 
-import { estimateImageInputTokens, tryReadImageDimensions } from "../../../../models/estimate-image-tokens.js";
 import { formatByteSize } from "../../../../utils/byte-size.js";
 import { utf8ByteLength } from "../../../../utils/bytes.js";
 import { compareCodeUnits } from "../../../../utils/code-unit-order.js";
@@ -9,9 +8,11 @@ import { truncateText } from "../../../../utils/text-truncation.js";
 import { charUnitsForTokens, estimateCharUnits, charUnitsPrefixLength } from "../../../compaction/token-estimator.js";
 import { defaultMimeForPartType } from "../../../media/types.js";
 import { defineServerTool } from "../../runtime/define-tool.js";
+import { admitImageForInline } from "../../shared/image-admission.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
 import { extractPdfText } from "../../shared/pdf.js";
 import { toolOutputBaseSchema } from "../../shared/schemas.js";
+import { remainingVisionTokenBudget } from "../../shared/token-budget.js";
 import { getFile, withDuration } from "../../shared/tool-result.js";
 
 import { BINARY_PROBE_BYTES, detectReadFileType, headProbeSample, isBinaryContent } from "./read/detect.js";
@@ -33,8 +34,7 @@ import type { UsageTracker } from "../../../../runtime-types/hosts.js";
  * (`MAX_FILE_READ_BYTES`, the whole-file read a text/PDF/image needs) stays visibly distinct from
  * the OUTPUT bound.
  */
-const { MAX_RESULT_CONTENT_CHARS, MAX_LINE_CHARS, MAX_FILE_READ_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_DIMENSION } =
-  OUTPUT_LIMITS;
+const { MAX_RESULT_CONTENT_CHARS, MAX_LINE_CHARS, MAX_FILE_READ_BYTES } = OUTPUT_LIMITS;
 
 /** Default line limit when not specified */
 const DEFAULT_LINE_LIMIT = 2000;
@@ -126,16 +126,6 @@ async function* withPrefix(consumed: string[], rest: AsyncIterator<string>): Asy
  * for it rather than a refusal.
  */
 export const createReadFileTool = ({ usage }: { usage?: UsageTracker } = {}) => {
-  const getRemainingTokenBudget = (): number => {
-    if (!usage) return Infinity;
-    const limit = usage.getTokenLimit();
-    if (limit <= 0) return Infinity;
-    // Context fill, not the raw input field — an exclusive-cache upstream reports only the
-    // cache-miss part there, which would vastly overstate the remaining budget.
-    const used = usage.getContextFillTokens();
-    return Math.max(0, Math.floor((limit - used) * 0.8));
-  };
-
   return defineServerTool({
     name: "read_file",
     present: { category: "reads" },
@@ -270,49 +260,18 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
 
           const buffer = await fsys.readFile(filePath, "buffer");
 
-          // Budget against vision-token estimate (not base64-as-text).
-          let data = buffer;
-          let mimeType = fileTypeInfo.mimeType || defaultMimeForPartType("image");
-          let dimensions = tryReadImageDimensions(data);
-
-          // The byte ceiling above says nothing about what DECODING costs: a 1 KB PNG can declare
-          // 50000x50000, i.e. ~10 GB once expanded, and both `resizeImage` and the model's own
-          // decoder would allocate it. Reject a declared size no decode should attempt, before
-          // anything decodes. A format whose dimensions are unreadable (WebP/AVIF) is left with the
-          // byte ceiling as its only bound.
-          if (dimensions) {
-            const side = Math.max(dimensions.width, dimensions.height);
-            const pixels = dimensions.width * dimensions.height;
-            if (side > MAX_IMAGE_DIMENSION || pixels > MAX_IMAGE_PIXELS) {
-              throw new Error(
-                `Image too large to decode: ${dimensions.width}x${dimensions.height} ` +
-                  `(max ${MAX_IMAGE_DIMENSION}px per side, ${MAX_IMAGE_PIXELS / 1_000_000} megapixels). ` +
-                  `Downscale the image and read the smaller copy.`
-              );
-            }
-          }
-          let estimatedTokens = estimateImageInputTokens(data.length, dimensions);
-          const remainingTokens = getRemainingTokenBudget();
-
-          // Downscale/compress oversized images to fit the vision-token budget
-          // instead of rejecting outright (optional CoreEnv capability — Node
-          // hosts implement it via sharp; browsers/WebContainer degrade to reject).
-          if (estimatedTokens > remainingTokens) {
-            const resized = await coreEnv.resizeImage?.(data, { maxWidth: 1024, quality: 80 });
-            if (resized && resized.length > 0 && resized.length < data.length) {
-              data = resized;
-              mimeType = "image/jpeg";
-              dimensions = tryReadImageDimensions(data);
-              estimatedTokens = estimateImageInputTokens(data.length, dimensions);
-            }
-          }
-
-          if (estimatedTokens > remainingTokens) {
-            const dimLabel = dimensions ? `${dimensions.width}x${dimensions.height}` : "unknown size";
-            throw new Error(
-              `Skipping image to avoid context overflow: ${formatByteSize(buffer.length)} image (${dimLabel}) would use ~${estimatedTokens} vision tokens, but only ~${remainingTokens} tokens remain in budget. Try reading fewer images per turn.`
-            );
-          }
+          // Budget against vision-token estimate (not base64-as-text), through the ONE admission
+          // rule images share with `webfetch` (declared-size ceiling → optional downscale → budget).
+          const admission = await admitImageForInline({
+            data: buffer,
+            remainingTokens: remainingVisionTokenBudget(usage),
+            ...(coreEnv.resizeImage
+              ? { resize: (image) => coreEnv.resizeImage!(image, { maxWidth: 1024, quality: 80 }) }
+              : {}),
+          });
+          if (!admission.ok) throw new Error(admission.reason);
+          const data = admission.data;
+          const mimeType = admission.mimeType ?? (fileTypeInfo.mimeType || defaultMimeForPartType("image"));
 
           const base64 = coreEnv.base64Encode(data);
 
@@ -360,7 +319,7 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
             });
           }
           if (extractedText) {
-            const remainingTokens = getRemainingTokenBudget();
+            const remainingTokens = remainingVisionTokenBudget(usage);
             // Char UNITS, not UTF-16 length: the estimator charges a CJK character a full token, so
             // comparing `String.length` against `tokens * 4` over-sent by 4x for non-ASCII content.
             const marker = "\n...[PDF text truncated: context budget limit reached]";
@@ -473,7 +432,7 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
         if (scanned.truncatedByChars) selectedContent += "\n...[content truncated for context limit]";
 
         // The static window cap is already applied by the scan; this is the per-turn context budget.
-        const remainingTokens = getRemainingTokenBudget();
+        const remainingTokens = remainingVisionTokenBudget(usage);
         const marker = "\n...[content truncated: context budget limit reached]";
         const budget = charUnitsForTokens(remainingTokens) - estimateCharUnits(marker);
         // `budget <= 0` is the same exhausted state as `remainingTokens <= 0`: the marker alone does

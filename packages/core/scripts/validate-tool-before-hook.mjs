@@ -150,6 +150,38 @@ const srcRoot = resolve(here, "../src");
   assert.equal(outcome.reason, TOOL_GATE_FAILED_REASON, "the timeout is reported as a gate failure, not a veto");
 }
 
+// --- the turn boundary clears the ledger ------------------------------------
+// Provider call ids are request-scoped and reused (`call_0`), and the ledger is otherwise cleared
+// only at the middleware's phase boundaries. A turn parked on an approval reaches none of them, so
+// Esc there left the previous turn's `skip` / `modifiedArgs` for the next turn's FIRST call — which
+// is how a hook that denied `write_file` came to deny an unrelated `read_file`, and how one tool's
+// rewritten arguments were applied to another tool's call.
+{
+  const controller = readFileSync(resolve(srcRoot, "agent/run/chat-controller.ts"), "utf8");
+  // Comments are stripped before matching: a plain `includes(...)` was satisfied by a DOC comment
+  // that merely named the method, so the assertion could not tell "the ledger is cleared" from
+  // "someone wrote about clearing it".
+  const code = controller.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  const branchAt = code.indexOf("if (!chained) {");
+  assert.ok(branchAt > 0, "the new-turn branch exists in the pump");
+  const branch = code.slice(branchAt, branchAt + 1_200);
+  assert.match(
+    branch,
+    /^\s*this\.managed\.clearToolBeforeHooks\(\);\s*$/m,
+    "a new turn clears the ledger as a statement of its own (not inside `if (false)` or a comment)"
+  );
+  // …and it must not be parked behind a literal-false branch: the single-line `if (false) call();`
+  // fails the statement match above, but the braced form would still satisfy it.
+  assert.doesNotMatch(branch, /if\s*\(\s*(?:false|0)\s*\)/, "the clear is not guarded by a literal-false condition");
+  // A CHAINED pump must NOT clear: it resumes a call whose gate already produced an outcome, and
+  // dropping it re-runs the hook at execution time (double side effects).
+  assert.equal(
+    code.split("this.managed.clearToolBeforeHooks();").length - 1,
+    1,
+    "exactly one clear site, inside the new-turn branch"
+  );
+}
+
 // --- production wiring: one ledger, both seams use it -----------------------
 {
   const managed = readFileSync(resolve(srcRoot, "managers/managed-agent.ts"), "utf8");

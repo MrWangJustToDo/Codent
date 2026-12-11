@@ -414,9 +414,18 @@ export function parseLineNumber(value: string): number | null {
 /**
  * Parse ripgrep/grep content output.
  *
- * Match lines use `path:line:content` — the line number is the first `:digits:` segment
+ * Match lines use `path:line:content` — the line number is the FIRST `:digits:` segment
  * (non-greedy path), not the last, so colons in file content are not mistaken for a line.
  * Context lines use `path-line-content` (rg uses `-` instead of `:` around the line number).
+ *
+ * The first-separator rule is a deliberate trade-off, not an oversight: content containing a
+ * `:<digits>:` run is common (a stack frame, `10:30:00`, a rate) while a PATH containing one is
+ * rare, so splitting from the right would corrupt the common case to fix the rare one. The
+ * residual failure — a path that itself contains `-<digits>-` or `:<digits>:`, e.g.
+ * `2024-01-02/a.ts` — stays mis-split, and it is only reachable on the `git grep` rung (rg/grep
+ * emit a NUL separator, which the branches above handle unambiguously). Fixing it properly needs
+ * `git grep --null`, whose `path\0line\0content` form also drops the match/context marker, so it
+ * is a separate decision rather than something this parser can paper over.
  */
 export function parseGrepLine(
   line: string,
@@ -461,7 +470,10 @@ export function parseGrepLine(
     }
   }
 
-  // Match `path:line:content` format (from recursive directory search)
+  // Match `path:line:content` format (from recursive directory search).
+  //
+  // FIRST separator wins (see the function doc): content containing `:<digits>:` is common, a path
+  // containing one is rare, and only the `git grep` rung reaches this regex at all.
   const matchLine = line.match(/^(.+?):(\d+):(.*)$/s);
   if (matchLine) {
     const lineNumber = parseLineNumber(matchLine[2]);
@@ -490,7 +502,8 @@ export function parseGrepLine(
     };
   }
 
-  // Context lines use `path-line-content` (rg uses `-` around the line number)
+  // Context lines use `path-line-content` (rg uses `-` around the line number). Same
+  // first-separator rule as the match line above.
   const contextLine = line.match(/^(.+?)-(\d+)-(.*)$/s);
   if (contextLine) {
     const lineNumber = parseLineNumber(contextLine[2]);

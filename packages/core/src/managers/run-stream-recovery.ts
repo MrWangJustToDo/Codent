@@ -306,8 +306,15 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
       if (!shouldRetry) {
         lastErrorMessage = toError(error).message;
         const result = await attemptErrorRecovery(options, error, multimodalStripAttempted, recoveryAttempts);
-        if (result) applyRecovery(result);
-        else throw error;
+        if (result) {
+          // This attempt is being REPLACED, same as the RUN_ERROR / truncation breaks above: the
+          // throw unwinds the iterator, and TanStack runs the attempt's terminal hook on the way
+          // out. Without the flag the status middleware would settle a retried failure as the
+          // run's verdict (`finished`/`aborted`) before the retry starts. Cleared at the top of
+          // every attempt, so setting it here costs nothing when the recovery gives up.
+          options.managed.run.markAttemptRecovering();
+          applyRecovery(result);
+        } else throw error;
       }
     }
 

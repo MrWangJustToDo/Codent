@@ -15,11 +15,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const files = new Map();
 let failWrites = false;
+let failRemoves = false;
 
 function setupEnv() {
   clearCoreEnv();
   files.clear();
   failWrites = false;
+  failRemoves = false;
 
   registerCoreEnv({
     rootPath: "/mock",
@@ -92,11 +94,14 @@ function setupEnv() {
         return [...names].map((name) => ({ name, type: name.endsWith(".session.jsonl") ? "file" : "directory" }));
       },
       async remove(p) {
+        if (failRemoves) throw new Error("EBUSY: mock remove failed");
         files.delete(p);
       },
       async stat(p) {
         if (!files.has(p)) throw new Error(`ENOENT: ${p}`);
-        return { size: String(files.get(p)).length, isFile: true, isDirectory: false };
+        // `mtime` is read by the cross-process lock TTL (`readFreshLock`); without it every lock
+        // probe threw and read as "absent".
+        return { size: String(files.get(p)).length, isFile: true, isDirectory: false, mtime: new Date() };
       },
     },
     runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
@@ -186,6 +191,56 @@ assert.equal(loaded.name, "after-failure");
   await store.reserveSession(usedReserve.id);
   const loadedUsed = await store.load(usedReserve.id);
   assert.equal(loadedUsed.reservedAt, undefined, "reserve must not touch used sessions");
+}
+
+// A failed `delete` must lift its tombstone. The tombstone is process-permanent, so leaving it
+// behind made a session that STILL EXISTS on disk unreadable and unwritable for the rest of the
+// process — and silently: later saves are refused (not failed), so no `session:save-error` fired.
+{
+  const doomed = store.create({ modelStyle: "openai", model: "test-model", name: "delete-failure" });
+  doomed.uiMessages = [{ id: "d1", role: "user", parts: [{ type: "text", content: "hi" }] }];
+  await store.save(doomed);
+
+  failRemoves = true;
+  await assert.rejects(() => store.delete(doomed.id), /EBUSY/, "a failed removal rejects");
+  assert.equal(store.isDeleted(doomed.id), false, "the tombstone is lifted when the file survives");
+  failRemoves = false;
+
+  doomed.uiMessages.push({ id: "d2", role: "user", parts: [{ type: "text", content: "still writable" }] });
+  await store.save(doomed);
+  const reloaded = await store.load(doomed.id);
+  assert.equal(reloaded?.uiMessages?.length, 2, "the session is still readable and writable after the failure");
+}
+
+// A refusal BEFORE the removal (the log is held by another process) must lift the tombstone too.
+// `deleteSession` pre-marks the id to close the adopt window before teardown, so a lock taken by a
+// concurrent `/resume` in that gap used to leave a session that still exists on disk permanently
+// unreadable AND unwritable in this process — with no `session:save-error`, because saves are
+// refused rather than failed.
+{
+  const held = store.create({ modelStyle: "openai", model: "test-model", name: "lock-refusal" });
+  held.uiMessages = [{ id: "l1", role: "user", parts: [{ type: "text", content: "hi" }] }];
+  await store.save(held);
+
+  const logPath = `.agents/sessions/${held.id}.session.jsonl`;
+  files.set(
+    `.agents/sessions/${held.id}.session.lock`,
+    JSON.stringify({ owner: "other-host", instance: "other-instance", pid: process.pid, since: Date.now() })
+  );
+
+  // The pre-mark the delete command performs before tearing the live agent down.
+  store.markDeleting(held.id);
+  await assert.rejects(
+    () => store.delete(held.id),
+    /open in another process/i,
+    "a held lock refuses the delete (asserted on the message, not the error class name)"
+  );
+  assert.equal(store.isDeleted(held.id), false, "the tombstone is lifted when the delete is refused");
+  assert.equal(files.has(logPath), true, "the log is untouched");
+
+  files.delete(`.agents/sessions/${held.id}.session.lock`);
+  await store.save(held);
+  assert.ok(await store.load(held.id), "the session is readable and writable again");
 }
 
 console.log("session-store-errors validation passed");

@@ -10,6 +10,7 @@
 
 import { collectPendingApprovals } from "../stream/tool-phase-utils.js";
 
+import { isApprovalUnanswered } from "./tool-approval-table.js";
 import { ToolAuthorizationService } from "./tool-authorization.js";
 
 import type { ApprovalRequirement } from "./approval-requirement.js";
@@ -17,7 +18,7 @@ import type { UpsertToolApprovalInput } from "./tool-approval-table.js";
 import type { RunCommandApprovalInput, ToolAuthorizationRecord } from "./tool-authorization.js";
 import type { ResolvedCoreEnv } from "../../env";
 import type { AgentPolicyFacts } from "../mode/policy-facts.js";
-import type { ToolApprovalRecord } from "../persistence/types.js";
+import type { ToolApprovalRecord, ToolApprovalStatus } from "../persistence/types.js";
 import type { CommandApprovalDecision } from "../tools/builtin/shell/safety/command-approval-policy.js";
 import type { UIMessage } from "@tanstack/ai";
 
@@ -128,7 +129,7 @@ export class ApprovalDecisionCoordinator {
     );
     if (!pending) return false;
 
-    this.recordDecision({
+    const applied = this.recordDecision({
       approvalId,
       toolCallId: pending.toolCallId,
       toolName: pending.toolName,
@@ -136,6 +137,9 @@ export class ApprovalDecisionCoordinator {
       reason,
       source: "user",
     });
+    // Report "not recorded" instead of an ok receipt: a refusal that still enqueued a pump left the
+    // caller convinced it had answered while the session stayed parked (see `recordDecision`).
+    if (!applied) return false;
     this.settle();
     // The decision is durable here (channel + table). Do NOT await the pump: the command plane is
     // remote-facing, and a pump runs for the whole remaining turn — blocking the response on it
@@ -191,12 +195,17 @@ export class ApprovalDecisionCoordinator {
     return this.authorization.authorizePendingApprovals();
   }
 
-  private recordDecision(input: ToolAuthorizationRecord): void {
-    const status = input.approved ? "approved" : "denied";
-    if (this.deps.projectApproval) {
-      // Table first: it is the decision store. A first-decision-wins refusal returns the existing
-      // row, and the transcript must not be rewritten to contradict it.
-      const record = this.deps.upsertApproval({
+  /**
+   * Write one decision; returns whether it landed.
+   *
+   * `false` means the table already holds a different verdict AND the transcript agrees it is
+   * answered (a genuine late/duplicate answer), so nothing was written. It never means "the answer
+   * was dropped silently": a live question whose stored row is stale is detected and replaced.
+   */
+  private recordDecision(input: ToolAuthorizationRecord): boolean {
+    const status: ToolApprovalStatus = input.approved ? "approved" : "denied";
+    const upsert = (resetAnswered?: boolean) => {
+      const base = {
         id: input.approvalId,
         toolCallId: input.toolCallId,
         status,
@@ -204,8 +213,22 @@ export class ApprovalDecisionCoordinator {
         toolName: input.toolName,
         source: input.source,
         ...(input.overwrite ? { overwrite: input.overwrite } : {}),
-      });
-      if (record && record.status !== status) return;
+      };
+      return this.deps.upsertApproval(resetAnswered ? { ...base, resetAnswered } : base);
+    };
+    if (this.deps.projectApproval) {
+      // Table first: it is the decision store. A first-decision-wins refusal returns the existing
+      // row, and the transcript must not be rewritten to contradict it.
+      let record = upsert();
+      if (record && record.status !== status) {
+        // The stored answer disagrees with this one. That is final only while the transcript
+        // agrees; a provider id reused for a NEW question leaves the part unresolved, so the row
+        // is stale and the answer must land — otherwise the turn parks forever on a question the
+        // table says was already answered.
+        if (!isApprovalUnanswered(this.deps.getMessages(), input.approvalId)) return false;
+        record = upsert(true);
+        if (record && record.status !== status) return false;
+      }
       this.deps.projectApproval({
         approvalId: input.approvalId,
         approved: record ? record.status === "approved" : input.approved,
@@ -213,7 +236,7 @@ export class ApprovalDecisionCoordinator {
         decidedAt: record?.updatedAt ?? Date.now(),
         ...(input.overwrite ? { overwrite: input.overwrite } : {}),
       });
-      return;
+      return true;
     }
 
     // Legacy: the channel resolves the time; the table reuses it (one time value for log + memory).
@@ -233,6 +256,7 @@ export class ApprovalDecisionCoordinator {
       updatedAt: decidedAt,
       ...(input.overwrite ? { overwrite: input.overwrite } : {}),
     });
+    return true;
   }
 
   private settle(): void {

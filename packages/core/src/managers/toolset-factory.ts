@@ -51,7 +51,7 @@ export async function buildToolset({ profile, managed }: BuildToolsetOptions): P
   if (profile !== "general" && todoManager) {
     tools[BUILTIN_TOOL_NAMES.todo] = createTodoTool({ todoManager });
   }
-  tools[BUILTIN_TOOL_NAMES.webfetch] = createWebfetchTool({ context });
+  tools[BUILTIN_TOOL_NAMES.webfetch] = createWebfetchTool({ context, usage: managed.usage });
   tools[BUILTIN_TOOL_NAMES.websearch] = createWebsearchTool({ context });
 
   if (profile === "general") {

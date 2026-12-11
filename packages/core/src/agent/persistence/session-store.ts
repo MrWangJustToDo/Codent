@@ -454,7 +454,20 @@ export class SessionStore {
     // Refuse a log another process is writing (see `throwIfLockedByAnotherProcess`): deleting it
     // would make that writer recreate the file from its own delta, resurrecting the conversation
     // as a truncated transcript.
-    await throwIfLockedByAnotherProcess(this.env, id);
+    //
+    // A refusal here (or a failed removal below) must NOT leave a tombstone: the session SURVIVES,
+    // and the tombstone is process-permanent — leaving it behind made a session that still exists
+    // on disk unreadable AND unwritable for the rest of the process (later saves are refused
+    // silently, with no `session:save-error`, because it is a rejection rather than a write
+    // failure). The lock case matters as much as the removal one: `deleteSession` pre-marks the id
+    // to close the adopt window before tearing the agent down, and the lock can be taken by another
+    // process in that gap — so this method, not its caller, owns the rollback for both.
+    try {
+      await throwIfLockedByAnotherProcess(this.env, id);
+    } catch (error) {
+      this.unmarkDeleting(id);
+      throw error;
+    }
     const logPath = this.getLogPath(id);
     const key = this.getLogKey(id);
     // Mark before waiting: a save queued after this point must not restart the session. An
@@ -464,14 +477,24 @@ export class SessionStore {
     const pending = sessionSaveLocks.get(key);
     if (pending) await pending;
     sessionSaveLocks.delete(key);
+    let removed = false;
+    if (await this.fs.exists(logPath)) {
+      try {
+        await this.fs.remove(logPath);
+      } catch (error) {
+        // Same rollback as the lock refusal above: the session still exists, so a process-permanent
+        // tombstone would make it silently read-only. Let the caller report the failure. The memo
+        // maps are cleared only after the file is gone (below), so the surviving session keeps the
+        // delta/status bookkeeping its next append needs.
+        this.unmarkDeleting(id);
+        throw error;
+      }
+      removed = true;
+    }
+    // The session is gone (or never had a file): drop the per-session memo state with it.
     this.lastSaved.delete(id);
     this.statusStamps.delete(id);
     this.tailTerminated.delete(id);
-    let removed = false;
-    if (await this.fs.exists(logPath)) {
-      await this.fs.remove(logPath);
-      removed = true;
-    }
     return removed;
   }
 
