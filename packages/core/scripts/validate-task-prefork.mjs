@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- one pre-fork suite driving ONE real coordinator + middleware fixture: queue admission, the rolling window, discard/abort, background detach, and the paused-invocation case all inspect the same ledger, so splitting would duplicate that fixture and make the sections order-dependent. */
 /**
  * Validates the task pre-fork coordinator (rolling-window parallel spawning).
  *

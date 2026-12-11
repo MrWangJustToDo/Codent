@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- one state-machine suite driving ONE real AgentManager/ManagedAgent fixture: axes vs projection, run-start/abort, restore, compaction leases, and the log projection are assertions over the same fixture, so splitting would duplicate it and make the sections order-dependent. (Same shape as validate-run-stream-recovery.mjs.) */
 /**
  * Regression gate for `ManagedAgent` state-writer bugs found in the core review.
  *
