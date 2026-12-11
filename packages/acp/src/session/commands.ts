@@ -322,6 +322,7 @@ async function dispatchModelsCommand(
       ? encodeModelChoice(intent.entryIndex, intent.model)
       : resolveBareModel(intent.model, read);
 
+  const beforeEffort = session.getSnapshot().reasoningEffort;
   let applied: ModelSwitchOutcome;
   try {
     applied = await applyModel({ session, acpId: session.id }, value, read, currentEntryIndex);
@@ -332,7 +333,14 @@ async function dispatchModelsCommand(
   const switched = applied.snapshot.model ?? intent.model;
   const entry = applied.entryIndex !== undefined ? { entryIndex: applied.entryIndex } : {};
   if (intent.effort === undefined && intent.clearEffort !== true) {
-    return { handled: true, message: `Switched to ${switched}`, ...entry };
+    // Core drops an explicit depth the new model does not offer ("model + depth is ONE decision"), and
+    // the reply must say so: "Switched to X" alone hid why the answers (and the cost) changed.
+    const depthReset = beforeEffort !== undefined && applied.snapshot.reasoningEffort === undefined;
+    return {
+      handled: true,
+      message: `Switched to ${switched}${depthReset ? " (thinking reset to the model default)" : ""}`,
+      ...entry,
+    };
   }
 
   // Depth goes through the ONE write path (`applyThoughtLevel`) — the same function the

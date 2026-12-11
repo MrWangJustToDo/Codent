@@ -68,7 +68,11 @@ const PATH_KEYS = ["path", "file", "filePath", "file_path", "target"] as const;
 const PATH_LIST_KEYS = ["paths", "files"] as const;
 
 /** Collect absolute file paths a tool call touches, for ACP `locations`. */
-export function toolLocationsFor(input: unknown, rootPath: string): Array<{ path: string; line?: number }> {
+export function toolLocationsFor(
+  name: string,
+  input: unknown,
+  rootPath: string
+): Array<{ path: string; line?: number }> {
   const rec = asRecord(input);
   if (!rec) return [];
   const found: string[] = [];
@@ -83,11 +87,14 @@ export function toolLocationsFor(input: unknown, rootPath: string): Array<{ path
     }
   }
   // ACP's `locations[].line` is what a client uses for "follow-along" (jump to the spot the agent is
-  // working on). It is 1-based on the wire, and the two inputs that carry a position are 0-based:
-  // `read_file`'s `offset` (a line index) and the LSP tools' `line`. Only the primary path gets it —
-  // a multi-path input has no single position, and inventing one would point somewhere wrong.
-  const line =
-    typeof rec.offset === "number" || typeof rec.line === "number" ? Number(rec.offset ?? rec.line) + 1 : undefined;
+  // working on), and it is 1-based on the wire. Only the primary path gets it — a multi-path input has
+  // no single position, and inventing one would point somewhere wrong.
+  //
+  // The two inputs that carry a position use DIFFERENT bases: the LSP contract's `line` is already
+  // 1-based, while `read_file.offset` is a 0-based line index. `offset` is also the PAGINATION field of
+  // `glob` / `grep` / `list_file`, so treating it as a line sent the client to a line those tools never
+  // looked at — common enough once paging became the documented contract.
+  const line = lineFor(name, rec);
   const paths = [...new Set(found)];
   return paths.map((p, index) => ({
     path: toWirePath(p, rootPath),
@@ -95,9 +102,19 @@ export function toolLocationsFor(input: unknown, rootPath: string): Array<{ path
   }));
 }
 
+function lineFor(name: string, rec: Record<string, unknown>): number | undefined {
+  // The LSP input contract is 1-based (`POSITION_PROPERTIES`), so its `line` goes out unchanged.
+  if (typeof rec.line === "number" && Number.isFinite(rec.line)) return rec.line;
+  // `offset` is a LINE index only for `read_file`; every other tool that has it paginates RESULTS.
+  if (name === BUILTIN_TOOL_NAMES.readFile && typeof rec.offset === "number" && Number.isFinite(rec.offset)) {
+    return rec.offset + 1;
+  }
+  return undefined;
+}
+
 /** Human-readable title for a tool call: `Verb <path>` when a path is known. */
 export function toolTitleFor(name: string, input: unknown): string {
-  const path = toolLocationsFor(input, "")[0]?.path; // rootPath "" keeps it as given for the title
+  const path = toolLocationsFor(name, input, "")[0]?.path; // rootPath "" keeps it as given for the title
   const verb = TITLE_VERBS[name] ?? name.replace(/_/g, " ");
   if (path) return `${verb} ${path}`;
   return verb.charAt(0).toUpperCase() + verb.slice(1);
@@ -244,7 +261,7 @@ export function toolCallInfo(
   return {
     title: toolTitleOf(name, input, output),
     kind: toolKindFor(name, lookup),
-    locations: toolLocationsFor(input, rootPath),
+    locations: toolLocationsFor(name, input, rootPath),
     ...(input !== undefined ? { rawInput: input } : {}),
     ...(content ? { content } : {}),
   };

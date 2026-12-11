@@ -21,7 +21,7 @@
  * Run: pnpm --filter @codent/acp run validate:acp:projection
  */
 
-import { formatCompactionSummaryContent } from "@codent/core";
+import { BUILTIN_TOOL_NAMES, formatCompactionSummaryContent } from "@codent/core";
 
 import { sessionConfigOptions, toolLocationsFor } from "../dist/index.mjs";
 
@@ -457,25 +457,34 @@ const compactKey = "compact:agent_1";
 {
   check(
     "read_file's 0-based offset becomes a 1-based line",
-    JSON.stringify(toolLocationsFor({ path: "src/a.ts", offset: 10 }, "/ws")) ===
+    JSON.stringify(toolLocationsFor(BUILTIN_TOOL_NAMES.readFile, { path: "src/a.ts", offset: 10 }, "/ws")) ===
       JSON.stringify([{ path: "/ws/src/a.ts", line: 11 }]),
-    JSON.stringify(toolLocationsFor({ path: "src/a.ts", offset: 10 }, "/ws"))
+    JSON.stringify(toolLocationsFor(BUILTIN_TOOL_NAMES.readFile, { path: "src/a.ts", offset: 10 }, "/ws"))
   );
   check(
-    "an LSP tool's 0-based line too",
-    JSON.stringify(toolLocationsFor({ path: "src/a.ts", line: 3 }, "/ws")) ===
-      JSON.stringify([{ path: "/ws/src/a.ts", line: 4 }]),
-    JSON.stringify(toolLocationsFor({ path: "src/a.ts", line: 3 }, "/ws"))
+    "an LSP tool's `line` is already 1-based, so it passes through",
+    JSON.stringify(toolLocationsFor(BUILTIN_TOOL_NAMES.lspDefinition, { path: "src/a.ts", line: 3 }, "/ws")) ===
+      JSON.stringify([{ path: "/ws/src/a.ts", line: 3 }]),
+    JSON.stringify(toolLocationsFor(BUILTIN_TOOL_NAMES.lspDefinition, { path: "src/a.ts", line: 3 }, "/ws"))
+  );
+  check(
+    "a paginated offset is NOT a line (glob/grep/list_file paginate results)",
+    JSON.stringify(toolLocationsFor(BUILTIN_TOOL_NAMES.glob, { path: "src", offset: 40 }, "/ws")) ===
+      JSON.stringify([{ path: "/ws/src" }])
   );
   check(
     "no position ⇒ no line (a fabricated one would jump somewhere wrong)",
-    JSON.stringify(toolLocationsFor({ path: "src/a.ts" }, "/ws")) === JSON.stringify([{ path: "/ws/src/a.ts" }])
+    JSON.stringify(toolLocationsFor(BUILTIN_TOOL_NAMES.readFile, { path: "src/a.ts" }, "/ws")) ===
+      JSON.stringify([{ path: "/ws/src/a.ts" }])
   );
   check(
     "a multi-path input attaches the line only to the primary path",
-    JSON.stringify(toolLocationsFor({ path: "src/a.ts", paths: ["src/b.ts"], offset: 0 }, "/ws")) ===
-      JSON.stringify([{ path: "/ws/src/a.ts", line: 1 }, { path: "/ws/src/b.ts" }]),
-    JSON.stringify(toolLocationsFor({ path: "src/a.ts", paths: ["src/b.ts"], offset: 0 }, "/ws"))
+    JSON.stringify(
+      toolLocationsFor(BUILTIN_TOOL_NAMES.readFile, { path: "src/a.ts", paths: ["src/b.ts"], offset: 0 }, "/ws")
+    ) === JSON.stringify([{ path: "/ws/src/a.ts", line: 1 }, { path: "/ws/src/b.ts" }]),
+    JSON.stringify(
+      toolLocationsFor(BUILTIN_TOOL_NAMES.readFile, { path: "src/a.ts", paths: ["src/b.ts"], offset: 0 }, "/ws")
+    )
   );
 }
 

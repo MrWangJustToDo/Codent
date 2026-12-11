@@ -141,6 +141,29 @@ assert.equal(
 const listFile = core.computeToolDisplay("list_file", { count: 3, entries: [{ name: "a.ts", type: "file" }] });
 assert.equal(listFile?.summary, "3 entries", `list_file summary (${listFile?.summary})`);
 
+// The row header must agree with the body it sits above: both report the true total when the search
+// saw everything, and an empty page past the end is not "no matches".
+{
+  assert.equal(core.computeToolDisplay("grep", { matches: [], offset: 40, totalKnown: 12 })?.summary, "12 matches");
+  assert.equal(core.computeToolDisplay("glob", { files: [], offset: 40, totalKnown: 3 })?.summary, "3 files");
+  assert.equal(
+    core.computeToolDisplay("list_file", {
+      count: 1,
+      totalEntries: 100,
+      entries: [{ name: "a", type: "file" }],
+    })?.summary,
+    "100 entries"
+  );
+  assert.equal(
+    core.computeToolDisplay("list_file", {
+      count: 1,
+      totalEntries: 1,
+      entries: [{ name: "a", type: "file" }],
+    })?.summary,
+    "1 entry"
+  );
+}
+
 // --- paginated searches: an empty page is not "nothing matched" ----------------
 // The tools report `totalKnown` only when the search saw every result; without it the formatter must
 // keep the plain "nothing found" wording, because an unknown total cannot be asserted.

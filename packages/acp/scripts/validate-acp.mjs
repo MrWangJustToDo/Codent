@@ -114,7 +114,7 @@ check("kind: unknown tool → other", toolKindFor("mystery") === "other");
 
 check(
   "locations resolve relative path against root",
-  JSON.stringify(toolLocationsFor({ path: "src/a.ts" }, "/ws")) === JSON.stringify([{ path: "/ws/src/a.ts" }])
+  toolLocationsFor("read_file", { path: "a.ts" }, "/ws")[0]?.path === "/ws/a.ts"
 );
 check("title includes the path", toolTitleFor("read_file", { path: "src/a.ts" }).includes("src/a.ts"));
 

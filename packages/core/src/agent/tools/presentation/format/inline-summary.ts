@@ -64,14 +64,16 @@ export function getInlineSummary(part: ToolCallPart, toolName: string): string |
       if (totalLines !== undefined) return `${totalLines} lines`;
       if (output.type === "directory") {
         const totalEntries = output.totalEntries as number | undefined;
-        return totalEntries !== undefined ? `${totalEntries} entries` : null;
+        return totalEntries !== undefined ? `${totalEntries} ${totalEntries === 1 ? "entry" : "entries"}` : null;
       }
       if (output.type === "image" || output.type === "pdf") return output.type as string;
       return null;
     }
     case BUILTIN_TOOL_NAMES.listFile: {
-      const count = output.count as number | undefined;
-      return count !== undefined ? `${count} entries` : null;
+      // The BODY reports the directory total; the summary must not contradict it with the page size
+      // ("1 entries" beside "100 entries: … and 95 more").
+      const total = (output.totalEntries as number | undefined) ?? (output.count as number | undefined);
+      return total !== undefined ? `${total} ${total === 1 ? "entry" : "entries"}` : null;
     }
     case BUILTIN_TOOL_NAMES.grep: {
       const matches = output.matches as Array<{ kind?: string }> | undefined;
@@ -79,12 +81,16 @@ export function getInlineSummary(part: ToolCallPart, toolName: string): string |
       // Context rows are display-only; counting them made a single hit with `context: 3` read as
       // "7 matches" (see `grep-matches.ts`, the one rule).
       const hits = countGrepMatches(matches);
-      return hits === 0 ? "no matches" : `${hits} match${hits !== 1 ? "es" : ""}`;
+      // The true total when the search saw everything, so an empty page past the end reads
+      // "12 matches" — the body says "page past the end" — instead of the contradicting "no matches".
+      const total = (output.totalKnown as number | undefined) ?? hits;
+      return total === 0 ? "no matches" : `${total} match${total !== 1 ? "es" : ""}`;
     }
     case BUILTIN_TOOL_NAMES.glob: {
       const files = output.files as string[] | undefined;
       if (!files) return null;
-      return files.length === 0 ? "no files" : `${files.length} file${files.length !== 1 ? "s" : ""}`;
+      const total = (output.totalKnown as number | undefined) ?? files.length;
+      return total === 0 ? "no files" : `${total} file${total !== 1 ? "s" : ""}`;
     }
     case BUILTIN_TOOL_NAMES.writeFile:
       return output.created ? "created" : "updated";
@@ -141,7 +147,7 @@ export function getInlineSummary(part: ToolCallPart, toolName: string): string |
     }
     case BUILTIN_TOOL_NAMES.tree: {
       const totalEntries = output.totalEntries as number | undefined;
-      if (totalEntries !== undefined) return `${totalEntries} entries`;
+      if (totalEntries !== undefined) return `${totalEntries} ${totalEntries === 1 ? "entry" : "entries"}`;
       return null;
     }
 
