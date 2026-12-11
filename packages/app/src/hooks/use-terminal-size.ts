@@ -2,6 +2,8 @@ import { useStdout } from "ink";
 import { debounce } from "lodash-es";
 import { useLayoutEffect, useState } from "react";
 
+import { useSize } from "./use-size";
+
 const TERMINAL_PADDING_X = 4;
 
 const getValidSize = (size: number): number => {
@@ -19,16 +21,16 @@ export const getSize = (stdout: NodeJS.WriteStream) => {
   };
 };
 
-export function useTerminalSize(): { columns: number; rows: number } {
+export function useTerminalSize() {
   const { stdout } = useStdout();
 
-  const [size, setSize] = useState(() => getSize(stdout));
+  useState(() => useSize.getActions().setState(stdout));
 
   useLayoutEffect(() => {
     if (!stdout) return;
 
     function updateSize() {
-      setSize(getSize(stdout));
+      useSize.getActions().setState(getSize(stdout));
     }
 
     updateSize();
@@ -42,6 +44,4 @@ export function useTerminalSize(): { columns: number; rows: number } {
       stdout.off("resize", debounceUpdateSize);
     };
   }, [stdout]);
-
-  return { columns: size.columns, rows: size.rows };
 }

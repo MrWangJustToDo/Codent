@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { createState } from "reactivity-store";
 
 import { getSize, useTerminalSize } from "./use-terminal-size.js";
@@ -9,16 +8,7 @@ export const useSize = createState(
   }),
   {
     withActions: (s) => {
-      const useInitTerminalSize = () => {
-        const { columns, rows } = useTerminalSize();
-
-        useEffect(() => {
-          s.state.screenWidth = columns;
-          s.state.screenHeight = rows;
-        }, [columns, rows]);
-
-        return { columns, rows };
-      };
+      const useInitTerminalSize = useTerminalSize;
 
       const init = () => {
         if (typeof process !== "undefined") {
@@ -28,7 +18,13 @@ export const useSize = createState(
         }
       };
 
+      const setState = (state: { columns: number; rows: number }) => {
+        s.state.screenWidth = state.columns;
+        s.state.screenHeight = state.rows;
+      };
+
       return {
+        setState,
         useInitTerminalSize,
         init,
       };
