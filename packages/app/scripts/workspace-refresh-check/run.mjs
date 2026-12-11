@@ -29,6 +29,14 @@
  * Driven by `validate-workspace-refresh-check.mjs`, which bundles this file's imports into one graph
  * and gates the ~40s run behind `WATCH_WORKSPACE_REFRESH=1`.
  */
+// MUST stay the first import. The terminal renderer captures `CI` / `CONTINUOUS_INTEGRATION` at
+// module load and, when set, writes every frame WITHOUT the erase/repaint sequences — which is what
+// sections 2b and 8 reconstruct rows from. GitHub Actions exports `CI=true`, so without this the
+// state assertions still pass and every frame read comes back empty (`rows: []`), a failure that
+// looks like broken checks rather than an environment mismatch. Shared with the render smoke rather
+// than copied: one file, one reason.
+import "../render-smoke/neutralize-ci-env.mjs";
+
 import { registerCoreEnv } from "@codent/core";
 import { createElement } from "@my-react/react";
 import { render } from "@my-react/react-terminal";
