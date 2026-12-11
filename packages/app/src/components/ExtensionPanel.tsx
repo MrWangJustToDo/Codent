@@ -75,14 +75,16 @@ const ExtensionPanelList = ({
   return (
     <Box flexDirection="column" paddingX={1} paddingY={1}>
       <Box marginBottom={1}>
-        <Text bold color={COLORS.primary}>
-          Extensions
+        <Text wrap="truncate-middle">
+          <Text bold color={COLORS.primary}>
+            Extensions
+          </Text>
+          <Text dimColor>
+            {" "}
+            ({enabledCount}/{infos.length} enabled)
+          </Text>
+          <Text dimColor> {listNavHint("toggle")}</Text>
         </Text>
-        <Text dimColor>
-          {" "}
-          ({enabledCount}/{infos.length} enabled)
-        </Text>
-        <Text dimColor> {listNavHint("toggle")}</Text>
       </Box>
       {infos.map((info, i) => {
         const isSelected = i === selectedIndex;
@@ -132,7 +134,7 @@ const ExtensionPanelList = ({
             {truncateText(error, 100, { marker: "…" })}
           </Text>
         ) : null}
-        <Text color={COLORS.muted} dimColor>
+        <Text color={COLORS.muted} wrap="truncate" dimColor>
           {pressEscToReturnHint()}
         </Text>
       </Box>
