@@ -37,7 +37,7 @@ import { formatHookNote, hookApplies } from "./payload.js";
 import { executeHook, gateReason, logFailure } from "./run-hook.js";
 import { HookRunStats } from "./run-stats.js";
 import { registerHooksCommand } from "./status-command.js";
-import { hookFailurePolicy, hookInjection } from "./types.js";
+import { hookFailurePolicy, hookInjection, HOOK_GATE_BUDGET_MS } from "./types.js";
 
 import type { HooksConfig } from "./config.js";
 import type { ContextSink } from "./hook-notes.js";
@@ -291,8 +291,17 @@ function registerGates(
     const { toolName, args } = before.payload;
     const sessionId = before.payload.sessionId ?? ctx.sessionId ?? undefined;
     const matchInput = { toolName, args, rootPath: deps.env.rootPath, path: deps.path };
+    // All gates share ONE interceptor, so the bus measures their total against the 60 s chain budget.
+    // Stop before that: an exhausted budget becomes this gate's own refusal (naming the budget)
+    // instead of a bus timeout that marks `handlerError` and denies a call no hook refused.
+    const startedAt = Date.now();
     for (const hook of gates) {
       if (!hookApplies(hook, matchInput)) continue;
+      if (Date.now() - startedAt >= HOOK_GATE_BUDGET_MS) {
+        before.skip = true;
+        before.reason = `hooks: tool:before budget exhausted after ${Date.now() - startedAt}ms (${gates.length} configured)`;
+        return;
+      }
       const result = await deps.runHook(hook, {
         event: "tool:before",
         cwd: deps.cwd,

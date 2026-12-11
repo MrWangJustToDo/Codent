@@ -94,6 +94,23 @@ function harness() {
 }
 
 // ---------------------------------------------------------------------------
+// 2.5 `begin()` SUPERSEDE: a throwing restore must not strand the phase
+// ---------------------------------------------------------------------------
+// The lease is already gone when the restore throws (`abortActive` ran first), so without the
+// fallback nothing could ever publish `compaction-end`: every later `begin()` returned null and
+// `prepare` was refused, leaving prompts queued forever.
+{
+  const h = harness();
+  const first = h.controller.begin("auto");
+  assert.ok(first, "the first lease is claimed");
+
+  h.throwOnNextEnd(1);
+  assert.throws(() => h.controller.begin("reactive"), /host writer boom/, "the caller still sees the restore failure");
+  assert.equal(h.state.run, "idle", "the fallback published compaction-end (the phase is not wedged)");
+  assert.equal(h.controller.isRunning(), false, "and no lease survives the failed claim");
+}
+
+// ---------------------------------------------------------------------------
 // 3. The healthy path is unchanged (no fallback fires, no duplicate end)
 // ---------------------------------------------------------------------------
 {

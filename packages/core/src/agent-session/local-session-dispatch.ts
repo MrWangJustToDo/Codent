@@ -398,7 +398,12 @@ export async function dispatchLocalAgentSessionCommand(
             sessionId: data.id,
             name: data.name,
             model: data.model,
-            uiMessages: data.uiMessages,
+            // Shallow copy of the outer array: `restoreManagedSession` hands the same array to
+            // `ui.setMessages()`, so returning it raw lets a host that sorts/splices the reply edit
+            // the live transcript (and the next persist writes it to disk). Element objects stay
+            // shared — the snapshot documents the same contract ("read-only by contract"), and
+            // deep-cloning every message per resume would copy the session.
+            uiMessages: [...data.uiMessages],
           },
         };
       }
@@ -441,7 +446,7 @@ export async function dispatchLocalAgentSessionCommand(
                 sessionId: result.sessionId,
                 name: result.name,
                 model: result.model,
-                uiMessages: result.uiMessages,
+                uiMessages: [...result.uiMessages],
               },
             }
           : { ok: false, code: "failed", error: result.error };
@@ -460,7 +465,7 @@ export async function dispatchLocalAgentSessionCommand(
                 sessionId: result.sessionId,
                 name: result.name,
                 model: result.model,
-                uiMessages: result.uiMessages,
+                uiMessages: [...result.uiMessages],
                 ...(result.forkText ? { forkText: result.forkText } : {}),
               },
             }

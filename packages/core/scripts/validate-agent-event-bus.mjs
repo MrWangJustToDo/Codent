@@ -284,6 +284,7 @@ import { AGENT_EVENT_META, CallbackTimeoutError, createAgentEventBus } from "../
   assert.ok(elapsed < 1000, `a hung handler cannot hold the chain (waited ${elapsed}ms)`);
   assert.equal(reported.length, 1, "the timeout is reported once, like a throw");
   assert.match(String(reported[0].error), /did not settle within \d+ms/);
+  assert.equal(reported[0].cause, "timeout", "a timed-out handler is classified as a timeout, not a throw");
 }
 
 {
@@ -352,6 +353,7 @@ import { AGENT_EVENT_META, CallbackTimeoutError, createAgentEventBus } from "../
   assert.equal(event.handlerError, true, "the stop is marked as a handler failure");
   assert.equal(reported.length, 1, "the budget exhaustion is reported once");
   assert.match(String(reported[0].error), /chain exceeded \d+ms/);
+  assert.equal(reported[0].cause, "timeout", "chain-budget exhaustion is a timeout too, not a throw");
 }
 
 // ============================================================================

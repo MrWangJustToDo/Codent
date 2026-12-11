@@ -5,8 +5,17 @@
 import type { ResolvedCoreEnv } from "../../env";
 import type { AgentProfileId } from "../../runtime-types/agent-profile.js";
 
+/**
+ * Log levels, in increasing severity. The runtime list so the union, the `AGENT_LOG_LEVEL` parser, the
+ * diagnostic guard and the entry schema derive from one declaration (they used to be three copies).
+ */
+export const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
+
 /** Log levels */
-export type LogLevel = "debug" | "info" | "warn" | "error";
+export type LogLevel = (typeof LOG_LEVELS)[number];
+
+/** The same list as a membership set (env parsing, diagnostic-level guards). */
+export const LOG_LEVEL_SET: ReadonlySet<string> = new Set(LOG_LEVELS);
 
 /** Log categories for filtering */
 export type LogCategory =

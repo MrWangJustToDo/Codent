@@ -106,6 +106,17 @@ check(
   `files=${JSON.stringify(globResult.files)}`
 );
 
+// `totalKnown` is what lets the summary distinguish "nothing matched" from "past the end of a page".
+// The fallback returned 2 files, so `offset: 5` is an empty page with a 2 total (never "unknown").
+{
+  const pastEnd = await createGlobTool().execute(
+    { pattern: "**/*.ts", path: ".", offset: 5, limit: 2 },
+    { toolCallId: "t-glob-past-end" }
+  );
+  check("glob returns an empty page past the end", pastEnd.files.length === 0, JSON.stringify(pastEnd.files));
+  check("glob reports the true total for that page", pastEnd.totalKnown === 2, JSON.stringify(pastEnd));
+}
+
 const braceGlob = await createGlobTool().execute(
   { pattern: "**/*.{ts,tsx}", path: "." },
   { toolCallId: "t-glob-brace" }
@@ -177,6 +188,17 @@ check(
   grepResult.matches.length > 0,
   `matches=${JSON.stringify(grepResult.matches)}`
 );
+
+{
+  // One match from the fallback, so `offset: 5` is an empty page whose total is 1 (not 0, and not
+  // an unknown the formatter would have to guess at).
+  const pastEnd = await createGrepTool().execute(
+    { pattern: "const x", path: "src", offset: 5, limit: 2 },
+    { toolCallId: "t-grep-past-end" }
+  );
+  check("grep returns an empty page past the end", pastEnd.matches.length === 0, JSON.stringify(pastEnd.matches));
+  check("grep reports the true total for that page", pastEnd.totalKnown === 1, JSON.stringify(pastEnd));
+}
 
 // ---------------------------------------------------------------------------
 // count mode: `path:count` for a directory, a BARE count for a single file

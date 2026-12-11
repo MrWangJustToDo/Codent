@@ -9,6 +9,7 @@
  * so the marker and the implementation cannot drift.
  */
 
+import { LOG_LEVEL_SET } from "../agent-log/types.js";
 import { backgroundWorkKind, backgroundWorkNoun } from "../jobs/background-work.js";
 
 import { eventError } from "./event-error.js";
@@ -324,12 +325,10 @@ const DIAGNOSTIC_CATEGORY: Record<SessionDiagnosticArea, LogCategory> = {
   model: "agent",
 };
 
-const LOG_LEVELS: ReadonlySet<string> = new Set(["debug", "info", "warn", "error"]);
-
 function logSessionDiagnostic(log: AgentLog, event: AgentEvent): void {
   const d = p(event);
   const area = typeof d.area === "string" ? (d.area as SessionDiagnosticArea) : "session";
-  const level = typeof d.level === "string" && LOG_LEVELS.has(d.level) ? (d.level as LogLevel) : "warn";
+  const level = typeof d.level === "string" && LOG_LEVEL_SET.has(d.level) ? (d.level as LogLevel) : "warn";
   const category = DIAGNOSTIC_CATEGORY[area] ?? "system";
   const message = `[${area}] ${typeof d.message === "string" ? d.message : "diag"}`;
   // `details` is a shallow scalar map by type, and it still goes through the same summarizer as

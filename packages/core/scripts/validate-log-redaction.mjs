@@ -30,6 +30,15 @@ const cases = [
   // reached disk while `session_token` was masked.
   ["sessionToken: eyJhbGciOiJIUzI1NiJ9abc", /eyJhbGciOiJIUzI1NiJ9abc/],
   ["clientSecret=plainvalue456", /plainvalue456/],
+  // Bare compound names: the suffix IS the whole key, so the old `[A-Za-z]` prefix requirement made
+  // every one of these unreachable — including the spellings the suffix table explicitly lists.
+  ['{"privateKey":"plainvalue789"}', /plainvalue789/],
+  ['{"accessKey":"plainvalue790"}', /plainvalue790/],
+  ["signingKey: plainvalue791", /plainvalue791/],
+  ["private_key: plainvalue792", /plainvalue792/],
+  // A bare lowercase `token` only matched the KEY table, so a flattened preview that carries the
+  // field as text (`{"token":"…"}`) reached disk unmasked.
+  ['{"token":"plainvalue795"}', /plainvalue795/],
 ];
 for (const [input, leak] of cases) {
   const out = redactSecrets(input);
@@ -40,6 +49,7 @@ for (const [input, leak] of cases) {
 // Non-secrets stay readable.
 assert.equal(redactSecrets("token count: 42"), "token count: 42");
 assert.equal(redactSecrets("read_file src/index.ts"), "read_file src/index.ts");
+assert.equal(redactSecrets('{"inputTokens":5}'), '{"inputTokens":5}', "a token COUNT is not a credential");
 
 const data = redactLogValue({
   apiKey: "secret",
@@ -51,6 +61,13 @@ const data = redactLogValue({
   sessionToken: "secret",
   idToken: "secret",
   APIKey: "secret",
+  // A bare compound name has no prefix letter, so `SENSITIVE_KEY_CAMEL` cannot see it; the suffix
+  // table covers it instead (`(?:^|_)` + `[_-]?` under `/i` matches both `privateKey` and
+  // `private_key`). The two tables must stay in sync.
+  privateKey: "secret",
+  accessKey: "secret",
+  signingKey: "secret",
+  private_key: "secret",
 });
 assert.equal(data.apiKey, "[redacted]");
 assert.equal(data.password, "[redacted]");
@@ -58,12 +75,24 @@ assert.equal(data.nested.access_token, "[redacted]");
 assert.equal(data.sessionToken, "[redacted]", "camelCase token keys are masked");
 assert.equal(data.idToken, "[redacted]");
 assert.equal(data.APIKey, "[redacted]", "an all-caps prefix spelling is masked too");
+assert.equal(data.privateKey, "[redacted]", "a bare compound name is masked by the suffix table");
+assert.equal(data.accessKey, "[redacted]");
+assert.equal(data.signingKey, "[redacted]");
+assert.equal(data.private_key, "[redacted]", "snake_case spellings are covered by the suffix table");
 // …without swallowing ordinary readings of the word.
 assert.equal(redactSecrets("monkey: 3"), "monkey: 3");
 assert.equal(data.nested.ok, "visible");
 assert.equal(data.items[0].secret, "[redacted]");
 assert.equal(data.items[0].name, "item");
 assert.equal(data.text, "Authorization: [redacted]");
+
+// The bridge encodes a large value as `<key>Bytes` + `<key>Preview`, and the seam sees the ENCODED
+// name; the preview text alone carries no key for the free-text rules to match.
+{
+  const preview = redactLogValue({ privateKeyPreview: "hunter2", privateKeyBytes: 7 });
+  assert.equal(preview.privateKeyPreview, "[redacted]", "an encoded preview of a credential field is masked");
+  assert.equal(preview.privateKeyBytes, 7, "…while the byte count stays for diagnostics");
+}
 
 // An Error nested in `data` keeps its diagnostic fields, and its message is still redacted.
 {

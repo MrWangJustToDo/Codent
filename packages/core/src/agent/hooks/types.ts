@@ -98,6 +98,17 @@ export const HOOK_DEFAULT_TIMEOUT_MS = 5_000;
  */
 export const HOOK_GATE_MAX_TIMEOUT_MS = 10_000;
 
+/**
+ * Wall-clock budget for ALL `tool:before` entries of one call.
+ *
+ * They are registered as ONE interceptor, so the bus measures their total against the chain budget
+ * (60 s) while `hookTimeoutMs` only bounds a single command. Six matching gates at the 10 s clamp
+ * would exhaust the chain, and the bus would then fail the call closed while blaming a handler that
+ * never ran. Stopping ourselves at 45 s keeps the verdict ours (a refusal that names the budget) and
+ * leaves 15 s for one last gate plus the other interceptors.
+ */
+export const HOOK_GATE_BUDGET_MS = 45_000;
+
 /** Ceiling for observation-only points (`tool:after`, lifecycle edges). */
 export const HOOK_MAX_TIMEOUT_MS = 30_000;
 

@@ -18,6 +18,7 @@ import { splitStreamingLines } from "./lines.js";
 
 import type { TaskOutput } from "../../../subagent/task-tool.js";
 import type { ReadFileOutput } from "../../builtin/fs/read-file-tool.js";
+import type { AskUserOutput } from "../../builtin/interaction/ask-user-tool.js";
 import type {
   EditFileOutput,
   GetCommandOutput,
@@ -45,8 +46,15 @@ function stripCacheHintLines(lines: string[]): string[] {
 // ============================================================================
 
 function formatListFileOutput(output: ListFileOutput): string {
-  const { entries, count } = output;
-  if (!count || count === 0 || !entries || entries.length === 0) return "Empty directory";
+  const { entries, totalEntries } = output;
+  if (!entries || entries.length === 0) {
+    // "Empty" and "past the end of a paginated listing" are different facts: `offset: 500` on a
+    // 20-entry directory must not read as an empty directory. The total is known here.
+    if (totalEntries > 0) {
+      return `No entries on this page (${totalEntries} total; offset ${output.offset} is past the end)`;
+    }
+    return output.offset > 0 ? `No entries on this page (offset ${output.offset})` : "Empty directory";
+  }
 
   const maxShow = 5;
   const shown = entries.slice(0, maxShow);
@@ -55,11 +63,17 @@ function formatListFileOutput(output: ListFileOutput): string {
     return `  ${e.name}${icon}`;
   });
 
-  if (count > maxShow) {
-    lines.push(`  ... and ${count - maxShow} more`);
+  // Report the TOTAL, not the size of this page: a page of 20 out of 100 entries rendered
+  // "20 entries … and 15 more", which is both a wrong total and an undercount of what remains.
+  // `totalEntries` is absent on old persisted parts, where the page size is the best answer.
+  // `Math.max`: a legacy/inconsistent part whose total is smaller than the page must still show every
+  // row it returned (and the "... more" line) rather than under-reporting a lie.
+  const total = Math.max(totalEntries > 0 ? totalEntries : 0, entries.length);
+  if (total > maxShow) {
+    lines.push(`  ... and ${total - maxShow} more`);
   }
 
-  return `${count} entries:\n${lines.join("\n")}`;
+  return `${total} entries:\n${lines.join("\n")}`;
 }
 
 /** Max width for individual output lines before truncation. */
@@ -186,17 +200,25 @@ function formatGlobOutput(output: GlobOutput): string {
   // `files: []` plus the reason in `content`, and "No files found" would claim the search ran.
   const notice = typeof output.content === "string" ? output.content.trim() : "";
   if ((!files || files.length === 0) && notice) return notice;
-  if (!files || files.length === 0) return "No files found";
+  if (!files || files.length === 0) {
+    // An empty page past the end is not "nothing matched". `totalKnown` is set exactly when the search
+    // saw every result, so the claim is provable rather than a guess at the page size.
+    if (output.totalKnown !== undefined && output.totalKnown > 0) {
+      return `No files on this page (${output.totalKnown} total; offset ${output.offset} is past the end)`;
+    }
+    return "No files found";
+  }
 
+  const total = output.totalKnown ?? files.length;
   const maxShow = 5;
   const shown = files.slice(0, maxShow);
   const lines = shown.map((file) => `  ${file}`);
 
-  if (files.length > maxShow) {
-    lines.push(`  ... and ${files.length - maxShow} more`);
+  if (total > maxShow) {
+    lines.push(`  ... and ${total - maxShow} more`);
   }
 
-  return `${files.length} files found:\n${lines.join("\n")}`;
+  return `${total} files found:\n${lines.join("\n")}`;
 }
 
 function formatGrepOutput(output: GrepOutput): string {
@@ -205,8 +227,15 @@ function formatGrepOutput(output: GrepOutput): string {
   // See {@link formatGlobOutput}: a cancelled search reports a cancel, and only when it has nothing
   // to show — a stopped `grep` certainly is not a `grep` that found nothing.
   if (output.cancelled === true && hits.length === 0) return TOOL_CANCELLED_MESSAGE;
-  if (hits.length === 0) return "No matches found";
+  if (hits.length === 0) {
+    // Same distinction as glob: `totalKnown` makes "past the end of a page" provable.
+    if (output.totalKnown !== undefined && output.totalKnown > 0) {
+      return `No matches on this page (${output.totalKnown} total; offset ${output.offset} is past the end)`;
+    }
+    return "No matches found";
+  }
 
+  const total = output.totalKnown ?? hits.length;
   const maxShow = 5;
   const shown = hits.slice(0, maxShow);
   const lines = shown.map((match) => {
@@ -214,11 +243,11 @@ function formatGrepOutput(output: GrepOutput): string {
     return `  ${match.file}:${line}`;
   });
 
-  if (hits.length > maxShow) {
-    lines.push(`  ... and ${hits.length - maxShow} more matches`);
+  if (total > maxShow) {
+    lines.push(`  ... and ${total - maxShow} more matches`);
   }
 
-  return `${hits.length} matches:\n${lines.join("\n")}`;
+  return `${total} matches:\n${lines.join("\n")}`;
 }
 
 function formatTodoOutput(output: TodoOutput): string {
@@ -230,15 +259,7 @@ function formatTodoOutput(output: TodoOutput): string {
   return `Updated ${stats.total} todos${tag}: ${stats.completed} completed, ${stats.inProgress} in progress, ${stats.pending} pending`;
 }
 
-function formatAskUserOutput(output: {
-  question?: string;
-  answer?: string;
-  hasOptions?: boolean;
-  multiSelect?: boolean;
-  selected?: string[];
-  draft?: string;
-  cancelled?: boolean;
-}): string {
+function formatAskUserOutput(output: AskUserOutput): string {
   const { answer, hasOptions, multiSelect, selected, draft, cancelled } = output;
   // A cancelled question is a terminal ANSWER ("the user declined"), not an empty result: returning
   // "" left the row showing just the question label, indistinguishable from one still awaiting an
@@ -442,16 +463,9 @@ export function formatToolOutput(
         return url ? `${url}\n${preview}` : preview;
       }
       case BUILTIN_TOOL_NAMES.askUser:
-        return formatAskUserOutput(
-          out as {
-            question?: string;
-            answer?: string;
-            hasOptions?: boolean;
-            multiSelect?: boolean;
-            selected?: string[];
-            draft?: string;
-          }
-        );
+        // Assert the tool's own output type, not a hand-written subset: the subset omitted
+        // `cancelled`, so widening the schema (or making a field required) would not fail here.
+        return formatAskUserOutput(out as AskUserOutput);
       default:
         // No generic fallback to output.message (removed in phase 2).
         // An unknown tool with no `present.text` renders nothing here. `toModelOutput` is NOT a

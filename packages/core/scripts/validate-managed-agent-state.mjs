@@ -127,6 +127,8 @@ registerCoreEnv({
 // switch through); asserting it here is what keeps a host from having to remember.
 {
   const manager = new AgentManager();
+  const modeChanges = [];
+  manager.on("mode:change", (event) => modeChanges.push(event.payload));
   const levelAgent = await manager.createManagedAgent({ name: "effort-reset", model: "deep-model" });
 
   const reasoning = {
@@ -137,6 +139,7 @@ registerCoreEnv({
   levelAgent.setModel({ model: "deep-model", modelInfo: reasoning });
   levelAgent.setReasoningEffort("high");
   assert.equal(levelAgent.getReasoningEffort(), "high", "an explicit level is recorded");
+  modeChanges.length = 0;
 
   // A model that does NOT advertise levels: the explicit level must be dropped.
   levelAgent.setModel({
@@ -148,10 +151,15 @@ registerCoreEnv({
     undefined,
     "an explicit level does not survive a switch to a model without thinking depth"
   );
+  // …and the DROP is the only append-only record of it: `setReasoningEffort` cannot emit it later,
+  // because it compares against the value `setModel` already cleared.
+  assert.equal(modeChanges.length, 1, "the dropped depth is ONE `mode:change` row");
+  assert.equal(modeChanges[0].field, "effort");
 
   // A level the new model DOES advertise is kept — the reset is not a blanket clear.
   levelAgent.setModel({ model: "deep-model", modelInfo: reasoning });
   levelAgent.setReasoningEffort("low");
+  modeChanges.length = 0;
   levelAgent.setModel({
     model: "other-reasoning",
     modelInfo: {
@@ -161,6 +169,7 @@ registerCoreEnv({
     },
   });
   assert.equal(levelAgent.getReasoningEffort(), "low", "a level the new model advertises is preserved");
+  assert.equal(modeChanges.length, 0, "a preserved level emits no row");
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +552,30 @@ registerCoreEnv({
   agent.statusController.onRunStart();
   assert.equal(agent.getError(), "", "a new run clears it even when the previous status was aborted");
   assert.equal(agent.getStatus(), "aborted", "…without rewriting the verdict");
+}
+
+// ---------------------------------------------------------------------------
+// 6d. A run start INSIDE a compaction keeps the fault text (the projection lies)
+//
+// `run: compacting` + `outcome: error` PROJECTS `error`, so the old projection read fell through,
+// cleared the text, and then had `prepare` refused — `outcome: error` with no message, the same
+// two-conclusions shape `restoreStatusFor` guards by reading the run axis.
+// ---------------------------------------------------------------------------
+{
+  const manager = new AgentManager();
+  const agent = await manager.createManagedAgent({ name: "run-start-in-compaction", model: "test-model" });
+
+  const lease = agent.compactions.begin("reactive");
+  assert.ok(lease, "the reactive lease is claimed");
+  agent.transitionStatus({ type: "fail", error: "summarizer failed" });
+  assert.equal(agent.getAgentState().run, "compacting", "fixture: the lease owns the run axis");
+  assert.equal(agent.getStatus(), "error", "fixture: the projection is the verdict, not `compacting`");
+
+  agent.statusController.onRunStart();
+  assert.equal(agent.getError(), "summarizer failed", "the fault survives: `prepare` is going to be refused");
+  assert.equal(agent.getAgentState().run, "compacting", "the lease keeps the phase");
+  assert.equal(agent.getAgentState().outcome, "error", "…and its verdict");
+  agent.compactions.release(lease);
 }
 
 // ---------------------------------------------------------------------------

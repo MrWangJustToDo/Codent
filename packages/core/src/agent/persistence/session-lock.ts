@@ -410,10 +410,15 @@ export class SessionLock {
     // file back AFTER the `remove` below, resurrecting a lock this process just gave up.
     await this.beatInFlight?.catch(() => undefined);
     try {
-      const held = await this.inspect(target);
+      // Read the three-state lock, not `inspect()`. `inspect` folds `unreadable` into `null`, and
+      // treating that as "nobody holds it" let release() delete a lock another process had just taken
+      // over — the exact opposite of `throwIfLockedByAnotherProcess`, which refuses on the same
+      // evidence. Two writers appending one transcript is the failure this lock exists to prevent.
+      const fresh = await readFreshLock(this.env, target);
+      if (fresh.state === "unreadable") return;
       // Only delete our own file: a takeover (stale lock claimed by another process) must not be
       // undone by the previous owner's teardown.
-      if (held && held.owner !== this.owner) return;
+      if (fresh.state === "held" && fresh.record.owner !== this.owner) return;
       await this.env.fs.remove(sessionLockPath(target));
     } catch {
       // Best-effort: the TTL expires it.

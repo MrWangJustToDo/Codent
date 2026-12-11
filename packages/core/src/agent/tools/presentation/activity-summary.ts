@@ -2,6 +2,7 @@ import { isInterruptedToolOutput } from "../../../runtime-types/tool-truncation.
 import { compareCodeUnits } from "../../../utils/code-unit-order.js";
 import { parseToolInput } from "../../../utils/parse-tool-arguments.js";
 import { toPosixPath } from "../../../utils/posix-path.js";
+import { safe } from "../../../utils/safe-call.js";
 import { truncateText } from "../../../utils/text-truncation.js";
 import { BUILTIN_TOOL_NAMES, isBuiltinToolName } from "../catalog/tool-names.js";
 
@@ -265,9 +266,12 @@ export function extractActivityLabelInfo(
   // has no descriptor functions, so it reads the label the owner already rendered.
   const payloadLabel = (part as { display?: ToolDisplayPayload }).display?.label;
   if (payloadLabel) return { text: shortenLabel(payloadLabel), tier: TIER_CURATED };
-  const curated = resolve(part.name)?.label;
+  // `resolve` and the extension-supplied `label` are both third-party code: a throw here used to
+  // take the whole compact activity row down (not a single line), because this runs over every
+  // folded row while `compute-display` wraps the same calls in `safe()`. Same helper now.
+  const curated = safe(() => resolve(part.name)?.label);
   if (curated) {
-    const text = curated(input);
+    const text = safe(() => curated(input));
     if (text) return { text: shortenLabel(text), tier: TIER_CURATED };
   }
 

@@ -10,7 +10,7 @@ import { createAgentEventBus } from "../agent/agent-event-bus";
 import { handlerFailureKey } from "../utils/contained-report.js";
 import { errorMessage } from "../utils/errors.js";
 
-import type { AgentEventListener, AgentEventBus, AgentEventType } from "../agent/agent-event-bus";
+import type { AgentEventListener, AgentEventBus, AgentEventType, HandlerFailureInfo } from "../agent/agent-event-bus";
 
 export interface AgentEventBusScopeDeps {
   /**
@@ -78,13 +78,7 @@ export class AgentEventBusScope {
    * policy table (and could land on an arbitrary agent's file). The event carries the owning agent
    * id, so the bridge resolves the same log the direct write used to pick.
    */
-  private reportHandlerError(info: {
-    pattern: string;
-    event: string;
-    scopeId: string;
-    error: unknown;
-    kind?: "interceptor" | "observer";
-  }): void {
+  private reportHandlerError(info: HandlerFailureInfo): void {
     if (this.reportingHandlerError) return;
     const ownerId = this.deps.resolveLogOwner(info.scopeId);
     // SEMANTIC parent, which is not always the bus parent: `of()` roots a child whose parent scope is
@@ -126,6 +120,7 @@ export class AgentEventBusScope {
           pattern: info.pattern,
           event: info.event,
           kind: info.kind ?? "interceptor",
+          ...(info.cause ? { cause: info.cause } : {}),
           error: errorMessage(info.error),
         },
         // Identity has two halves: `agentId` comes from the meta override and the PARENT from the

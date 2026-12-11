@@ -88,6 +88,7 @@ export async function getDefaultSkillDirs(env?: ResolvedCoreEnv): Promise<SkillD
  * Agent registry + lifecycle owner. It supports multiple live roots (the server catalog relies
  * on that); a UI runtime conventionally binds one root, but that is a host convention, not an
  * invariant enforced here.
+ * @deprecated Use {@link CodentAgent}; this class is the ambient compatibility surface.
  */
 export class AgentManager {
   /** Live agents + tree queries. */

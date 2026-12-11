@@ -337,6 +337,11 @@ export type AgentEventPayloads = {
     event: string;
     /** Which dispatch mode failed. */
     kind: "interceptor" | "observer";
+    /**
+     * Why it stopped: `throw` (contained, the dispatch continued) or `timeout` (the chain was cut
+     * and an approval-gated call is refused fail-closed). Absent for older producers = `throw`.
+     */
+    cause?: "throw" | "timeout";
     error?: string;
   };
   /**

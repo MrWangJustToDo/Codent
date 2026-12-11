@@ -12,9 +12,9 @@
  * logging configuration.
  */
 
-import type { LogLevel } from "./types.js";
+import { LOG_LEVEL_SET } from "./types.js";
 
-const LEVELS: ReadonlySet<string> = new Set(["debug", "info", "warn", "error"]);
+import type { LogLevel } from "./types.js";
 
 let cachedRaw: string | undefined;
 let cachedLevel: LogLevel | undefined;
@@ -36,7 +36,7 @@ export function configuredLogLevel(): LogLevel | undefined {
   // valid parsed level made the knob immutable for the rest of the process after the first read.
   if (raw === cachedRaw) return cachedLevel;
   cachedRaw = raw;
-  if (LEVELS.has(raw)) {
+  if (LOG_LEVEL_SET.has(raw)) {
     cachedLevel = raw as LogLevel;
     return cachedLevel;
   }

@@ -633,6 +633,27 @@ console.log("approval request + resolution bridged: OK");
       match: /interceptor threw.*tool:before:\*/,
     },
     {
+      label: "agent:event-handler-error (timeout)",
+      // A timeout is a different verdict from a throw: the chain was cut and the call was refused.
+      // A distinct `event` value keeps the stateful suppression from hiding it behind the case above.
+      emit: () =>
+        bus.emit(
+          "agent:event-handler-error",
+          {
+            pattern: "tool:before:*",
+            event: "tool:before:run_command",
+            kind: "interceptor",
+            cause: "timeout",
+            error: "did not settle",
+          },
+          { agentId: "agent-1" }
+        ),
+      event: "agent:event-handler-error",
+      level: "warn",
+      category: "hooks",
+      match: /interceptor timed out.*fail-closed/,
+    },
+    {
       label: "turn:summary (paused)",
       emit: () => bus.emit("turn:summary", { paused: true, phases: 1, toolCalls: 0 }, { agentId: "agent-1" }),
       event: "turn:summary",
@@ -922,7 +943,7 @@ console.log("approval request + resolution bridged: OK");
   before = (await rowsFor("agent:thinking")).length;
   bus.emit("agent:thinking", { iteration: 7, model: "deepseek/deepseek-v4.1-flash" }, { agentId: "agent-1" });
   await waitFor(rowsFor.bind(null, "agent:thinking"), (rows) => rows.length > before);
-  assert.match((await rowsFor("agent:thinking")).at(-1).message, /\[iter 7\].*deepseek/);
+  assert.match((await rowsFor("agent:thinking")).at(-1).message, /\[turn 7\].*deepseek/);
 
   // A delegated run's billing is visible on the only row it can appear on.
   before = (await rowsFor("subagent:completed")).length;

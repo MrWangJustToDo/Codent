@@ -135,6 +135,14 @@ const read = (env, input) => tool.execute(input, { toolCallId: "t", context: { c
   );
   assert.match(out.content, /\[content truncated for context limit\]/, "the cut window says so");
   assert.equal(out.truncated, true);
+  {
+    // The summary must name the last line the page RETURNED, not the last line of the requested
+    // window: claiming line 2000 of a page that stopped at ~936 sends the model past real content.
+    const bodyLines = out.content
+      .split("\n")
+      .filter((line) => line.length > 0 && !line.includes("content truncated")).length;
+    assert.equal(out.endLine, out.startLine + bodyLines - 1, "endLine names the last rendered line");
+  }
   console.log(`ok  multi-window file streamed in ${log.rangeRequests.length} bounded reads`);
 }
 
@@ -508,6 +516,11 @@ const read = (env, input) => tool.execute(input, { toolCallId: "t", context: { c
     const out = await execute(createReadFileTool({ usage: usageFor(900) }), env, { path: "cjk.txt" });
     assert.equal(out.type, "text");
     assert.equal(out.truncated, true, "a 1000-character CJK file exceeds an ~80-token budget");
+    // The budget cut lands inside line 1, so the page is exactly that one partial line. Reporting
+    // `startLine + limit - 1` claimed lines that were never returned; reporting `bodyLines - 1`
+    // produced the other off-by-one (`lines 1-0 of 1`).
+    assert.equal(out.startLine, 1);
+    assert.equal(out.endLine, 1, "the summary describes the partial line it actually returned");
     const kept = out.content.slice(0, out.content.indexOf(marker));
     const text = kept.replace(/^\d+: /gm, "").replace(/\n/g, "");
     assert.equal(
@@ -527,6 +540,18 @@ const read = (env, input) => tool.execute(input, { toolCallId: "t", context: { c
       "a budget that cannot fit the marker throws instead of returning marker-only content"
     );
   }
+  // The same guarantee for a multi-line body cut by the per-turn budget: the notice is appended as
+  // "\n" + text, and counting that separator made `endLine` one past the last returned line.
+  {
+    const { env } = makeEnv({ content: "abcdefghij\n".repeat(200).trimEnd() });
+    const out = await execute(createReadFileTool({ usage: usageFor(900) }), env, { path: "many.txt" });
+    const bodyLines = out.content
+      .split("\n")
+      .filter((line) => line.length > 0 && !line.includes("content truncated")).length;
+    assert.equal(out.truncated, true, "the budget cuts the window");
+    assert.equal(out.endLine, out.startLine + bodyLines - 1, "endLine names the last rendered line");
+  }
+
   console.log("ok  the per-turn budget is in estimator char units");
 }
 

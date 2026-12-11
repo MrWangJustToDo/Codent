@@ -130,7 +130,16 @@ export class CompactionController {
       const previousKind = this.active.lease.kind;
       const { previousStatus } = this.active;
       this.abortActive(`superseded-by-${kind}`);
-      this.restoreStatusFor(previousKind, previousStatus);
+      try {
+        this.restoreStatusFor(previousKind, previousStatus);
+      } catch (error) {
+        // The lease is already gone, so a throwing restore would leave the run axis in `compacting`
+        // with NO owner able to publish `compaction-end`: every later `begin()` is refused by the
+        // state machine and every prompt queues forever. `abortAndRestore` rethrows without this
+        // fallback, which is why the supersede path cannot just reuse it.
+        this.forceEndCompaction();
+        throw error;
+      }
     }
 
     const controller = kind === "manual" ? new AbortController() : undefined;

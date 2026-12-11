@@ -230,15 +230,22 @@ export class AgentStatusController {
 
   onRunStart(): void {
     this.deps.setFinishReason?.(null);
-    // Clear BEFORE the aborted/compacting early-return: those statuses still begin a new run, and
-    // leaving the previous run's message here made the next `running` carry a stale failure (the
-    // text has one owner, the run coordinator, and only a new run may clear it).
+    // Gate on the AXIS, not the projection. A compaction that recorded `outcome: error` still owns
+    // `run: "compacting"` while projecting `error`, so the old projection read fell through, cleared
+    // the fault text, and then had `prepare` refused — `outcome: error` with no message, the same
+    // two-conclusions shape `restoreStatusFor` guards by reading the run axis.
+    const axis = this.deps.getAgentState?.();
+    // Fall back to the projection when the port returns no axes (a legacy/partial fixture).
+    const compacting = axis?.run !== undefined ? axis.run === "compacting" : this.deps.getStatus() === "compacting";
+    if (compacting) return;
+    // Clear BEFORE the aborted early-return: that status still begins a new run, and leaving the
+    // previous run's message here made the next `running` carry a stale failure (the text has one
+    // owner, the run coordinator, and only a new run may clear it).
     this.deps.setError("");
     const status = this.deps.getStatus();
-    // `aborted`/`compacting` keep their verdict: a stream that starts after a cancel (or while a
-    // compaction lease owns the phase) must not resurrect `running`. The chat pump prepares the
-    // phase explicitly (`prepareRunPhase`), so a real new turn is still visible.
-    if (status === "aborted" || status === "compacting") return;
+    // `aborted` keeps its verdict: a stream that starts after a cancel must not resurrect `running`.
+    // The chat pump prepares the phase explicitly (`prepareRunPhase`), so a real new turn is visible.
+    if (status === "aborted") return;
     if (!isParkedStatus(status)) {
       this.dispatch({ type: "prepare" });
     }

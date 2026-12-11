@@ -10,12 +10,12 @@ import type { TodoOutput } from "../tools/shared/schemas.js";
 /**
  * The `todo` tool manages ONE list, whose plan ownership is not its business.
  *
- * There is deliberately no title argument anywhere in this file: the title is text the model
- * writes, so it cannot be an input to plan ownership. The binding is minted by the plan seed
- * path (`PlanModeController.seedTodosFromSteps` → `TodoManager.setPlanBound`) and released by
- * `PlanModeController.clearPlanTodos`; `TodoManager.update` only replaces items + title. A
- * tool that re-asserted the binding from its own title would be a second, weaker authority for
- * a decision that already has one — and the weaker one is what made an agent list named "Plan"
+ * The `title` argument IS a list label (the model writes it), but it must not become an input to
+ * plan ownership: that binding is minted by the plan seed path
+ * (`PlanModeController.seedTodosFromSteps` → `TodoManager.setPlanBound`) and released by
+ * `PlanModeController.clearPlanTodos`; `TodoManager.update` only replaces items + title. A tool
+ * that re-asserted the binding from its own title would be a second, weaker authority for a
+ * decision that already has one — and the weaker one is what made an agent list named "Plan"
  * render as plan steps for the rest of the session.
  */
 export const createTodoTool = ({ todoManager }: { todoManager: TodoManager }) => {

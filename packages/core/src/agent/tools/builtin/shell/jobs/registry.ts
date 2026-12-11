@@ -845,12 +845,17 @@ export class CommandJobRegistry {
     );
     await Promise.allSettled(disposable.map((id) => this.removeRecord(id)));
     // A `create()` that raced this teardown put a job in the map after `ids` was snapshotted;
-    // keep the registry in the reap set for it instead of dropping the only pointer to it.
-    if (this.jobs.size > 0) liveRegistries.add(this);
-    else liveRegistries.delete(this);
+    // `syncReapRegistration` keeps the registry in the reap set for it instead of dropping the only
+    // pointer to it.
+    this.syncReapRegistration();
     if (ids.length > 0) this.notifyChange();
   }
 
+  /**
+   * Drop every job without `destroyAll()`'s resume-preserving rule. Utility/test only; production
+   * teardown uses `destroyAll()`. It still syncs the reap set — a cleared registry left registered
+   * pins this CoreEnv (and its owner-session closure) for the rest of the process.
+   */
   clear(): void {
     const ids = [...this.jobs.keys()];
     for (const id of ids) {
@@ -859,6 +864,16 @@ export class CommandJobRegistry {
       void this.disposeLog(id);
       void this.removeRecord(id);
     }
+    this.syncReapRegistration();
     if (ids.length > 0) this.notifyChange();
+  }
+
+  /**
+   * Keep the process reap set in sync with the live map: a `create()` that raced a teardown must not
+   * lose the only pointer to its job, and a cleared registry must not pin this CoreEnv.
+   */
+  private syncReapRegistration(): void {
+    if (this.jobs.size > 0) liveRegistries.add(this);
+    else liveRegistries.delete(this);
   }
 }

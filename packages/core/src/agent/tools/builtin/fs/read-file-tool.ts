@@ -39,6 +39,27 @@ const { MAX_RESULT_CONTENT_CHARS, MAX_LINE_CHARS, MAX_FILE_READ_BYTES } = OUTPUT
 /** Default line limit when not specified */
 const DEFAULT_LINE_LIMIT = 2000;
 
+/** Truncation notices: one definition, because both the append sites and `endLine` read them. */
+const SCAN_TRUNCATION_NOTICE = "...[content truncated for context limit]";
+const BUDGET_TRUNCATION_NOTICE = "...[content truncated: context budget limit reached]";
+
+/**
+ * Remove a trailing truncation notice, leaving the body it describes.
+ *
+ * The notice is appended as `"\n" + NOTICE`, so its separator goes with it — counting that blank
+ * tail made `endLine` one past the last line the page actually returned.
+ */
+function stripTruncationNotice(text: string): string {
+  const notice = text.endsWith(BUDGET_TRUNCATION_NOTICE)
+    ? BUDGET_TRUNCATION_NOTICE
+    : text.endsWith(SCAN_TRUNCATION_NOTICE)
+      ? SCAN_TRUNCATION_NOTICE
+      : undefined;
+  if (notice === undefined) return text;
+  const body = text.slice(0, -notice.length);
+  return body.endsWith("\n") ? body.slice(0, -1) : body;
+}
+
 // ============================================================================
 // Output Schema
 // ============================================================================
@@ -429,11 +450,11 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
         let contentTruncated = scanned.truncatedByChars;
         // The scan stops the window AT the cap, so the notice is what tells the model there is more
         // — otherwise a cut window is indistinguishable from a short file.
-        if (scanned.truncatedByChars) selectedContent += "\n...[content truncated for context limit]";
+        if (scanned.truncatedByChars) selectedContent += `\n${SCAN_TRUNCATION_NOTICE}`;
 
         // The static window cap is already applied by the scan; this is the per-turn context budget.
         const remainingTokens = remainingVisionTokenBudget(usage);
-        const marker = "\n...[content truncated: context budget limit reached]";
+        const marker = `\n${BUDGET_TRUNCATION_NOTICE}`;
         const budget = charUnitsForTokens(remainingTokens) - estimateCharUnits(marker);
         // `budget <= 0` is the same exhausted state as `remainingTokens <= 0`: the marker alone does
         // not fit, and slicing to it returned a result that was nothing but the truncation notice.
@@ -448,7 +469,15 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
         }
 
         const hasMore = endIdx < totalLines;
-        const endLine = startIdx + Math.max(0, endIdx - startIdx);
+        // The summary must describe what is actually on the page. `endIdx` is derived from the
+        // requested limit, but either cap can return fewer lines, and claiming the full range sends
+        // the model looking for lines that were never in `content`.
+        //
+        // `startIdx` is 0-based, so + bodyLines is the 1-based last line. Subtracting one was off by
+        // one whenever the body was a single partial line (`lines 1-0 of 1`).
+        const endLine = contentTruncated
+          ? Math.min(endIdx, startIdx + stripTruncationNotice(selectedContent).split("\n").length)
+          : endIdx;
 
         return {
           type: "text" as const,

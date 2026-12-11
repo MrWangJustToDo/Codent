@@ -166,6 +166,12 @@ export const globOutputSchema = z.object({
   files: z.array(z.string()).describe("Array of matching file paths."),
   offset: z.number().describe("The offset used for pagination (0-indexed)."),
   limit: z.number().describe("The limit used for pagination."),
+  /**
+   * Total matches, present ONLY when the search provably saw every result (it fetched fewer than its
+   * cap). Absent means "unknown", so a page that is empty cannot be turned into "nothing matched" —
+   * the distinction the paginated summary needs.
+   */
+  totalKnown: z.number().int().nonnegative().optional().describe("Total matches when the search saw every result."),
   content: z.string().describe("The full glob output as a string (for caching)."),
   /**
    * Present when the USER aborted the run while the search was running. `files` is then empty
@@ -197,6 +203,8 @@ export const grepOutputSchema = z.object({
     .describe("Array of matches found."),
   offset: z.number().describe("The offset used for pagination (0-indexed)."),
   limit: z.number().describe("The limit used for pagination."),
+  /** See {@link globOutputSchema.shape.totalKnown}: absent = unknown, so an empty page is not "no match". */
+  totalKnown: z.number().int().nonnegative().optional().describe("Total matches when the search saw every result."),
   content: z.string().describe("The full grep output as a string (for caching)."),
   /**
    * Present when the USER aborted the run while the search was running. `matches` is then empty

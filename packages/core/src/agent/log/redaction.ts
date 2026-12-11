@@ -32,7 +32,7 @@ const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/(authorization["']?\s*[:=]\s*)["']?(?:bearer\s+)?[^\s"',;}]+/gi, "$1[redacted]"],
   [/(x-api-key["']?\s*[:=]\s*)["']?[^\s"',;}]+/gi, "$1[redacted]"],
   [
-    /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|pwd)["']?\s*[:=]\s*)["']?[^\s"',;}]+/gi,
+    /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|pwd)["']?\s*[:=]\s*)["']?[^\s"',;}]+/gi,
     "$1[redacted]",
   ],
   // Env-style keys: AWS_SECRET_ACCESS_KEY=…, GITHUB_TOKEN=…, DEPLOY_KEY=… (the generic rule above
@@ -45,11 +45,10 @@ const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   // rules above require an `_` separator, so the OAuth/device-flow spelling reached disk while the
   // same value under `session_token` was masked.
   //
-  // The suffix list is explicit rather than `Key`: a bare `Key` suffix also matched `sortKey`,
-  // `cacheKey` and `publicKey` and erased values that are not credentials (and for `publicKey` it
-  // masked only the `ssh-rsa` prefix, hiding nothing that mattered).
+  // The prefix is OPTIONAL so a name that IS the suffix (`privateKey`) is reachable at all. The suffix
+  // list is explicit rather than `Key`: that also matched `sortKey` / `cacheKey` / `publicKey`.
   [
-    new RegExp(`(\\b[A-Za-z][A-Za-z0-9]*(?:${CAMEL_SECRET_SUFFIX})\\s*["']?\\s*[:=]\\s*)["']?[^\\s"',;}]+`, "g"),
+    new RegExp(`(\\b(?:[A-Za-z][A-Za-z0-9_]*)?(?:${CAMEL_SECRET_SUFFIX})\\s*["']?\\s*[:=]\\s*)["']?[^\\s"',;}]+`, "g"),
     "$1[redacted]",
   ],
   // Cookie headers. The key-name table already masks a `cookie` FIELD, but a header line or a
@@ -74,7 +73,7 @@ const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
 const SENSITIVE_KEY =
   /^(?:authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|pwd)$/i;
 const SENSITIVE_KEY_SUFFIX =
-  /(?:^|_)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|secret_access_key|password|passwd|pwd)$/i;
+  /(?:^|_)(?:api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|secret|secret_access_key|password|passwd|pwd)$/i;
 /**
  * The same suffixes in camelCase (`sessionToken`, `idToken`, `clientSecret`, `APIKey`).
  *
@@ -82,6 +81,10 @@ const SENSITIVE_KEY_SUFFIX =
  * past BOTH the key table and the free-text rules (which now cover the `key: value` shape too).
  * `[A-Za-z]` on purpose: requiring a lowercase letter before the suffix missed the all-caps prefix
  * spelling (`APIKey`), which is common in env-ish JSON.
+ *
+ * This only covers names that HAVE a prefix letter (`clientPrivateKey`). A name that is the suffix
+ * itself (`privateKey`, `accessKey`) is unreachable here, and `SENSITIVE_KEY_SUFFIX` covers it: its
+ * `(?:^|_)` + `[_-]?` shape matches both the bare and the snake_case spelling under `/i`.
  */
 const SENSITIVE_KEY_CAMEL = new RegExp(`[A-Za-z](?:${CAMEL_SECRET_SUFFIX})$`);
 
@@ -115,7 +118,11 @@ export function boundForRedaction(text: string, scanChars = REDACTION_SCAN_CHARS
 }
 
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY.test(key) || SENSITIVE_KEY_SUFFIX.test(key) || SENSITIVE_KEY_CAMEL.test(key);
+  // The bridge encodes a large value as `<key>Bytes` + `<key>Preview`. The SEAM sees the encoded name,
+  // so a credential field's preview has to be recognized here — the preview text carries no key of its
+  // own for the free-text rules to match against. (`Bytes` is only a number and stays.)
+  const name = key.endsWith("Preview") ? key.slice(0, -"Preview".length) : key;
+  return SENSITIVE_KEY.test(name) || SENSITIVE_KEY_SUFFIX.test(name) || SENSITIVE_KEY_CAMEL.test(name);
 }
 
 const MAX_LOG_DATA_DEPTH = 8;

@@ -10,6 +10,7 @@ export {
   isInterceptorTimedOut,
   snapshotInterceptorRewrite,
 } from "./agent-event-bus.js";
+export type { HandlerFailureInfo } from "./agent-event-bus.js";
 export { AGENT_EVENT_META } from "./meta.js";
 export type {
   AgentEvent,

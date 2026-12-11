@@ -242,6 +242,7 @@ export const createGrepTool = () => {
             content: hint.trim(),
             offset: skip,
             limit: take,
+            totalKnown: 0,
             cachedOutputPath: null,
           };
         }
@@ -319,6 +320,9 @@ export const createGrepTool = () => {
         // Drop any match with an invalid line number (NaN serializes to null in JSON).
         const validMatches = withoutZeroCounts.filter((m) => Number.isFinite(m.lineNumber));
         const actualMatches = grepMatchRows(validMatches);
+        // Fewer than the fetch cap means the search saw EVERY match, so this is the true total; a
+        // capped search reports nothing and the summary must not invent a number.
+        const totalKnown = actualMatches.length < fetchCount ? actualMatches.length : undefined;
         const selectedMatches = actualMatches.slice(skip, skip + take);
         let paginatedMatches = selectedMatches;
         if (mode === "content" && contextLines > 0 && selectedMatches.length > 0) {
@@ -368,6 +372,7 @@ export const createGrepTool = () => {
           content: cached.content,
           offset: skip,
           limit: take,
+          ...(totalKnown !== undefined ? { totalKnown } : {}),
           cachedOutputPath,
         };
       });

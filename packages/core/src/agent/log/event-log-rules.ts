@@ -42,13 +42,16 @@ function toolRefNames(value: unknown): string {
 }
 
 /**
- * One row per (agent, pattern, event, kind) per window for contained handler failures.
+ * One row per (agent, pattern, event, kind, cause) per window for contained handler failures.
  *
  * The bus reports every occurrence — that is a fact, and observers count it — but a broken observer
  * on a high-frequency projection event (`session:messages` is emitted per streamed delta) used to
  * write a `warn` row per frame and rotate the real timeline away at the sink's rotation cap. The
  * suppression is stateful because the rule is per event INSTANCE; the map holds one entry per
  * failing handler (~a few dozen at worst) and is reset if a pathological producer grows it.
+ *
+ * `cause` is part of the key: the same handler can throw once and time out later, and a timeout is
+ * the more serious verdict — collapsing them would hide it as "already reported".
  */
 const handlerFailureReportedAt = new Map<string, number>();
 const HANDLER_FAILURE_REPORT_WINDOW_MS = 60_000;
@@ -56,7 +59,7 @@ const MAX_TRACKED_HANDLER_FAILURES = 100;
 
 function suppressRepeatedHandlerFailure(event: AgentEvent): boolean {
   const d = p(event);
-  const key = `${event.agentId ?? ""}\0${String(d.pattern ?? "")}\0${String(d.event ?? "")}\0${String(d.kind ?? "")}`;
+  const key = `${event.agentId ?? ""}\0${String(d.pattern ?? "")}\0${String(d.event ?? "")}\0${String(d.kind ?? "")}\0${String(d.cause ?? "")}`;
   const now = Date.now();
   const last = handlerFailureReportedAt.get(key);
   if (last !== undefined) {
@@ -195,8 +198,7 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
       const missing =
         typeof d.mediaMissing === "number" && d.mediaMissing > 0 ? `, ${d.mediaMissing} media missing` : "";
       // The restore suppresses `model:change` / `mode:change` (its envelope still names the
-      // departure while the sink already points at the target), so this row is the durable record
-      // of the adopted identity — including a fallback the catalog forced.
+      // departure), so this row is the durable record of the adopted identity.
       const model =
         typeof d.model === "string" ? `, model ${d.model}${d.modelFallback === true ? " (fallback)" : ""}` : "";
       const effort = typeof d.reasoningEffort === "string" && d.reasoningEffort ? `, effort ${d.reasoningEffort}` : "";
@@ -355,9 +357,8 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     category: "side-query",
     formatMessage: (event) => {
       const d = p(event);
-      // A MODE DECISION, not a completed query: the request has not been issued yet. The old name
-      // (`side-query:mode`) claimed a completion, so a decision followed by a failure read as
-      // "completed" then "failed".
+      // A MODE DECISION, not a completed query: the request has not been issued yet, so a decision
+      // followed by a failure must not read as "completed" then "failed".
       return `Side query (${d.purpose ?? "?"}) using ${d.mode ?? "?"} mode: ${d.reason ?? "decided"}`;
     },
   },
@@ -398,9 +399,10 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     category: "agent",
     formatMessage: (event) => {
       const d = p(event);
-      const iter = d.iteration != null ? ` [iter ${d.iteration}]` : "";
+      // `[turn]`, not `[iter]`: this is the RUN-scoped turn index, not `agent:iteration` (per-chat).
+      const turn = d.iteration != null ? ` [turn ${d.iteration}]` : "";
       const model = typeof d.model === "string" ? ` ${d.model}` : "";
-      return `Model reasoning started${iter}${model}`;
+      return `Model reasoning started${turn}${model}`;
     },
   },
   "agent:stop": {
@@ -455,8 +457,19 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     suppress: suppressRepeatedHandlerFailure,
     formatMessage: (event) => {
       const d = p(event);
+      // A timeout stops the chain and fails an approval-gated call closed; a throw is contained.
+      // (observer+timeout is defensive: observer dispatch is synchronous today.)
       const what =
-        d.kind === "observer" ? "event observer threw; frame dropped" : "interceptor threw; continuing without it";
+        d.cause === "timeout"
+          ? d.kind === "observer"
+            ? "event observer timed out; frame dropped"
+            : // Only `tool:before` turns the stop into a refusal; other points have no such consumer.
+              typeof d.event === "string" && d.event.startsWith("tool:before")
+              ? "interceptor timed out; chain stopped and the call was refused (fail-closed)"
+              : "interceptor timed out; chain stopped"
+          : d.kind === "observer"
+            ? "event observer threw; frame dropped"
+            : "interceptor threw; continuing without it";
       return `${what}: ${d.pattern ?? "*"} (${d.event ?? "?"})`;
     },
   },

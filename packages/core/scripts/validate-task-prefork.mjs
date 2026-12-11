@@ -608,6 +608,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   }
   let factoryRan = false;
   let runStarted = false;
+  let cleanups = 0;
   coordinator.start(
     "queued",
     () => {},
@@ -617,6 +618,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     },
     () => {
       runStarted = true;
+    },
+    // Pre-admission cleanup: a seat discarded while still queued never runs the factory, so without
+    // this its parent-abort listener would live on the signal for the rest of the run.
+    () => {
+      cleanups += 1;
     }
   );
   assert.equal(runStarted, false, "queued run has not acquired a slot");
@@ -625,6 +631,29 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   await sleep(10);
   assert.equal(factoryRan, false, "cancelled-while-queued run must never execute");
   assert.equal(runStarted, false, "cancelled-while-queued run must never fire onRunStart");
+  assert.equal(cleanups, 1, "the discarded seat released its pre-admission resources exactly once");
+}
+
+// --- a throwing eager-start callback still releases the seat's pre-admission resources ---
+//
+// `drive` runs `onRunStart` before the factory, so a throw there (a telemetry subscriber fault) never
+// reaches the factory's `finally` — the parent-abort listener would outlive the run.
+{
+  const coordinator = new TaskPreforkCoordinator();
+  let cleanups = 0;
+  coordinator.start(
+    "boom-start",
+    () => {},
+    async () => ({}),
+    () => {
+      throw new Error("telemetry boom");
+    },
+    () => {
+      cleanups += 1;
+    }
+  );
+  await sleep(10);
+  assert.equal(cleanups, 1, "the seat is released even though the factory never ran");
 }
 
 // --- parallel timing: two runs overlap ---

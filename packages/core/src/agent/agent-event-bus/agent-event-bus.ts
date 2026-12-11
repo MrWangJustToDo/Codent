@@ -206,6 +206,15 @@ export interface HandlerFailureInfo {
   error: unknown;
   /** Which dispatch mode failed. Absent means interceptor (the original caller shape). */
   kind?: "interceptor" | "observer";
+  /**
+   * Why the handler stopped: it threw, or the chain/handler budget ran out.
+   *
+   * The two have opposite consequences for an approval-gated tool — a throw is contained ("continuing
+   * without it"), a timeout cancels the rest of the chain and fails CLOSED (`skip` + `handlerError`
+   * denies the call) — so a reader that cannot tell them apart is told the opposite of what happened.
+   * Absent means the original throw shape.
+   */
+  cause?: "throw" | "timeout";
 }
 
 export class DefaultAgentEventBus implements AgentEventBus {
@@ -526,6 +535,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
               event: event.type,
               scopeId: lastScopeId ?? node.id,
               error: new Error(`interceptor chain exceeded ${budgetMs ?? this.interceptorTimeoutMs}ms`),
+              cause: "timeout",
             })
           );
           // Same fail-closed verdict as a per-handler timeout: the chain stopped before later
@@ -572,12 +582,17 @@ export class DefaultAgentEventBus implements AgentEventBus {
           result =
             budgetMs === null ? await invocation : await withCallbackTimeout(invocation, handlerLabel, remaining);
         } catch (error) {
+          // Classify BEFORE reporting: a timed-out handler stops the chain and fails the call closed,
+          // while a throwing one is merely contained. Both reach the reporter, and the log line has
+          // to say which — "threw; continuing" beside a refused tool is the opposite of the truth.
+          const timedOut = isCallbackTimeoutError(error) && error.label === handlerLabel;
           reportContained(() =>
             this.reporter({
               pattern: registration.pattern,
               event: event.type,
               scopeId: node.id,
               error,
+              ...(timedOut ? { cause: "timeout" as const } : {}),
             })
           );
           // A timed-out handler consumed the remaining budget and CANNOT be trusted to have
@@ -585,7 +600,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
           // `modifiedResult` before hanging, and those are read by the caller. Roll back to the
           // snapshot (its own writes only) and fail CLOSED (`skip`) — a handler that could not
           // complete is not evidence of approval.
-          if (isCallbackTimeoutError(error) && error.label === handlerLabel) {
+          if (timedOut) {
             timedOutEvents.add(event);
             const mutable = event as {
               skip?: boolean;
@@ -745,13 +760,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
 /** Create a root event bus (no parent scope). */
 export function createAgentEventBus(
   id = "root",
-  onInterceptorError?: (info: {
-    pattern: string;
-    event: string;
-    scopeId: string;
-    error: unknown;
-    kind?: "interceptor" | "observer";
-  }) => void,
+  onInterceptorError?: (info: HandlerFailureInfo) => void,
   options?: {
     resolveMeta?: (agentId: string) => { runId?: string; sessionId?: string } | undefined;
     /** Override the per-chain interceptor budget (tests / a host with a different teardown bound). */

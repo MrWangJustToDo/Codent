@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- One ordered session-switch transaction: unload (abort compaction, stop run, clear queues, cascade children, discard pre-fork seats, end command previews, flush transcript) → load (read/adopt) → commit → resume-scope reset, plus the failure recovery for each half. The read/adopt halves are already separate modules (`session-restore`, `session-flush`); what remains is the step list whose ORDER is the invariant, so a split has to carry it (the post-commit failure recovery is the next seam). Written justification is mirrored in `scripts/validate-file-size.mjs`, which counts the same metric. */
 /**
  * Session-scoped lifecycle owner.
  *
@@ -756,6 +757,12 @@ export class SessionLifecycleService {
       const restored = queued ?? queuedInputOf(error);
       if (restored && (!stillOnTarget || sameId)) {
         this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
+      } else if (restored) {
+        // The switch committed to a DIFFERENT id and then failed. The queue cannot follow the user
+        // (it belonged to the departure), but it must not vanish in silence either: it was accepted
+        // with an `ok` ack, so the timeline owes one row saying it was dropped. The success path
+        // already reports this; only the post-commit failure branch was missing it.
+        this.reportDroppedQueuedInput(restored);
       }
       throw error;
     }

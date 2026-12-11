@@ -123,6 +123,51 @@ try {
 }
 assert.equal(threw, true);
 
+// --- the LADDER itself failing is terminal, not a second trip through it -------------------
+//
+// The old shape fell into the outer `catch`, which re-ran the ladder on the recovery error and made
+// `handleReactiveCompact` fire twice. This fixture overflows, so the second trip is observable.
+{
+  async function* overflowRunError() {
+    yield { type: "RUN_ERROR", message: "context length exceeded", code: "context_length_exceeded" };
+  }
+  const run = makeRunCoordinatorStub();
+  let ladderCalls = 0;
+  const managed = {
+    parentId: undefined,
+    run,
+    usage: null,
+    getUI: () => undefined,
+    setError() {},
+    setRetry() {},
+    emitDiagnostic() {},
+    emitEvent() {},
+    async handleReactiveCompact() {
+      ladderCalls += 1;
+      const error = new Error("summarizer boom");
+      error.code = "context_length_exceeded";
+      throw error;
+    },
+  };
+  const marksBefore = run.getRecoveringMarks();
+  let thrown;
+  try {
+    for await (const chunk of runStreamWithRecovery({
+      managed,
+      manager: {},
+      getMessages: () => [],
+      run: () => overflowRunError(),
+    })) {
+      assert.ok(chunk.type !== "RUN_ERROR");
+    }
+  } catch (error) {
+    thrown = error;
+  }
+  assert.match(String(thrown?.message), /summarizer boom/, "the ladder's own failure is what surfaces");
+  assert.equal(ladderCalls, 1, "the ladder ran ONCE: its own failure is not fed back into it");
+  assert.equal(run.getRecoveringMarks() - marksBefore, 1, "the attempt was marked as replaced before the throw");
+}
+
 // --- the PRODUCTION shape: a transient RUN_ERROR chunk retries instead of dying ---
 //
 // The case above proves a permanent failure still throws. This is its counterpart, and it

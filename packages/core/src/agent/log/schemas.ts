@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { AGENT_PROFILE_IDS } from "../../runtime-types/agent-profile.js";
+import { LOG_LEVELS } from "../agent-log/types.js";
 
 import type { LogCategory, LogEntry, LogScope } from "../agent-log/types.js";
 
@@ -12,7 +13,10 @@ import type { LogCategory, LogEntry, LogScope } from "../agent-log/types.js";
  * artefact of log *policy*, which the extension owns. Placing them here is what keeps the two log
  * domains one-directional at the value level:
  *
- * - `agent/log/` → `agent-log/`: **types only** (`LogEntry` et al.), so the edge is erased.
+ * - `agent/log/` → `agent-log/`: the entry TYPES (`LogEntry` et al.) plus the log-level vocabulary's
+ *   runtime list (`LOG_LEVELS`), which moved to `agent-log/types.ts` so the union, the env parser and
+ *   the schema derive from one declaration. The value edges land on leaf modules (that file pulls
+ *   only `runtime-types`), so there is still no module-level value cycle.
  * - `agent/agent-log/` → `agent/log/`: the sink and this schema, which is the direction the policy
  *   dependency already runs.
  *
@@ -27,8 +31,7 @@ import type { LogCategory, LogEntry, LogScope } from "../agent-log/types.js";
 // Zod Schemas
 // ============================================================================
 
-const logLevels = ["debug", "info", "warn", "error"] as const;
-export const logLevelSchema = z.enum(logLevels);
+export const logLevelSchema = z.enum(LOG_LEVELS);
 
 const logCategories = [
   "agent",

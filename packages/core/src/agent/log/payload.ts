@@ -1,5 +1,5 @@
 import { utf8ByteLength } from "../../utils/bytes.js";
-import { truncateText } from "../../utils/text-truncation.js";
+import { sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
 
 import { boundForRedaction, redactSecrets } from "./redaction.js";
 
@@ -89,7 +89,9 @@ function summarizeEntry(out: Record<string, unknown>, key: string, value: unknow
   // is scanned — the rest is discarded by the cut anyway.
   const text = redactSecrets(boundForRedaction(raw, PREVIEW_REDACTION_SCAN_CHARS));
   out[`${key}Bytes`] = utf8ByteLength(raw);
-  out[`${key}Preview`] = text.length > PREVIEW_MAX_CHARS ? text.slice(0, PREVIEW_MAX_CHARS) : text;
+  // `sliceAtCodePoint`, not a bare `slice`: a cut between the halves of an astral character writes a
+  // lone surrogate into the JSONL line.
+  out[`${key}Preview`] = text.length > PREVIEW_MAX_CHARS ? sliceAtCodePoint(text, PREVIEW_MAX_CHARS) : text;
 }
 
 /**

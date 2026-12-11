@@ -54,9 +54,9 @@ export type SessionEventPayloads = {
     mediaMissing?: number;
     /**
      * The effective model after adoption. The restore path suppresses the usual
-     * `model:change` / `mode:change` rows (they would be emitted while the log sink already points
-     * at the target but the envelope still names the departure), so this record carries the
-     * resulting identity instead.
+     * `model:change` / `mode:change` rows (they would be emitted while the log's envelope still names
+     * the departure, since adoption and the switch row are one transaction), so this record carries
+     * the resulting identity instead.
      */
     model?: string;
     /** The persisted reasoning depth adopted by the restore. */
@@ -67,11 +67,12 @@ export type SessionEventPayloads = {
   /**
    * The active session id changes while the agent keeps running (a restore).
    *
-   * Emitted BEFORE the log sink is re-pointed, so it lands in the session being LEFT — the
-   * counterpart to {@link AgentEventPayloadMap}["session:restore"]. Without it a session's log has
-   * arrivals and no departures, so it only exists for sessions that were entered and never records
-   * that they were exited (the reported case: a log ending at the last prompt, with no hint that
-   * another session was resumed from it).
+   * Attributed to the session being LEFT (the emitter passes that id explicitly): there is one log
+   * sink per workspace and it is never re-pointed, so attribution is the envelope's `sessionId`, not
+   * a sink swap. It is the counterpart to {@link AgentEventPayloadMap}["session:restore"]. Without it
+   * a session's log has arrivals and no departures, so it only exists for sessions that were entered
+   * and never records that they were exited (the reported case: a log ending at the last prompt, with
+   * no hint that another session was resumed from it).
    */
   "session:switch": {
     /** The on-disk id being left; the entries before this one describe this session. */
@@ -192,7 +193,7 @@ export type SessionEventPayloads = {
     source: "turn-context" | "todo-reminder" | "repeat-reminder" | "background";
     /** `<ctx kind=…>` values (section keys, or the shared `reminder` / background kinds). */
     kinds: string[];
-    /** Characters injected into the wire, a cheap size signal (not a token count). */
+    /** UTF-8 bytes injected into the wire, a cheap size signal (not a token count). */
     bytes?: number;
     /** `changed`/`missing` for hash admission; `counter` for reminders; `completion` for a push. */
     reason?: "changed" | "missing" | "counter" | "completion";

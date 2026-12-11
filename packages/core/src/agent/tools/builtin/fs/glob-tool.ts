@@ -406,8 +406,6 @@ export const createGlobTool = () => {
             signal: abortSignal,
           }),
           policy,
-          offset: skip,
-          limit: take,
           fetchCount,
           signal: abortSignal,
         };
@@ -452,12 +450,17 @@ export const createGlobTool = () => {
           .map((line) => line.replace(/\r$/, ""))
           .filter((line) => line.length > 0);
 
+        // Fewer than the fetch cap means nothing was cut: the union is the true total. (A capped
+        // pattern alone contributes `fetchCount` lines, so the deduped union cannot fall below it.)
+        const totalKnown = allFiles.length < fetchCount ? allFiles.length : undefined;
+
         if (allFiles.length === 0) {
           return {
             files: [] as string[],
             content: "",
             offset: skip,
             limit: take,
+            ...(totalKnown !== undefined ? { totalKnown } : {}),
             cachedOutputPath: null,
           };
         }
@@ -476,6 +479,7 @@ export const createGlobTool = () => {
           content: cached.content,
           offset: skip,
           limit: take,
+          ...(totalKnown !== undefined ? { totalKnown } : {}),
           cachedOutputPath,
         };
       });

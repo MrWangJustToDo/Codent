@@ -469,6 +469,10 @@ function statusError(status: AgentStatus, error: string): { error?: string } {
  * Central runtime object. Owns composed services and orchestrates cross-service calls.
  * Individual services ({@link MemoryService}, {@link SessionService}, {@link RunCoordinator})
  * hold only their own state; they never reference each other.
+ *
+ * @deprecated Read state through {@link AgentSession} (`getSnapshot` / `dispatch` / `subscribe`)
+ * instead of this object's fields. The class stays exported for the ambient manager and for core's
+ * own composition; a host that imports it is holding the layer the Session contract exists to hide.
  */
 export class ManagedAgent {
   // ============================================================================
@@ -1058,9 +1062,10 @@ export class ManagedAgent {
         getChatController: () => this.getChatController(),
         emitSessionNew: (sessionId, reason) => this.emitEvent("session:new", { sessionId, reason }),
         emitSessionSwitch: (fromSessionId, toSessionId, messageCount, reason) =>
-          // The departure belongs to the session being left: the envelope must say so too, because
-          // the sink was pointed at it for this one row and the default would stamp the TARGET (the
-          // adoption already ran), making the line contradict its own payload.
+          // The departure belongs to the session being left, so the envelope must say so: the log is
+          // one workspace-scoped file that is never re-pointed, and without the explicit id the
+          // envelope default would stamp the TARGET (the adoption already ran), making the line
+          // contradict its own payload.
           this.emitEvent(
             "session:switch",
             { fromSessionId, toSessionId, messageCount, reason },
@@ -2159,6 +2164,15 @@ export class ManagedAgent {
       !offerableReasoningEfforts(this.modelInfo ?? undefined).includes(this.config.reasoningEffort)
     ) {
       this.updateConfig({ reasoningEffort: undefined });
+      // `setReasoningEffort` cannot record this later: it compares against the value just cleared and
+      // stays silent, so without this row the timeline says the model changed and never says its
+      // depth did. Same `emitChange` gate as the `model:change` below.
+      if (options?.emitChange !== false) {
+        this.emitEvent("mode:change", {
+          field: "effort",
+          auto: this.getModeState().snapshot().auto,
+        });
+      }
     }
 
     // The switch itself is the fact. Without this, `/models` success was invisible in the timeline:

@@ -141,6 +141,42 @@ assert.equal(
 const listFile = core.computeToolDisplay("list_file", { count: 3, entries: [{ name: "a.ts", type: "file" }] });
 assert.equal(listFile?.summary, "3 entries", `list_file summary (${listFile?.summary})`);
 
+// --- paginated searches: an empty page is not "nothing matched" ----------------
+// The tools report `totalKnown` only when the search saw every result; without it the formatter must
+// keep the plain "nothing found" wording, because an unknown total cannot be asserted.
+{
+  assert.match(
+    core.formatToolOutput({ files: [], offset: 100, limit: 20, totalKnown: 20 }, "glob"),
+    /No files on this page \(20 total; offset 100 is past the end\)/,
+    "glob: an empty page names the real total"
+  );
+  assert.equal(
+    core.formatToolOutput({ files: [], offset: 100, limit: 20, totalKnown: 0 }, "glob"),
+    "No files found",
+    "glob: a zero total is a real empty result"
+  );
+  assert.equal(
+    core.formatToolOutput({ files: [], offset: 100, limit: 20 }, "glob"),
+    "No files found",
+    "glob: an unknown total makes no page claim"
+  );
+  assert.match(
+    core.formatToolOutput({ matches: [], offset: 100, limit: 20, totalKnown: 7 }, "grep"),
+    /No matches on this page \(7 total; offset 100 is past the end\)/,
+    "grep: an empty page names the real total"
+  );
+  assert.equal(
+    core.formatToolOutput({ matches: [], offset: 100, limit: 20, totalKnown: 0 }, "grep"),
+    "No matches found",
+    "grep: a zero total is a real empty result"
+  );
+  assert.match(
+    core.formatToolOutput({ files: ["a.ts", "b.ts"], offset: 10, limit: 2, totalKnown: 20 }, "glob"),
+    /^20 files found:/,
+    "a known total is the true total, not the page size"
+  );
+}
+
 // Regression guard: only a tool's *own* renderer may put text in the payload — otherwise
 // every built-in looks like it owns a result block (`read_file` / `grep` grew blocks).
 for (const [name, output] of [

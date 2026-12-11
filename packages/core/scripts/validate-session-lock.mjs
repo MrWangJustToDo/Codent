@@ -261,6 +261,27 @@ assert.throws(() => sessionLockPath("../escape"), /Invalid session id/, "the loc
 }
 
 // ---------------------------------------------------------------------------
+// 4b. A lock this process cannot READ is not a lock it may delete
+// ---------------------------------------------------------------------------
+// `inspect()` folds `unreadable` into `null`, so release treated a file it could not read as
+// "nobody holds it" and removed a lock another process had just taken over — the exact opposite of
+// `throwIfLockedByAnotherProcess`, which refuses on the same evidence.
+{
+  const id = "ses-unreadable";
+  writeForeignLock(id);
+  const brokenEnv = fakeEnv(root);
+  brokenEnv.fs.readFile = async (rel) => {
+    if (rel === sessionLockPath(id)) throw new Error("EACCES: unreadable lock");
+    return env.fs.readFile(rel);
+  };
+  const releaser = new SessionLock(brokenEnv, "main");
+  await releaser.release(id);
+  assert.equal(existsSync(lockPath(id)), true, "an unreadable lock is NOT deleted (conservative)");
+  releaser.dispose();
+  rmSync(lockPath(id), { force: true });
+}
+
+// ---------------------------------------------------------------------------
 // 5b. Contenders elect one winner BEFORE the canonical file exists
 //
 // `writeFile` has no exclusive create. A foreign ticket that queued earlier must win even when the

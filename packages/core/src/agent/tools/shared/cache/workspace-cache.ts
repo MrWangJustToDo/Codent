@@ -123,9 +123,10 @@ type WorkspaceCacheSpec = Pick<StaleFileSweepSpec, "dir" | "suffix" | "maxAgeMs"
  * `killed` and immediately sweeps, and the completion it is about to deliver points at this log —
  * an age-only rule deleted the file in the same tick. A crashed process also leaves `running`
  * behind (until its session resumes), so this keeps that log too. The bound is the record's own
- * 7-day sweep: the four kinds sweep CONCURRENTLY, so a record removed in this pass may already have
- * been consulted by the jobLog pass — the log is then released by a LATER pass (the next process,
- * since the sweep is once per root per process). Longer than the number suggests, never unbounded.
+ * 7-day sweep: the kinds in `WORKSPACE_CACHE_RETENTION` sweep CONCURRENTLY, so a record removed in
+ * this pass may already have been consulted by the jobLog pass — the log is then released by a LATER
+ * pass (the next process, since the sweep is once per root per process). Longer than the number
+ * suggests, never unbounded.
  */
 async function jobLogPinned(env: ResolvedCoreEnv, path: string): Promise<boolean> {
   try {

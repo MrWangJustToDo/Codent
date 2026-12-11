@@ -61,14 +61,19 @@ export function deliverContained<TArgs extends unknown[]>(
  * interceptor, and without it the first failure claimed the key so the other mode's failure never
  * reached the console. Shared by the bus (default reporter) and the scope cache (stderr fallback),
  * which had two hand-written copies of this string.
+ *
+ * `cause` is part of it for the same reason one level down: the same handler can throw once and time
+ * out later, and a timeout is a different verdict (the chain was cut, an approval-gated call is
+ * refused). Collapsing them would hide the second, more serious, occurrence.
  */
 export interface HandlerFailureIdentity {
   kind?: "interceptor" | "observer";
+  cause?: "throw" | "timeout";
   scopeId: string;
   event: string;
   pattern: string;
 }
 
 export function handlerFailureKey(info: HandlerFailureIdentity): string {
-  return `${info.kind ?? "interceptor"}\0${info.scopeId}\0${info.event}\0${info.pattern}`;
+  return `${info.kind ?? "interceptor"}\0${info.cause ?? "throw"}\0${info.scopeId}\0${info.event}\0${info.pattern}`;
 }

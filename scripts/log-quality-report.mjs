@@ -160,12 +160,20 @@ function noiseRows() {
     (entry) =>
       entry.event === "agent:status" &&
       typeof entry.data?.event === "string" &&
-      MECHANICAL_STATE_EVENTS.has(entry.data.event)
+      MECHANICAL_STATE_EVENTS.has(entry.data.event) &&
+      // `settle` from `awaiting_user` is the ONLY record that an `ask_user` question was answered
+      // (a client tool has no request/resolve row), so the policy keeps it on purpose. This filter
+      // has to agree with the handler's exception or one answered question fails `--check`.
+      !(entry.data.event === "settle" && entry.data.from === "awaiting_user")
   );
   const autoApprovals = root.entries.filter(
     (entry) =>
       (entry.event === "agent:tool-approval-request" && entry.data?.auto === true) ||
-      (entry.event === "agent:tool-approval-resolved" && entry.data?.source === "auto")
+      // An auto-DENY is kept by policy ("a tool that did not run must stay visible"), so only the
+      // suppressed auto-approval is noise here.
+      (entry.event === "agent:tool-approval-resolved" &&
+        entry.data?.source === "auto" &&
+        entry.data?.decision === "approved")
   );
   const emptyThinking = root.entries.filter(
     (entry) => entry.event === "agent:thinking" && entry.data?.iteration == null

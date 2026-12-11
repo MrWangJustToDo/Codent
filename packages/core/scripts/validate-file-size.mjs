@@ -46,6 +46,10 @@ const ALLOWLIST = new Map([
     "core/agent/tools/builtin/shell/jobs/registry.ts",
     "Background job registry: create/stream/exit/kill, durable record+log IO, restart restore and the reap hook are one state machine over the same per-job maps. The log writer and record store are already separate modules; splitting the lifecycle would scatter the ownership/epoch checks that keep them consistent.",
   ],
+  [
+    "core/agent/session/session-lifecycle-service.ts",
+    "Session switch is ONE ordered transaction (unload → load → commit → resume-scope reset) whose step list, failure recovery and queue handoff share a single ordering invariant; the read/adopt halves are already separate modules (`session-restore`, `session-flush`). It sat exactly on the 800-line ceiling before the change that registered it (which pushed it to 807), so the entry makes the exemption explicit instead of letting the next unrelated edit fail the guard by surprise.",
+  ],
 ]);
 
 const over = [];

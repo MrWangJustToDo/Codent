@@ -275,7 +275,17 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
         if (chunk.type === "RUN_ERROR") {
           const runError = runErrorFromChunk(chunk);
           lastErrorMessage = runError.message;
-          const result = await attemptErrorRecovery(options, runError, multimodalStripAttempted, recoveryAttempts);
+          let result: RecoveryResult | null;
+          try {
+            result = await attemptErrorRecovery(options, runError, multimodalStripAttempted, recoveryAttempts);
+          } catch (recoveryError) {
+            // The ladder itself failed (a summarizer / status-writer fault). Terminal HERE: the outer
+            // `catch` would run the ladder a second time, overwrite `lastErrorMessage` and leave the
+            // attempt's terminal hooks believing they own the verdict.
+            options.managed.run.markAttemptRecovering();
+            terminalError = toError(recoveryError);
+            break;
+          }
           // Breaking here makes TanStack run a terminal hook for the attempt (1.4.1+: `onError` for
           // a stop at RUN_ERROR). This attempt is being replaced (a retry) or reported by us below
           // (a terminal error), so the hook must not become the run's verdict.

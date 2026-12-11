@@ -328,6 +328,8 @@ function trySpawn(
   // reached the subagent reasonless and was reported as a user cancellation.
   const onParentAbort = () => controller.abort(parentSignal?.reason);
   parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  /** Disarm the listener above; idempotent, so the seat and the run may both call it. */
+  const removeParentAbort = () => parentSignal?.removeEventListener("abort", onParentAbort);
 
   const started = coordinator.start(
     toolCallId,
@@ -345,7 +347,7 @@ function trySpawn(
         toolCallId,
         { prompt: prompt as string, description, background: runInBackground },
         controller,
-        () => parentSignal?.removeEventListener("abort", onParentAbort)
+        removeParentAbort
       ),
     // Fires when the queued run actually acquires a concurrency slot.
     () => {
@@ -358,13 +360,17 @@ function trySpawn(
         // respawned pair read as one doubled log line instead of a respawn.
         source: "prefork",
       });
-    }
+    },
+    // Pre-admission cleanup. A seat discarded while still queued never runs the factory, so the
+    // listener registered above would otherwise live on the parent's signal for the rest of the run
+    // (and trip `MaxListenersExceededWarning` once a turn queues more than ten discarded tasks).
+    removeParentAbort
   );
   if (!started) {
     // A duplicate id — the pre-fork for this call is already registered, so this spawn is a
     // no-op and its own parent-signal listener would leak. Disarm it. (The tool phase joins
     // the registered entry by call id, so nothing else is needed here.)
-    parentSignal?.removeEventListener("abort", onParentAbort);
+    removeParentAbort();
   }
 }
 

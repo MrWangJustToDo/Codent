@@ -11,6 +11,7 @@ import {
   interruptedToolMessage,
   isInterruptedToolOutput,
 } from "../../../runtime-types/tool-truncation.js";
+import { safe } from "../../../utils/safe-call.js";
 import { isBuiltinToolName } from "../catalog/tool-names.js";
 
 import { getBuiltinToolPresentation } from "./builtin.js";
@@ -19,19 +20,6 @@ import type { ToolDisplayPayload } from "./types.js";
 
 function nonEmpty(value: string | null | undefined): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-/**
- * Renderers run inside the agent loop now, so a renderer that throws (or returns
- * nonsense) must never take the run down: a tool's display payload is cosmetic, the
- * tool result itself is not.
- */
-function safe<T>(render: () => T): T | undefined {
-  try {
-    return render();
-  } catch {
-    return undefined;
-  }
 }
 
 /**

@@ -69,6 +69,27 @@ assert.equal(failures[0].payload.kind, "interceptor");
 assert.equal(failures[0].payload.pattern, "tool:before:*");
 assert.equal(failures[0].payload.event, "tool:before:run_command");
 assert.match(failures[0].payload.error, /boom/);
+assert.equal(failures[0].payload.cause, undefined, "a throw carries no cause (absent = throw)");
+
+// A TIMEOUT is a different verdict from a throw: the chain was cut and an approval-gated call is
+// refused fail-closed. The reported payload must say which, through the same scope the log uses.
+{
+  const timeoutScope = new AgentEventBusScope({
+    resolveLogOwner: (scopeId) => (scopeId === "slow-child" ? "slow-child" : undefined),
+    interceptorTimeoutMs: 20,
+  });
+  const timeoutFailures = [];
+  timeoutScope.on("*", (event) => {
+    if (event.type === "agent:event-handler-error") timeoutFailures.push(event);
+  });
+  const slow = timeoutScope.of("slow-child");
+  slow.onIntercept("tool:before:*", () => new Promise(() => {}));
+  const timedOut = { type: "tool:before:run_command", payload: {}, defaultReturn: undefined };
+  await slow.intercept(timedOut);
+  assert.equal(timeoutFailures.length, 1, "the timeout is reported once");
+  assert.equal(timeoutFailures[0].payload.cause, "timeout", "the scope forwards the CAUSE");
+  assert.equal(timedOut.skip, true, "and the call was refused fail-closed");
+}
 
 // Root-scoped failures have no owning log (`resolveLogOwner` returns undefined), so the report
 // still reaches root observers but the log bridge cannot record it. The scope must say it on

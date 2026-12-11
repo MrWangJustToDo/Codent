@@ -93,7 +93,15 @@ interface PreforkEntry {
   spawned: string[];
   gate: Promise<void>;
   openGate: () => void;
+  /**
+   * Cancels the run AND releases what the seat built before it could take a slot.
+   *
+   * A seat discarded while still queued never runs the factory, so its parent-abort listener has to
+   * be disarmed here — otherwise it lives on the signal for the rest of the run.
+   */
   abortHandle: () => void;
+  /** Pre-admission resources, released by the first `abortHandle` call. */
+  cleanup?: () => void;
   promise: Promise<SubagentResult>;
 }
 
@@ -497,7 +505,8 @@ export class TaskPreforkCoordinator {
     toolCallId: string,
     abortHandle: () => void,
     factory: () => Promise<SubagentResult>,
-    onRunStart?: () => void
+    onRunStart?: () => void,
+    cleanup?: () => void
   ): boolean {
     // Both maps: a call already handed to the background trunk must not register a SECOND seat for the
     // same id (a duplicate `TOOL_CALL_END`, a retried stream). The registration would shadow the
@@ -517,7 +526,19 @@ export class TaskPreforkCoordinator {
       gate,
       openGate,
       abortHandle,
+      ...(cleanup ? { cleanup } : {}),
       promise: undefined!,
+    };
+    // Fold the release into the abort: every discard boundary already calls `abortHandle`, including
+    // the ones reached while the seat is still queued (so the factory never runs). One wrapper keeps
+    // those call sites unchanged and makes the release idempotent.
+    entry.abortHandle = () => {
+      try {
+        abortHandle();
+      } catch {
+        // Cleanup must never mask the caller's own failure.
+      }
+      this.runCleanup(entry);
     };
     entry.promise = this.drive(entry, factory, onRunStart);
     this.entries.set(toolCallId, entry);
@@ -562,6 +583,17 @@ export class TaskPreforkCoordinator {
     // finally after `promote`), and two snapshots for one transition would be pure noise.
   }
 
+  /** Release a seat's pre-admission resources once (clearing the field makes it idempotent). */
+  private runCleanup(entry: PreforkEntry): void {
+    const cleanup = entry.cleanup;
+    entry.cleanup = undefined;
+    try {
+      cleanup?.();
+    } catch {
+      // Cleanup must never mask the caller's own failure.
+    }
+  }
+
   private async drive(
     entry: PreforkEntry,
     factory: () => Promise<SubagentResult>,
@@ -587,6 +619,9 @@ export class TaskPreforkCoordinator {
     } finally {
       entry.occupying = false;
       this.releaseEntrySlot(entry);
+      // Also covers `onRunStart` throwing before the factory runs: the factory's own `finally` is
+      // then never reached, and the seat's parent-abort listener would outlive the run.
+      this.runCleanup(entry);
       // After `promote`: a freed slot usually admits someone, so this announcement carries the
       // post-promotion queue rather than a one-off intermediate state.
       this.notify();
