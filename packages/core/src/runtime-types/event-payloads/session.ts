@@ -122,6 +122,8 @@ export type SessionEventPayloads = {
     active: number;
     /** Loaded but switched off by configuration; the remainder of `attempted`. */
     disabled?: number;
+    /** Their ids and self-reported reasons, so "2 disabled" is explainable from the row alone. */
+    disabledExtensions?: Array<{ id: string; reason?: string }>;
     failed: number;
   };
   /** The user-visible name of the session changed (auto-title or `/rename`). */

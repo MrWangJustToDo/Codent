@@ -359,15 +359,18 @@ function logExtensionLog(log: AgentLog, event: AgentEvent): void {
   const d = p(event);
   const level = d.level === "debug" || d.level === "warn" || d.level === "error" ? d.level : "info";
   const message = typeof d.message === "string" ? d.message : "";
-  // `ctx.logger.log(level, category, msg)` may name a category; an unknown one falls back to the
-  // historical `hooks` bucket instead of inventing a value the reader cannot filter on.
-  const category =
-    typeof d.category === "string" && (LOG_CATEGORIES as readonly string[]).includes(d.category)
-      ? (d.category as LogCategory)
-      : "hooks";
   // A lifecycle-hook row has no extension to attribute: the hook name used to be written into
   // `extensionId`, which produced `[extension:session:bootstrap]` and broke per-extension stats.
   const isLifecycle = d.source === "lifecycle";
+  // `ctx.logger.log(level, category, msg)` may name a category; an unknown one falls back to the
+  // row's own kind. Core lifecycle-hook rows belong to `hooks`; an extension's own output is
+  // `extension` — one bucket used to swallow both, which made a category filter misleading.
+  const category =
+    typeof d.category === "string" && (LOG_CATEGORIES as readonly string[]).includes(d.category)
+      ? (d.category as LogCategory)
+      : isLifecycle
+        ? "hooks"
+        : "extension";
   const label = isLifecycle
     ? `lifecycle:${typeof d.hook === "string" ? d.hook : "hook"}`
     : `extension:${typeof d.extensionId === "string" ? d.extensionId : "unknown"}`;

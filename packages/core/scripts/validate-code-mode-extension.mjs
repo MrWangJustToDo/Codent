@@ -34,12 +34,14 @@ function makeCtx({ driver = null, _tools = [] }) {
   const defs = [];
   const providers = [];
   const warns = [];
+  const infos = [];
   const ctx = {
     coreEnv: {
       createIsolateDriver: driver === null ? undefined : async () => driver,
     },
     logger: {
       warn: (msg) => warns.push(String(msg)),
+      info: (msg) => infos.push(String(msg)),
     },
     registerTool: (def) => {
       registered.push(def.name);
@@ -50,7 +52,7 @@ function makeCtx({ driver = null, _tools = [] }) {
       return () => {};
     },
   };
-  return { ctx, registered, defs, providers, warns };
+  return { ctx, registered, defs, providers, warns, infos };
 }
 
 // Dummy tools shaped like AnyServerTool (only name/execute are consumed here).
@@ -132,13 +134,15 @@ function check(label, cond) {
 
 // ---- Path 2: driver absent (null) ------------------------------------------
 {
-  const { ctx, registered, warns } = makeCtx({ driver: null, tools: [] });
+  const { ctx, registered, warns, infos } = makeCtx({ driver: null, tools: [] });
   const ext = createCodeModeExtension({
     tools: [tool("read_file")],
   });
   await ext.activate(ctx);
   check("driver null -> registers NO tools", registered.length === 0);
-  check("driver null -> warns once", warns.length >= 1);
+  // A host without the capability degrades by design: it is reported at `info`, not as a warning.
+  check("driver null -> reports the degradation once", infos.length + warns.length >= 1);
+  check("driver null -> not a warning", warns.length === 0, `warns=${JSON.stringify(warns)}`);
 }
 
 // ---- Path 3: createIsolateDriver throws -> degrade -------------------------

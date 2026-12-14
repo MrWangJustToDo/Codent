@@ -654,6 +654,29 @@ console.log("approval request + resolution bridged: OK");
       match: /interceptor timed out.*fail-closed/,
     },
     {
+      label: "session:bootstrap-summary (disabled names)",
+      emit: () =>
+        bus.emit(
+          "session:bootstrap-summary",
+          {
+            attempted: 8,
+            active: 6,
+            disabled: 2,
+            failed: 0,
+            disabledExtensions: [
+              { id: "codent-hooks", reason: "no .agents/hooks.json entry configured" },
+              { id: "codent-code-mode", reason: "no isolate driver" },
+            ],
+          },
+          { agentId: "agent-1" }
+        ),
+      event: "session:bootstrap-summary",
+      level: "info",
+      category: "system",
+      // A count alone cannot answer "which two"; the row names them, the reasons stay in `data`.
+      match: /6\/8 extensions active, 2 disabled \(codent-hooks, codent-code-mode\)/,
+    },
+    {
       label: "turn:summary (paused)",
       emit: () => bus.emit("turn:summary", { paused: true, phases: 1, toolCalls: 0 }, { agentId: "agent-1" }),
       event: "turn:summary",
@@ -979,6 +1002,20 @@ console.log("approval request + resolution bridged: OK");
     row.message.length <= 400,
     `a specialized row is truncated like any other (got ${row.message.length} chars)`
   );
+  // An extension's own output is its own category; only a core lifecycle-hook row (no extension to
+  // attribute) belongs to `hooks`.
+  assert.equal(row.category, "extension", "extension output is categorized `extension`");
+  const lifecycleBefore = (await readEntries()).length;
+  bus.emit(
+    "extension:log",
+    { source: "lifecycle", hook: "session:bootstrap", level: "warn", message: "hook timed out" },
+    { agentId: "agent-1" }
+  );
+  await waitFor(readEntries, (rows) => rows.length > lifecycleBefore);
+  const lifecycleRow = (await readEntries()).find(
+    (entry) => entry.event === "extension:log" && entry.message.includes("[lifecycle:")
+  );
+  assert.equal(lifecycleRow?.category, "hooks", "a core lifecycle-hook row keeps the hooks bucket");
   console.log("specialized rows are length-bounded — ok");
 }
 

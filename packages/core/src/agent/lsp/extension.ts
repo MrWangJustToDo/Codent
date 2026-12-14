@@ -228,11 +228,6 @@ async function activateLsp(
     ? new Set<string>()
     : new Set<string>(options?.disabledTools ?? DEFAULT_DISABLED_LSP_TOOLS);
 
-  // Feature-detect: if the host has no process/stdio runtime, LSP tools degrade.
-  if (!createConnection) {
-    ctx.logger.warn("LSP: host has no createLspConnection — LSP tools will be unavailable");
-  }
-
   // No LSP runtime AND no tree-sitter fallback means none of the advertised query tools can ever
   // answer, yet the schema still offers all six. Report `inactive` with the reason instead of
   // activating: this is every remote-workspace / browser / playground host, and an `active`
@@ -240,10 +235,17 @@ async function activateLsp(
   // model to "call any LSP tool on a file to trigger server startup" — a server that can never
   // start there, i.e. an instruction to retry forever. Code mode already settles this shape as
   // `{ inactive }`; the LSP extension is the one that did not.
+  //
+  // No `warn` here: a host without the capability is a degraded-but-expected state, and the pair
+  // "LSP tools will be unavailable" + "LSP extension activated" (when the tree-sitter fallback is
+  // present) contradicted itself on every browser boot.
   if (!createConnection && typeof env.locateTreeSitterGrammar !== "function") {
     const reason = "host has no LSP runtime and no tree-sitter grammar locator";
-    ctx.logger.warn(`LSP: ${reason} — extension inactive`);
+    ctx.logger.info(`LSP: ${reason} — extension inactive`);
     return reason;
+  }
+  if (!createConnection) {
+    ctx.logger.info("LSP: no language-server connection on this host; structural tools use the tree-sitter fallback");
   }
 
   // ---- Auto-diagnostics passthrough decorator (Phase 6 hardening) ----

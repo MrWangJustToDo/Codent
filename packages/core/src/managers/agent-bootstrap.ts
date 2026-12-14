@@ -53,6 +53,8 @@ export interface BootstrapExtensionReport {
   active: number;
   /** Loaded but deliberately disabled by configuration (`enabled: false`). Not a failure. */
   disabled: number;
+  /** Which ones, and why each reported itself inactive — a bare count left the timeline unexplained. */
+  disabledExtensions: Array<{ id: string; reason?: string }>;
   failed: number;
   failures: BootstrapExtensionFailure[];
 }
@@ -65,14 +67,14 @@ export interface BootstrapReport {
 }
 
 export function createBootstrapReport(): BootstrapReport {
-  return { extensions: { attempted: 0, active: 0, disabled: 0, failed: 0, failures: [] } };
+  return { extensions: { attempted: 0, active: 0, disabled: 0, disabledExtensions: [], failed: 0, failures: [] } };
 }
 
 /** Account for a loader result. Fail-open activation errors count as failures. */
 export function recordExtensionResult(
   report: BootstrapReport,
   label: string,
-  instance: { id?: string; state: string; error?: { message?: string } }
+  instance: { id?: string; state: string; error?: { message?: string }; inactiveReason?: string }
 ): boolean {
   const extensions = report.extensions;
   extensions.attempted += 1;
@@ -87,6 +89,10 @@ export function recordExtensionResult(
   // a healthy workspace.
   if (instance.state === "inactive") {
     extensions.disabled += 1;
+    extensions.disabledExtensions.push({
+      id: instance.id ?? label,
+      ...(instance.inactiveReason !== undefined ? { reason: instance.inactiveReason } : {}),
+    });
     return false;
   }
   extensions.failed += 1;
@@ -668,7 +674,13 @@ export class AgentBootstrap {
 
   /** The one aggregated bootstrap row: how many extensions were attempted, live and failed. */
   private logSummary(report: BootstrapReport): void {
-    const { attempted, active, disabled, failed } = report.extensions;
-    this.emitEvent("session:bootstrap-summary", { attempted, active, disabled, failed });
+    const { attempted, active, disabled, failed, disabledExtensions } = report.extensions;
+    this.emitEvent("session:bootstrap-summary", {
+      attempted,
+      active,
+      disabled,
+      failed,
+      ...(disabledExtensions.length > 0 ? { disabledExtensions } : {}),
+    });
   }
 }

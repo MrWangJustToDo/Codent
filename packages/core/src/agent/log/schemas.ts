@@ -43,6 +43,7 @@ const logCategories = [
   "skill",
   "memory",
   "hooks",
+  "extension",
   "system",
   // Kept in sync with the `LogCategory` union in ./types.ts — the list is
   // declared twice, and a category missing here is rejected by

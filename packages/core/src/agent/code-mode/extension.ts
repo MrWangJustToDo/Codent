@@ -196,9 +196,12 @@ export function createCodeModeExtension(options: CodeModeExtensionConfig = {}): 
       }
 
       if (!driver) {
+        // A host that does not provide the capability (browser / WebContainer) has NO fault to report:
+        // it degrades by design, and the bootstrap summary already counts this as disabled. `warn`
+        // made every playground boot look like something needed fixing.
         const reason =
           "Code Mode disabled: no isolate driver provided by this host (CoreEnv.createIsolateDriver). execute_typescript not registered.";
-        ctx.logger.warn(reason);
+        ctx.logger.info(reason);
         return { inactive: reason };
       }
 

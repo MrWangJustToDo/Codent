@@ -28,6 +28,7 @@ export type LogCategory =
   | "skill"
   | "memory"
   | "hooks"
+  | "extension"
   | "system"
   /**
    * Internal one-shot LLM calls that are not conversational turns — memory

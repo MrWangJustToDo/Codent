@@ -24,13 +24,21 @@ import {
 import { TEMP_RM_OPTIONS } from "./helpers/temp-cleanup.mjs";
 
 const report = createBootstrapReport();
-assert.deepEqual(report.extensions, { attempted: 0, active: 0, disabled: 0, failed: 0, failures: [] });
+assert.deepEqual(report.extensions, {
+  attempted: 0,
+  active: 0,
+  disabled: 0,
+  disabledExtensions: [],
+  failed: 0,
+  failures: [],
+});
 
 assert.equal(recordExtensionResult(report, "disk", { id: "active-ext", state: "active" }), true);
 assert.deepEqual(report.extensions, {
   attempted: 1,
   active: 1,
   disabled: 0,
+  disabledExtensions: [],
   failed: 0,
   failures: [],
 });
@@ -160,6 +168,16 @@ assert.deepEqual(
     );
     assert.equal(report.extensions.active, 2);
     assert.equal(report.extensions.disabled, 1, "codent-hooks is inactive without a config file");
+    assert.deepEqual(
+      report.extensions.disabledExtensions.map((entry) => entry.id),
+      ["codent-hooks"],
+      "the report names the disabled extension, not only its count"
+    );
+    assert.match(
+      report.extensions.disabledExtensions[0]?.reason ?? "",
+      /hooks\.json/,
+      "…and carries the reason it reported itself inactive"
+    );
     assert.equal(report.extensions.failed, 1);
     assert.equal(report.extensions.failures[0].id, "config");
     assert.match(report.extensions.failures[0].error, /factory boom/);
@@ -169,8 +187,8 @@ assert.deepEqual(
     );
     assert.deepEqual(report.memory, { enabled: false });
 
-    // The report carries counts, not ids — so the wiring of a bootstrapped built-in is asserted
-    // through the runner. Without this, dropping its load site left no failing check anywhere.
+    // The report carries counts plus the disabled ids/reasons — the wiring of a bootstrapped built-in
+    // is still asserted through the runner. Without this, dropping its load site left no failing check.
     const infos = built.managed.getExtensionRunner()?.getExtensionInfos() ?? [];
     assert.ok(
       infos.some((info) => info.id === "codent-commit-attribution" && info.state === "active"),

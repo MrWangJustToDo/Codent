@@ -259,7 +259,14 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
       const d = p(event);
       const disabled = typeof d.disabled === "number" && d.disabled > 0 ? `, ${d.disabled} disabled` : "";
       const failed = typeof d.failed === "number" && d.failed > 0 ? `, ${d.failed} failed` : "";
-      return `Bootstrap complete: ${d.active ?? 0}/${d.attempted ?? 0} extensions active${disabled}${failed}`;
+      const names =
+        Array.isArray(d.disabledExtensions) && d.disabledExtensions.length > 0
+          ? ` (${d.disabledExtensions
+              .map((entry) => (entry && typeof entry.id === "string" ? entry.id : ""))
+              .filter(Boolean)
+              .join(", ")})`
+          : "";
+      return `Bootstrap complete: ${d.active ?? 0}/${d.attempted ?? 0} extensions active${disabled}${names}${failed}`;
     },
   },
   "session:deleted": {
