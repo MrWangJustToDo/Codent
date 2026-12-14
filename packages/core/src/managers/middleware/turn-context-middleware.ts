@@ -21,8 +21,12 @@ import type { EmitAgentTelemetryFn } from "../telemetry/emit-agent-telemetry.js"
 import type { ChatMiddleware, ModelMessage, UIMessage } from "@tanstack/ai";
 
 /**
- * Kinds a subagent may receive — everything else is filtered out so subagents
+ * Kinds a subagent may receive from THIS middleware — everything else is filtered out so subagents
  * stay context-isolated (no memory / todo / plan / extension context).
+ *
+ * Scope note: this list governs section admission here. `repeat-reminder` is a separate middleware
+ * that injects its own `reminder` kind into a child's wire (`todo-reminder` does not: a child has no
+ * `TodoManager`), so "a child receives these three kinds" was never the whole picture.
  */
 // `section.key` is a string: extension-contributed sections use the extension id
 // as their kind, so it is not necessarily a built-in TurnContextKind.

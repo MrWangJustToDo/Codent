@@ -9,7 +9,10 @@
  * that import line.
  */
 
+import { resolveApprovalRequirement } from "../approval/approval-requirement.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
+
+import type { ToolsRecord } from "../tools/catalog/tool-set.js";
 
 /** Tools withheld from exploration subagents (the read-only set is `SUBAGENT_READ_ONLY_TOOL_NAMES`). */
 export const SUBAGENT_EXCLUDED_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -25,3 +28,25 @@ export const SUBAGENT_EXCLUDED_TOOL_NAMES: ReadonlySet<string> = new Set([
   BUILTIN_TOOL_NAMES.listSkills,
   BUILTIN_TOOL_NAMES.loadSkill,
 ]);
+
+/**
+ * Refuse a toolset a subagent cannot run.
+ *
+ * A child has no approval responder and no client-tool host: an approval-gated or host-answered call
+ * parks the run forever, and the parent only ever sees a bare `incomplete`. Checked where an override
+ * replaces the factory's read-only set (`spawnSubagent`); the default explore set has neither shape.
+ *
+ * A tool with no server `execute` is host-answered. `ManagedAgent.isClientTool` cannot answer this:
+ * it is name-gated to the BUILT-IN client set, so a caller-supplied client tool would look like
+ * ordinary server work. The tool object itself is the identity.
+ */
+export function assertSubagentRunnableTools(tools: ToolsRecord): void {
+  const unrunnable = Object.keys(tools).filter((name) => {
+    const tool = tools[name] as { execute?: unknown } | undefined;
+    return resolveApprovalRequirement(tool).requiresApproval || typeof tool?.execute !== "function";
+  });
+  if (unrunnable.length === 0) return;
+  throw new Error(
+    `Subagent tools cannot require approval or a client answer (no responder exists): ${unrunnable.join(", ")}`
+  );
+}

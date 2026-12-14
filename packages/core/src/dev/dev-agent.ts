@@ -76,7 +76,6 @@ export {
 // The task tool itself, so a validation can assert what the model-facing projection actually
 // contains (the iteration numbers must not be in it).
 export { createTaskTool, taskOutputSchema } from "../agent/subagent/task-tool.js";
-export { subagentResultToTaskOutput } from "../agent/subagent/run-subagent.js";
 // The three tools that settle their own abort, so the cancellation contract can be driven
 // through their real factories (their `toModelOutput` must tell the model, not only the UI).
 export {

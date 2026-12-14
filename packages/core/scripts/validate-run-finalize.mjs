@@ -5,6 +5,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { finalizeManagedAgentRun } from "../dist/dev.mjs";
 
@@ -113,5 +114,31 @@ finalizeManagedAgentRun(host, "aborted");
 host.resetTurnLifecycle();
 finalizeManagedAgentRun(host, "finished");
 assert.equal(host.stats().extractCalls, 3, "an aborted promptless turn does not leak the mark");
+
+// A detached (subagent) run must not re-assert an `ask_user` wait: `applyRunOutcome` already forced a
+// terminal status, and re-asserting it put a finished child back into `awaiting_user` (a ghost task
+// row nobody could answer). The exemption had no test, so it could be dropped silently.
+{
+  let syncCalls = 0;
+  const detachedHost = createHost();
+  detachedHost.getUI = () => ({ getMessages: () => [] });
+  detachedHost.syncPendingWait = () => {
+    syncCalls += 1;
+  };
+
+  finalizeManagedAgentRun(detachedHost, "finished", { detached: true });
+  assert.equal(syncCalls, 0, "a detached run does not re-assert a wait");
+
+  detachedHost.resetTurnLifecycle();
+  finalizeManagedAgentRun(detachedHost, "finished");
+  assert.equal(syncCalls, 1, "a chat run still does");
+
+  // The exemption is only reachable if the subagent finalizer asks for it.
+  assert.match(
+    readFileSync(new URL("../src/managers/run-finalizer.ts", import.meta.url), "utf8"),
+    /detached: true/,
+    "the subagent finalizer passes `detached: true`"
+  );
+}
 
 console.log("run-finalize validation passed");

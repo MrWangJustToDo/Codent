@@ -125,6 +125,53 @@ function admitUserInput(content: string | ContentPart[]): string | null {
 }
 
 /**
+ * Why a root run is being admitted.
+ *
+ * One union for the whole controller: a producer declares WHY it starts (or continues) a turn,
+ * instead of re-deriving `pendingContinuesTurn` / `pendingStartsNewTurn` at its call site. This is
+ * the root-side counterpart of `runSubagent` — the one place a turn begins.
+ *
+ * `turn` is the pump's own contract:
+ * - `prompt`     — a new user prompt. The transcript ends with it, so the "settled transcript"
+ *                  admission guard passes on its own.
+ * - `promptless` — a wake: a real new turn (run id + turn boundaries) with NO prompt, so the pump
+ *                  must skip that guard even though the channel ends on an assistant message.
+ * - `continue`   — the NEXT pump of the SAME prompt (an approval / client-tool answer): the turn's
+ *                  tool-phase budget and its tool-before hook ledger continue instead of resetting.
+ */
+type RunTurn = "prompt" | "promptless" | "continue";
+
+/**
+ * Origin of an admitted run, so the map below is exhaustive and a new producer has to choose one.
+ *
+ * | source              | producer                                             |
+ * |---------------------|------------------------------------------------------|
+ * | `prompt`            | `sendMessage`; `steer` / `followUp` when idle         |
+ * | `force-submit`      | `forceSubmit` (interrupts a live run when there is one)|
+ * | `approval`          | `ApprovalDecisionCoordinator` (answer, auto/plan, policy) |
+ * | `client-tool`       | `addToolResult` (`ask_user` answer)                  |
+ * | `compaction-release`| `resumeAfterCompaction` (manual `/compact` finished) |
+ * | `queue-drain`       | `releaseQueuedInputIfIdle`, and the pump's own drain after a failed run |
+ * | `wake`              | `wakeForBackgroundCompletion` (promptless turn)      |
+ * | `chain`             | the pump chaining itself (`keepPumping`)             |
+ */
+type RunSource =
+  | "prompt"
+  | "force-submit"
+  | "approval"
+  | "client-tool"
+  | "compaction-release"
+  | "queue-drain"
+  | "wake"
+  /** The pump chaining itself: the stream ended while tools/model still need work. */
+  | "chain";
+
+interface RunIntent {
+  source: RunSource;
+  turn: RunTurn;
+}
+
+/**
  * Core-owned main chat session: StreamProcessor + explicit tool-phase continuation.
  * Status transitions are owned by {@link AgentStatusController} via status middleware.
  *
@@ -132,6 +179,7 @@ function admitUserInput(content: string | ContentPart[]): string | null {
  * - {@link steer} — delivered after the current assistant/tool batch, before the next LLM call
  * - {@link followUp} — delivered only when the agent would otherwise stop
  */
+
 export class AgentChatController {
   private readonly channel: AgentUIChannel;
   private runChain: Promise<void> = Promise.resolve();
@@ -270,7 +318,8 @@ export class AgentChatController {
       runToolBeforeHook: (toolCallId, toolName, args) => this.managed.runToolBeforeHook(toolCallId, toolName, args),
       reconcile: () => this.managed.statusController.reconcileWithPolicy(this.channel.getMessages(), "during-run"),
       persist: () => this.persistMessages("pump-complete"),
-      enqueueRun: (options) => this.enqueueRunOnce(options),
+      // The coordinator only ever resumes a parked prompt: one intent, no flags to thread.
+      enqueueRun: () => this.admitRun({ source: "approval", turn: "continue" }),
       isSessionSwitching: () => this.managed.isSessionSwitching(),
       getCoreEnv: () => this.managed.getCoreEnv(),
       isIncumbentTool: (name) => this.managed.toolService.isIncumbent(name),
@@ -704,7 +753,9 @@ export class AgentChatController {
    * drops pending input, exactly as it does for a run), so this is a no-op there.
    */
   resumeAfterCompaction(): void {
-    this.releaseQueuedInputIfIdle();
+    // Distinct from the ordinary idle drain: this release belongs to a manual `/compact` finishing,
+    // which is what makes the admission traceable.
+    this.releaseQueuedInputIfIdle("compaction-release");
   }
 
   /**
@@ -715,7 +766,7 @@ export class AgentChatController {
    * be queued AFTER the compaction it was typed during has already finished, and its `finally` has
    * nothing left to release. Without this, that message sat in the queue until the user typed again.
    */
-  private releaseQueuedInputIfIdle(): void {
+  private releaseQueuedInputIfIdle(source: RunSource = "queue-drain"): void {
     // A switch is unload → load: the queues belong to the session being left and are cleared by
     // the unload half, so there is nothing to release into the target.
     if (this.dropIfSwitching("release-queued")) return;
@@ -732,7 +783,7 @@ export class AgentChatController {
     // the status projection, is the authority here.
     if (this.managed.compactions.isRunning()) return;
     if (!this.hasQueuedMessages()) return;
-    if (this.drainQueuedInputIntoChannel()) void this.enqueueRunOnce();
+    if (this.drainQueuedInputIntoChannel()) this.admitRunDetached({ source, turn: "prompt" });
   }
 
   /**
@@ -897,7 +948,7 @@ export class AgentChatController {
     this.channel.addUserMessage(content);
     this.persistMessages("user-message");
     this.managed.statusController.reconcileWithPolicy(this.channel.getMessages(), "during-run");
-    void this.enqueueRunOnce();
+    this.admitRunDetached({ source: "force-submit", turn: "prompt" });
     return true;
   }
 
@@ -955,8 +1006,8 @@ export class AgentChatController {
     }
     this.channel.addUserMessage(content);
     this.persistMessages("user-message");
-    if (options.awaitTurn === false) this.startRun();
-    else await this.enqueueRunOnce();
+    if (options.awaitTurn === false) this.admitRunDetached({ source: "prompt", turn: "prompt" });
+    else await this.admitRun({ source: "prompt", turn: "prompt" });
     return "sent";
   }
 
@@ -1007,7 +1058,7 @@ export class AgentChatController {
     // even though the channel's last message is an assistant message. The cause is recorded here,
     // where the turn is actually decided, so a refused wake cannot mislabel the next one.
     this.managed.setPendingWakeCause(cause);
-    void this.enqueueRunOnce({ startsNewTurn: true });
+    this.admitRunDetached({ source: "wake", turn: "promptless" });
     return true;
   }
 
@@ -1023,7 +1074,7 @@ export class AgentChatController {
    * The decision still goes through `authorizeToolCall`: a hard-policy ask is NOT auto-approved,
    * so it stays pending (fail closed) and the enqueue only happens when something was recorded.
    * One channel write per decision with the approval table kept in step, then ONE pump enqueue:
-   * `enqueueRunOnce` joins, so N decisions do not schedule N pumps.
+   * `admitRun` joins, so N decisions do not schedule N pumps.
    */
   async authorizeAndResume(): Promise<void> {
     // Same policy as a single answer: the pending set belongs to the turn being unloaded.
@@ -1102,8 +1153,9 @@ export class AgentChatController {
     this.persistMessages("client-tool-result");
     // Answering a client tool RESUMES the parked turn: it is the next pump of the same prompt, so
     // it must not reset the turn's tool-phase budget (the per-run ceiling is not per-interaction).
-    if (options.awaitTurn === false) this.startRun({ continuesTurn: true });
-    else await this.enqueueRunOnce({ continuesTurn: true });
+    const intent = { source: "client-tool" as const, turn: "continue" as const };
+    if (options.awaitTurn === false) this.admitRunDetached(intent);
+    else await this.admitRun(intent);
     return "accepted";
   }
 
@@ -1162,24 +1214,27 @@ export class AgentChatController {
   }
 
   /**
-   * Enqueue a pump unless one is already queued. The queued pump re-reads the
-   * channel, so a change made after it was scheduled (an approval response, a tool
-   * result) is handled by that run rather than needing a second one.
+   * Admit ONE root run — the single entry every producer funnels through.
    *
-   * `continuesTurn` marks the pump this schedules as the NEXT chained pump of the current prompt
-   * (see `turnPhases`). It is recorded before the `runPending()` join on purpose: when a pump is
-   * already scheduled, that one will do the work, so the budget must continue on it rather than
-   * restart.
+   * A pump is scheduled unless one is already queued; the queued pump re-reads the channel, so a
+   * change made after scheduling (an approval response, a tool result) is handled by that run
+   * rather than needing a second one. {@link RunIntent} is the only thing a caller declares — the
+   * pump flags (`pendingContinuesTurn` / `pendingStartsNewTurn`) are derived here, never at a
+   * production call site. This is the root-side counterpart of `runSubagent`: "where does a turn
+   * begin" has one answer per chain.
    */
-  private enqueueRunOnce(options: { startsNewTurn?: boolean; continuesTurn?: boolean } = {}): Promise<void> {
-    if (options.continuesTurn) this.pendingContinuesTurn = true;
+  private admitRun(intent: RunIntent): Promise<void> {
+    // A continuation is recorded BEFORE the join (the pump that will do the work may already be
+    // scheduled, and it must keep the turn's budget); the promptless mark is recorded only by the
+    // call that SCHEDULES the pump, so a joining wake cannot make a user pump look promptless.
+    if (intent.turn === "continue") this.pendingContinuesTurn = true;
     if (this.managed.isDestroyed()) return Promise.resolve();
     if (this.runPending()) return this.runChain;
     // Only the call that SCHEDULES the pump marks its intent. A wake joining an already-queued user
     // pump must not make that pump look promptless to `stop()`.
-    if (options.startsNewTurn) this.pendingStartsNewTurn = true;
+    const startsNewTurn = intent.turn === "promptless";
+    if (startsNewTurn) this.pendingStartsNewTurn = true;
     const epoch = this.lifecycleEpoch;
-    const startsNewTurn = options.startsNewTurn === true;
     this.pendingRunEpoch = epoch;
     const run = () => {
       // Only the slot owner may clear it. A callback from an older epoch can run
@@ -1192,7 +1247,7 @@ export class AgentChatController {
     this.runChain = this.runChain.then(run, run);
     // A rejection here must never escape as an unhandled rejection: the host process guard turns
     // one into `exit(1)`, so an admission fault (a legacy message the transcript scan cannot read)
-    // would take the whole CLI/ACP process down instead of failing one turn. `void enqueueRunOnce()`
+    // would take the whole CLI/ACP process down instead of failing one turn. `admitRunDetached()`
     // callers are the common case, and `void` does not mean "no handler".
     //
     // Reported as a real failed turn, not a diagnostic row: `session:diagnostic` has no session
@@ -1217,7 +1272,7 @@ export class AgentChatController {
   }
 
   /**
-   * Fire the queued pump without waiting for the turn to finish.
+   * Fire an admitted run without waiting for the turn to finish — the "command accepted" variant.
    *
    * A command's receipt means "accepted", not "the run ended". Awaiting the pump made `send` and
    * `addToolResult` hang for the whole agent loop — a `--remote-session` client behind the ~300s
@@ -1226,8 +1281,8 @@ export class AgentChatController {
    * (`agent:stream-error` + terminal finalize), so its rejection is not the command's to report;
    * the catch only prevents an unhandled rejection.
    */
-  private startRun(options: { continuesTurn?: boolean } = {}): void {
-    void this.enqueueRunOnce(options).catch(() => undefined);
+  private admitRunDetached(intent: RunIntent): void {
+    void this.admitRun(intent).catch(() => undefined);
   }
 
   /**
@@ -1393,7 +1448,7 @@ export class AgentChatController {
     let toolPhases = 0;
     let finalized = false;
     // Owned by the guard: admission is failable too, and it used to sit OUTSIDE the try — a throw
-    // there reached only `enqueueRunOnce`'s catch, which sets an error and finalizes nothing. The
+    // there reached only `admitRun`'s catch, which sets an error and finalizes nothing. The
     // user message was already persisted, so the transcript kept half a run with no `agent:stop` and
     // no `turn:summary`. `null` means "no run began", which the catch still finalizes.
     let token: RunToken | null = null;
@@ -1402,7 +1457,7 @@ export class AgentChatController {
     // bookkeeping and the `turn:summary` baselines, not just the phases. A throw from the setup below
     // used to skip the `finally` entirely — `pumpDepth` stuck above 0, the token still valid, every
     // later message queued with nothing to drain it — and surfaced as an unhandled rejection from
-    // `enqueueRunOnce` (which callers fire with `void`). The catch then finalizes as `error`.
+    // `admitRun` (which callers fire with `void`). The catch then finalizes as `error`.
     try {
       // A chain pump continues the SAME prompt: each `chat()` gets a fresh `maxIterations`
       // allowance, but the TURN's tool-phase budget must not reset. Read (and clear) the mark before the admission check below, which can
@@ -1591,7 +1646,7 @@ export class AgentChatController {
         if (keepPumping && outcomeKind === "finished") {
           this.managed.statusController.reconcileWithPolicy(messages, "during-run");
           this.persistMessages("pump-complete");
-          void this.enqueueRunOnce({ continuesTurn: true });
+          this.admitRunDetached({ source: "chain", turn: "continue" });
           return;
         }
 
@@ -1637,7 +1692,9 @@ export class AgentChatController {
         // its queue instead. Deliver each message once; if the next run fails too the queue is already
         // empty, so this cannot loop.
         if (outcomeKind === "error" && !hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) {
-          if (this.drainQueuedInputIntoChannel()) void this.enqueueRunOnce();
+          if (this.drainQueuedInputIntoChannel()) {
+            this.admitRunDetached({ source: "queue-drain", turn: "prompt" });
+          }
         }
       }
     } catch (error) {

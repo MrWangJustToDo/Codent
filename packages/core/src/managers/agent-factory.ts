@@ -64,25 +64,14 @@ export async function buildManagedAgent({
   const coreEnv = runtime?.env ?? getEnv();
   const fsRootPath = coreEnv.rootPath;
   const profileId = config.profileId ?? (parentId ? "explore" : "root");
-  const toolsetProfile = config.toolsetProfile ?? profileId;
   if (!(AGENT_PROFILE_IDS as readonly string[]).includes(profileId)) {
     throw new Error(`Unknown agent profile: "${profileId}"`);
   }
-  if (!(AGENT_PROFILE_IDS as readonly string[]).includes(toolsetProfile)) {
-    throw new Error(`Unknown toolset profile: "${toolsetProfile}"`);
+  if (!parentId && profileId !== "root") {
+    throw new Error(`Root agents require the root profile, got "${profileId}"`);
   }
-  if (profileId === "general" || toolsetProfile === "general") {
-    // Defined for the shared kernel, but its host opt-in and child approval routing are deferred.
-    throw new Error("The general agent profile is not enabled");
-  }
-  if (profileId !== toolsetProfile) {
-    throw new Error(`Agent profile "${profileId}" requires the "${profileId}" toolset, got "${toolsetProfile}"`);
-  }
-  if (!parentId && toolsetProfile !== "root") {
-    throw new Error(`Root agents require the root toolset, got "${toolsetProfile}"`);
-  }
-  if (parentId && toolsetProfile === "root") {
-    throw new Error("Child agents cannot use the root toolset");
+  if (parentId && profileId === "root") {
+    throw new Error("Child agents cannot use the root profile");
   }
   const log = new AgentLog({ scope: { profile: profileId } });
   const todoManager = parentId ? null : new TodoManager();
@@ -94,7 +83,6 @@ export async function buildManagedAgent({
     // it left every subagent's usage tracker without pricing (`$0` at record time).
     {
       ...restConfig,
-      toolsetProfile,
       profileId,
       // Put back what the destructure above removed: `ManagedAgent.getEventSessionId()` uses it as
       // the pre-adoption identity (bootstrap runs before `setSessionDataPlaceholder`), and dropping
@@ -115,7 +103,7 @@ export async function buildManagedAgent({
   );
 
   try {
-    const toolsRecord = { ...(await buildToolset({ profile: toolsetProfile, managed })) };
+    const toolsRecord = { ...(await buildToolset({ profile: profileId, managed })) };
     managed.tools = toolsRecord;
     // Bind the registry to the record the factory just built. The service was constructed with an
     // empty placeholder, so without this every read (approval / presentation / catalog) fell back to

@@ -95,15 +95,6 @@ assert.deepEqual(
   "the factory's explore profile is the canonical subagent set"
 );
 
-const general = await buildToolset({ profile: "general", managed });
-const generalNames = new Set(Object.keys(general));
-for (const name of ["read_file", "write_file", "edit_file", "run_command", "webfetch", "websearch"]) {
-  assert.ok(generalNames.has(name), `general toolset is missing ${name}`);
-}
-for (const name of ["ask_user", "todo", "create_plan", "update_plan", "complete_plan", "task", "begin_summary"]) {
-  assert.ok(!generalNames.has(name), `general must not get ${name}`);
-}
-
 const internal = await buildToolset({ profile: "internal", managed });
 assert.equal(Object.keys(internal).length, 0, "internal starts with caller-supplied tools only");
 
@@ -112,16 +103,22 @@ await assert.rejects(
   /Unsupported toolset profile/,
   "an unknown profile must not fall through to the root toolset"
 );
+// `general` was removed from the union; it must be refused like any other unknown id, not silently
+// served the root (writable) toolset.
+await assert.rejects(
+  () => buildToolset({ profile: "general", managed }),
+  /Unsupported toolset profile/,
+  "the removed general profile cannot reach the root toolset"
+);
 
 // The factory owns the only default build site; agent-manager only layers a custom override.
 const factory = readFileSync(`${SRC}managers/agent-factory.ts`, "utf8");
-assert.match(factory, /buildToolset\(\{\s*profile: toolsetProfile/, "factory selects the toolset once");
+assert.match(factory, /buildToolset\(\{\s*profile: profileId/, "factory selects the toolset once");
 assert.ok(!/from "\.\.\/agent\/tools\/create-tools\.js"/.test(factory), "factory does not import createTools directly");
 assert.ok(!/createSubagentTools/.test(factory), "factory does not import the subagent builder directly");
 
 const manager = readFileSync(`${SRC}managers/agent-manager.ts`, "utf8");
 assert.ok(!/createSubagentTools/.test(manager), "spawnSubagent no longer rebuilds the default subagent set");
-assert.match(factory, /general agent profile is not enabled/, "the factory keeps general behind an explicit follow-up");
 assert.match(factory, /Unknown agent profile/, "the factory rejects unknown profile ids");
 assert.match(manager, /Subagents cannot spawn subagents/, "the manager enforces one child level");
 assert.match(

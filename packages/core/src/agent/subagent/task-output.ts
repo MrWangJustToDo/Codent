@@ -2,10 +2,14 @@
  * What a `task` result looks like once a run has settled — built in ONE place.
  *
  * Both delivery paths need the same shape: the blocking `execute` (which returns it as the tool
- * result) and the background settle handler (which writes it into the tool part after the fact). The
- * disk-cache preview (`maybeCacheOutput`) must run exactly once per call, and the two paths must not
- * disagree about `truncated` / `cachedOutputPath` / the status flags — that divergence is what this
- * module exists to prevent.
+ * result) and the background settle handler (which writes it into the tool part after the fact), and
+ * the two must not disagree about `truncated` / `cachedOutputPath` / the status flags — that
+ * divergence is what this module exists to prevent.
+ *
+ * The early UI mirror (`task-prefork`) also projects through here. For a result large enough to spill
+ * that materializes a second cache entry: the mirror's path is superseded by the executor's and is
+ * collected by the cache's age sweep. Accepted — the alternative is a hand-built shape that
+ * disagreed with the settled row, which is the bug this module exists to end.
  *
  * `taskOutputSchema` stays in `task-tool.ts`: several validators read that file's source, and the
  * schema is the tool's own contract. This module borrows only the type.

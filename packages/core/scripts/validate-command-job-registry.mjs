@@ -704,6 +704,30 @@ console.log("teardown log deletion OK");
     await middleware.onConfig({}, { messages: messages.map((m) => ({ role: m.role, content: m.parts[0].content })) });
     assert.equal(ctxCount(), 1, "an unchanged, still-visible section is not re-injected");
 
+    // A subagent owns no background work (it cannot start a job or spawn a task): the completion push
+    // is gated exactly like the pointer. The header comment claimed both were; only the pointer was.
+    {
+      let pendingReads = 0;
+      const childMiddleware = createBackgroundMiddleware({
+        getUIChannel: () => ui,
+        persistMessages: () => {},
+        getBackgroundWork: () => ({
+          pending: async () => {
+            pendingReads += 1;
+            return [{ kind: "job", id: "job_ctx" }];
+          },
+          markDelivered: async () => {},
+        }),
+        getCommandService: () => commandService,
+        getParentId: () => "parent-agent",
+      });
+      const before = messages.length;
+      const childOut = await childMiddleware.onConfig({}, { messages: projectWire() });
+      assert.deepEqual(childOut, {}, "a child wire gets no background injection");
+      assert.equal(pendingReads, 0, "the child does not even read the completion queue");
+      assert.equal(messages.length, before, "and nothing was written to its channel");
+    }
+
     // A job the wire already announces (its completion notification is visible) is NOT listed:
     // the pointer is the safety net for an announcement a cut removed, not a second copy.
     const notification = formatContextSectionUserContent({

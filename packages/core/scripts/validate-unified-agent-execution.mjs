@@ -16,13 +16,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  AGENT_PROFILE_IDS,
-  AgentLog,
-  logEntrySchema,
-  subagentResultToTaskOutput,
-  taskOutputSchema,
-} from "../dist/dev.mjs";
+import { AGENT_PROFILE_IDS, AgentLog, buildTaskOutput, logEntrySchema, taskOutputSchema } from "../dist/dev.mjs";
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 const read = (rel) => readFileSync(join(SRC, rel), "utf8");
@@ -31,9 +25,16 @@ const read = (rel) => readFileSync(join(SRC, rel), "utf8");
 // Agent kinds are a toolset/profile id, not a second execution layer
 // ---------------------------------------------------------------------------
 const factory = read("managers/agent-factory.ts");
-assert.match(factory, /const toolsetProfile = config\.toolsetProfile/, "toolset is selected by config");
-assert.match(factory, /buildToolset\(\{ profile: toolsetProfile/, "factory selects the toolset once");
+assert.match(factory, /buildToolset\(\{ profile: profileId/, "the profile id IS the toolset selector");
 assert.ok(!/execution\//.test(factory), "the factory does not depend on an execution layer");
+
+// The subagent context/compaction gates are one-line branches with no behavioural fixture; pin the
+// branch itself so "a worker never auto-compacts / never takes the root profile" cannot drift back.
+assert.match(
+  read("managers/middleware/compaction-middleware.ts"),
+  /if \(!isSubagent &&[^;]{0,120}shouldTriggerAutoCompact\(/,
+  "a subagent never auto-compacts"
+);
 
 const runSubagent = read("agent/subagent/run-subagent.ts");
 assert.match(runSubagent, /profileId \?\? "explore"/, "children default to the explore profile id");
@@ -91,21 +92,44 @@ assert.match(read("agent/subagent/task-tool.ts"), /profile: z\.enum\(AGENT_PROFI
 const taskInput = read("agent/subagent/task-tool.ts").split("inputSchema:")[1]?.split("outputSchema:")[0] ?? "";
 assert.ok(!/\bagent\b/.test(taskInput), "task input must not expose a profile/agent selector");
 
-const profileOnly = subagentResultToTaskOutput({
-  subagentId: "s1",
-  profile: "explore",
-  output: "ok",
-  truncated: false,
-  iterations: 1,
-  maxIterations: 2,
-  durationMs: 3,
-  usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3, billedInputTokens: 1 },
-  reachedLimit: false,
-  incomplete: false,
-  aborted: false,
-});
-assert.equal(profileOnly.profile, "explore");
-assert.equal(taskOutputSchema.parse({ ...profileOnly, cachedOutputPath: null }).profile, "explore");
+// `profile` is part of the task OUTPUT shape (a UI-only tag) and stays out of the model text; the
+// mirror and the executor both project through `buildTaskOutput`, so there is one producer to test.
+// Drive the REAL projection, not a literal into the schema: deleting `...(result.profile ? …)` from
+// `buildTaskOutput` would leave a schema round-trip green.
+const built = await buildTaskOutput(
+  // "ok" is below the spill threshold, so the fake env is never touched.
+  {},
+  "tc_profile",
+  {
+    subagentId: "s1",
+    profile: "explore",
+    output: "ok",
+    truncated: false,
+    iterations: 1,
+    maxIterations: 2,
+    durationMs: 3,
+    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3, billedInputTokens: 1 },
+    reachedLimit: false,
+    incomplete: false,
+    aborted: false,
+  }
+);
+assert.equal(built.profile, "explore", "the projection carries the UI-only profile tag");
+assert.equal(built.status, "completed", "…and the settled status the old mirror omitted");
+assert.equal(taskOutputSchema.parse(built).status, "completed");
+assert.match(
+  read("managers/middleware/task-prefork-middleware.ts"),
+  /await buildTaskOutput\(/,
+  "the early mirror uses the authoritative projection"
+);
+// A cancelled child settles its own tool rows (root does this on every abort boundary) and stops
+// appending once the caller cancelled.
+assert.match(runSubagent, /settleChatToolCalls\(channel\.getMessages\(\)/, "a cancelled child settles its tool rows");
+assert.match(
+  runSubagent,
+  /isStale: \(\) => abortSignal\?\.aborted === true/,
+  "…and its stream stops appending once cancelled"
+);
 const taskSource = read("agent/subagent/task-tool.ts");
 const modelOutput = taskSource.split("toModelOutput")[1];
 assert.ok(modelOutput, "toModelOutput still exists");

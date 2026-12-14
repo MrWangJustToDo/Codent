@@ -1,5 +1,6 @@
 import { createLogExtension, type LogExtension } from "../agent/log/extension.js";
 import { SessionOwnership, sharedSessionOwnership } from "../agent/session/session-ownership.js";
+import { assertSubagentRunnableTools } from "../agent/subagent/subagent-tool-sets.js";
 import { getEnv, type ResolvedCoreEnv } from "../env";
 import { AGENT_DATA_DIR } from "../utils/workspace-paths.js";
 
@@ -666,7 +667,6 @@ export class AgentManager {
       // A child never inherits the parent's toolset. It defaults to explore, or uses the
       // caller's explicit toolset/profile id (internal one-shot workers).
       profileId: config.profileId ?? "explore",
-      toolsetProfile: config.toolsetProfile ?? config.profileId ?? "explore",
       ...(inheritedModelInfo ? { modelInfo: inheritedModelInfo } : {}),
     };
     const subagent = await this.createManagedAgent(finalConfig, parentId, subagentId);
@@ -681,13 +681,13 @@ export class AgentManager {
       : parent.config.subagentTools;
     // The factory already built the default read-only set; only an override replaces it here.
     if (customTools !== undefined) {
-      // Replace the record AND rebuild the registry from it. Assigning the field alone left the
-      // registry resolving the factory's explore toolset while the runner executed this one.
-      // A subagent never loads extensions (`bootstrapRoot` runs for roots only), so there are no
-      // owner claims for `useTools` to refuse.
+      // Replace the record AND rebuild the registry (assigning the field alone left the registry on
+      // the factory's set). No extension claims exist: a subagent never runs `bootstrapRoot`.
       try {
         subagent.tools = customTools ?? {};
         subagent.toolService.useTools(subagent.tools);
+        // A child has no responder for an approval-gated or host-answered call; refuse the override.
+        assertSubagentRunnableTools(subagent.tools);
         subagent.invalidateRunner();
       } catch (error) {
         // A refused override must not leave a registered child nobody would destroy: the caller

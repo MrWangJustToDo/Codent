@@ -208,8 +208,40 @@ The same shape applies to the other hosts: `codent` (local release host), `acp` 
 Root and child runs share `agent/run/run-span.ts`, a helper (not a layer) that owns the
 `runAgentOnce` call plus shared abort/error/empty-stream normalization. Root queueing/approvals and
 child task projection remain with their actual owners. A non-`internal` child projects into the
-parent task row when it carries the parent task id; `general` remains defined as an id but is not
-exposed through `task`.
+parent task row when it carries the parent task id. `AgentProfileId` is `root | explore | internal`
+(the id IS the toolset: `ManagedAgentConfig` has no separate `toolsetProfile`), so a caller cannot
+request a profile with a different toolset; `internal` is caller-supplied and skips the read-only
+filter.
+
+**One entry per chain.** The child chain is legible because it is one function: the `task` tool →
+`runSubagent(config, deps)` → `runManagedSpan` (internal workers — compaction summarizer,
+progress-summary — call the same function with profile `internal`). The root chain has more
+producers, so it has one **admission**: `AgentChatController.admitRun(intent)`, and `RunIntent` is
+the only thing a producer declares.
+
+| producer | intent |
+|---|---|
+| `sendMessage`; `steer` / `followUp` when idle | `{ source: "prompt", turn: "prompt" }` |
+| `forceSubmit` (interrupts a live run when there is one) | `{ source: "force-submit", turn: "prompt" }` |
+| `ApprovalDecisionCoordinator` (answer / auto / plan / command policy) | `{ source: "approval", turn: "continue" }` |
+| `addToolResult` (`ask_user` answer) | `{ source: "client-tool", turn: "continue" }` |
+| `resumeAfterCompaction` | `{ source: "compaction-release", turn: "prompt" }` |
+| `releaseQueuedInputIfIdle`, and the pump's drain after a failed run | `{ source: "queue-drain", turn: "prompt" }` |
+| `wakeForBackgroundCompletion` | `{ source: "wake", turn: "promptless" }` |
+| the pump chaining itself (`keepPumping`) | `{ source: "chain", turn: "continue" }` |
+
+`turn` is the pump contract: `prompt` (a new user prompt; the settled-transcript guard passes on its
+own), `promptless` (a wake — a real new turn with no prompt), `continue` (the next pump of the SAME
+prompt — approval / client-tool answers keep the tool-phase budget and the tool-before hook ledger).
+`admitRunDetached` is the "command accepted" variant (`void` + no unhandled rejection) and takes the
+same intent; there is no other admission path.
+
+**State machines are not middleware.** `AgentStatusController`, `CompactionController`,
+`RunCoordinator`, `SessionLease` and `TaskRunState` are agent/run/session-lifetime state with a single
+writer and a synchronous read surface for hosts and tools. Middleware is per-`chat()` (message / wire
+behavior) and is rebuilt with the runner, so per-call behavior stays middleware while the state
+machines own their facts — moving a state machine into a hook would hand the verdict to the assembly
+order.
 
 ### @codent/core Public API
 

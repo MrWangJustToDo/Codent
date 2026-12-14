@@ -26,7 +26,7 @@
 
 import assert from "node:assert/strict";
 
-import { UsageTracker } from "../dist/dev.mjs";
+import { createSubagentTools, defineClientTool, defineServerTool, UsageTracker } from "../dist/dev.mjs";
 import { AgentManager, registerCoreEnv } from "../dist/index.mjs";
 
 // A minimal env: nothing here touches the filesystem or runs commands.
@@ -255,6 +255,63 @@ const rootConfig = {
 
   assert.equal(manager.getAgent(sub.id), undefined, "the child is destroyed, not merely aborted");
   assert.deepEqual(root.childIds, [], "the parent no longer lists it");
+}
+
+// ============================================================================
+// 4. A spawn whose tools need an answer is refused (a child has no responder)
+// ============================================================================
+//
+// `internal` / caller-supplied toolsets bypass the read-only explore filter, and a child has neither
+// an approval responder nor a client-tool host: such a call parks the run forever and the parent only
+// ever sees a bare `incomplete`. The guard reports it at the spawn seam instead.
+{
+  const manager = new AgentManager();
+  const root = await manager.createManagedAgent({ ...rootConfig, modelInfo: MODEL_INFO });
+
+  const gated = defineServerTool({
+    name: "gated_probe",
+    description: "requires an answer",
+    needsApproval: true,
+    execute: async () => ({}),
+  });
+  await assert.rejects(
+    () => manager.spawnSubagent(root.id, { name: "gated-sub", subagentTools: { gated_probe: gated } }),
+    /cannot require approval or a client answer/,
+    "an approval-gated tool must be refused instead of parking the child"
+  );
+
+  const clientTool = defineClientTool({ name: "asks_probe", description: "answered by the host" });
+  await assert.rejects(
+    () => manager.spawnSubagent(root.id, { name: "client-sub", subagentTools: { asks_probe: clientTool } }),
+    /cannot require approval or a client answer/,
+    "a client tool must be refused: nothing would answer it inside a child run"
+  );
+
+  // The default explore set still spawns — passed EXPLICITLY so the guard actually runs over it
+  // (omitting `subagentTools` skips the override branch entirely).
+  const plain = await manager.spawnSubagent(root.id, { name: "plain-sub", subagentTools: createSubagentTools() });
+  assert.ok(plain.id, "the default read-only toolset is unaffected by the guard");
+  assert.equal(manager.getSubagents(root.id).length, 1, "…and is registered");
+
+  // A refused override must not leave a registered child behind.
+  assert.equal(
+    manager.getSubagents(root.id).length,
+    1,
+    "the two refused spawns were torn down, not merely unregistered"
+  );
+
+  // `general` was removed from the profile union: it is now an unknown profile, not a disabled one.
+  await assert.rejects(
+    () => manager.createManagedAgent({ ...rootConfig, profileId: "general" }),
+    /Unknown agent profile/,
+    "a removed profile id cannot be constructed"
+  );
+  // The toolset follows the profile, so a child cannot request the root (writable) one.
+  await assert.rejects(
+    () => manager.spawnSubagent(root.id, { profileId: "root" }),
+    /Child agents cannot use the root profile/,
+    "a child cannot request the root profile"
+  );
 }
 
 console.log("subagent-usage-pricing validation passed");

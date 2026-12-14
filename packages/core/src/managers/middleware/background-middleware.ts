@@ -101,6 +101,10 @@ export function createBackgroundMiddleware(deps: BackgroundMiddlewareDeps): Chat
       const isStaleSession = captureSessionStaleness(deps.getUIChannel(), deps.isSessionSwitching);
 
       // --- 1. Completions (core): one-shot push per finished unit, both kinds ---
+      // A subagent cannot start a background command or spawn a task, so a completion in its wire
+      // would be work it does not own. Same gate as the pointer below (the header comment says
+      // "neither the pointer nor the notifications"; only this half was implemented).
+      if (deps.getParentId()) return {};
       // Not delivered yet: the channel row must exist first, and the mark below happens only after
       // the write's verdict (see `persistNow` / `injectSyntheticMessages`'s `persistResult`).
       const completed = await work.pending();

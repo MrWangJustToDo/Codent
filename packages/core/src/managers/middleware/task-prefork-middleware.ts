@@ -33,12 +33,13 @@
  */
 
 import { hasPendingRunContinuation } from "../../agent/stream/tool-phase-utils.js";
-import { runSubagent, subagentResultToTaskOutput } from "../../agent/subagent/run-subagent.js";
+import { runSubagent } from "../../agent/subagent/run-subagent.js";
 import {
   discardRegisteredPrefork,
   getTaskPreforkCoordinator,
   peekTaskPreforkCoordinator,
 } from "../../agent/subagent/subagent-runs.js";
+import { buildTaskOutput } from "../../agent/subagent/task-output.js";
 import { SUBAGENT_NO_TRUNCATE } from "../../agent/subagent/types.js";
 import { BUILTIN_TOOL_NAMES, clientToolClassifier } from "../../agent/tools/catalog/tool-names.js";
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
@@ -46,6 +47,7 @@ import { generateId } from "../../utils/generate-id.js";
 
 import type { ToolRunContext } from "../../agent/runner/run-context.js";
 import type { PreforkDiscard, PreforkDiscardCause, TaskPreforkCoordinator } from "../../agent/subagent/task-prefork.js";
+import type { ResolvedCoreEnv } from "../../env";
 import type { AgentUIChannel, ManagedAgent, AgentManager } from "../../runtime-types";
 import type { EmitAgentTelemetryFn } from "../telemetry/emit-agent-telemetry.js";
 import type { ChatMiddleware } from "@tanstack/ai";
@@ -57,6 +59,13 @@ export interface TaskPreforkMiddlewareDeps {
   emitEvent?: EmitAgentTelemetryFn;
   /** Mirrors finished pre-forked results into the UI before the executor joins them. */
   getUIChannel?: () => AgentUIChannel | null | undefined;
+  /**
+   * The workspace env the authoritative task projection needs (disk-cache preview + path).
+   *
+   * Optional: a host double without it simply skips the early mirror — the executor still writes the
+   * result when the tool phase runs, and the mirror must never be able to fail a finished subagent.
+   */
+  getCoreEnv?: () => ResolvedCoreEnv;
 }
 
 interface PendingTaskCall {
@@ -433,7 +442,22 @@ async function runPreForked(
     // A background run writes its own result (`task-background.ts`), with the disk-cache preview and
     // the final display payload; mirroring here as well would publish a second, poorer shape first.
     if (!result.aborted && cascadeAbort) {
-      deps.getUIChannel?.()?.addToolResult(toolCallId, subagentResultToTaskOutput(result));
+      const channel = deps.getUIChannel?.();
+      const env = deps.getCoreEnv?.();
+      if (channel && env) {
+        // The SAME projection the executor writes (`buildTaskOutput`), not a hand-built subset: the
+        // mirror used to omit `status` and `cachedOutputPath`, so a task that finished before its
+        // siblings showed a different row until the authoritative result replaced it.
+        //
+        // Contained: this is a UI head start, and the executor writes the authoritative result when
+        // the tool phase runs. A spill/addToolResult failure here must not turn a SUCCESSFUL
+        // subagent into a bare tool error (the same rule `task-background` applies at settle).
+        try {
+          channel.addToolResult(toolCallId, await buildTaskOutput(env, toolCallId, result));
+        } catch {
+          // The authoritative result still lands; only the early row is skipped.
+        }
+      }
     }
     return result;
   } finally {

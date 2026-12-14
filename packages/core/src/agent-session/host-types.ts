@@ -50,8 +50,8 @@ export interface AgentSessionBuiltins {
  *   cross the HTTP create body. They stay `createManagedAgent` seams. (The local host forwards the
  *   option object generically, so an untyped caller's extra key reaches the config locally — but a
  *   remote session drops it, so do not rely on it.)
- * - `toolsetProfile` / `profileId` / `initialSessionId` — host/manager identity: the local host
- *   creates ROOT agents only, and mints the session id itself.
+ * - `profileId` / `initialSessionId` — host/manager identity: the local host creates ROOT agents
+ *   only, and mints the session id itself.
  *
  * Two fields have a non-create effect by design:
  * - `providerMode` — create-time resolution has already happened. It is read on RESUME
@@ -110,8 +110,8 @@ type ForwardedSessionOption = Pick<
  *   instead of having to spell the number out.
  * - `subagentTools` / `setUp` are NOT forwarded: both are function values, and a function cannot
  *   cross the HTTP create body. They stay `createManagedAgent` seams.
- * - `toolsetProfile` / `profileId` / `initialSessionId` / `initialSessionReserved` are host/manager
- *   identity: the local host creates ROOT agents only and mints the session id itself.
+ * - `profileId` / `initialSessionId` / `initialSessionReserved` are host/manager identity: the local
+ *   host creates ROOT agents only and mints the session id itself.
  * - `providerMode` has a non-create effect: it is read on RESUME (`applyPersistedModel`) to decide
  *   whether to adopt the persisted model/style, and `--remote-provider` relies on `remote` there.
  */

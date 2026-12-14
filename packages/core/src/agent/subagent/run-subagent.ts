@@ -10,7 +10,10 @@ import { isSettledCompletion } from "../../runtime-types/agent-state.js";
 import { generateId } from "../../utils/generate-id.js";
 import { ensureUIChannel } from "../run/run-agent-skeleton.js";
 import { runManagedSpan } from "../run/run-span.js";
+import { stripEmptyAssistantShells } from "../stream/empty-assistant-shell.js";
+import { settleChatToolCalls, toolSchemaRequiresArguments } from "../stream/incomplete-tool-calls.js";
 import { agentStreamKey } from "../stream-hub";
+import { clientToolClassifier } from "../tools/catalog/tool-names.js";
 
 import { BEGIN_SUMMARY_TOOL_NAME } from "./begin-summary-tool.js";
 import { buildExploreSystemPrompt } from "./explore-prompt.js";
@@ -31,30 +34,6 @@ import type { ModelMessage, StreamChunk, UIMessage as TanStackUIMessage, UIMessa
  */
 export async function runSubagent(config: SubagentConfig, deps: SubagentRunDeps): Promise<SubagentResult> {
   return executeSubagentRun(config, deps.manager);
-}
-
-/**
- * Map a {@link SubagentResult} to the `task` tool output shape (summary field).
- * Used by the pre-fork middleware to mirror finished runs into the UI early.
- */
-export function subagentResultToTaskOutput(result: SubagentResult) {
-  return {
-    subagentId: result.subagentId,
-    ...(result.profile ? { profile: result.profile } : {}),
-    summary: result.output,
-    truncated: result.truncated,
-    iterations: result.iterations,
-    maxIterations: result.maxIterations,
-    durationMs: result.durationMs,
-    usage: result.usage,
-    reachedLimit: result.reachedLimit,
-    incomplete: result.incomplete,
-    aborted: result.aborted,
-    ...(result.stopReason ? { stopReason: result.stopReason } : {}),
-    // NO `success`: it is not in `taskOutputSchema`, and `success: false` made the early mirror
-    // render as an error row (`getUiToolState` reads it) for an incomplete-but-finished task — the
-    // authoritative output has no such field, so the two writers disagreed about the same result.
-  };
 }
 
 /**
@@ -119,9 +98,6 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
   }
 
   const effectiveProfileId = profileId ?? "explore";
-  if (effectiveProfileId === "general") {
-    throw new Error("general child profile is not enabled in this change");
-  }
   // A task row is a property of the caller's tool call, not a separate policy: internal
   // workers never project, and a non-internal child with a parent task id does.
   const projectsToTask = effectiveProfileId !== "internal" && Boolean(parentTaskToolCallId);
@@ -148,7 +124,6 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
     {
       name: `subagent-${description}`,
       profileId: effectiveProfileId,
-      toolsetProfile: effectiveProfileId,
       systemPrompt,
       maxIterations,
       ...(customTools !== undefined ? { subagentTools: customTools } : {}),
@@ -277,6 +252,10 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
       manager,
       agentId: subagentId,
       abortErrorAsCancel: true,
+      // A cancelled child stops appending: the run is over, and the settle below replaces its
+      // incomplete tool rows. (Root's `isStale` additionally guards a replaced transcript; a child's
+      // preview is kept, so a CANCELLED signal is the whole condition here.)
+      isStale: () => abortSignal?.aborted === true,
       messages,
       abortSignal,
       channel,
@@ -323,6 +302,35 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
     if (aborted) {
       failed = false;
       errorMessage = undefined;
+      // Root settles its tool rows on every abort boundary (`applyCancelledIncompleteTools`); the
+      // child had no equivalent, so its preview kept spinning until the session switch destroyed it.
+      // One terminal settle on the child's own channel, with the same stop notice the task reports.
+      // Same source `finalizeSubagentTask` reads: the caller's signal, else the child's own (a
+      // serial fallback passes no caller signal, and the two notices must not disagree).
+      const stopReason = resolveSubagentStopReason({
+        aborted: true,
+        reason: abortSignal?.reason ?? subagentManaged.getAbortSignal?.()?.reason,
+      });
+      const settled = settleChatToolCalls(channel.getMessages(), {
+        reason: subagentStopNotice(stopReason),
+        includeInFlight: true,
+        requiresArguments: (name) => toolSchemaRequiresArguments(subagentManaged.getToolInputSchema?.(name)),
+        isClientTool: clientToolClassifier(subagentManaged),
+      });
+      if (settled.cancelled.length > 0 || settled.truncated.length > 0) {
+        channel.setMessages(stripEmptyAssistantShells(settled.messages));
+        const toRef = (part: { id: string; name?: string }) =>
+          part.name ? { id: part.id, name: part.name } : { id: part.id };
+        subagentManaged.emitEvent("tool:settle", {
+          cause: "abort",
+          includeInFlight: true,
+          calls: settled.cancelled.map(toRef),
+          count: settled.cancelled.length,
+          truncatedCalls: settled.truncated.map(toRef),
+          truncatedCount: settled.truncated.length,
+        });
+      }
+      previewMessages = channel.getMessages();
     }
     output = subagentPreviewOutput(previewMessages);
 

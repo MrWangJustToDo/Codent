@@ -40,13 +40,13 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
     pumps += 1;
   };
 
-  const queued = chat.enqueueRunOnce();
+  const queued = chat.admitRun({ source: "prompt", turn: "prompt" });
   assert.equal(chat.isRunActive(), true, "a queued pump counts as active");
   chat.clearTranscript();
   await queued;
   assert.equal(pumps, 0, "a pump queued before clearTranscript must not start");
 
-  const stopped = chat.enqueueRunOnce();
+  const stopped = chat.admitRun({ source: "prompt", turn: "prompt" });
   chat.stopIfActive("session-switch");
   await stopped;
   assert.equal(pumps, 0, "a pump queued before stopIfActive must not start");
@@ -71,16 +71,16 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
     await pumpGate;
   };
 
-  const oldRun = chat.enqueueRunOnce();
+  const oldRun = chat.admitRun({ source: "prompt", turn: "prompt" });
   let newPendingAfterOld = false;
   let duplicate;
   const observedOld = oldRun.then(() => {
     // Runs after A's stale callback, before B (the fresh run) starts.
     newPendingAfterOld = chat.isRunActive();
-    duplicate = chat.enqueueRunOnce();
+    duplicate = chat.admitRun({ source: "prompt", turn: "prompt" });
   });
   chat.clearTranscript();
-  const freshRun = chat.enqueueRunOnce();
+  const freshRun = chat.admitRun({ source: "prompt", turn: "prompt" });
 
   await observedOld;
   assert.equal(newPendingAfterOld, true, "a stale callback must not clear the fresh pending slot");
@@ -138,7 +138,7 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
 
 // A throw during pump SETUP (before the loop's try block) used to skip the finally: pumpDepth
 // stayed > 0, the run token stayed valid, and every later message queued with nothing to drain
-// it — plus `enqueueRunOnce`'s promise rejected with no handler. The setup belongs inside the
+// it — plus `admitRun`'s promise rejected with no handler. The setup belongs inside the
 // guard, and the catch must finalize the turn as an error.
 {
   const managed = new ManagedAgent(
@@ -189,7 +189,10 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
 
   // A chain pump admits on queued input; it must deliver that input BEFORE the first model call,
   // and must not do it while tools still need to run (that would put user text before the result).
-  const phaseZero = src.slice(src.indexOf("} else if ("), src.indexOf("await this.executeStream"));
+  const phaseZeroStart = src.indexOf("} else if (");
+  const phaseZeroEnd = src.indexOf("await this.executeStream");
+  assert.ok(phaseZeroStart >= 0 && phaseZeroEnd > phaseZeroStart, "the phase-0 anchors resolve");
+  const phaseZero = src.slice(phaseZeroStart, phaseZeroEnd);
   assert.match(
     phaseZero,
     /needsToolPhaseContinue\(currentMessages(?:, [^)]*)?\)/,
@@ -202,10 +205,10 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
   );
   // The policy moved into the helper so no call site can re-implement half of it: steering wins over
   // follow-up, and the drain's own `prompt:submit` rows are never duplicated by `prepareForRun`.
-  const drainHelper = src.slice(
-    src.indexOf("private drainQueuedInputIntoChannel"),
-    src.indexOf("private emitQueuedPromptRows")
-  );
+  const drainStart = src.indexOf("private drainQueuedInputIntoChannel");
+  const drainEnd = src.indexOf("private emitQueuedPromptRows");
+  assert.ok(drainStart >= 0 && drainEnd > drainStart, "the drain-helper anchors resolve");
+  const drainHelper = src.slice(drainStart, drainEnd);
   assert.match(
     drainHelper,
     /if \(!this\.drainSteerIntoChannel\(\) && !this\.drainFollowUpIntoChannel\(\)\) return false;/,
@@ -231,7 +234,10 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
   // Queue admission's order is the rule: a manual compaction owns the agent before the stale-token
   // shortcut, a parked run outranks a stale pump, and a stale pump outranks a queued one. Any
   // reordering is a behaviour change, so pin it rather than the individual conditions.
-  const defer = src.slice(src.indexOf("private shouldDeferQueue"), src.indexOf("private notifyQueueListeners"));
+  const deferStart = src.indexOf("private shouldDeferQueue");
+  const deferEnd = src.indexOf("private notifyQueueListeners");
+  assert.ok(deferStart >= 0 && deferEnd > deferStart, "the shouldDeferQueue anchors resolve");
+  const defer = src.slice(deferStart, deferEnd);
   const order = [
     "activity.compaction || activity.compactionProjection",
     "activity.parked",
@@ -307,29 +313,40 @@ assert.equal(shouldDeferMidRunQueue({ pumpDepth: 0, status: "idle" }), false, "i
 
   // The mark is recorded BEFORE the join: when a pump is already queued, THAT one does the work, so
   // the budget must continue on it rather than restart.
-  const enqueue = controllerSrc.slice(controllerSrc.indexOf("private enqueueRunOnce("));
+  const admitStart = controllerSrc.indexOf("private admitRun(");
+  const admitEnd = controllerSrc.indexOf("\n  private ", admitStart + 1);
+  assert.ok(admitStart >= 0 && admitEnd > admitStart, "the admitRun anchor resolves to one method body");
+  const enqueue = controllerSrc.slice(admitStart, admitEnd);
   const markAt = enqueue.indexOf("this.pendingContinuesTurn = true");
   const joinAt = enqueue.indexOf("this.runPending()");
-  assert.ok(markAt >= 0, "enqueueRunOnce records the continues-turn mark");
+  assert.ok(markAt >= 0, "admitRun records the continues-turn mark");
   assert.ok(joinAt > markAt, "…before joining an already-queued pump");
 
   // A client tool's result is the end of a wait: the pump it schedules continues the same turn.
-  assert.ok(
-    controllerSrc.includes("else await this.enqueueRunOnce({ continuesTurn: true });"),
-    "addToolResult resumes the turn instead of restarting its budget"
+  // Bound by `source`, not by the `as const` spelling (a typed const is equivalent and must pass).
+  const clientSourceAt = controllerSrc.indexOf('source: "client-tool"');
+  assert.ok(clientSourceAt >= 0, "addToolResult declares its intent");
+  assert.match(
+    controllerSrc.slice(clientSourceAt, clientSourceAt + 120),
+    /turn: "continue"/,
+    "a client-tool answer resumes the SAME turn instead of restarting its budget"
   );
-  assert.ok(controllerSrc.includes("this.startRun({ continuesTurn: true })"), "…including the fire-and-forget path");
+  assert.ok(controllerSrc.includes("this.admitRunDetached(intent)"), "…including the fire-and-forget path");
 
-  // Both approval resume paths (a user decision, and policy/auto approval) do the same.
-  assert.equal(
-    (approvalSrc.match(/enqueueRun\(\{ continuesTurn: true \}\)/g) ?? []).length,
-    2,
-    "both approval resume paths continue the turn"
+  // Both approval resume paths (a user decision, and policy/auto approval) schedule one pump; the
+  // INTENT (continue, not prompt) is wired in the controller, so that is where it must be pinned.
+  assert.equal((approvalSrc.match(/enqueueRun\(\)/g) ?? []).length, 2, "both approval resume paths schedule one pump");
+  const portAt = controllerSrc.indexOf("enqueueRun: () =>");
+  assert.ok(portAt >= 0, "the coordinator port is wired in the controller");
+  assert.match(
+    controllerSrc.slice(portAt, portAt + 180),
+    /source: "approval", turn: "continue"/,
+    "an approval resume CONTINUES the parked turn (resetting the budget would bypass the phase cap)"
   );
   assert.equal(
-    (approvalSrc.match(/enqueueRun\(\)/g) ?? []).length,
+    (approvalSrc.match(/enqueueRun\(\{/g) ?? []).length,
     0,
-    "no approval resume path restarts the turn budget"
+    "the resume port carries no flags — the controller owns the intent"
   );
 }
 

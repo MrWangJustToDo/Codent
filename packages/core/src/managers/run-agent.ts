@@ -96,7 +96,7 @@ function resolveTanStackTools(
 ): ServerTool[] {
   const facts = getPolicyFacts();
   const toolset = facts.profile;
-  if (toolset !== "root" && toolset !== "general" && toolset !== "explore" && toolset !== "internal") {
+  if (toolset !== "root" && toolset !== "explore" && toolset !== "internal") {
     throw new Error(`Unsupported toolset profile: "${String(toolset)}"`);
   }
   if (toolset === "internal") {
@@ -273,6 +273,7 @@ export function buildAgentRunner(
         manager: deps.manager,
         emitEvent,
         getUIChannel: () => deps.getUIChannel() ?? undefined,
+        getCoreEnv: () => deps.coreEnv,
       }),
       createPlanModeMiddleware({
         getModeState: () => deps.getModeState(),

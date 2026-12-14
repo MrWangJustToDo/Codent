@@ -91,7 +91,12 @@ const managed = await manager.createManagedAgent({ name: "auto-approvals", model
 const chat = managed.initChat(manager);
 // Keep the pump out of the assertion. This gate is about the DECISIONS (and the single resume), and a
 // live pump would try to reach a model this validator deliberately does not configure.
-chat.enqueueRunOnce = async () => {};
+// A renamed/removed method would make this assignment a dead own property and let a real pump run.
+assert.equal(typeof chat.admitRun, "function", "the pump stub shadows the real admission");
+const admissions = [];
+chat.admitRun = async (intent) => {
+  admissions.push(intent);
+};
 
 const session = createLocalAgentSession({ managed, manager });
 const approvalOf = () => chat.getMessages()[0].parts[0].approval;
@@ -115,6 +120,8 @@ assert.equal(session.getSnapshot().mode, "auto", "the mode switch still reports 
 assert.equal(approvalOf().approved, true, "auto mode approves the pending tool call");
 assert.equal(tableRow()?.status, "approved", "the approval table records the decision");
 assert.equal(managed.getPendingApprovalCount(), 0, "no approval is left pending");
+assert.equal(admissions.length, 1, "the auto switch resumes the parked pump exactly once");
+assert.equal(admissions[0]?.turn, "continue", "…and continues the same turn instead of restarting it");
 assert.equal(
   chat.getMessages()[0].parts[0].approval?.approved,
   true,

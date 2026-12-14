@@ -213,7 +213,7 @@ import type {
   SessionSwitchReason,
 } from "../runtime-types/agent-event-payloads.js";
 import type { TelemetryEventType, EmitAgentTelemetryOptions, EmitPayloadArgs } from "../runtime-types/agent-events.js";
-import type { AgentProfileId, AgentToolsetProfile } from "../runtime-types/agent-profile.js";
+import type { AgentProfileId } from "../runtime-types/agent-profile.js";
 import type { AgentRetryState } from "../runtime-types/agent-retry.js";
 import type { AgentStatus, RunFinalizeReason } from "../runtime-types/agent-status.js";
 import type { RestoredTaskSettlement } from "../runtime-types/session-host.js";
@@ -286,9 +286,7 @@ export type ManagedAgentConfig<T = ManagedAgent> = AgentConfig & {
    * showing one, and the UI is per host.
    */
   mcpElicit?: McpElicitHook;
-  /** Toolset family (root/explore/internal/general). */
-  toolsetProfile?: AgentToolsetProfile;
-  /** Profile id used for log/task attribution. */
+  /** Profile id: selects the toolset AND is the log/task attribution tag. */
   profileId?: AgentProfileId;
   modelInfo?: ModelInfo;
   modelStyle?: ModelStyle;
@@ -3177,7 +3175,7 @@ export class ManagedAgent {
    * read-only profile denies a tool the root would be allowed to run.
    */
   getPolicyFacts(): AgentPolicyFacts {
-    const profile = this.config.toolsetProfile ?? (this.parentId ? "explore" : "root");
+    const profile = this.config.profileId ?? (this.parentId ? "explore" : "root");
     const unavailable = new Set<string>();
     if (profile === "explore") for (const name of SUBAGENT_EXCLUDED_TOOL_NAMES) unavailable.add(name);
     // The authorization gate must see the same plan-mode boundary as the offered list: an editing

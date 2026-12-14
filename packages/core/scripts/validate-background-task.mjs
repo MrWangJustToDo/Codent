@@ -328,8 +328,11 @@ const managed = await manager.createManagedAgent({ name: "background-task", mode
 const chat = managed.initChat(manager);
 /** Turn starts requested by the wake path — the pump itself is never run here. */
 let wakes = 0;
-chat.enqueueRunOnce = async () => {
+assert.equal(typeof chat.admitRun, "function", "the pump stub shadows the real admission");
+const wakeIntents = [];
+chat.admitRun = async (intent) => {
   wakes += 1;
+  wakeIntents.push(intent);
 };
 
 const runs = subagentRuns(managed);
@@ -373,6 +376,7 @@ const runs = subagentRuns(managed);
   runs.settleBackground("tc-wake", { status: "exited", body: "Task summary" });
   await flush();
   assert.equal(wakes, 1, "an idle session is woken by a finished background task");
+  assert.equal(wakeIntents.at(-1)?.turn, "promptless", "the wake is a promptless turn");
   assert.equal(taskRow().pendingPickup, true, "and reads as pending until it is delivered");
   assert.deepEqual(
     (await work.pending()).map((entry) => entry.id),
@@ -530,7 +534,8 @@ const runs = subagentRuns(managed);
 {
   const victim = await manager.createManagedAgent({ name: "background-task-settle", model: "test-model" });
   const victimChat = victim.initChat(manager);
-  victimChat.enqueueRunOnce = async () => {};
+  assert.equal(typeof victimChat.admitRun, "function", "the pump stub shadows the real admission");
+  victimChat.admitRun = async () => {};
   const victimRuns = subagentRuns(victim);
   const victimWork = victim.getBackgroundWork();
   const rowOf = (toolCallId) => victimWork.list().find((entry) => entry.jobId === toolCallId);
@@ -945,7 +950,8 @@ const runs = subagentRuns(managed);
 {
   const owner = await manager.createManagedAgent({ name: "background-task-parts", model: "test-model" });
   const ownerChat = owner.initChat(manager);
-  ownerChat.enqueueRunOnce = async () => {};
+  assert.equal(typeof ownerChat.admitRun, "function", "the pump stub shadows the real admission");
+  ownerChat.admitRun = async () => {};
   const channel = owner.getUI();
   const toolCallId = "tc-parts";
   const runningHandle = runningTaskOutput();
@@ -1069,7 +1075,8 @@ const runs = subagentRuns(managed);
   assert.ok(sessionId, "the owner has a session id (the ledger snapshots it)");
 
   const chat = owner.initChat(manager);
-  chat.enqueueRunOnce = async () => {};
+  assert.equal(typeof chat.admitRun, "function", "the pump stub shadows the real admission");
+  chat.admitRun = async () => {};
   const channel = owner.getUI();
   const toolCallId = "tc-restore-replay";
   chat.setMessages([

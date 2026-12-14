@@ -58,10 +58,10 @@ export interface ApprovalDecisionCoordinatorDeps {
   /**
    * Join a queued pump; exactly one call per user/auto-mode decision batch.
    *
-   * `continuesTurn` is set for a decision: the pump it schedules resumes the SAME prompt (the
-   * turn was parked on this gate), so it must not restart the turn's tool-phase budget.
+   * A decision always resumes the SAME prompt (the turn was parked on this gate), so the controller
+   * supplies the intent; there is nothing for this port to parameterize.
    */
-  enqueueRun: (options?: { continuesTurn?: boolean }) => Promise<void>;
+  enqueueRun: () => Promise<void>;
   /**
    * True while a session switch (unload → load) is in flight. Decisions are dropped, not written:
    * the approval table and channel they would mutate are about to be replaced.
@@ -144,7 +144,7 @@ export class ApprovalDecisionCoordinator {
     // The decision is durable here (channel + table). Do NOT await the pump: the command plane is
     // remote-facing, and a pump runs for the whole remaining turn — blocking the response on it
     // made a slow turn look like a failed approval, and a client retry re-answered a decided call.
-    void this.deps.enqueueRun({ continuesTurn: true }).catch(() => undefined);
+    void this.deps.enqueueRun().catch(() => undefined);
     return true;
   }
 
@@ -161,7 +161,7 @@ export class ApprovalDecisionCoordinator {
     if (!handled) return;
     // The decisions are durable now; the caller (auto-mode, plan execution, a remote command) must
     // not block for the rest of the pump.
-    void this.deps.enqueueRun({ continuesTurn: true }).catch(() => undefined);
+    void this.deps.enqueueRun().catch(() => undefined);
   }
 
   /**

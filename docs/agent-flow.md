@@ -210,7 +210,7 @@ sequenceDiagram
 
     U->>S: send("fix the test")
     S->>C: dispatch send -> sendMessage
-    C->>C: enqueueRunOnce -> pumpToolPhases
+    C->>C: admitRun -> pumpToolPhases
     C->>M: run.beginRun() + resetTurnLifecycle()
     C->>M: prepareRunPhase() -> running
     C->>R: runManagedSpan -> runAgentStream
@@ -224,7 +224,7 @@ sequenceDiagram
     Note over C,M: 不调用 finalizeRun：无 agent:stop，本轮仍开着
     U->>C: respondToToolApproval(true)
     C->>C: 写 channel + approvals 表 + persist（reconcile -> running）
-    C->>C: enqueueRunOnce -> pumpToolPhases (新 token)
+    C->>C: admitRun -> pumpToolPhases (新 token)
     C->>M: prepareRunPhase() -> running
     C->>R: chat() 执行已批准工具，随后模型继续
     R-->>C: tool result + 正文
@@ -296,7 +296,7 @@ run 结束 `finalizeStream()` 去掉尾部空 shell 并补 tool display (`ui-cha
 
 `MAX_TURN_TOOL_PHASES = 160`（每次用户 prompt 的总预算，跨所有链式 pump；不再有 per-pump 上限）。
 预算耗尽记为失败 turn（`TURN_PHASE_BUDGET_MESSAGE`），走下方共享尾部；若流提前结束而工具仍需要跑，
-会**不 finalize** 地再排一个 pump（`reconcileWithPolicy(during-run)` → persist → `enqueueRunOnce()` → return），
+会**不 finalize** 地再排一个 pump（`reconcileWithPolicy(during-run)` → persist → `admitRunDetached({ source: "chain", turn: "continue" })` → return），
 这样不会留下僵死的 `running`，也不会把队列困在没人 drain 的 turn 里。
 
 队列语义（一次说清）：
@@ -372,7 +372,7 @@ registry.finish()  → notifyChange([job.id])        registry.ts:507
                  + 若 finished 非空 → wakeForBackgroundJobs()
       → collectCompleted() 只 peek（空则返回，不开空轮）
       → AgentChatController.wakeForBackgroundCompletion()   agent-chat-controller.ts:350-367
-          → enqueueRunOnce()  → 首个 onConfig 注入通知 → 模型汇报完 → finalize
+          → admitRunDetached({ source: "queue-drain", turn: "prompt" })  → 首个 onConfig 注入通知 → 模型汇报完 → finalize
 ```
 
 `finished` 字段存在的唯一理由是**区分"刚结束"和"恢复出来的历史"**：`ready()` 恢复磁盘记录时走同一个
@@ -417,9 +417,9 @@ TUI 不受影响——它读状态快照，不做分组。
 | `RunToken`（对象身份，非计数器） | `run-coordinator.ts:15`、`:126` | "我还是当前 run 吗"。`beginRun` 使旧 token 失效；漏检是可见的 API 缺口而不是口头约定 |
 | `lifecycleEpoch` + `pendingRunEpoch` | `agent-chat-controller.ts:61-67`、`:116-120` | 会话清空/resume 后，为旧 transcript 排的 pump 不得开跑 |
 | `pumpDepth` | `agent-chat-controller.ts:55`、`:507`、`:646` | 是否有 pump 正在执行（排队判定、`stop()` 判定） |
-| `runChain` | `agent-chat-controller.ts:51`、`:439` | pump 串行化；`enqueueRunOnce` 合并同一时刻的多次请求 |
+| `runChain` | `agent-chat-controller.ts:51`、`:439` | pump 串行化；`admitRun` 合并同一时刻的多次请求 |
 
-`enqueueRunOnce`（`:419-433`）的三条不变量：
+`admitRun`（`:419-433`）的三条不变量：
 
 - `runPending()` 为真就 join 已有链，不排第二个 pump（排队 pump 会**重读** channel，
   所以它之后到达的审批答复/工具结果由它处理，不需要第二次）。
@@ -709,7 +709,7 @@ managed 路径不传 owner controller 会直接抛错，只有 `detached: true` 
     （`agent-manager.ts:208`、`:295-299`）；深度固定为 1。
 
 15. **唤醒不投递，投递不唤醒。**
-    `wakeForBackgroundCompletion` 只调用 `enqueueRunOnce()`（`agent-chat-controller.ts:350-366`）；
+    `wakeForBackgroundCompletion` 只调用 `admitRunDetached({ source: "wake", turn: "promptless" })`（`agent-chat-controller.ts:350-366`）；
     `collectCompleted()` 在唤醒路径上只是 peek，注入与 `markNotified` 仍由
     `background-middleware` 完成（`managed-agent.ts:1857-1873`、`background-middleware.ts:73-91`）。
     唤醒如果顺手标记，注入还没发生就把输出丢了；如果顺手注入，就有了第二个 formatter 和第二个

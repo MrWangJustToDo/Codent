@@ -35,7 +35,7 @@ export async function buildToolset({ profile, managed }: BuildToolsetOptions): P
     // build only to replace it in spawnSubagent.
     return {};
   }
-  if (profile !== "root" && profile !== "general") {
+  if (profile !== "root") {
     // Runtime guard for host-supplied ids: the union protects TypeScript callers, but a JS host
     // must never fall through to the root (writable) toolset.
     throw new Error(`Unsupported toolset profile: "${String(profile)}"`);
@@ -48,17 +48,11 @@ export async function buildToolset({ profile, managed }: BuildToolsetOptions): P
   // why a second literal lets a rename de-register a tool's descriptors silently. These are the
   // root-profile additions layered on top of the base table.
   const todoManager = context.getTodoManager();
-  if (profile !== "general" && todoManager) {
+  if (todoManager) {
     tools[BUILTIN_TOOL_NAMES.todo] = createTodoTool({ todoManager });
   }
   tools[BUILTIN_TOOL_NAMES.webfetch] = createWebfetchTool({ context, usage: managed.usage });
   tools[BUILTIN_TOOL_NAMES.websearch] = createWebsearchTool({ context });
-
-  if (profile === "general") {
-    // General is a writable child profile, but interactive/headless-incompatible tools stay out:
-    // ask_user, plan/todo, and task (no unbounded recursion by default).
-    return tools;
-  }
 
   tools[BUILTIN_TOOL_NAMES.askUser] = createAskUserTool();
   tools[BUILTIN_TOOL_NAMES.createPlan] = createCreatePlanTool({

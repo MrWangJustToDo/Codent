@@ -649,7 +649,7 @@ registerCoreEnv({
 
   // Queue the wake without letting it start: the run chain schedules it on a microtask.
   agent.setPendingWakeCause("job");
-  void chat.enqueueRunOnce({ startsNewTurn: true });
+  void chat.admitRun({ source: "wake", turn: "promptless" });
   assert.equal(agent.getStatus(), "idle", "the queued wake has not opened a turn yet");
   assert.equal(chat.runPending(), true, "a pump is queued");
 
@@ -679,7 +679,7 @@ registerCoreEnv({
   agent.getEventBus().on("agent:stop", (event) => stops.push(event.payload));
 
   agent.setPendingWakeCause("job"); // stale label: no wake pump was scheduled
-  void chat.enqueueRunOnce(); // a prompt pump — NOT `startsNewTurn`
+  void chat.admitRun({ source: "prompt", turn: "prompt" }); // a prompt pump — NOT a wake
   assert.equal(chat.runPending(), true, "a pump is queued");
 
   chat.stop();

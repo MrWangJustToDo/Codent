@@ -97,8 +97,12 @@ const chat = managed.initChat(manager);
 
 /** Turn starts requested by the wake path — the pump itself is never run here. */
 let wakes = 0;
-chat.enqueueRunOnce = async () => {
+// A renamed method would make this a dead own property; the guard keeps the stub meaningful.
+assert.equal(typeof chat.admitRun, "function", "the pump stub shadows the real admission");
+const intents = [];
+chat.admitRun = async (intent) => {
   wakes += 1;
+  intents.push(intent);
 };
 
 /** Let the wake path's `pending()` promise chain settle. */
@@ -148,6 +152,7 @@ assert.equal(wakes, 0, "starting a job is not a completion and must not start a 
 
 await finishLastJob(0);
 assert.equal(wakes, 1, "a job finishing while the agent is idle starts exactly one turn");
+assert.equal(intents.at(-1)?.turn, "promptless", "the wake is a promptless turn (no prompt, still a turn)");
 assert.deepEqual(
   await pendingIds(),
   [firstJob],

@@ -542,7 +542,7 @@ managed.isToolNeedsApproval(toolName); // managed-agent.ts
 Approval decisions are written through `ApprovalDecisionCoordinator`
 (`agent/approval/approval-decision-coordinator.ts`): the channel stamps `decidedAt`, the approval table
 reuses it, then one reconcile/persist settles the batch. Explicit answers and approve-all join
-exactly ONE pump (`enqueueRunOnce`); auto/plan approvals and the command-safety policy never
+exactly ONE pump (`admitRun`); auto/plan approvals and the command-safety policy never
 schedule a pump of their own.
 
 **Steering / follow-up queues:** While a pump is executing (`pumpDepth > 0`) or status is `waiting` / `awaiting_user`, `steer()` / `followUp()` enqueue user content without aborting. A finished pump that left status `running` because tool-phase work remains (`shouldContinueAgentPump`) does **not** defer — `sendMessage` starts a fresh pump (and the controller auto-chains another pump when the phase cap is hit). Drain points in `pumpToolPhases`:

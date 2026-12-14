@@ -2,7 +2,7 @@
  * Shared single-run skeleton for InteractiveChat phases and Worker/subagent runs.
  *
  * Profiles own outer loops (chat pump vs one-shot worker). This module owns
- * UI attach, stream consume, and optional outcome application.
+ * UI attach and stream consume. Terminal outcomes belong to the profile's outer loop.
  *
  * Every LLM run requires an {@link AgentUIChannel} (durable message SoT).
  * Parent-panel streaming is selected by the presence of a task id on the run.
@@ -13,7 +13,6 @@
 
 import { AgentUIChannel } from "../ui/ui-channel.js";
 
-import type { AgentRunOutcomeKind } from "../../runtime-types/agent-status.js";
 import type { AgentManager, ManagedAgent } from "../../runtime-types/hosts.js";
 import type { AgentStreamHub } from "../stream-hub";
 import type { ModelMessage, StreamChunk, UIMessage } from "@tanstack/ai";
@@ -83,15 +82,6 @@ export async function consumeAgentStream(options: ConsumeAgentStreamOptions): Pr
   })) as UIMessage[];
 }
 
-export interface RunAgentOnceOutcome {
-  path: "chat" | "detached";
-  /** Ended-or-paused kind — the same vocabulary the finalizer applies (`AgentRunOutcomeKind`). */
-  kind: AgentRunOutcomeKind;
-  errorMessage?: string;
-  /** Override messages passed to applyRunOutcome (defaults to consumed messages). */
-  messages?: UIMessage[];
-}
-
 export interface RunAgentOnceOptions {
   manager: AgentManager;
   agentId: string;
@@ -116,11 +106,6 @@ export interface RunAgentOnceOptions {
   isStale?: () => boolean;
   /** Optional wrapper (e.g. finish-reason capture). Applied before consume. */
   transformStream?: (stream: AsyncIterable<StreamChunk>) => AsyncIterable<StreamChunk>;
-  /**
-   * When set, apply run outcome after consume.
-   * InteractiveChat pump omits this and finalizes after the full tool-phase loop.
-   */
-  outcome?: RunAgentOnceOutcome;
 }
 
 export interface RunAgentOnceResult {
@@ -129,7 +114,7 @@ export interface RunAgentOnceResult {
 }
 
 /**
- * One LLM/tool stream: start → consume → optional outcome.
+ * One LLM/tool stream: start → consume.
  * Does not own chat queues, approvals, or session persistence.
  */
 export async function runAgentOnce(options: RunAgentOnceOptions): Promise<RunAgentOnceResult> {
@@ -150,7 +135,6 @@ export async function runAgentOnce(options: RunAgentOnceOptions): Promise<RunAge
     onUpdate,
     isStale,
     transformStream,
-    outcome,
   } = options;
 
   const managed = manager.getAgent(agentId);
@@ -182,15 +166,6 @@ export async function runAgentOnce(options: RunAgentOnceOptions): Promise<RunAge
     onUpdate,
     isStale,
   });
-
-  if (outcome) {
-    managed.runFinalizer.applyOutcome({
-      kind: outcome.kind,
-      messages: outcome.messages ?? messages,
-      path: outcome.path,
-      errorMessage: outcome.errorMessage,
-    });
-  }
 
   return { messages, channel };
 }
