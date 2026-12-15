@@ -240,6 +240,12 @@ export class RunCoordinator {
   /** When true, next prepareForRun skips memory prefetch / prompt:submit (steer / tool continue). */
   private prepareAsContinuation = false;
   /**
+   * True for a follow-up drained inside the same pump: turn/run identity stays a continuation
+   * (same runId, same pump baselines), but extension prompt hooks + context providers MUST still
+   * refresh for the drained user message.
+   */
+  private prepareAsPromptContinuation = false;
+  /**
    * The CURRENT attempt is being replaced by a retry / max_tokens continuation, not ending the run.
    *
    * TanStack >= 1.4.1 runs a middleware terminal hook when the consumer stops iterating
@@ -283,9 +289,15 @@ export class RunCoordinator {
     this.prepareAsContinuation = true;
   }
 
+  /** Continuation whose drained follow-up still wants per-prompt extension hooks. */
+  markNextPrepareAsPromptContinuation(): void {
+    this.prepareAsPromptContinuation = true;
+  }
+
   /** Clear a leftover continuation mark (e.g. on turn finalize). */
   clearPrepareAsContinuation(): void {
     this.prepareAsContinuation = false;
+    this.prepareAsPromptContinuation = false;
   }
 
   /** Mark the current attempt as retried/continued, so its SDK terminal hook is not the run's. */
@@ -307,6 +319,13 @@ export class RunCoordinator {
   consumePrepareAsContinuation(): boolean {
     const value = this.prepareAsContinuation;
     this.prepareAsContinuation = false;
+    return value;
+  }
+
+  /** Consume and clear the follow-up continuation flag (hooks still run). */
+  consumePrepareAsPromptContinuation(): boolean {
+    const value = this.prepareAsPromptContinuation;
+    this.prepareAsPromptContinuation = false;
     return value;
   }
 

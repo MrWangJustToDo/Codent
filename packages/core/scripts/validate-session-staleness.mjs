@@ -1,6 +1,7 @@
 /**
- * Validates the session-staleness guard used by the turn-context and background middlewares:
- * work computed for a session that was switched away is DISCARDED, never written into the target.
+ * Validates the session-staleness guard used by the turn-context, background, reminder and
+ * step-budget middlewares: work computed for a session that was switched away is DISCARDED, never
+ * written into the target.
  *
  * Two windows must be covered, and neither signal covers both:
  *
@@ -196,6 +197,19 @@ const userRow = () => [{ id: "u1", role: "user", parts: [{ type: "text", content
     "the post-span terminal branch must drop a stale session before touching its transcript"
   );
   console.log("✓ the chat controller's abort fallback is session-generation guarded");
+}
+
+// ---------------------------------------------------------------------------
+// 7. The middleware wiring in run-agent actually passes isSessionSwitching.
+// ---------------------------------------------------------------------------
+{
+  const runAgent = readFileSync(fileURLToPath(new URL("../src/managers/run-agent.ts", import.meta.url)), "utf8");
+  const wiringCount = runAgent.match(/isSessionSwitching: \(\) => deps\.isSessionSwitching\(\)/g)?.length ?? 0;
+  assert.ok(
+    wiringCount >= 4,
+    `background/todo/repeat/step-budget wiring must pass isSessionSwitching (found ${wiringCount})`
+  );
+  console.log("✓ run-agent wires isSessionSwitching into the guarded middlewares");
 }
 
 console.log("session-staleness validation passed");

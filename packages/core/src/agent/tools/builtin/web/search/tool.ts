@@ -141,7 +141,8 @@ Use the current year from <current_date> in turn context for time-sensitive quer
         // reason-less abort becomes the platform `AbortError`, which reads as a cancel only by
         // name. Detached after the call so a long run does not accumulate one listener per search.
         const onAbort = () => controller.abort(abortSignal?.reason);
-        abortSignal?.addEventListener("abort", onAbort, { once: true });
+        if (abortSignal?.aborted) controller.abort(abortSignal.reason);
+        else abortSignal?.addEventListener("abort", onAbort, { once: true });
 
         if (!hasParentAgent) {
           context?.addPendingAbortController(controller);

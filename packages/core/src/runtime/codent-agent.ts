@@ -44,6 +44,26 @@ import type { ModelProvider } from "../provider/model-provider.js";
  */
 export type ModelCatalogRead = Pick<LoadedModelsState, "entries">;
 
+/** Workspace identity for validating an injected manager (remote envs can share a rootPath). */
+function sameWorkspaceEnv(runtimeEnv: ResolvedCoreEnv, sourceEnv: CoreEnv, candidate: CoreEnv): boolean {
+  const sourceRemote = sourceEnv.remote === true;
+  const candidateRemote = candidate.remote === true;
+  if (sourceRemote !== candidateRemote) return false;
+  if (sourceRemote) {
+    if (sourceEnv.remoteKey !== undefined || candidate.remoteKey !== undefined) {
+      return sourceEnv.remoteKey === candidate.remoteKey;
+    }
+    // Without a server key, the host-supplied source env is the same identity discriminator
+    // `sharedSessionOwnership` uses; the resolved runtime env is a fresh wrapper and never equal.
+    return sourceEnv === candidate || runtimeEnv === candidate;
+  }
+  return runtimeEnv.rootPath === candidate.rootPath;
+}
+
+function describeEnv(env: CoreEnv): string {
+  return env.remote === true ? `${env.rootPath} (remote${env.remoteKey ? ` ${env.remoteKey}` : ""})` : env.rootPath;
+}
+
 export interface CodentAgentOptions {
   /**
    * Workspace runtime (filesystem, shell, fetch). Required.
@@ -185,10 +205,12 @@ export class CodentAgent {
   static async create(options: CodentAgentOptions): Promise<CodentAgent> {
     // Validate an injected manager BEFORE building a provider: the provider may be ours, and a
     // throw after construction used to leak it (never disposed, because no handle was returned).
+    // `runCommand` resolves `env` internally; the runtime's resolved env is a fresh wrapper, so
+    // remote-without-key identity must compare the HOST-supplied source env, not the wrapper.
     const injectedRuntime = options.manager?.runtime;
-    if (injectedRuntime && injectedRuntime.env.rootPath !== options.env.rootPath) {
+    if (injectedRuntime && !sameWorkspaceEnv(injectedRuntime.env, injectedRuntime.sourceEnv, options.env)) {
       throw new Error(
-        `Injected AgentManager is bound to ${injectedRuntime.env.rootPath}, not ${options.env.rootPath}.`
+        `Injected AgentManager is bound to ${describeEnv(injectedRuntime.sourceEnv)}, not ${describeEnv(options.env)}.`
       );
     }
     const provider: ModelProvider | undefined =

@@ -305,9 +305,9 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
         dirReady = true;
       }
       if (!fileEnsured) {
-        if (!(await envFs.exists(filePath))) {
-          await envFs.writeFile(filePath, "");
-        }
+        // `appendFile("")` creates the file without truncating: the old exists→writeFile("") pair
+        // let two processes first-flushing the shared workspace log truncate each other's first line.
+        await appendFile(filePath, "");
         fileEnsured = true;
       }
       const content = lines.join("\n") + "\n";
@@ -419,8 +419,9 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
       }
     } catch (error) {
       // The documented contract: an unserializable entry is DROPPED, never written as a placeholder
-      // (a reader could not tell a placeholder from real data). `redactLogValue` deliberately returns
-      // a true cycle as-is so this branch is reachable rather than masking the object shape.
+      // (a reader could not tell a placeholder from real data). `redactLogValue` replaces a true
+      // cycle with a fresh self-referential placeholder (no user `toJSON`), so this branch stays
+      // reachable without letting a cycle bypass redaction.
       reportEntryError(
         `[agent] log entry is not serializable (${entry.level}/${entry.category}): ${errorMessage(error)}`,
         { stage: "serialize", error: errorMessage(error), dropped: 0 }

@@ -618,11 +618,11 @@ export interface ExtensionAPI {
    * Declared dispatch order — **lower runs first**, absent means `0`.
    *
    * Governs the extension surfaces whose behavior is observable as a sequence: interceptor
-   * dispatch, message-transformer chaining, same-named tool resolution (where the *highest*
-   * order wins, because a later-running extension supersedes), and turn-context section
-   * order. Ties keep the load sequence. It does **not** touch observer subscriptions,
-   * extension UI render slots, command lookup, or the flush registrations — see
-   * `extension-ordering` in `openspec/specs/` for the contract.
+   * dispatch, message-transformer chaining, same-named tool and command resolution (where the
+   * *highest* order wins, because a later-running extension supersedes), and turn-context section
+   * order. Ties keep the load sequence. It does **not** touch observer subscriptions, extension UI
+   * render slots, or the flush registrations — see `extension-ordering` in `openspec/specs/` for
+   * the contract.
    *
    * This is a *dispatch* rule (which position the extension runs in) and is deliberately
    * unrelated to the loader's *resolution* rule for a duplicated extension id
@@ -767,6 +767,19 @@ export interface ExtensionInstance {
    * of starting a second pass over the same incarnation.
    */
   teardownInFlight?: { incarnation: ExtensionContext; promise: Promise<void> };
+  /**
+   * In-flight flush for one incarnation. `destroyExtension`, the hung-activation revoke and the
+   * activation failure path can overlap; a flush is not contractually re-entrant, so later callers
+   * join the running pass instead of invoking the extension's flush concurrently.
+   */
+  flushInFlight?: { incarnation: ExtensionContext | undefined; promise: Promise<boolean> };
+  /** Per-incarnation teardown progress so a retry only completes failed phases. */
+  teardownProgress?: {
+    incarnation: ExtensionContext;
+    flushed: boolean;
+    revokedPublished: boolean;
+    deactivated: boolean;
+  };
 }
 
 /** Public, read-only description of a loaded extension (for management commands). */

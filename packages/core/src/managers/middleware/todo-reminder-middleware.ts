@@ -26,6 +26,8 @@ export interface TodoReminderMiddlewareDeps {
   getTodoManager: () => TodoManager | null;
   /** Live access to the UI channel (to persist the synthetic reminder). */
   getUIChannel: () => AgentUIChannel | undefined;
+  /** True while a session switch (unload → load) is in progress. */
+  isSessionSwitching?: () => boolean;
   /** Persist the updated UI messages (no-op for subagents without a session store). */
   persistMessages: (next: UIMessage[]) => void;
   /** Timeline sink for the `context:inject` diagnostic row. */
@@ -47,7 +49,7 @@ export function createTodoReminderMiddleware(deps: TodoReminderMiddlewareDeps): 
       // Same staleness rule as the turn-context middleware: a stream that is still in flight when a
       // session switch begins computed this for the session being unloaded, so writing it (channel
       // append + persist) would drop the leaving conversation's reminder into the target.
-      const isStaleSession = captureSessionStaleness(deps.getUIChannel());
+      const isStaleSession = captureSessionStaleness(deps.getUIChannel(), deps.isSessionSwitching);
       const section = resolveTodoReminder(deps.getTodoManager(), messages);
       if (!section) return {};
 

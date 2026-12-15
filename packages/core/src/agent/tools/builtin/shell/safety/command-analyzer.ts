@@ -16,8 +16,9 @@
 import { toPosixPathKey } from "../../../../../utils/posix-path.js";
 
 import { canonicalizeCommandName, commandName, commandPrefix } from "./command-arity.js";
-import { extractCommands, parseCommandTree, resolveShellKind } from "./command-parser.js";
+import { extractCommands, extractTreeEnvAssignmentKeys, parseCommandTree, resolveShellKind } from "./command-parser.js";
 import { hasCommandSubstitution, tokenizeCommandString } from "./command-tokenizer.js";
+import { inlineEnvAssignmentKeys } from "./env-override-safety.js";
 import { PATH_INSPECTION_COMMANDS, PATH_OPERAND_COMMANDS, pathArgs } from "./path-args.js";
 import { isReadOnlyInvocation } from "./readonly-rules.js";
 import {
@@ -97,6 +98,8 @@ export interface CommandSafetyReport {
   anyExternalDir: boolean;
   /** True when any command writes the filesystem (write ops / write redirects). */
   anyWriteOp: boolean;
+  /** Env keys assigned inline as command prefixes, e.g. `PATH=/tmp/evil ls`. */
+  inlineEnvOverrides?: string[];
 }
 
 // ============================================================================
@@ -527,12 +530,21 @@ export async function analyzeCommand(command: string, ctx: CommandAnalysisContex
       // for a reported `bash`.
       const substitutionsCovered = !hasCommandSubstitution(command) || parsed.length > 1;
       if ((parsed.length > 0 || shellKind === "bash") && substitutionsCovered) {
-        return await analyzeParsedCommands(parsed, command, ctx);
+        return await analyzeParsedCommands(parsed, command, ctx, {
+          inlineEnvOverrides: extractTreeEnvAssignmentKeys(tree),
+        });
       }
     } else if (shellKind === "bash") {
       // A grammar exists for this shell but the command did not parse. There is no token view
-      // more trustworthy than the parser's own failure, so stay conservative.
-      return { ok: false, commands: [], anyExternalDir: true, anyWriteOp: true };
+      // more trustworthy than the parser's own failure, so stay conservative — and still expose
+      // inline env keys so the env-override HARD policy survives in auto mode.
+      return {
+        ok: false,
+        commands: [],
+        anyExternalDir: true,
+        anyWriteOp: true,
+        inlineEnvOverrides: inlineEnvAssignmentKeys(command),
+      };
     }
   }
 
@@ -600,7 +612,11 @@ async function analyzeParsedCommands(
   parsed: ParsedCommand[],
   originalCommand: string,
   ctx: CommandAnalysisContext,
-  overrides: { globalWriteRedirection?: boolean; globalBackground?: boolean } = {}
+  overrides: {
+    globalWriteRedirection?: boolean;
+    globalBackground?: boolean;
+    inlineEnvOverrides?: readonly string[];
+  } = {}
 ): Promise<CommandSafetyReport> {
   const commands: CommandAnalysis[] = [];
   let anyExternalDir = false;
@@ -680,7 +696,15 @@ async function analyzeParsedCommands(
     commands.push({ tokens: cmd.tokens, source: cmd.source, prefix, normalized, isReadOnly, fileOps });
   }
 
-  return { ok: true, commands, anyExternalDir, anyWriteOp };
+  return {
+    ok: true,
+    commands,
+    anyExternalDir,
+    anyWriteOp,
+    inlineEnvOverrides: [
+      ...new Set([...(overrides.inlineEnvOverrides ?? []), ...inlineEnvAssignmentKeys(originalCommand)]),
+    ],
+  };
 }
 
 /**

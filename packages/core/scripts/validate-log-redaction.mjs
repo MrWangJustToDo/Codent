@@ -94,6 +94,32 @@ assert.equal(data.text, "Authorization: [redacted]");
   assert.equal(preview.privateKeyBytes, 7, "…while the byte count stays for diagnostics");
 }
 
+// Functions cannot be JSON values, and an own `toJSON` would be invoked by the sink AFTER redaction,
+// writing its raw return outside both the secret scan and the size budget. Both must be dropped.
+{
+  const tricky = redactLogValue({
+    toJSON: () => "sk-should-never-reach-disk",
+    note: { toJSON: "plain data named toJSON" },
+    fn: () => "secret",
+    nested: { toJSON: () => "another-secret" },
+    ok: "visible",
+  });
+  assert.equal("toJSON" in tricky, false, "an own toJSON function is stripped");
+  assert.equal("fn" in tricky, false, "a function value is stripped");
+  assert.equal("toJSON" in tricky.nested, false, "nested toJSON is stripped too");
+  assert.equal(tricky.note.toJSON, "plain data named toJSON", "a non-function toJSON field is ordinary data");
+  assert.equal(
+    JSON.stringify(tricky),
+    '{"note":{"toJSON":"plain data named toJSON"},"nested":{},"ok":"visible"}',
+    "no function survives to JSON.stringify"
+  );
+  const cyclic = { toJSON: () => "sk-cyclic-secret", nested: {} };
+  cyclic.self = cyclic;
+  const redactedCycle = redactLogValue(cyclic);
+  assert.throws(() => JSON.stringify(redactedCycle), /circular/i, "a cycle still rejects the entry");
+  assert.equal("toJSON" in redactedCycle, false, "a cyclic object does not retain its toJSON function");
+}
+
 // An Error nested in `data` keeps its diagnostic fields, and its message is still redacted.
 {
   const cause = new Error("provider said api_key=supersecret");

@@ -41,6 +41,9 @@ export interface McpExtensionConfig {
  */
 export function createMcpExtension(options: CreateMcpExtensionOptions): ExtensionAPI {
   const { mcpManager, configPath, servers } = options;
+  // One token per activation: a superseded activation must not overwrite the shared manager's
+  // config/status or call initialize after the newer incarnation already owns it.
+  let activationSeq = 0;
   return {
     id: "codent-mcp",
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
@@ -51,6 +54,8 @@ export function createMcpExtension(options: CreateMcpExtensionOptions): Extensio
     description:
       "Model Context Protocol: connect external MCP servers over stdio/SSE/HTTP and expose their tools (mcp__<server>_<tool>) plus the /mcp status command",
     async activate(ctx) {
+      const seq = ++activationSeq;
+      const isAlive = (): boolean => seq === activationSeq;
       // One context provider per extension (`ExtensionRunner` keys the map by extension id),
       // so the handshake instructions and the disabled notice share this single registration.
       // `content` is evaluated per turn, after `activateMcp` has connected and captured them.
@@ -68,9 +73,10 @@ export function createMcpExtension(options: CreateMcpExtensionOptions): Extensio
         description: "List configured MCP servers and their connection status",
         execute: async () => formatMcpStatus(mcpManager.getServerStatuses(), mcpManager.isElicitationAvailable()),
       });
-      await activateMcp(ctx, mcpManager, configPath, servers ?? null);
+      await activateMcp(ctx, mcpManager, configPath, servers ?? null, isAlive);
     },
     deactivate() {
+      activationSeq += 1;
       // Drop the sink before shutdown: the ctx (and its logger) is going away, and shutdown can
       // still report a transport failure.
       mcpManager.setDiagnosticSink(undefined);
@@ -83,7 +89,8 @@ async function activateMcp(
   ctx: ExtensionContext,
   mcpManager: McpManager,
   configPath?: string,
-  explicit?: McpConfig | null
+  explicit?: McpConfig | null,
+  isAlive?: () => boolean
 ): Promise<void> {
   // The manager has no logger; this extension owns one. Installing the sink here makes a declined
   // elicitation or a rejected policy value land in `agent.log` at the moment it happens instead of
@@ -99,6 +106,7 @@ async function activateMcp(
     mcpManager.setConfigSourceKind("session-options");
   } else {
     const loadResult = await loadMcpConfig(ctx.coreEnv, configPath);
+    if (isAlive && !isAlive()) return;
     for (const err of loadResult?.loadErrors ?? []) {
       ctx.logger.warn(err);
     }
@@ -130,7 +138,9 @@ async function activateMcp(
     `MCP configuration source: ${origin} (${Object.keys(config.mcpServers).length} servers: ${inventory})`
   );
 
+  if (isAlive && !isAlive()) return;
   const tools = await mcpManager.initialize(config);
+  if (isAlive && !isAlive()) return;
 
   // Anything buffered before the sink was installed (or by a host that never installs one) is
   // drained here rather than lost.

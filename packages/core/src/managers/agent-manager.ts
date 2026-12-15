@@ -148,14 +148,10 @@ export class AgentManager {
    * `sessionId` / `runId` — the fields a remote or aggregated reader filters by.
    */
   private readonly retainedMeta = new Map<string, { runId?: string; sessionId?: string }>();
-  /**
-   * Builds that have started but not returned.
-   *
-   * `createManagedAgent` reads `this.runtime` when it starts and registers only after an await, so
-   * binding a runtime in that window would leave the in-flight agent on the ambient env while the
-   * manager reports the bound one. `bindRuntime` refuses while this is non-zero.
-   */
+  /** Builds started but not returned; binding a runtime in that window would split the workspace plane. */
   private buildsInFlight = 0;
+  /** Ids whose build is in flight: concurrent same-id builds must not share the live scope. */
+  private readonly buildingIds = new Set<string>();
   /** Resolvers waiting for the last in-flight build to settle (see `disposeInner`). */
   private buildWaiters: Array<() => void> = [];
   /** Guards {@link dispose} against re-running and rejects construction after teardown. */
@@ -518,7 +514,9 @@ export class AgentManager {
     // scope, and `retain()` is one-provider-per-type, so a doomed build would replace the live
     // agent's retained projections (and emit teardown frames) before `register` rejects it. The
     // catch still handles the concurrent-create race, where both builds pass this check.
-    if (id && this.agents.has(id)) throw new Error(`Agent id already registered: ${id}`);
+    if (id && (this.agents.has(id) || this.buildingIds.has(id))) {
+      throw new Error(`Agent id already registered: ${id}`);
+    }
     if (parentId) {
       const parent = this.agents.get(parentId);
       if (!parent) throw new Error(`Parent agent not found: ${parentId}`);
@@ -530,6 +528,7 @@ export class AgentManager {
     // leak the half-built one (no dispose, no log/scope release).
     let registered = false;
     this.buildsInFlight += 1;
+    if (id) this.buildingIds.add(id);
     try {
       const built = await buildManagedAgent({
         config,
@@ -602,9 +601,9 @@ export class AgentManager {
 
       return managed;
     } catch (error) {
-      // A lease claim may have been made above; release its ownership/reservation before the
-      // half-built agent is torn down (the teardown path only releases ownership).
-      managed?.sessionLease.release();
+      // Unregistered builds release their lease here; registered ones keep it until `lifecycle.destroy`
+      // finishes teardown (producers stopped, writes drained, log flushed).
+      if (managed && !registered) managed.sessionLease.release();
       if (managed) {
         if (registered) {
           this.lifecycle.destroy(managed.id);
@@ -626,6 +625,7 @@ export class AgentManager {
       }
       throw error;
     } finally {
+      if (id) this.buildingIds.delete(id);
       this.buildsInFlight -= 1;
       if (this.buildsInFlight === 0 && this.buildWaiters.length > 0) {
         const waiters = this.buildWaiters;

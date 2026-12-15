@@ -88,6 +88,10 @@ const PATTERNS = [
         "managers/middleware/repeat-reminder-middleware.ts",
         "reminder delivery guard — same rule as turn-context; migrate with the Epoch wave",
       ],
+      [
+        "managers/middleware/step-budget-middleware.ts",
+        "subagent budget notice guard — must not write into a switching/target session; migrate with the Epoch wave",
+      ],
     ]),
   },
   {

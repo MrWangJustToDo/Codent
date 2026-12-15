@@ -233,8 +233,8 @@ export class ExtensionRunner {
    * {@link ExtensionRegistrationStacks}.
    */
   private readonly stacks = new ExtensionRegistrationStacks();
-  /** Extension ids currently inside activate(); runtime registrations publish immediately. */
-  private readonly activating = new Set<string>();
+  /** Extension ids currently inside activate(), mapped to the incarnation's context. */
+  private readonly activating = new Map<string, ExtensionContext>();
   /**
    * Extensions already warned about a registration attempted after being disabled.
    *
@@ -951,7 +951,7 @@ export class ExtensionRunner {
     instance.context = context;
     this.contexts.set(instance.api.id, context);
     this.incarnationAborts.set(context, new AbortController());
-    this.activating.add(instance.api.id);
+    this.activating.set(instance.api.id, context);
     this.refusedRegistrations.delete(instance.api.id);
     // A notice describes the PREVIOUS incarnation. Clear it when activation STARTS: a turn
     // collected while `activate` is still awaiting would otherwise carry the provider's section
@@ -972,7 +972,7 @@ export class ExtensionRunner {
       // (flush is documented to receive a usable context) and records the revoke markers before that
       // await. An activation resolving inside that window would otherwise mark the instance active
       // and publish "enabled again" for a disable already in progress.
-      const revokedElsewhere = this.revokedIncarnations.has(context) || this.revoking.has(instance.api.id);
+      const revokedElsewhere = this.revokedIncarnations.has(context);
       if (!this.isContextLive(context) || revokedElsewhere) {
         // Only while this context still owns the instance: a newer incarnation may already own it,
         // and rolling that one back would leave an instance that reports `active` with no tools.
@@ -985,10 +985,11 @@ export class ExtensionRunner {
         // then run the second teardown — the tail's resources were acquired after the revoke's
         // `deactivate()` returned. Skipping this was the leak: the tail kept an LSP/MCP manager
         // alive with no owner, and the instance could be re-enabled in between.
-        const pendingRevoke = this.revokeInFlight.get(instance.api.id);
-        if (pendingRevoke) await pendingRevoke.catch(() => undefined);
+        await this.waitForExternalTeardown(instance, context);
         if (instance.context === context) {
-          await this.teardownIncarnation(instance);
+          // This late pass owns resources the activation tail acquired AFTER the revoke, so a
+          // second deactivate is intentional here (activate/deactivate pairing contract).
+          await this.teardownIncarnation(instance, context, undefined, { deactivateAgain: true });
         }
         return { kind: "revoked" };
       }
@@ -1041,15 +1042,10 @@ export class ExtensionRunner {
         // An external revoke already ran (or is running) its OWN flush → teardown → deactivate
         // sequence. Flushing again here would run the extension's flush CONCURRENTLY with that one:
         // the teardown join only covers the teardown pass, not the flush before it, and a flush is
-        // not contractually re-entrant. Both markers are recorded BEFORE the revoke path's
-        // `flushExtension` await (`revoking` first, then `revokedIncarnations`), so this guard also
-        // covers the window where that flush is still running.
-        //
-        // This is keyed by extension id, not by incarnation: it can only be "another incarnation"
-        // when a re-enable starts while this catch is still unwinding, and the `activating` marker
-        // (cleared only after the revoke's synchronous tail) prevents that today. Relaxing that
-        // marker would need this check to compare incarnations.
-        const revokedElsewhere = this.revokedIncarnations.has(context) || this.revoking.has(instance.api.id);
+        // not contractually re-entrant. `revokedIncarnations` is keyed by the CONTEXT, recorded
+        // before the external path's `flushExtension` await, so this guard covers that flush window
+        // and cannot be confused by a newer incarnation.
+        const revokedElsewhere = this.revokedIncarnations.has(context);
         // Release anything acquired before the throw (MCP clients, LSP servers) and roll back the
         // artifacts, so a retry starts clean instead of stacking a second copy. Contained: a
         // teardown failure (it reaches host callbacks and the extension's own `deactivate`) must
@@ -1058,11 +1054,14 @@ export class ExtensionRunner {
         try {
           // Flush before teardown, like every other exit path: an extension that registered a
           // flush and then threw during activate otherwise loses its buffered data forever.
-          if (!revokedElsewhere) await this.flushExtension(instance);
+          if (!revokedElsewhere) await this.flushExtension(instance, context);
+          // Wait for any external revoke's flush/teardown before this tail pass, so the extension's
+          // flush and deactivate never overlap with it.
+          await this.waitForExternalTeardown(instance, context);
           // Pin the incarnation: `instance.context` may be replaced by a re-enable that lands in the
           // `flushExtension` window above (a revoke clears `activating`/`pendingToggles`, so the
           // toggle is free immediately). Reading it again here tore down the NEW incarnation.
-          await this.teardownIncarnation(instance, context);
+          await this.teardownIncarnation(instance, context, undefined, { deactivateAgain: true });
         } catch (teardownError) {
           this.emitExtensionEvent("agent:extension-error", {
             extensionId: instance.api.id,
@@ -1077,6 +1076,7 @@ export class ExtensionRunner {
         if (instance.context === context && !this.revokedIncarnations.has(context)) {
           instance.state = "error";
           instance.error = error;
+          instance.inactiveReason = undefined;
           // There is no section on a failed activation either, so without this the model sees the
           // tools simply vanish — the same reason the runtime-disable path writes one. Gated on the
           // door: an initial load that never produced tools has nothing to explain away.
@@ -1099,7 +1099,7 @@ export class ExtensionRunner {
       // Ownership is the CONTEXT registered for this id, not this instance object: a duplicate
       // load replaces the instance while the old activation is in flight, and `instance.context`
       // alone let the old one clear the marker the new incarnation owns.
-      if (this.contexts.get(instance.api.id) === context || !this.contexts.has(instance.api.id)) {
+      if (this.activating.get(instance.api.id) === context) {
         this.activating.delete(instance.api.id);
       }
     }
@@ -1114,15 +1114,19 @@ export class ExtensionRunner {
    * unload, and a host that wants one must also drop the instance, its rank and its notification.
    */
   async destroyExtension(instance: ExtensionInstance, hooks?: ExtensionTeardownHooks): Promise<void> {
+    // Pin the incarnation BEFORE any await: a concurrent re-enable / duplicate load can replace
+    // `instance.context` while `flushExtension` is awaiting, and teardown must target the incarnation
+    // this call actually revoked, not the newer one.
+    const incarnation = instance.context;
     // External teardown: record it before the awaits so a failed activation's catch does not
     // overwrite the verdict this path publishes (see `revokedIncarnations`).
-    this.revokedIncarnations.add(instance.context);
+    this.revokedIncarnations.add(incarnation);
     // Flush phase first: land anything the extension buffered (behind a timer or debounce) while
     // the resources it writes through are still held. Not folded into `deactivate()` — deactivate
     // *releases* the extension, and a fire-and-forget teardown would drop the last batch. A
     // failing flush is reported and the sequence continues (the extension still gets deactivated).
-    await this.flushExtension(instance);
-    await this.teardownIncarnation(instance, instance.context, hooks);
+    await this.flushExtension(instance, incarnation);
+    await this.teardownIncarnation(instance, incarnation, hooks);
   }
 
   /**
@@ -1145,6 +1149,11 @@ export class ExtensionRunner {
     notice: string,
     disabledSectionNames?: readonly string[]
   ): void {
+    // During a normal teardown `contexts` is deleted, so `undefined` is allowed while `contexts`
+    // still holds this same incarnation. A different live context means a newer incarnation owns
+    // the id (duplicate replacement during an await) and must not be announced as disabled.
+    const currentContext = this.contexts.get(instance.api.id);
+    if (currentContext !== undefined && currentContext !== incarnation) return;
     if (instance.context !== incarnation) return;
     // Flip the state BEFORE the notification: `notifyStateChanged` reads `instance.state`, so a
     // panel refresh emitted while it still said `active` would report the extension as enabled —
@@ -1191,7 +1200,8 @@ export class ExtensionRunner {
   private async teardownIncarnation(
     instance: ExtensionInstance,
     incarnation = instance.context,
-    hooks?: ExtensionTeardownHooks
+    hooks?: ExtensionTeardownHooks,
+    options: { deactivateAgain?: boolean } = {}
   ): Promise<void> {
     // Cancel what the incarnation has in flight before waiting on it: a `ctx.llm.complete` is not a
     // callback the lease can revoke, and a slow `deactivate()` must not keep its request alive.
@@ -1200,25 +1210,24 @@ export class ExtensionRunner {
     // `deactivate()` must join it, not start a second concurrent pass.
     const inFlight = instance.teardownInFlight;
     if (inFlight && inFlight.incarnation === incarnation) {
-      // The running pass revokes the lease and removes every dispatch surface SYNCHRONOUSLY before
-      // its first await, so a joiner can publish its transition NOW — waiting for that pass's
-      // `deactivate()` is the window this hook exists to close, and joining used to drop its hooks
-      // entirely (the disable then announced itself only after the slow shutdown).
-      //
-      // Contained like the teardown body's own call: a throwing publisher must not turn "the
-      // extension is disabled" into an exception escaping `setEnabled`.
-      try {
-        hooks?.onRevoked?.();
-      } catch (error) {
-        this.emitExtensionEvent("agent:extension-error", {
-          extensionId: instance.api.id,
-          phase: "teardown",
-          error: errorMessage(error),
-        });
+      // The running pass revokes the lease synchronously and removes dispatch surfaces once the
+      // in-flight flush settles; a joiner can publish its transition NOW — waiting for the slow
+      // `deactivate()` is the window this hook exists to close. A superseded incarnation's joiner
+      // must not announce its old disable over the new owner.
+      const currentContext = this.contexts.get(instance.api.id);
+      const superseded = currentContext !== undefined && currentContext !== incarnation;
+      if (!superseded) {
+        this.invokeRevokedHook(instance, incarnation, hooks);
       }
-      return inFlight.promise;
+      const settled = await inFlight.promise;
+      if (options.deactivateAgain === true && !superseded) {
+        const progress = this.teardownProgressFor(instance, incarnation);
+        progress.deactivated = false;
+        await this.teardownIncarnation(instance, incarnation, hooks, options);
+      }
+      return settled;
     }
-    const promise = this.runTeardownIncarnation(instance, incarnation, hooks);
+    const promise = this.runTeardownIncarnation(instance, incarnation, hooks, options);
     const entry = { incarnation, promise };
     instance.teardownInFlight = entry;
     // Both arms clear the marker (a rejecting teardown still ends); `.then` rather than `.finally`
@@ -1234,21 +1243,39 @@ export class ExtensionRunner {
   private async runTeardownIncarnation(
     instance: ExtensionInstance,
     incarnation: ExtensionContext,
-    hooks?: ExtensionTeardownHooks
+    hooks?: ExtensionTeardownHooks,
+    options: { deactivateAgain?: boolean } = {}
   ): Promise<void> {
-    // Identity-checked so an older teardown cannot revoke a newer incarnation's lease.
-    if (this.contexts.get(instance.api.id) === incarnation) {
+    // Identity-checked so an older teardown cannot revoke a newer incarnation's lease. There are
+    // THREE states: this incarnation is still current (ownsCurrent), no context is live (a retry
+    // after a partial teardown that already deleted the lease), or a newer incarnation owns the id
+    // (`superseded`). Only `superseded` skips cleanup — otherwise a retried teardown left residual
+    // tools/interceptors behind forever. A superseded pass must also never call the shared
+    // extension `deactivate()` (LSP/MCP closure state belongs to the new incarnation now).
+    const currentContext = this.contexts.get(instance.api.id);
+    const ownsCurrent = currentContext === incarnation;
+    const superseded = currentContext !== undefined && currentContext !== incarnation;
+    if (ownsCurrent) {
       this.contexts.delete(instance.api.id);
     }
+    // If an external revoke's flush is still running for this incarnation, wait for it before
+    // teardown/deactivate (flush must complete while resources are live and never run beside teardown).
+    if (!superseded) {
+      const pendingFlush = instance.flushInFlight;
+      if (pendingFlush && pendingFlush.incarnation === incarnation) {
+        await pendingFlush.promise.catch(() => undefined);
+      }
+    }
+    const progress = superseded ? undefined : this.teardownProgressFor(instance, incarnation);
     try {
       try {
         // Idempotent, identity-checked delete of the (already revoked) lease included.
-        this.unregisterInstanceArtifacts(instance, incarnation);
+        if (!superseded) this.unregisterInstanceArtifacts(instance, incarnation);
       } finally {
         // Clear any surface slots this extension rendered so they do not linger after the extension
         // is disabled (e.g. a status line it published into the footer surface). In a `finally` so
         // a throwing host callback cannot leave the slot rendering for a disabled extension.
-        this.uiBridge.clearOwner(instance.api.id);
+        if (!superseded) this.uiBridge.clearOwner(instance.api.id);
       }
     } finally {
       // The extension is no longer callable, but its own resources may still be shutting down.
@@ -1259,36 +1286,82 @@ export class ExtensionRunner {
       // silently. This hook publishes the disable transition, so "it threw" is the difference between
       // the panel saying disabled and nothing happening at all; the join branch above reports the same
       // failure the same way.
-      try {
-        hooks?.onRevoked?.();
-      } catch (error) {
-        this.emitExtensionEvent("agent:extension-error", {
-          extensionId: instance.api.id,
-          phase: "teardown",
-          error: errorMessage(error),
-        });
-      }
+      if (!superseded) this.invokeRevokedHook(instance, incarnation, hooks);
       // Slow resource release last; everything it could still observe as "registered" is already
       // gone from the dispatch surfaces and the lease is revoked. `finally` because a throwing host
       // callback during unregistration must not also skip the extension's own cleanup (LSP
       // servers, timers) — the failure still propagates afterwards.
       try {
-        await this.deactivateExtension(instance);
+        if (!superseded && progress && (!progress.deactivated || options.deactivateAgain === true)) {
+          if (options.deactivateAgain === true) progress.deactivated = false;
+          const ok = await this.deactivateExtension(instance);
+          if (ok) progress.deactivated = true;
+        }
       } finally {
         // The write-back is AFTER an await, so it must be identity-checked too: a re-enable that
         // completed while `deactivate()` was still running owns the instance now, and rolling it
         // back to `inactive` left "lease live + tools registered + panel says disabled" (the next
         // enable then stacked a third copy of every hook). Set it even when deactivate throws: the
         // agent is released either way, and leaving `active` blocked the retry path.
-        if (instance.context === incarnation) {
-          instance.state = "inactive";
-          // A disabled/rolled-back extension has no live reason to report; an `inactive` activation
-          // sets this again AFTER the rollback teardown (see `activateInstance`). Same identity guard
-          // as the state write: a newer incarnation's reason must not be erased by this teardown.
-          instance.inactiveReason = undefined;
+        if (!superseded && instance.context === incarnation) {
+          const liveContext = this.contexts.get(instance.api.id);
+          if (liveContext === undefined || liveContext === incarnation) {
+            instance.state = "inactive";
+            // A disabled/rolled-back extension has no live reason to report; an `inactive` activation
+            // sets this again AFTER the rollback teardown (see `activateInstance`). Same identity guard
+            // as the state write: a newer incarnation's reason must not be erased by this teardown.
+            instance.inactiveReason = undefined;
+          }
         }
       }
     }
+  }
+
+  private invokeRevokedHook(
+    instance: ExtensionInstance,
+    incarnation: ExtensionContext,
+    hooks?: ExtensionTeardownHooks
+  ): void {
+    const hook = hooks?.onRevoked;
+    if (!hook) return;
+    const progress = this.teardownProgressFor(instance, incarnation);
+    if (progress.revokedPublished) return;
+    try {
+      hook();
+      progress.revokedPublished = true;
+    } catch (error) {
+      this.emitExtensionEvent("agent:extension-error", {
+        extensionId: instance.api.id,
+        phase: "teardown",
+        error: errorMessage(error),
+      });
+    }
+  }
+
+  /** Wait for a concurrent external revoke's flush/teardown so a late activation-tail pass can run. */
+  private async waitForExternalTeardown(instance: ExtensionInstance, context: ExtensionContext): Promise<void> {
+    const pendingRevoke = this.revokeInFlight.get(instance.api.id);
+    if (pendingRevoke) await pendingRevoke.catch(() => undefined);
+    const pendingFlush = instance.flushInFlight;
+    if (pendingFlush && pendingFlush.incarnation === context) {
+      await pendingFlush.promise.catch(() => undefined);
+    }
+    const pendingTeardown = instance.teardownInFlight;
+    if (pendingTeardown && pendingTeardown.incarnation === context) {
+      await pendingTeardown.promise.catch(() => undefined);
+    }
+  }
+
+  private teardownProgressFor(instance: ExtensionInstance, incarnation: ExtensionContext) {
+    if (instance.teardownProgress?.incarnation !== incarnation) {
+      instance.teardownProgress = {
+        incarnation,
+        flushed: false,
+        revokedPublished: false,
+        deactivated: false,
+      };
+    }
+    return instance.teardownProgress;
   }
 
   /**
@@ -1298,15 +1371,40 @@ export class ExtensionRunner {
   private async flushExtension(
     instance: ExtensionInstance,
     context = this.contexts.get(instance.api.id)
-  ): Promise<void> {
+  ): Promise<boolean> {
+    const progress = context ? this.teardownProgressFor(instance, context) : undefined;
+    if (progress?.flushed) return true;
+    const inFlight = instance.flushInFlight;
+    if (inFlight && inFlight.incarnation === context) {
+      const ok = await inFlight.promise;
+      if (progress && ok) progress.flushed = true;
+      return ok;
+    }
+    const promise = this.runFlushExtension(instance, context);
+    const entry = { incarnation: context, promise };
+    instance.flushInFlight = entry;
+    const clear = (): void => {
+      if (instance.flushInFlight === entry) instance.flushInFlight = undefined;
+    };
+    void promise.then(clear, clear);
+    const ok = await promise;
+    if (progress && ok) progress.flushed = true;
+    return ok;
+  }
+
+  private async runFlushExtension(
+    instance: ExtensionInstance,
+    context: ExtensionContext | undefined
+  ): Promise<boolean> {
     const flush = instance.registrations.flush;
-    if (!flush) return;
+    if (!flush) return true;
     try {
       await withCallbackTimeout(
         Promise.resolve(flush(context)),
         `extension "${instance.api.id}" flush`,
         this.callbackTimeoutMs
       );
+      return true;
     } catch (err) {
       const error = toError(err);
       this.emitExtensionEvent("agent:extension-error", {
@@ -1314,6 +1412,7 @@ export class ExtensionRunner {
         phase: "flush",
         error: error.message,
       });
+      return false;
     }
   }
 
@@ -1323,17 +1422,18 @@ export class ExtensionRunner {
    * incarnation (revoke during activation); the extension contract requires teardown to be
    * idempotent. `deactivate()` receives no context, so it is not expected to register anything.
    */
-  private async deactivateExtension(instance: ExtensionInstance): Promise<void> {
-    if (!instance.api.deactivate) return;
+  private async deactivateExtension(instance: ExtensionInstance): Promise<boolean> {
+    if (!instance.api.deactivate) return true;
     // `activate` was never called (load-declared-disabled / invalid id). A teardown must mirror
     // the lifecycle it is paired with, not invoke `deactivate` on an uninitialized extension.
-    if (!instance.everActivated) return;
+    if (!instance.everActivated) return true;
     try {
       await withCallbackTimeout(
         Promise.resolve(instance.api.deactivate()),
         `extension "${instance.api.id}" deactivate`,
         this.callbackTimeoutMs
       );
+      return true;
     } catch (err) {
       // Do not swallow: surface deactivation failures for observability.
       const error = toError(err);
@@ -1342,6 +1442,7 @@ export class ExtensionRunner {
         phase: "deactivate",
         error: error.message,
       });
+      return false;
     }
   }
 
@@ -1483,13 +1584,10 @@ export class ExtensionRunner {
             // disable's, and the activation it unblocks could start `deactivate()` beside it.
             // Best-effort — a hung activation may still hold whatever it has not handed over.
             await this.flushExtension(instance, incarnation);
-            // Revoke the lease, then run teardown ourselves. Waiting for the in-flight `activate` to
-            // resolve is not enough: it could otherwise never call `deactivate()` (its resources
-            // then leak), and a hung activation never resolves at all. Identity-checked: a
-            // duplicate `loadExtension` can install a NEW incarnation during the flush above, and
-            // deleting unconditionally revoked that one's lease (instance says `active`, every
-            // registration refused, nothing left to clean it up).
-            if (this.contexts.get(id) === incarnation) this.contexts.delete(id);
+            // The lease stays published until `teardownIncarnation` removes it synchronously below:
+            // `revokedIncarnations` already fences the activation result, and pre-deleting made the
+            // teardown lose track of whether this incarnation still owned the id (a duplicate load
+            // could have installed a new context during the flush above).
             const revokedNotice = `Extension "${instance.api.name ?? id}" is disabled — its tools and commands are unavailable.`;
             try {
               // Publish the disable through the SAME seam as the normal path, so it happens after
@@ -1514,7 +1612,9 @@ export class ExtensionRunner {
             // for the life of the process. The activation that is still running is fenced instead:
             // it checks `instance.context === context` before it touches any shared state, so if a
             // new activation owns the instance by the time it resolves, it stands down.
-            this.activating.delete(instance.api.id);
+            if (this.activating.get(instance.api.id) === incarnation) {
+              this.activating.delete(instance.api.id);
+            }
             // The hung enable still holds the toggle guard in its `applyEnabled` frame; its
             // `finally` is identity-checked, so dropping the entry here lets a re-enable start now
             // without the old call later deleting the new call's token.
@@ -1919,8 +2019,10 @@ export class ExtensionRunner {
     replace(
       instance.registrations.commands,
       release(instance.registrations.commands, (name) => {
-        const { existed, live } = this.stacks.removeCommand(name, instance.api.id);
-        if (!existed) return;
+        const { live } = this.stacks.removeCommand(name, instance.api.id);
+        // Even when the stack is already gone (a retried release after the host callback threw the
+        // first time), the caller still must re-announce the removal or the host menu keeps a ghost
+        // command. `live === undefined` means the name is gone either way.
         if (live === undefined) {
           this.options.onUnregisterCommand?.(name);
         } else {
@@ -2130,8 +2232,13 @@ export class ExtensionRunner {
    * one decision. Falls back to console for a standalone runner (no bus, no log) — the case a
    * validation script builds.
    */
-  private writeExtensionLog(level: LogLevel, extensionId: string, msg: string, category: LogCategory = "hooks"): void {
-    this.writeLogPayload({ extensionId, level, message: msg, category });
+  private writeExtensionLog(level: LogLevel, extensionId: string, msg: string, category?: LogCategory): void {
+    this.writeLogPayload({
+      extensionId,
+      level,
+      message: msg,
+      ...(category !== undefined ? { category } : {}),
+    });
   }
 
   /**
@@ -2151,7 +2258,7 @@ export class ExtensionRunner {
     hook?: string;
     level: LogLevel;
     message: string;
-    category: LogCategory;
+    category?: LogCategory;
   }): void {
     if (!this.options.eventBus) {
       // No agent wired (standalone runner): keep the pre-existing console behaviour, which prints

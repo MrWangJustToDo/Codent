@@ -514,10 +514,30 @@ export class AgentChatController {
    * live pump and resolves).
    */
   settleRun(): Promise<void> {
-    return this.runChain.then(
-      () => undefined,
-      () => undefined
-    );
+    return (async () => {
+      for (;;) {
+        const chain = this.runChain;
+        await chain.then(
+          () => undefined,
+          () => undefined
+        );
+        // A pump can append another pump while we await the previous chain (e.g. a late drain).
+        // Only settle once the chain reference is stable.
+        if (chain === this.runChain) return;
+      }
+    })();
+  }
+
+  /**
+   * Invalidate queued/not-yet-started pumps when the owning agent is being destroyed.
+   *
+   * `destroy()` marks the agent destroyed, but a pump already queued on `runChain` checks only its
+   * captured epoch — advancing it here makes that callback a no-op, and clearing the queues removes
+   * input that must not be drained onto a dead transcript.
+   */
+  cancelPendingWorkOnDestroy(): void {
+    this.clearQueuedMessages();
+    this.advanceLifecycleEpoch();
   }
 
   /**
@@ -822,7 +842,9 @@ export class AgentChatController {
     // every path into the transcript with one rule instead of three.
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return false;
-    // The gate awaited a shell command; a switch that started in that window owns the transcript.
+    // The gate awaited a shell command; a switch OR teardown that started in that window owns the
+    // state now. A destroyed agent must not enqueue input for a queue nothing can drain.
+    if (this.managed.isDestroyed()) return false;
     if (this.dropIfSwitching("steer")) return false;
     this.steeringQueue.enqueue(content);
     this.notifyQueueListeners();
@@ -859,6 +881,7 @@ export class AgentChatController {
     // drain that releases it cannot await a hook.
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return false;
+    if (this.managed.isDestroyed()) return false;
     if (this.dropIfSwitching("follow-up")) return false;
     this.enqueueFollowUp(content);
     // Same handover as `steer`: the awaited gate can outlive the compaction it was queued during.
@@ -921,8 +944,16 @@ export class AgentChatController {
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return false;
     // The gate awaits a shell command; a switch that started in that window owns the transcript now.
-    // Re-check before writing (the same rule the pre-await `dropIfSwitching` enforced).
+    // Same rule as the pre-await `dropIfSwitching` the check below already enforced, plus the two
+    // states that can have changed while waiting: a manual `/compact` may now own the agent, or the
+    // agent may have been destroyed. Queueing the already-admitted message keeps it from starting a
+    // pump beside the summarizer and avoids running the hook twice.
+    if (this.managed.isDestroyed()) return false;
     if (this.dropIfSwitching("force-submit")) return false;
+    if (this.managed.compactions.ownsManual()) {
+      this.enqueueFollowUp(content);
+      return true;
+    }
     // Only a live run is interrupted. On an idle agent `interruptCurrentRun` emitted `agent:abort`
     // and finalized an "aborted" turn that never existed (`agent:stop` with no `turn:start`), which
     // inflates any consumer that counts runs by `agent:stop`.
@@ -992,7 +1023,16 @@ export class AgentChatController {
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return "dropped";
     // The gate awaits a shell command; a switch that started in that window owns the transcript now.
+    if (this.managed.isDestroyed()) return "dropped";
     if (this.dropIfSwitching("send")) return "dropped";
+    // A background completion / compaction can become active while the hook ran. The message was
+    // already admitted, so queue it directly as a follow-up for that owner to release instead of
+    // starting a pump beside it (which could drop the message after a wake reply or write a
+    // checkpoint beside a manual compact). `enqueueFollowUp` skips the hook by design.
+    if (this.shouldDeferQueue()) {
+      this.enqueueFollowUp(content);
+      return "queued";
+    }
     // Only strips truncated/invalid leftover tools — never approval-responded / valid queues.
     // Settle them BEFORE releasing queued user text, or the message lands ahead of the tool result
     // it was written after.
@@ -1241,7 +1281,7 @@ export class AgentChatController {
       // after a clear + new enqueue; decrementing a shared counter here made that
       // stale callback consume the NEW pump's slot and let a third pump start.
       if (this.pendingRunEpoch === epoch) this.pendingRunEpoch = null;
-      if (epoch !== this.lifecycleEpoch) return;
+      if (epoch !== this.lifecycleEpoch || this.managed.isDestroyed()) return;
       return this.pumpToolPhases({ startsNewTurn });
     };
     this.runChain = this.runChain.then(run, run);
@@ -1419,6 +1459,7 @@ export class AgentChatController {
 
     if (steered || needsAgentResponseAfterTools(current, this.classifyClientTool)) {
       this.managed.markNextPrepareAsContinuation();
+      if (steered) this.managed.markNextPrepareAsPromptContinuation();
       return { continue: true, messages: current };
     }
 
@@ -1427,12 +1468,19 @@ export class AgentChatController {
       return { continue: false, messages: current };
     }
     current = this.channel.getMessages();
+    // A follow-up drained inside this pump stays a continuation for run/budget/baseline
+    // consistency (the queued `prompt:submit` row already carries this run's id), but it is a NEW
+    // user prompt: prepareForRun must still refresh extension hooks/context providers. It already
+    // wrote its prompt row during the drain, so suppress only the duplicate row.
     this.managed.markNextPrepareAsContinuation();
+    this.managed.markNextPrepareAsPromptContinuation();
+    this.managed.markNextPreparePromptRowsEmitted();
     return { continue: true, messages: current };
   }
 
   private async pumpToolPhases(options: { startsNewTurn?: boolean } = {}): Promise<void> {
     const turnStart = Date.now();
+    if (this.managed.isDestroyed()) return;
 
     // Defaults, because the baselines below now live inside the guard: if one throws before it
     // assigns, the catch still finalizes with a zero baseline instead of skipping the turn.

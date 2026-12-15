@@ -111,6 +111,21 @@ function harness() {
 }
 
 // ---------------------------------------------------------------------------
+// 2.6 `cancel()` / `abortAndRestore`: a throwing restore must not strand the phase either
+// ---------------------------------------------------------------------------
+// `abortAndRestore` drops the lease before restoring. If the restore's host writer throws, the old
+// code rethrew leaving `run: "compacting"` with no owner; the fallback must clear the wedge.
+{
+  const h = harness();
+  const lease = h.controller.begin("manual");
+  assert.ok(lease, "the manual lease is claimed");
+  h.throwOnNextEnd(1);
+  assert.throws(() => h.controller.cancel(), /host writer boom/, "the restore failure still surfaces");
+  assert.equal(h.state.run, "idle", "the abortAndRestore fallback cleared the compacting phase");
+  assert.equal(h.controller.isRunning(), false, "no lease survives the failed cancel");
+}
+
+// ---------------------------------------------------------------------------
 // 3. The healthy path is unchanged (no fallback fires, no duplicate end)
 // ---------------------------------------------------------------------------
 {

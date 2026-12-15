@@ -39,6 +39,8 @@ export interface ModelFacetHost {
   getCompactionConfig(): CompactionConfig | null;
   /** Re-emit the L1 state snapshot (`agent:state`), signature-deduped. */
   refreshState(): void;
+  /** Drop the cached runner so metadata-derived fields are rebuilt on the next run. */
+  invalidateRunner?: () => void;
   emitEvent(type: "model:change", payload: Record<string, unknown>): void;
   emitDiagnostic(
     area: "model",
@@ -195,9 +197,13 @@ export class ModelFacet {
    */
   async refreshModelMetadata(): Promise<void> {
     const model = this.host.config.model;
+    const modelStyle = this.host.config.modelStyle;
     if (!model) return;
 
-    const info = await resolveModelInfoFromModelsDev(model, this.host.config.modelStyle).catch(() => undefined);
+    const info = await resolveModelInfoFromModelsDev(model, modelStyle).catch(() => undefined);
+    // A `/models` switch can land while models.dev is resolving; the late response describes the
+    // PREVIOUS model and must not overwrite the new model's metadata / invalidate its runner.
+    if (this.host.config.model !== model || this.host.config.modelStyle !== modelStyle) return;
     if (info) {
       this.setModelInfo(info);
       this.host.usage.setPricing(info.pricing ?? null);
@@ -216,6 +222,10 @@ export class ModelFacet {
   /** Replace the model metadata. Pass `null` to clear it (unknown model). */
   setModelInfo(info: ModelInfo | null): void {
     this.host.applyModelInfo(info);
+    // `defaultMaxTokens` and the default reasoning effort are folded into the cached runner at
+    // build time. Late metadata (a background models.dev lookup finishing after the first message)
+    // must invalidate it or those derived fields stay at the stale "no metadata" values.
+    this.host.invalidateRunner?.();
     if (info) {
       this.host.emitDiagnostic("model", "Setting model info", {
         level: "debug",

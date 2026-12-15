@@ -13,6 +13,7 @@ import {
   evaluateCommandApproval,
   type CommandApprovalDecision,
 } from "../tools/builtin/shell/safety/command-approval-policy.js";
+import { envOverrideApprovalReason } from "../tools/builtin/shell/safety/env-override-safety.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 
 import { authorizeToolCall } from "./authorize-tool-call.js";
@@ -54,7 +55,7 @@ export interface ToolAuthorizationDeps {
   isSessionSwitching: () => boolean;
   getCoreEnv: () => ResolvedCoreEnv;
   /** Test/alternate-host seam; defaults to the tree-sitter command policy. */
-  evaluateCommandSafety?: (input: RunCommandApprovalInput) => Promise<CommandApprovalDecision>;
+  evaluateCommandSafety?: (input: RunCommandApprovalInput) => Promise<CommandApprovalDecision | undefined>;
   /** `tool:before:*` for a gated call; the pipeline records a skip as a deny. */
   runToolBeforeHook?: (
     toolCallId: string,
@@ -127,18 +128,22 @@ export class ToolAuthorizationService {
               source: "policy" as const,
               ...(analyzed.reason ? { reason: analyzed.reason } : {}),
             }
-          : // `input` is the `run_command` projection (`{command,cwd,env}`), extracted from ANY
-            // tool's arguments. Applying the command rule without the `isCommand` guard made every
-            // gated tool whose schema happens to contain an `env` object (an MCP server, an
-            // extension) a hard `ask` — unanswerable by auto mode, with a message about a command
-            // it never ran.
-            isCommand && input?.env && Object.keys(input.env).length > 0
+          : analyzed?.action === "ask" && analyzed.hard
             ? {
                 action: "ask" as const,
                 source: "policy" as const,
-                reason: "a command env override requires confirmation",
+                ...(analyzed.reason ? { reason: analyzed.reason } : {}),
               }
-            : undefined;
+            : // Only a malformed/partial `run_command` with an env map but NO analyzable command reaches
+              // here (the normal path already turned env overrides into `hard: true` above). Keep it a
+              // hard ask rather than letting auto mode approve an override it could not inspect.
+              !analyzed && isCommand && input?.env && Object.keys(input.env).length > 0
+              ? {
+                  action: "ask" as const,
+                  source: "policy" as const,
+                  reason: envOverrideApprovalReason(Object.keys(input.env)),
+                }
+              : undefined;
       const decision = await authorizeToolCall({
         toolName: toolCall.name,
         facts,
@@ -263,7 +268,7 @@ export class ToolAuthorizationService {
   private async evaluateCommand(
     input: RunCommandApprovalInput,
     facts: AgentPolicyFacts
-  ): Promise<CommandApprovalDecision> {
+  ): Promise<CommandApprovalDecision | undefined> {
     if (this.deps.evaluateCommandSafety) return this.deps.evaluateCommandSafety(input);
     const env = this.deps.getCoreEnv();
     // One basis for analysis and execution. `cwd` decides whether a relative path is inside the

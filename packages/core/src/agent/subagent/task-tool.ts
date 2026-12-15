@@ -30,6 +30,7 @@ import { runSubagent } from "./run-subagent.js";
 import { getTaskPreforkCoordinator } from "./subagent-runs.js";
 import { startBackgroundTask } from "./task-background.js";
 import { buildTaskOutput, formatRunningTaskText, formatTaskModelText, runningTaskOutput } from "./task-output.js";
+import { cancelledStubResult } from "./task-prefork.js";
 import { SUBAGENT_NO_TRUNCATE } from "./types.js";
 
 import type { AgentManager } from "../../runtime-types/hosts.js";
@@ -285,7 +286,11 @@ Example use cases:
         const result =
           preforked ??
           (parentManaged
-            ? await getTaskPreforkCoordinator(parentManaged).runWithSlot(executeTask)
+            ? await getTaskPreforkCoordinator(parentManaged).runWithSlot(
+                executeTask,
+                () => cancelledStubResult(abortSignal?.reason),
+                abortSignal
+              )
             : await executeTask());
         runDurationMs = result.durationMs;
 

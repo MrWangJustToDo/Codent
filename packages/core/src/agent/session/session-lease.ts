@@ -21,8 +21,11 @@ export interface SessionLeasePorts {
   acquire(sessionId: string, ownerId: string): boolean;
   /** Release the claim if this agent holds it (idempotent). */
   release(sessionId: string, ownerId: string): void;
-  /** Release a reservation this lease created (best-effort; the store owns the flag). */
-  releaseReservation?(sessionId: string): void;
+  /**
+   * Release a reservation this lease created (best-effort; the store owns the flag).
+   * A Promise is allowed so the teardown path can await the same write without issuing a second one.
+   */
+  releaseReservation?(sessionId: string): void | Promise<void>;
   /**
    * Commit side effects: the persistence baseline for `uiMessages` and the session generation used
    * by `Epoch`. Called once per successful commit, after ownership has moved.

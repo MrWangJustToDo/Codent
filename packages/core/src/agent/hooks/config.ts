@@ -14,6 +14,7 @@
 import { defaultPath } from "../../env";
 import { FileError } from "../../env/types.js";
 import { errorMessage } from "../../utils/errors.js";
+import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
 
 import { describeHookProblems, hookEntrySchema, hooksFileEnvelopeSchema } from "./types.js";
 
@@ -22,7 +23,7 @@ import type { HookEntry } from "./types.js";
 import type { CoreEnv } from "../../env";
 
 /** Project-level file, relative to the workspace root. */
-export const PROJECT_HOOKS_PATH = ".agents/hooks.json";
+export const PROJECT_HOOKS_PATH = `${AGENT_DATA_DIR}/hooks.json`;
 
 /** User-level file, relative to the home directory. Loaded BEFORE the project file; entries accumulate. */
 export const USER_HOOKS_PATH = ".codent/hooks.json";

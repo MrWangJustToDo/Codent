@@ -116,6 +116,10 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
   // iteration progress, so reading it afterwards always returned 0 and the stats fell back to the
   // message-derived count — which undercounts a final text-only turn and can hide a budget cutoff.
   const observedIterations = subagentManaged.readIteration();
+  // Capture the child run id before `finalizeDetached` clears it in a microtask. The optional
+  // progress-summary await below lets that microtask run, so terminal events emitted afterwards
+  // would otherwise lose the run they belong to.
+  const subagentRunId = subagentManaged.getCurrentRunId();
   subagentManaged.runFinalizer.finalizeDetached({
     kind: outcomeKind,
     messages: previewMessages,
@@ -194,7 +198,7 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
             ...(parentTaskToolCallId ? { parentTaskToolCallId } : {}),
             error,
           },
-          { parentId: parentAgentId }
+          { parentId: parentAgentId, ...(subagentRunId ? { runId: subagentRunId } : {}) }
         ),
       abortSignal
     );
@@ -267,7 +271,7 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
             summary: finalOutput,
             ...runFacts,
           },
-    { parentId: parentAgentId }
+    { parentId: parentAgentId, ...(subagentRunId ? { runId: subagentRunId } : {}) }
   );
 
   return {

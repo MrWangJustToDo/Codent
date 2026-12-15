@@ -428,7 +428,7 @@ assert.equal(
       // The user typed two messages while the run was busy; `/new` ends that run.
       peekQueuedInput: () => ({ steer: [{ text: "queued one" }], followUp: [{ text: "queued two" }] }),
       clearQueuedInput: () => {},
-      warn: (message, data) => droppedReports.push({ message, data }),
+      warn: (message, data, options) => droppedReports.push({ message, data, sessionId: options?.sessionId }),
       cascadeAbortToChildren: () => {},
       discardPreforkRuns: () => {},
       streamHub: { endAllCommands: () => {}, clearAll: () => {} },
@@ -484,8 +484,14 @@ assert.equal(
   // vanishing input is indistinguishable from "the agent ignored me".
   assert.deepEqual(
     droppedReports,
-    [{ message: "Queued messages were dropped by the session switch", data: { steer: 1, followUp: 1 } }],
-    "a committed switch reports the queued input it dropped (counts, never content)"
+    [
+      {
+        message: "Queued messages were dropped by the session switch",
+        data: { steer: 1, followUp: 1 },
+        sessionId: "ses_old",
+      },
+    ],
+    "a committed switch reports the queued input it dropped (counts, never content), attributed to the leaving session"
   );
   assert.equal(released, "ses_old", "the previous session's ownership is released after adoption");
 }
@@ -786,6 +792,7 @@ assert.equal(
   const warnings = [];
   const lifecycle = new SessionLifecycleService(
     runtime({
+      getSessionData: () => null,
       peekQueuedInput: () => ({ steer: ["steer-a"], followUp: [] }),
       abortManualCompaction: () => ran.push("compaction"),
       stopActiveRun: () => {
@@ -832,6 +839,7 @@ assert.equal(
   const ran = [];
   const lifecycle = new SessionLifecycleService(
     runtime({
+      getSessionData: () => null,
       peekQueuedInput: () => ({ steer: [], followUp: [] }),
       stopActiveRun: () => ran.push("run"),
       clearQueuedInput: () => ran.push("queue"),

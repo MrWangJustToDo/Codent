@@ -35,8 +35,8 @@ export interface AuthorizeToolCallInput {
   /** Existing answer from the approval table (the store, not a second decision). */
   persisted?: PersistedToolDecision;
   /**
-   * Hard policy (subagent profile, env override, destructive rule). A `deny` short-circuits;
-   * `allow`/`ask` are advisory and the pipeline continues.
+   * Hard policy (subagent profile, env override, destructive rule). A `deny` or `ask` short-circuits;
+   * `allow` is advisory and the pipeline continues.
    */
   hardPolicy?: ToolAuthorizationDecision;
   /** Command-safety analysis for `run_command` (the existing analyzer, unchanged). */

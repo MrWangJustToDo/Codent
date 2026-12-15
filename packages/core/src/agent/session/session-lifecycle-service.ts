@@ -110,6 +110,7 @@ export class SessionLifecycleService {
     // HALF-unloaded agent — the state this order exists to make impossible.
     const failures: Array<{ step: string; error: string }> = [];
     const critical: string[] = [];
+    const leavingSessionId = this.rt.transcript.getSessionData()?.id;
     // `critical` = the switch cannot commit without it: a live pump or summarizer would keep writing
     // the transcript that is about to be replaced. The rest are independent cleanups that the
     // transaction's own reset repeats (`resetTransientState` destroys children, `stop()` clears the
@@ -134,7 +135,7 @@ export class SessionLifecycleService {
     step("command previews", () => this.rt.sidecars.streamHub.endAllCommands());
     if (failures.length > 0) {
       // Report first, so a later throw cannot hide which steps failed.
-      this.warnSidecar("session unload completed with errors", { reason, failures });
+      this.warnSidecar("session unload completed with errors", { reason, failures }, leavingSessionId);
     }
     if (critical.length > 0) {
       // The caller's recovery path (re-open the departure) is the right outcome: committing a
@@ -183,7 +184,7 @@ export class SessionLifecycleService {
   private resetTransientState(
     reason: SessionLifecycleReason,
     scope: "full" | "resume",
-    options: { sameSession?: boolean } = {}
+    options: { sameSession?: boolean; leavingSessionId?: string } = {}
   ): void {
     const full = scope === "full";
     try {
@@ -283,7 +284,8 @@ export class SessionLifecycleService {
               const timedOut = isCallbackTimeoutError(error);
               this.rt.sidecars.warn?.(
                 timedOut ? "Background work reset timed out" : "Background work reset did not complete",
-                { error: errorMessage(error) }
+                { error: errorMessage(error) },
+                options.leavingSessionId ? { sessionId: options.leavingSessionId } : undefined
               );
             } catch {
               // Unreportable, but the switch still stands.
@@ -305,15 +307,17 @@ export class SessionLifecycleService {
    * `isTransitioning()` open for minutes — the same trap the background reset's bound exists to
    * close. A residue is reported, never rethrown: the switch has already committed.
    */
-  private async settleTransientReset(): Promise<void> {
+  private async settleTransientReset(leavingSessionId?: string): Promise<void> {
     await this.pendingBackgroundReset;
     await withCallbackTimeout(this.pendingChildTeardowns, "subagent teardown", BACKGROUND_RESET_TIMEOUT_MS).catch(
       (error: unknown) => {
         try {
           const timedOut = isCallbackTimeoutError(error);
-          this.rt.sidecars.warn?.(timedOut ? "Subagent teardown timed out" : "Subagent teardown did not complete", {
-            error: errorMessage(error),
-          });
+          this.rt.sidecars.warn?.(
+            timedOut ? "Subagent teardown timed out" : "Subagent teardown did not complete",
+            { error: errorMessage(error) },
+            leavingSessionId ? { sessionId: leavingSessionId } : undefined
+          );
         } catch {
           // A throwing sink must not become the rejection this catch exists to prevent.
         }
@@ -359,13 +363,13 @@ export class SessionLifecycleService {
    * received `ok` for the queued send, so nothing told the user their message went nowhere. Counts
    * only: queue contents are user input and do not belong in the timeline.
    */
-  private reportDroppedQueuedInput(queued: QueuedMessagesSnapshot | undefined): void {
+  private reportDroppedQueuedInput(queued: QueuedMessagesSnapshot | undefined, leavingSessionId?: string): void {
     const steer = queued?.steer.length ?? 0;
     const followUp = queued?.followUp.length ?? 0;
     if (steer + followUp === 0) return;
     // Commit-adjacent: a throwing sink must not turn "the switch succeeded, with one dropped
-    // message" into a failed `/new`.
-    this.warnSidecar("Queued messages were dropped by the session switch", { steer, followUp });
+    // message" into a failed `/new`. The row belongs to the session whose input was dropped.
+    this.warnSidecar("Queued messages were dropped by the session switch", { steer, followUp }, leavingSessionId);
   }
 
   /** The post-commit tail of `/new` (also used by the committed-failure path). */
@@ -381,10 +385,10 @@ export class SessionLifecycleService {
       // this one writes it (`/new` never passes through the restore read).
       ["session lock handover", () => this.rt.transcript.lockSession?.(next.id) ?? undefined],
       ["session new transcript clear", () => this.rt.transcript.getChatController()?.clearTranscript()],
-      ["session new reset", () => this.resetTransientState(reason, "full")],
+      ["session new reset", () => this.resetTransientState(reason, "full", { leavingSessionId: current?.id })],
       // The reset kills background jobs/tasks asynchronously; the switch is not complete until
       // they are gone (an immediate re-resume must not race a late record deletion).
-      ["session new background reset", () => this.settleTransientReset()],
+      ["session new background reset", () => this.settleTransientReset(current?.id)],
       [
         "session new store cache",
         () => {
@@ -399,7 +403,7 @@ export class SessionLifecycleService {
       ["session new row", () => this.rt.transcript.emitSessionNew(next.id, reason)],
       ["session new state refresh", () => this.rt.transcript.refreshState()],
     ]);
-    this.reportDroppedQueuedInput(queued);
+    this.reportDroppedQueuedInput(queued, current?.id);
   }
 
   /**
@@ -460,7 +464,8 @@ export class SessionLifecycleService {
 
   /** The departure's final write — see `session-flush.ts` for the contract. */
   private flushLeavingTranscript(): Promise<boolean> {
-    return flushTranscript(this.rt.transcript, (message, data) => this.warnSidecar(message, data));
+    const leavingSessionId = this.rt.transcript.getSessionData()?.id;
+    return flushTranscript(this.rt.transcript, (message, data) => this.warnSidecar(message, data, leavingSessionId));
   }
 
   /**
@@ -469,9 +474,9 @@ export class SessionLifecycleService {
    * `warn` reaches a host-provided sink; a throwing one turned a best-effort cleanup failure into a
    * failed switch, the opposite of what every caller here documents.
    */
-  private warnSidecar(message: string, data?: Record<string, unknown>): void {
+  private warnSidecar(message: string, data?: Record<string, unknown>, sessionId?: string): void {
     try {
-      this.rt.sidecars.warn?.(message, data);
+      this.rt.sidecars.warn?.(message, data, sessionId ? { sessionId } : undefined);
     } catch {
       // Nothing else to do — the original outcome is what the caller must see.
     }
@@ -691,9 +696,10 @@ export class SessionLifecycleService {
               // First load / same-session reload: the slots published by `activate()` belong to
               // this conversation, so the reset must not drop them.
               sameSession: leavingId === sessionId,
+              leavingSessionId: leavingId,
             }),
         ],
-        ["session resume background reset", () => this.settleTransientReset()],
+        ["session resume background reset", () => this.settleTransientReset(leavingId)],
         // The reset makes the status idle; re-apply the restored interaction state so a session that
         // was waiting on approval/ask_user does not come back as idle.
         [
@@ -728,7 +734,7 @@ export class SessionLifecycleService {
       steps.push(["session resume state refresh", () => this.rt.transcript.refreshState()]);
       await this.settleCommittedTransition(steps);
       // Committed: the queue the unload half cleared belongs to a run that replacement ended.
-      this.reportDroppedQueuedInput(queued);
+      this.reportDroppedQueuedInput(queued, leavingId);
       return session;
     } catch (error) {
       // No commit ⇒ the leaving session is still the active one. Give the target claim back,
@@ -762,7 +768,7 @@ export class SessionLifecycleService {
         // (it belonged to the departure), but it must not vanish in silence either: it was accepted
         // with an `ok` ack, so the timeline owes one row saying it was dropped. The success path
         // already reports this; only the post-commit failure branch was missing it.
-        this.reportDroppedQueuedInput(restored);
+        this.reportDroppedQueuedInput(restored, leavingId);
       }
       throw error;
     }
@@ -832,7 +838,8 @@ export class SessionLifecycleService {
       try {
         this.rt.sidecars.warn?.(
           "failed to re-open the previous session after a failed resume; session writes are paused",
-          { error: errorMessage(error) }
+          { error: errorMessage(error) },
+          { sessionId: leavingId }
         );
       } catch {
         // Nothing else to do.

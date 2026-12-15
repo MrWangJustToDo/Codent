@@ -530,5 +530,29 @@ assert.throws(() => sessionLockPath("../escape"), /Invalid session id/, "the loc
   owner.dispose();
 }
 
+// ---------------------------------------------------------------------------
+// 11. Same-id reload failure keeps the active session's lock
+// ---------------------------------------------------------------------------
+// `/resume <current id>` failing its restore read must not release the lock of the session the
+// agent is STILL on: another process could then acquire the same id and interleave writes.
+{
+  const sameRoot = mkdtempSync(join(tmpdir(), "codent-lock-same-id-"));
+  const sameEnv = fakeEnv(sameRoot);
+  const controller = new SessionLockController();
+  controller.setOwner("same-agent");
+  await controller.lockSession("ses-same", sameEnv);
+  await controller.restoreAfterFailedRead(sameEnv, "ses-same", "ses-same");
+  assert.equal(
+    existsSync(join(sameRoot, sessionLockPath("ses-same"))),
+    true,
+    "a same-id reload failure keeps the active lock file"
+  );
+  const disk = JSON.parse(readFileSync(join(sameRoot, sessionLockPath("ses-same")), "utf8"));
+  assert.match(disk.owner, /:same-agent$/, "the lock remains owned by the active session");
+  assert.equal(await controller.refreshOwnership(sameEnv), "held", "the lock is still held after the failure");
+  await controller.releaseAll();
+  rmSync(sameRoot, TEMP_RM_OPTIONS);
+}
+
 rmSync(root, TEMP_RM_OPTIONS);
 console.log("session-lock validation passed");

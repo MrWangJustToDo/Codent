@@ -137,6 +137,23 @@ import { AGENT_EVENT_META, CallbackTimeoutError, createAgentEventBus } from "../
 }
 
 // ============================================================================
+// 4d. Interceptor: partial `skip`/`reason` written before a throw are rolled back
+// ============================================================================
+{
+  const bus = createAgentEventBus();
+  bus.onIntercept("prompt:submit", (event) => {
+    event.skip = true;
+    event.reason = "partial decision";
+    throw new Error("boom after skip");
+  });
+  const event = { type: "prompt:submit", payload: { prompt: "hi", agentId: "a1" }, defaultReturn: undefined };
+  await bus.intercept(event);
+  assert.equal(event.handlerError, true, "the throwing handler is recorded");
+  assert.notEqual(event.skip, true, "its partial skip is rolled back");
+  assert.equal(event.reason, undefined, "its partial reason is rolled back");
+}
+
+// ============================================================================
 // 5. Retained replay for late subscribers
 // ============================================================================
 {
@@ -156,6 +173,21 @@ import { AGENT_EVENT_META, CallbackTimeoutError, createAgentEventBus } from "../
   const seen2 = [];
   bus.on("session:mode", (event) => seen2.push(event.payload.mode));
   assert.deepEqual(seen2, ["ready"], "re-retain replaces the provider");
+
+  // Re-registering the SAME provider shares the entry via a ref count: one disposer must not drop
+  // a retained value another live owner still provides.
+  const sharedBus = createAgentEventBus();
+  const sharedProvider = () => ({ mode: "plan", autoMode: false });
+  const disposeA = sharedBus.retain("session:mode", sharedProvider);
+  const disposeB = sharedBus.retain("session:mode", sharedProvider);
+  disposeA();
+  assert.deepEqual(
+    sharedBus.retainedValue("session:mode"),
+    { mode: "plan", autoMode: false },
+    "the first disposer keeps the provider alive while the second owner remains"
+  );
+  disposeB();
+  assert.equal(sharedBus.retainedValue("session:mode"), undefined, "the last disposer drops the type");
 }
 
 // ============================================================================

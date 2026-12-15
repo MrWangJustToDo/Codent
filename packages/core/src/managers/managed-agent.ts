@@ -700,6 +700,8 @@ export class ManagedAgent {
    * owner rather than as two maps on the composition root; see {@link JobTransitionTracker}.
    */
   private readonly jobTransitions = new JobTransitionTracker();
+  /** In-flight reservation releases by session id, so teardown can await the same write once. */
+  private readonly reservationReleases = new Map<string, Promise<void>>();
   readonly sessionPersistence: SessionPersistence;
   /** Session identity + tracker facet (persistence, setSessionData, placeholders). */
   private readonly sessionFacet: SessionFacet;
@@ -839,7 +841,13 @@ export class ManagedAgent {
       release: (sessionId, ownerId) => this.manager?.releaseSessionOwnership(sessionId, ownerId),
       releaseReservation: (sessionId) => {
         const store = this.getSessionStore();
-        if (store) void store.releaseReservation(sessionId).catch(() => undefined);
+        if (!store) return Promise.resolve();
+        const pending = store.releaseReservation(sessionId).catch(() => undefined);
+        this.reservationReleases.set(sessionId, pending);
+        void pending.then(() => {
+          if (this.reservationReleases.get(sessionId) === pending) this.reservationReleases.delete(sessionId);
+        });
+        return pending;
       },
       onCommit: () => {
         // A generation bump invalidates anything holding the previous transcript. Both this and
@@ -872,6 +880,12 @@ export class ManagedAgent {
       setModel: (next, options) => this.setModel(next, options),
       getCompactionConfig: () => this.getCompactionConfig(),
       refreshState: () => this.refreshState(),
+      invalidateRunner: () => {
+        // The text adapter also captures modelInfo (reasoning echo, structured output, pricing), so
+        // it must be dropped together with the runner when late metadata arrives.
+        this.setTextAdapter(undefined);
+        this.invalidateRunner();
+      },
       emitEvent: (type, payload) => this.emitEvent(type, payload as never),
       emitDiagnostic: (area, message, options) =>
         this.emitDiagnostic(area, message, options as Parameters<typeof this.emitDiagnostic>[2]),
@@ -1151,11 +1165,18 @@ export class ManagedAgent {
         // Runs AFTER the switch resolves (the facade is dropped by the reset, and a wake is refused
         // mid-switch). It rebuilds the facade, restores un-notified records and starts the wake turn.
         resumeBackgroundWork: () => this.resumeBackgroundWork(),
-        warn: (message, data) =>
-          this.emitDiagnostic("session", message, {
-            level: "warn",
-            ...(data ? { data: diagnosticDetails(data) } : {}),
-          }),
+        warn: (message, data, options) =>
+          this.emitEvent(
+            "session:diagnostic",
+            {
+              area: "session",
+              message,
+              level: "warn",
+              ...(typeof data?.error === "string" ? { error: data.error } : {}),
+              ...(data ? { details: diagnosticDetails(data) } : {}),
+            },
+            options?.sessionId ? { sessionId: options.sessionId } : undefined
+          ),
       },
     });
 
@@ -2342,7 +2363,9 @@ export class ManagedAgent {
     this.sessionLease.release();
     if (reserved && sessionId) {
       try {
-        await this.getSessionStore()?.releaseReservation(sessionId);
+        const pending = this.reservationReleases.get(sessionId);
+        if (pending) await pending;
+        else await this.getSessionStore()?.releaseReservation(sessionId);
       } catch {
         // Best-effort: the reservation expires on its own.
       }
@@ -3283,6 +3306,11 @@ export class ManagedAgent {
     this.run.markNextPrepareAsContinuation();
   }
 
+  /** Continuation draining a follow-up still runs extension prompt hooks for that message. */
+  markNextPrepareAsPromptContinuation(): void {
+    this.run.markNextPrepareAsPromptContinuation();
+  }
+
   /** The next prepare starts a turn nobody prompted (a background-completion wake). */
   markNextPrepareAsNewTurn(): void {
     this.run.markNextPrepareAsNewTurn();
@@ -3300,6 +3328,11 @@ export class ManagedAgent {
   /** Consume and clear the continuation flag for prepareForRun. */
   consumePrepareAsContinuation(): boolean {
     return this.run.consumePrepareAsContinuation();
+  }
+
+  /** Consume and clear the follow-up continuation flag. */
+  consumePrepareAsPromptContinuation(): boolean {
+    return this.run.consumePrepareAsPromptContinuation();
   }
 
   /** Consume and clear the "starts a new turn without a prompt" flag for prepareForRun. */
@@ -3374,6 +3407,10 @@ export class ManagedAgent {
     // the command-safety round trip (a real CoreEnv call on a remote workspace), and could enter
     // another `executeStream`.
     this.run.invalidateCurrentRun();
+    // Detach the completed/aborted controller's listeners: in particular the external parent-run
+    // abort signal, whose closure otherwise holds this (possibly destroyed) agent until the parent
+    // replaces its own signal.
+    this.run.cancelAbortController();
     // Invalidate alone was only half of the stop. The controller's pump depth is released by the
     // same step that invalidates the token (`interruptCurrentRun`), so a caller that reached this
     // method directly left `pumpDepth > 0` with no pump to decrement it — the agent then read as
@@ -3857,7 +3894,11 @@ export class ManagedAgent {
 
   /** Whether a session switch is in flight (interactions are dropped while it runs). @internal */
   isSessionSwitching(): boolean {
-    return this.sessionLifecycle.isTransitioning();
+    if (this.sessionLifecycle.isTransitioning()) return true;
+    // A subagent has no own session switch; the parent root's transaction invalidates its write
+    // target too (the child channel/persist belongs to the leaving conversation).
+    if (this.parentId) return this.manager?.getAgent(this.parentId)?.isSessionSwitching?.() === true;
+    return false;
   }
 
   /**

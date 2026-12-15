@@ -556,6 +556,20 @@ export class CommandJobRegistry {
     this.finish(job, "failed", { errorText: message });
   }
 
+  /**
+   * Remove a job that never really started (e.g. `startCommand` threw before returning a handle).
+   * It must not linger as an un-notified failed completion the model later receives for a `jobId`
+   * it never saw.
+   */
+  async forget(jobId: string): Promise<void> {
+    if (!this.jobs.delete(jobId)) return;
+    this.notifiedJobIds.delete(jobId);
+    await this.disposeLog(jobId);
+    await this.removeRecord(jobId);
+    this.syncReapRegistration();
+    this.notifyChange();
+  }
+
   markKilled(jobId: string): void {
     const job = this.jobs.get(jobId);
     if (!job) return;
@@ -582,7 +596,9 @@ export class CommandJobRegistry {
     }
     job.status = status;
     if ("exitCode" in options) {
-      job.exitCode = options.exitCode ?? 1;
+      // Explicit `null` (process killed by signal) is a real value; only an omitted/undefined code
+      // falls back to 1.
+      job.exitCode = options.exitCode === undefined ? 1 : options.exitCode;
     } else if (status === "failed") {
       job.exitCode = job.exitCode ?? 1;
     }
@@ -742,7 +758,9 @@ export class CommandJobRegistry {
     if (!job) return false;
     const wasRunning = job.status === "running";
     if (wasRunning && job.kill) {
-      await job.kill();
+      // Interactive `kill_command` must be bounded like teardown: a remote kill call or an
+      // unresponsive process otherwise hangs the tool call forever (and Esc cannot reclaim it).
+      await withCallbackTimeout(job.kill(), `kill ${jobId}`, KILL_TIMEOUT_MS);
     }
     if (wasRunning) {
       this.markKilled(jobId);
@@ -821,9 +839,7 @@ export class CommandJobRegistry {
     // Best-effort teardown, each kill bounded INDIVIDUALLY: an unbounded `allSettled` let one
     // never-returning kill skip the bookkeeping below, keeping the whole registry reachable for the
     // life of the process (one leak per timed-out switch).
-    const kills = await Promise.allSettled(
-      ids.map((id) => withCallbackTimeout(this.kill(id), `kill ${id}`, KILL_TIMEOUT_MS))
-    );
+    const kills = await Promise.allSettled(ids.map((id) => this.kill(id)));
     // A failed kill means a REAL process may still be out there, so its record (with the pid) and
     // log must survive — deleting them made the orphan unrecoverable. The WRITER is released anyway
     // (dropped from `logs`), or its exit-flush closure and buffer leak per orphan.

@@ -114,6 +114,7 @@ export { AGENT_PROFILE_IDS } from "../runtime-types/agent-profile.js";
 export { runManagedSpan } from "../agent/run/run-span.js";
 export {
   MAX_ACTIVE_TASK_PREFORKS,
+  cancelledStubResult,
   resolveMaxConcurrentTasks,
   TaskPreforkCoordinator,
 } from "../agent/subagent/task-prefork.js";

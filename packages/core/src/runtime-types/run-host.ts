@@ -32,6 +32,7 @@ export interface RunLifecycleHost {
   recordStreamDuration: () => void;
   consumePrepareAsContinuation: () => boolean;
   clearPrepareAsContinuation: () => void;
+  consumePrepareAsPromptContinuation?: () => boolean;
   consumePrepareAsNewTurn: () => boolean;
   /**
    * This pump already recorded `prompt:submit` for the queued input it released itself, so

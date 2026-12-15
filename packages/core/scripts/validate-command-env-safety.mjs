@@ -24,8 +24,8 @@
  *      assertion is behavioural, not a membership check on the hint table.
  *   6. End to end through the real analyzer: the same call auto-approves without `env`, and stays
  *      pending with an override (i.e. the coordinator really threads `env` through).
- *   7. The subagent tool refuses with the env-specific reason, and its documented escape hatch
- *      (an inline assignment prefix) still works.
+ *   7. The subagent tool refuses with the env-specific reason, and the same override spelled as an
+ *      inline assignment prefix (`PATH=/tmp/evil ls`) is ALSO refused — no escape hatch.
  *
  * Run: pnpm --filter @codent/core run validate:command-env-safety
  */
@@ -46,6 +46,7 @@ import {
   evaluateCommandApproval,
   executionSelectingEnvKeys,
   getEnv,
+  inlineEnvAssignmentKeys,
   registerCoreEnv,
   subagentEnvOverrideMessage,
 } from "../dist/dev.mjs";
@@ -197,11 +198,85 @@ assert.doesNotMatch(
 
 const subagentReason = subagentEnvOverrideMessage(["PATH"]);
 assert.match(subagentReason, /PATH/, "the denial must name the key");
-assert.match(subagentReason, /inline/i, "the denial must offer the inline escape hatch");
+assert.match(subagentReason, /ask the main agent/i, "the denial must point to the main agent");
+assert.doesNotMatch(subagentReason, /inline/i, "inline assignment is no longer an escape hatch");
 assert.doesNotMatch(
   subagentReason,
   /not recognised as read-only/,
   "an env override is a classified risk — the unclassified message would be wrong"
+);
+
+// Inline assignment prefixes are env overrides too: the parser drops `variable_assignment` nodes,
+// so the analyzer extracts them from the command text and feeds the same fail-closed rule.
+assert.deepEqual(inlineEnvAssignmentKeys("PATH=/tmp/evil ls -la"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("LC_ALL=C echo hi"), ["LC_ALL"]);
+assert.deepEqual(inlineEnvAssignmentKeys("FOO=1 BAR=2 cmd"), ["FOO", "BAR"]);
+assert.deepEqual(inlineEnvAssignmentKeys("echo FOO=bar"), [], "a non-prefix assignment is ordinary text");
+assert.deepEqual(inlineEnvAssignmentKeys("PATH+=:/tmp ls -la"), ["PATH"], "bash += assignment is an override");
+assert.deepEqual(inlineEnvAssignmentKeys("env --unset FOO PATH=/tmp/evil ls -la"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("env --chdir /tmp PATH=/tmp/evil ls -la"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("env -S 'PATH=/tmp/evil ls -la'"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("env -S'PATH=/tmp/evil ls -la'"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("env -i bash -c 'PATH=/tmp/evil ls -la'"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("env bash -c 'PATH=/tmp/evil ls -la'"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("time -p FOO=bar ls"), ["FOO"]);
+assert.deepEqual(inlineEnvAssignmentKeys("LC_ALL=C env PATH=/tmp/evil ls -la"), ["LC_ALL", "PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("FOO=1 bash -c 'PATH=/tmp/evil ls -la'"), ["FOO", "PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("bash -lc 'PATH=/tmp/evil ls -la'"), ["PATH"]);
+assert.deepEqual(inlineEnvAssignmentKeys("bash script.sh -c FOO=bar"), [], "a script positional argument is not -c");
+assert.deepEqual(inlineEnvAssignmentKeys("[ FOO=bar ]"), [], "the test builtin is not a shell wrapper");
+assert.deepEqual(inlineEnvAssignmentKeys("for ((i=0;i<3;i++)); do ls; done"), [], "c-style for arithmetic is not env");
+assert.deepEqual(inlineEnvAssignmentKeys("((i=0)); ls"), [], "arithmetic command is not env");
+{
+  const loopReport = await analyzeCommand("for ((i=0;i<3;i++)); do ls; done", ctx);
+  assert.deepEqual(loopReport.inlineEnvOverrides, [], "analyzer must not report the loop variable as env");
+}
+for (const command of [
+  "(PATH=/tmp/evil ls -la)",
+  "{ PATH=/tmp/evil ls -la; }",
+  "! PATH=/tmp/evil ls -la",
+  "time -p PATH=/tmp/evil ls -la",
+  "PATH+=:/tmp ls -la",
+  "if true; then PATH=/tmp/evil ls -la; fi",
+  "for x in a; do PATH=/tmp/evil ls -la; done",
+  "export PATH=/tmp/evil; ls -la",
+  "env -i PATH=/tmp/evil ls -la",
+  "env --unset FOO PATH=/tmp/evil ls -la",
+  "env -i bash -c 'PATH=/tmp/evil ls -la'",
+  "bash -c 'PATH=/tmp/evil ls -la'",
+  "bash -lc 'PATH=/tmp/evil ls -la'",
+]) {
+  assert.ok(
+    inlineEnvAssignmentKeys(command).includes("PATH"),
+    `inline override must be detected in composite shell form: ${command}`
+  );
+  const report = await analyzeCommand(command, ctx);
+  assert.ok(
+    report.inlineEnvOverrides?.includes("PATH"),
+    `analyzer must surface PATH as an inline override: ${command}`
+  );
+  assert.equal(
+    evaluateCommandApproval(report, { agentKind: "root" }).action,
+    "ask",
+    `root: composite inline override must ask: ${command}`
+  );
+  assert.equal(
+    evaluateCommandApproval(report, { agentKind: "subagent" }).action,
+    "deny",
+    `subagent: composite inline override must deny: ${command}`
+  );
+}
+const inlineReport = await analyzeCommand("PATH=/tmp/evil ls -la", ctx);
+assert.deepEqual(inlineReport.inlineEnvOverrides, ["PATH"], "the analyzer surfaces inline env keys");
+assert.equal(
+  evaluateCommandApproval(inlineReport, { agentKind: "root" }).action,
+  "ask",
+  "an inline assignment must require root approval"
+);
+assert.equal(
+  evaluateCommandApproval(inlineReport, { agentKind: "subagent" }).action,
+  "deny",
+  "an inline assignment must be denied to a subagent"
 );
 
 // ----------------------------------------------------------------------------
@@ -247,7 +322,7 @@ assert.equal(
 // 5. End to end: the coordinator threads the call's `env` into the verdict
 // ----------------------------------------------------------------------------
 
-function makeCoordinator(env, { auto = false } = {}) {
+function makeCoordinator(env, { auto = false, command = "ls -la" } = {}) {
   const responses = [];
   const approvals = [];
   const parts = [
@@ -255,7 +330,7 @@ function makeCoordinator(env, { auto = false } = {}) {
       type: "tool-call",
       id: "call_env",
       name: "run_command",
-      arguments: JSON.stringify({ command: "ls -la", ...(env ? { env } : {}) }),
+      arguments: JSON.stringify({ command, ...(env ? { env } : {}) }),
       state: "input-complete",
       approval: { id: "ap_env", needsApproval: true, approved: undefined },
     },
@@ -298,8 +373,16 @@ function makeCoordinator(env, { auto = false } = {}) {
   );
 }
 
+{
+  // Inline assignment is the same override in command text: even in auto mode it must stay pending
+  // for a root approval (and be denied to a subagent in section 6 below).
+  const { coordinator, responses } = makeCoordinator(null, { auto: true, command: "PATH=/tmp/evil ls -la" });
+  await coordinator.authorizePendingApprovals();
+  assert.equal(responses.length, 0, "an inline env assignment must not be auto-approved");
+}
+
 // ----------------------------------------------------------------------------
-// 6. The subagent tool refuses with the env-specific reason; inline still works
+// 6. The subagent tool refuses the env map and inline assignment prefixes
 // ----------------------------------------------------------------------------
 
 const tool = createRunCommandTool({ subagentSafe: true });
@@ -319,12 +402,27 @@ await assert.rejects(
   "a subagent must not run `ls` with PATH=/tmp/evil"
 );
 
-// The documented escape hatch: the same intent expressed inline goes through the ordinary
-// analyzer and is allowed, so the denial above costs no capability.
-const inline = await tool.execute(
-  { command: "LC_ALL=C echo hi" },
-  { toolCallId: "c2", abortSignal: new AbortController().signal, coreEnv: getEnv() }
+// The former "escape hatch" (inline assignment) is now refused too: the text alone cannot prove
+// which program runs when its environment is rewritten.
+await assert.rejects(
+  () =>
+    tool.execute(
+      { command: "LC_ALL=C echo hi" },
+      { toolCallId: "c2", abortSignal: new AbortController().signal, coreEnv: getEnv() }
+    ),
+  (error) => {
+    assert.match(String(error.message), /LC_ALL/, "the denial must name the inline key");
+    assert.match(String(error.message), /env overrides/i, "the reason must identify the env override");
+    return true;
+  },
+  "an inline assignment prefix must be denied to a subagent"
 );
-assert.equal(inline.success, true, "an inline assignment prefix is still a read-only command");
+
+// The same command without any override stays allowed.
+const inline = await tool.execute(
+  { command: "echo hi" },
+  { toolCallId: "c3", abortSignal: new AbortController().signal, coreEnv: getEnv() }
+);
+assert.equal(inline.success, true, "a plain read-only command is still allowed");
 
 console.log("\nvalidate-command-env-safety: all assertions passed");

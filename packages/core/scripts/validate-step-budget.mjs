@@ -60,6 +60,7 @@ function harness(options) {
     getMaxIterations: () => options.max,
     getUIChannel: () => channel,
     persistMessages: (next) => persisted.push(next),
+    ...(options.isSessionSwitching ? { isSessionSwitching: options.isSessionSwitching } : {}),
     ...(options.getIteration ? { getIteration: options.getIteration } : {}),
   });
   return {
@@ -140,6 +141,13 @@ function harness(options) {
     undefined,
     "an internal one-shot worker has no budget to warn about"
   );
+}
+
+{
+  const h = harness({ max: 50, isSessionSwitching: () => true });
+  assert.equal(await h.run(39), undefined, "a session switch in progress (root for a child) drops the notice");
+  assert.equal(h.messages().length, 0, "nothing persisted while switching");
+  assert.equal(h.persisted().length, 0);
 }
 
 {

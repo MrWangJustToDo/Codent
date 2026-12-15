@@ -203,7 +203,6 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
   // droppable part; with none it is a no-op and the per-run line would be pure noise.
   armCapabilityStrip(options.managed, options.getMessages());
 
-  const messages = options.getMessages();
   let multimodalStripAttempted = false;
   let recoveryAttempts = 0;
   let clearRetryOnNextChunk = false;
@@ -249,7 +248,9 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
 
     // Each attempt owns its terminal hooks until this loop decides to replace it.
     options.managed.run.clearAttemptRecovering();
-    const stream = options.run(messages);
+    // Read the live channel per attempt: reactive compaction / synthetic injections can change the
+    // wire while a retry is awaited, and a restart must resume from the latest projection.
+    const stream = options.run(options.getMessages());
     assertAsyncIterable<StreamChunk>(stream, "AgentRunner.run");
 
     try {
@@ -417,7 +418,8 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
  * every multi-iteration turn. Only a restart actually invalidates the runs of the attempt
  * that ended; the next iteration's tool phase still joins them.
  *
- * Wire `messages` stay as set by the recovery strategy (may be capability-stripped).
+ * Each attempt re-reads the live channel (`options.getMessages()`), so reactive compaction or
+ * synthetic injection that lands during a retry is reflected in the next wire.
  */
 function prepareRestartStyleRetry(options: RecoveryOptions, ownsTranscript?: number): void {
   // Optional-chained like the `log` / `setRetry` / `statusController` reads below: this helper is

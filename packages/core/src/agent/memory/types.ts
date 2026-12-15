@@ -130,6 +130,8 @@ export interface MemoryPrefetchInput {
   complete: MemoryCompletion;
   /** Run abort signal — checked before and after the side query. */
   signal?: AbortSignal;
+  /** Still the owning turn/session? Late prefetch events/state are discarded when false. */
+  isCurrent?: () => boolean;
   /** Optional log port (the extension's `ctx.logger`). */
   log?: MemoryLog;
 }

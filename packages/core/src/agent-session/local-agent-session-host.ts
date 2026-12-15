@@ -174,8 +174,12 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
     // Resolve the reuse/resume target up front and pass it through as
     // `initialSessionId`, so the managed agent's session id (and thus the
     // session-scoped log sink) is correct before any bootstrap log entry.
-    const target = await resolveBootstrapSessionId(options, this.storeEnv, (sessionId) =>
-      this.manager.getAgents().some((agent) => agent.getSessionData?.()?.id === sessionId)
+    const target = await resolveBootstrapSessionId(
+      options,
+      this.storeEnv,
+      (sessionId) =>
+        this.manager.getSessionOwner?.(sessionId) !== undefined ||
+        this.manager.getAgents().some((agent) => agent.getSessionData?.()?.id === sessionId)
     );
     const targetSessionId = target?.id;
     let managed: ManagedAgent | undefined;

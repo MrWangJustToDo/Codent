@@ -61,6 +61,7 @@ export async function prepareManagedAgentForRun(
   // Always consume the flags (avoid `||` short-circuit leaving a stale mark behind).
   const forcedNewTurn = host.consumePrepareAsNewTurn() === true;
   const flaggedContinuation = host.consumePrepareAsContinuation() === true;
+  const promptContinuation = host.consumePrepareAsPromptContinuation?.() === true;
   // This pump drained the queue in its first phase and already wrote one `prompt:submit` per
   // released message; the message-derived row below would be the same fact a second time.
   const promptRowsAlreadyEmitted = host.consumePreparePromptRowsEmitted?.() === true;
@@ -114,7 +115,7 @@ export async function prepareManagedAgentForRun(
     }
   }
 
-  if (!isToolContinuation && !forcedNewTurn && !host.parentId) {
+  if (!forcedNewTurn && !host.parentId) {
     // The user's ask, when this run has one: a run started from `messages` (resume, queued send,
     // wake) carries no `prompt` string, and both consumers below used to receive the literal
     // placeholder "(structured)" — every prompt row claimed a 12-byte prompt and an extension's
@@ -126,10 +127,21 @@ export async function prepareManagedAgentForRun(
     // Extension hooks once per user turn — consumed by the turn-context middleware
     // at onConfig (injection happens after compaction, against the real wire payload).
     // A wake turn is skipped: there is no user prompt, so `before_agent_start` / memory selection
-    // would be handed nothing to select against.
-    if (userMsg) await host.collectExtensionPromptHooks(userMsg);
+    // would be handed nothing to select against. A drained follow-up is a continuation in
+    // pump/turn-budget terms but still a NEW user prompt, so it refreshes these hooks.
+    const shouldCollectHooks = !isToolContinuation || promptContinuation;
+    if (shouldCollectHooks && userMsg) {
+      const hookEpoch = host.captureEpoch?.();
+      const hookController = host.run.currentAbortController;
+      await host.collectExtensionPromptHooks(userMsg);
+      // `collectExtensionPromptHooks` awaits extension callbacks. A session switch or abort can
+      // land inside that window: the run is gone (or the transcript now belongs to another session),
+      // so it must not emit a prompt row stamped with the NEW session id.
+      if (hookEpoch && !hookEpoch.isRunCurrent()) return;
+      if (hookController?.signal.aborted) return;
+    }
 
-    if (userMsg && !promptRowsAlreadyEmitted) {
+    if (!isToolContinuation && userMsg && !promptRowsAlreadyEmitted) {
       host.emitEvent("prompt:submit", {
         prompt: userMsg,
         contextMessageCount: (host.getUI?.()?.getMessages() ?? inputMessages).length,
@@ -164,6 +176,11 @@ export function finalizeManagedAgentRun(
     const sideRunId = host.run.getCurrentRunId?.() ?? undefined;
     host.memory.runExtraction({
       getMessagesForLLM: () => host.getMessagesForLLM(),
+      emitEvent: (type, payload) =>
+        host.emitEvent(type, payload as never, {
+          ...(sideSessionId ? { sessionId: sideSessionId } : {}),
+          ...(sideRunId ? { runId: sideRunId } : {}),
+        }),
       onSideQuery: (event) => {
         if (sideEpoch && !sideEpoch.isCurrent()) return;
         const { type, ...payload } = event;

@@ -231,6 +231,7 @@ export function buildAgentRunner(
         isSubagent: () => Boolean(parentId),
         getMaxIterations: () => midIterationMax,
         getUIChannel: () => deps.getUIChannel() ?? undefined,
+        isSessionSwitching: () => deps.isSessionSwitching(),
         persistMessages: (next) => deps.shouldPersistUIMessage(next, "user-message"),
       }),
       createExtensionsMiddleware({
@@ -285,12 +286,14 @@ export function buildAgentRunner(
       createTodoReminderMiddleware({
         getTodoManager: deps.getTodoManager,
         getUIChannel: () => deps.getUIChannel() ?? undefined,
+        isSessionSwitching: () => deps.isSessionSwitching(),
         persistMessages: (next) => deps.shouldPersistUIMessage(next, "user-message"),
         emitEvent,
       }),
       // Condition + counter reminder: identical tool-call loops. Same scan model as the todo nag.
       createRepeatReminderMiddleware({
         getUIChannel: () => deps.getUIChannel() ?? undefined,
+        isSessionSwitching: () => deps.isSessionSwitching(),
         persistMessages: (next) => deps.shouldPersistUIMessage(next, "user-message"),
         emitEvent,
       }),

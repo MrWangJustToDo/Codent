@@ -84,6 +84,8 @@ export interface AgentChatHost {
   finalizeRun(reason: RunFinalizeReason): void;
   resetTurnLifecycle(): void;
   markNextPrepareAsContinuation(): void;
+  /** Continuation draining a follow-up still collects per-prompt extension hooks. */
+  markNextPrepareAsPromptContinuation(): void;
   clearPrepareAsContinuation(): void;
   markNextPrepareAsNewTurn(): void;
   clearPrepareAsNewTurn(): void;

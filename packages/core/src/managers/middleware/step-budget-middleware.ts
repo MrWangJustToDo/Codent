@@ -26,6 +26,7 @@
  */
 
 import { isCompactionSummaryUIMessage } from "../../agent/compaction/compaction-summary.js";
+import { captureSessionStaleness } from "../../agent/turn-context/session-staleness.js";
 import { injectSyntheticMessages } from "../../agent/turn-context/synthetic-injection.js";
 import {
   TURN_CONTEXT_KINDS,
@@ -55,6 +56,8 @@ export interface StepBudgetMiddlewareDeps {
   /** The iteration budget this run's engine was created with. */
   getMaxIterations: () => number | undefined;
   getUIChannel: () => AgentUIChannel | undefined;
+  /** True while a session switch (unload → load) is in progress. */
+  isSessionSwitching?: () => boolean;
   /** Persist the updated transcript (no-op for hosts without a session store). */
   persistMessages: (next: Parameters<AgentUIChannel["setMessages"]>[0]) => void;
   /** Test seam; defaults to the engine's 0-based iteration on the hook context. */
@@ -109,8 +112,9 @@ export function createStepBudgetMiddleware(deps: StepBudgetMiddlewareDeps): Chat
       const used = iteration + 1;
       if (used < stepBudgetThreshold(max)) return;
 
+      const isStaleSession = captureSessionStaleness(deps.getUIChannel(), deps.isSessionSwitching);
       const channel = deps.getUIChannel();
-      if (!channel) return;
+      if (!channel || isStaleSession()) return;
       // Once per RUN, not once per channel: the block is persisted on the channel, so a
       // retry/re-projection that re-runs this hook (with a different `used`) must not append a second
       // copy — but a channel reused for another run must warn again. The run starts at the newest

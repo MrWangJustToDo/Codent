@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 
-import { ExtensionRunner } from "../dist/dev.mjs";
+import { ExtensionRunner, emitPromptSubmitHook } from "../dist/dev.mjs";
 
 const runner = new ExtensionRunner({});
 
@@ -45,5 +45,56 @@ assert.deepEqual(afterDisable.turnContextSections, [
 const emptyRunner = new ExtensionRunner({});
 const empty = await emptyRunner.collectBeforeAgentStart("x", "id");
 assert.deepEqual(empty.turnContextSections, []);
+
+// A throwing handler earlier in the chain must not swallow a later handler's explicit veto.
+{
+  const vetoRunner = new ExtensionRunner({});
+  await vetoRunner.loadExtension({
+    id: "broken-guard",
+    name: "Broken Guard",
+    version: "1.0.0",
+    description: "throws",
+    activate(ctx) {
+      ctx.registerInterceptor("prompt:submit", () => {
+        throw new Error("broken guard");
+      });
+    },
+  });
+  await vetoRunner.loadExtension({
+    id: "real-veto",
+    name: "Real Veto",
+    version: "1.0.0",
+    description: "vetoes",
+    activate(ctx) {
+      ctx.registerInterceptor("prompt:submit", (event) => {
+        event.skip = true;
+        event.reason = "blocked by policy";
+      });
+    },
+  });
+  const verdict = await emitPromptSubmitHook(vetoRunner, { prompt: "hello", agentId: "agent-1" });
+  assert.deepEqual(verdict, { skip: true, reason: "blocked by policy" }, "explicit veto survives an earlier throw");
+
+  const partialRunner = new ExtensionRunner({});
+  await partialRunner.loadExtension({
+    id: "broken-partial-veto",
+    name: "Broken Partial Veto",
+    version: "1.0.0",
+    description: "sets skip then throws",
+    activate(ctx) {
+      ctx.registerInterceptor("prompt:submit", (event) => {
+        event.skip = true;
+        event.reason = "partial decision";
+        throw new Error("threw after setting skip");
+      });
+    },
+  });
+  const partialVerdict = await emitPromptSubmitHook(partialRunner, { prompt: "hello", agentId: "agent-1" });
+  assert.deepEqual(
+    partialVerdict,
+    { skip: false },
+    "a throwing handler's partial skip is rolled back; prompt:submit fails open"
+  );
+}
 
 console.log("extension-prompt-hooks validation passed");

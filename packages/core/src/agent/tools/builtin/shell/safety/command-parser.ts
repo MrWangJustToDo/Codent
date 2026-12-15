@@ -199,6 +199,29 @@ function commandSource(node: Node): string {
   return (parent && parent.type === "redirected_statement" ? parent.text : node.text).trim();
 }
 
+/** Parse a shell assignment key (`KEY=...` or `KEY+=...`). */
+const ASSIGNMENT_KEY = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/;
+
+/** Key names from every env `variable_assignment` node in a parsed bash tree. */
+export function extractTreeEnvAssignmentKeys(tree: Tree): string[] {
+  const keys = new Set<string>();
+  for (const node of tree.rootNode.descendantsOfType("variable_assignment")) {
+    if (!node) continue;
+    // C-style `for ((i=0; ...))` / arithmetic expansions are control arithmetic, not env prefixes.
+    let arithmetic = false;
+    for (let parent = node.parent; parent && parent.type !== "command"; parent = parent.parent) {
+      if (parent.type === "c_style_for_statement" || parent.type === "arithmetic_expansion") {
+        arithmetic = true;
+        break;
+      }
+    }
+    if (arithmetic) continue;
+    const match = ASSIGNMENT_KEY.exec(node.text);
+    if (match?.[1]) keys.add(match[1]);
+  }
+  return [...keys];
+}
+
 /**
  * Extract the list of commands from a parsed tree, handling `;`, `&&`, `||`,
  * pipelines, and nested command nodes (subshells, loops). Mirrors opencode's

@@ -106,6 +106,9 @@ export class LifecycleCoordinator {
     const hadLiveRun = previousStatus !== undefined && isActiveStatus(previousStatus);
     attempt(() => managedAgent.markDestroyed());
     attempt(() => managedAgent.sessionLease.beginDrain());
+    // Invalidate any queued (not-yet-started) pump and drop queued input before aborting the live
+    // run: without this a queued pump only checked its stale epoch and could start during teardown.
+    attempt(() => managedAgent.getChatController?.()?.cancelPendingWorkOnDestroy?.());
     attempt(() => managedAgent.abort(SUBAGENT_ABORT_REASONS.agentDestroyed, { hadLiveRun }));
 
     // Destroy all subagents first.

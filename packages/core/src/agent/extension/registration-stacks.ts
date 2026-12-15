@@ -104,22 +104,20 @@ export class ExtensionRegistrationStacks {
   /**
    * Drop one owner's entry for a command name.
    *
-   * `existed` is false when the name has no stack at all (nothing to report). `live` is the new top
-   * after the removal — the caller notifies the host with it (undefined = the name is gone).
+   * `live` is the new top after the removal — the caller notifies the host with it (undefined = the
+   * name is gone, including a retried release whose stack was already deleted). One field so a
+   * caller cannot accidentally skip the retry notification.
    */
-  removeCommand(name: string, ownerId: string): { existed: boolean; live?: ExtensionCommand } {
+  removeCommand(name: string, ownerId: string): { live?: ExtensionCommand } {
     const stack = this.commands.get(name);
-    if (!stack) return { existed: false };
+    if (!stack) return {};
     const remaining = stack.filter((entry) => entry.ownerId !== ownerId);
-    // A retried release (the host callback threw the first time) has no entry left to remove, but
-    // the caller still has to re-announce the survivor: `existed:false` here made the retry silent
-    // and left a ghost command in the host's menu.
     if (remaining.length === 0) {
       this.commands.delete(name);
-      return { existed: true };
+      return {};
     }
     this.commands.set(name, remaining);
-    return { existed: true, live: pickTopByRank(remaining).cmd };
+    return { live: pickTopByRank(remaining).cmd };
   }
 
   /** The live owner of a name, or undefined when nobody holds it. */

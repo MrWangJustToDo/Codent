@@ -112,6 +112,11 @@ export async function loadPlanFromWorkspace(
     const wasAuto = host.getModeState().snapshot().auto;
     const rollbackEntry = (): void => {
       if (!entering) return;
+      // A switch during the awaited load means these controls belong to the NEW session now:
+      // disabling its plan or re-enabling auto would mutate a transcript this operation never
+      // entered. A concurrent same-session mode command is equally not ours to overwrite.
+      if (isStale?.() === true) return;
+      if (host.getModeState().snapshot().planPhase !== "planning") return;
       host.mode.disablePlan();
       if (wasAuto) host.mode.setAuto(true);
     };

@@ -163,27 +163,24 @@ class FileJobLogWriter implements CommandJobLogWriter {
    * Land the buffered batch with the host's sync primitives when it has them, otherwise fall back to
    * the async flush an exit will usually not complete.
    *
-   * Only an ALREADY-created file is written here. Creating it would race the async path's truncating
-   * `writeFile(header)` (a sync write landing inside that await is then erased), so the first-batch
-   * window falls back to the async flush. Hard-exit coverage therefore starts at the first tick
-   * (≤250ms), not at the very first chunk — write order is not something the exit path may trade.
+   * When the host has sync primitives, every write uses them (header + batches), so there is no
+   * async append for the exit path to overtake: hard-exit coverage includes the very first batch.
+   * Hosts without sync primitives keep the async path and fall back to an async flush on exit.
    */
   flushSync(): void {
     if (this.stopped) return;
     this.clearTimer();
-    const appendFileSync = this.fs.appendFileSync;
-    if (!appendFileSync || !this.created) {
+    if (!this.canSyncWrite()) {
       void this.flush();
       return;
     }
     const batch = this.pending;
     this.pending = [];
-    if (batch.length === 0) return;
-    try {
-      appendFileSync(this.path, batch.join(""));
-    } catch {
-      // Put the batch back so the ordinary teardown flush can still land it.
-      this.pending = [...batch, ...this.pending];
+    if (batch.length === 0 && this.created) return;
+    if (!this.trySyncWrite(batch)) {
+      // Match the async path's failure contract: stop advertising a log that cannot be written
+      // instead of leaving the buffer stranded after the timer was cleared.
+      this.stopSilently();
     }
   }
 
@@ -257,10 +254,38 @@ class FileJobLogWriter implements CommandJobLogWriter {
     }
   }
 
-  /** Serialized flush: header first (truncating), then the buffered batch. */
+  private canSyncWrite(): boolean {
+    return typeof this.fs.appendFileSync === "function" && typeof this.fs.mkdirSync === "function";
+  }
+
+  /** Header (once) + batch through the synchronous primitives, keeping strict arrival order. */
+  private trySyncWrite(batch: string[]): boolean {
+    const appendFileSync = this.fs.appendFileSync;
+    const mkdirSync = this.fs.mkdirSync;
+    if (!appendFileSync || !mkdirSync) return false;
+    try {
+      if (!this.created) {
+        mkdirSync(COMMAND_JOB_CACHE_DIR);
+        const alreadyExists = this.fs.existsSync?.(this.path) === true;
+        if (!alreadyExists) appendFileSync(this.path, this.header);
+        this.created = true;
+      }
+      if (batch.length > 0) appendFileSync(this.path, batch.join(""));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Serialized flush: header first on creation (or idempotent sync create), then the buffered batch. */
   private flush(): Promise<void> {
     const batch = this.pending;
     this.pending = [];
+    if (batch.length === 0 && this.created) return this.chain;
+    if (this.canSyncWrite()) {
+      if (!this.trySyncWrite(batch)) this.stopSilently();
+      return this.chain;
+    }
     this.chain = this.chain
       .then(async () => {
         if (this.stopped) return;

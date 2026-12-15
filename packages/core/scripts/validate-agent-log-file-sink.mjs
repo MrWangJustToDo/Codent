@@ -600,4 +600,44 @@ await fs.promises.rm(rootPath, TEMP_RM_OPTIONS);
   }
 }
 
+// ----------------------------------------------------------------------------
+// 6. First sink creation does not truncate the shared log with writeFile("")
+// ----------------------------------------------------------------------------
+// Two processes/sinks can both observe "file missing" on first flush; the old exists→writeFile("")
+// pair let the later creator truncate the first process's line. Creation now uses appendFile("").
+{
+  const firstRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agent-log-first-create-"));
+  const firstEnv = createEnv(firstRoot, { withAppendFile: true });
+  const emptyTruncations = [];
+  const originalWriteFile = firstEnv.fs.writeFile;
+  firstEnv.fs.writeFile = async (p, content) => {
+    if (String(p).endsWith("/agent.log") && content === "") emptyTruncations.push(p);
+    return originalWriteFile(p, content);
+  };
+  clearCoreEnv();
+  registerCoreEnv(firstEnv);
+  try {
+    const firstDir = path.join(firstRoot, ".agents/logs/ses_first");
+    const firstLog = new AgentLog();
+    const detachFirst = firstLog.attachFileSink({ dir: firstDir, filename: "agent.log", flushIntervalMs: 10 });
+    firstLog.info("system", "first-line");
+    const raw = await waitFor(
+      async () => {
+        try {
+          return await fs.promises.readFile(path.join(firstDir, "agent.log"), "utf-8");
+        } catch {
+          return "";
+        }
+      },
+      (text) => text.includes("first-line")
+    );
+    assert.match(raw, /first-line/, "first line is written");
+    assert.deepEqual(emptyTruncations, [], "initial sink creation must not truncate via writeFile('')");
+    detachFirst();
+  } finally {
+    await fs.promises.rm(firstRoot, TEMP_RM_OPTIONS);
+    clearCoreEnv();
+  }
+}
+
 console.log("agent-log-file-sink validation passed");

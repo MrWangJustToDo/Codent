@@ -55,8 +55,8 @@ export interface SearchPolicy {
    * Whether the repository's own ignore configuration applies.
    *
    * True by default, matching `rg`, `git grep`, and every other coding agent. A future workspace
-   * setting (`.agents/config/search.json`) can turn it off; nothing consumes the toggle yet, and it
-   * exists so the engines do not each grow their own switch.
+   * setting (`.agents/config/search.json`) can turn it off through `respectVcsIgnore`; the engines
+   * already read that field instead of each growing their own switch.
    */
   readonly respectVcsIgnore: boolean;
 }

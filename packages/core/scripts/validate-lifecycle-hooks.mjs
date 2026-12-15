@@ -18,6 +18,7 @@
 import assert from "node:assert/strict";
 
 import {
+  createAgentEventBus,
   emitPromptSubmitHook,
   isInterceptorHook,
   observableExtensionEvents,
@@ -90,17 +91,31 @@ function fakeRunner(answer) {
   assert.deepEqual(await emitPromptSubmitHook(quiet, { prompt: "hi", agentId: "a1" }), { skip: false });
   pass("no interceptor means admitted");
 
-  // A throwing handler is marked `handlerError` by the bus; the prompt must still be admitted.
-  const throwing = fakeRunner((event) => {
-    event.handlerError = true;
-    event.skip = true; // the bus also sets the veto on the failure path
+  // A throwing handler is marked `handlerError` by the bus; its partial `skip` is rolled back, so
+  // the prompt must still be admitted. Exercise the real bus/wrapper rollback rather than a fake
+  // event that would already look like "no skip" to both old and new code.
+  const throwingBus = createAgentEventBus("root", () => {});
+  throwingBus.onIntercept("prompt:submit", (event) => {
+    event.skip = true;
+    event.reason = "partial decision";
+    throw new Error("boom after skip");
   });
   assert.deepEqual(
-    await emitPromptSubmitHook(throwing, { prompt: "hi", agentId: "a1" }),
+    await emitPromptSubmitHook({ getEventBus: () => throwingBus }, { prompt: "hi", agentId: "a1" }),
     { skip: false },
-    "a broken hook must not swallow the user's message"
+    "a broken hook's partial skip is rolled back; prompt:submit fails OPEN"
   );
   pass("a failed prompt:submit hook fails OPEN");
+
+  // The timeout path sets `skip` as bus bookkeeping; that must also fail open.
+  const timeoutBus = createAgentEventBus("root", undefined, { interceptorTimeoutMs: 10 });
+  timeoutBus.onIntercept("prompt:submit", () => new Promise(() => {}));
+  assert.deepEqual(
+    await emitPromptSubmitHook({ getEventBus: () => timeoutBus }, { prompt: "hi", agentId: "a1" }),
+    { skip: false },
+    "a timed-out prompt:submit hook must not veto the message"
+  );
+  pass("a timed-out prompt:submit hook fails OPEN");
 
   const seen = explicit.seen[0];
   assert.equal(seen.type, "prompt:submit");

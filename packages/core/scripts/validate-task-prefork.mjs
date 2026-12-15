@@ -207,20 +207,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // same misattribution the notice taxonomy exists to fix, one layer down. A discard is the run
 // lifecycle moving on.
 //
-// Asserted from the source, not by awaiting it: `abortAll` clears the entry, so the promise
-// that settles to this stub has no joiner (the awaiting tool phase gets `null` and spawns a
-// fresh subagent instead). The shape still has to be right — it is the coordinator's declared
-// result for a discarded run — but there is no caller left to observe it.
+// Asserted from the source and via the exported helper: `abortAll` clears the entry, while a
+// serial waiter cancelled by a session switch/parent abort returns this stub directly from the
+// task tool (`onCancelled: () => cancelledStubResult(signal.reason)`). The shape and stop reason
+// therefore reach the model and must stay honest.
 {
   const src = readFileSync(join(SRC, "agent/subagent/task-prefork.ts"), "utf8");
-  const stub = /function cancelledStubResult\(\): SubagentResult \{([\s\S]*?)\n\}/.exec(src);
-  assert.ok(stub, "the discarded-run stub is present");
+  const stub = /function cancelledStubResult\([\s\S]*?\): SubagentResult \{([\s\S]*?)\n\}/.exec(src);
+  assert.ok(stub, "the cancelled-run stub is present");
   assert.ok(
     !/output:\s*"\[Task cancelled\.\]"/.test(stub[0]),
-    "the stub's output is not the bare operator-cancel literal"
+    "the stub's output is not a bare operator-cancel literal"
   );
-  assert.ok(/output: SUBAGENT_PARENT_RUN_NOTICE/.test(stub[0]), "…it names the parent run instead");
-  assert.ok(/stopReason: "parent-run"/.test(stub[0]), "…and carries the machine-readable reason");
+  assert.ok(/subagentStopNotice\(stopReason\)/.test(stub[0]), "…it derives the notice from the stop reason");
+  assert.ok(/resolveSubagentStopReason/.test(src), "…and classifies the abort reason");
 }
 
 // --- discardRegisteredPrefork is the single discard point the middleware + recovery share ---

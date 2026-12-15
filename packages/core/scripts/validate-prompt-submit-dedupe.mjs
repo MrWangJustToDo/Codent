@@ -19,10 +19,16 @@ const userMessages = [
   { id: "u1", role: "user", parts: [{ type: "text", content: "explain the build" }] },
 ];
 
-function fakeHost({ promptRowsAlreadyEmitted, forcedNewTurn = false }) {
+function fakeHost({
+  promptRowsAlreadyEmitted,
+  forcedNewTurn = false,
+  continuation = false,
+  promptContinuation = false,
+}) {
   const events = [];
   let collected = null;
   let markConsumed = false;
+  let promptContinuationConsumed = false;
   let turnStarts = 0;
   const host = {
     id: "agent-1",
@@ -37,7 +43,12 @@ function fakeHost({ promptRowsAlreadyEmitted, forcedNewTurn = false }) {
     getStatus: () => "idle",
     setStatus: () => {},
     consumePrepareAsNewTurn: () => forcedNewTurn,
-    consumePrepareAsContinuation: () => false,
+    consumePrepareAsContinuation: () => continuation,
+    consumePrepareAsPromptContinuation: () => {
+      if (promptContinuationConsumed) return false;
+      promptContinuationConsumed = true;
+      return promptContinuation;
+    },
     consumePreparePromptRowsEmitted: () => {
       if (markConsumed) return false;
       markConsumed = true;
@@ -86,6 +97,23 @@ function fakeHost({ promptRowsAlreadyEmitted, forcedNewTurn = false }) {
     "a drain that already recorded the prompt does not record it twice"
   );
   assert.equal(getCollected(), "explain the build", "but the extension hooks still run for the turn");
+}
+
+// 3b. A follow-up drained inside the pump is a continuation for run/budget identity, but its new
+//     user prompt must still refresh before_agent_start / context providers.
+{
+  const { host, events, getCollected } = fakeHost({
+    promptRowsAlreadyEmitted: true,
+    continuation: true,
+    promptContinuation: true,
+  });
+  await prepareManagedAgentForRun(host, { messages: userMessages });
+  assert.equal(
+    events.filter((event) => event.type === "prompt:submit").length,
+    0,
+    "the queued prompt row is not duplicated by the continuation prepare"
+  );
+  assert.equal(getCollected(), "explain the build", "extension hooks refresh for a drained follow-up");
 }
 
 // 3. The mark is consumed even when the row is suppressed, so the NEXT turn must still report its

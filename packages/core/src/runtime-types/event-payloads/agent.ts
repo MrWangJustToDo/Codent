@@ -195,7 +195,8 @@ export type AgentEventPayloads = {
      * Requested log category, when the caller named one (`ctx.logger.log(level, category, msg)`).
      *
      * A plain string rather than `LogCategory`: this file describes the wire payload, and the log
-     * vocabulary lives in the log layer — the handler narrows it and falls back to `hooks`.
+     * vocabulary lives in the log layer — the handler narrows it and falls back to `extension`
+     * (or `hooks` for a lifecycle-hook row with `source: "lifecycle"`).
      */
     category?: string;
   };

@@ -129,14 +129,14 @@ export class CompactionController {
       // `release` is lease-checked and becomes a no-op).
       const previousKind = this.active.lease.kind;
       const { previousStatus } = this.active;
-      this.abortActive(`superseded-by-${kind}`);
       try {
+        this.abortActive(`superseded-by-${kind}`);
         this.restoreStatusFor(previousKind, previousStatus);
       } catch (error) {
-        // The lease is already gone, so a throwing restore would leave the run axis in `compacting`
-        // with NO owner able to publish `compaction-end`: every later `begin()` is refused by the
-        // state machine and every prompt queues forever. `abortAndRestore` rethrows without this
-        // fallback, which is why the supersede path cannot just reuse it.
+        // The lease is already gone (or abortActive threw after dropping it), so a throwing
+        // restore would leave the run axis in `compacting` with NO owner able to publish
+        // `compaction-end`: every later `begin()` is refused by the state machine and every prompt
+        // queues forever. Best-effort clear the wedge before rethrowing the original failure.
         this.forceEndCompaction();
         throw error;
       }
@@ -416,7 +416,13 @@ export class CompactionController {
     } catch (error) {
       failure ??= error;
     }
-    if (failure !== undefined) throw failure;
+    if (failure !== undefined) {
+      // `abortActive` already cleared the lease (or threw after clearing it). Without this
+      // best-effort clear a throwing restore leaves `run: "compacting"` with no owner, and every
+      // future `prepare` / `compaction-start` is rejected forever.
+      this.forceEndCompaction();
+      throw failure;
+    }
   }
 
   /** Whether any compaction currently owns the agent. */

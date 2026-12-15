@@ -45,6 +45,11 @@ export interface CommandApprovalDecision {
   action: CommandApprovalAction;
   /** Human/LLM-readable reason (used for denials). */
   reason?: string;
+  /**
+   * True when an `ask` verdict must stay pending for the user even in auto mode (env overrides
+   * are a hard policy gate, not an ordinary approval prompt).
+   */
+  hard?: boolean;
 }
 
 /** Subagent denial reason — surfaced to the model via the tool error. */
@@ -125,11 +130,13 @@ export function evaluateCommandApproval(
   //
   // "Any override", not a key list: the dangerous-key class is open-ended, and a deny-list fails
   // open on the first key nobody listed. An empty map is not an override and keeps the fast path.
-  const envKeys = envOverrideKeys(envOverrides);
+  // Inline assignment prefixes (`PATH=/tmp/evil ls`) select the executable just like the `env`
+  // parameter, so they share this rule — the parser dropped those nodes from the command tokens.
+  const envKeys = [...new Set([...envOverrideKeys(envOverrides), ...(report.inlineEnvOverrides ?? [])])];
   if (envKeys.length > 0) {
     return agentKind === "subagent"
       ? { action: "deny", reason: subagentEnvOverrideMessage(envKeys) }
-      : { action: "ask", reason: envOverrideApprovalReason(envKeys) };
+      : { action: "ask", reason: envOverrideApprovalReason(envKeys), hard: true };
   }
 
   // Explicit allow rules apply when every command matches.

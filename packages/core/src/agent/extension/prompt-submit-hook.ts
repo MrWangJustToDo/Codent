@@ -48,9 +48,10 @@ export async function emitPromptSubmitHook(
     defaultReturn: undefined,
   };
   await runner.getEventBus().intercept(event);
-  // A failed or timed-out handler is "no verdict", not a veto: the timeout path sets `skip` itself,
-  // and reading it would report our own bookkeeping as the extension's decision.
-  if (event.handlerError === true || isInterceptorTimedOut(event)) return { skip: false };
+  // Only a timeout sets `skip` as the bus's own bookkeeping and must be ignored. A throwing handler
+  // marks `handlerError` but the chain continues, so a later handler's explicit veto (`exit 2`) is
+  // still a real verdict and must not be swallowed by the earlier failure.
+  if (isInterceptorTimedOut(event)) return { skip: false };
   return event.reason === undefined
     ? { skip: event.skip === true }
     : { skip: event.skip === true, reason: event.reason };

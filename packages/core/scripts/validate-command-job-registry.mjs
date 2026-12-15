@@ -23,6 +23,7 @@ import {
   collectRunCommandToolCallIds,
   contextAttributesFromText,
   createBackgroundMiddleware,
+  flushExtensionExitFlushesSync,
   formatContextSectionUserContent,
   formatSectionTag,
   createGetCommandOutputTool,
@@ -414,7 +415,7 @@ console.log("teardown log deletion OK");
   const signalled = registry.create("sleep 1");
   registry.markExited(signalled.id, null);
   assert.equal(signalled.status, "failed", "no exit status (the child was signalled) is not a success");
-  assert.equal(signalled.exitCode, 1, "…and it is reported with a non-zero code");
+  assert.equal(signalled.exitCode, null, "explicit null (signalled) is preserved instead of rewritten to 1");
 
   assert.equal(await registry.kill(ok.id), false, "killing a finished job reports that nothing was killed");
   assert.equal(await registry.kill("nonexistent"), false, "…as does an unknown job");
@@ -1169,6 +1170,67 @@ await registry.destroyAll();
   const droppedOutput = dropped[0].parts[0].output;
   assert.equal(droppedOutput.status, "killed");
   assert.equal(droppedOutput.cachedOutputPath, null, "a deleted log loses the pointer instead of dangling");
+}
+
+// ---------------------------------------------------------------------------
+// 20. A background command that fails before a handle is created leaves no ghost completion
+// ---------------------------------------------------------------------------
+{
+  const jobCacheDir = abs(COMMAND_JOB_CACHE_DIR);
+  const beforeFiles = new Set(await fs.promises.readdir(jobCacheDir).catch(() => []));
+  const service = new AgentCommandService({
+    env: () => env,
+    ownerSessionId: () => "ses_command_service_forget",
+  });
+  const failingEnv = {
+    ...env,
+    startCommand: async () => {
+      throw new Error("spawn failed before handle");
+    },
+  };
+  await assert.rejects(
+    () =>
+      service.startBackground({
+        command: "never-starts",
+        toolCallId: "call_failed_start",
+        coreEnv: failingEnv,
+      }),
+    /spawn failed before handle/,
+    "the start failure reaches the caller"
+  );
+  assert.deepEqual(service.list(), [], "a failed start leaves no job row");
+  assert.deepEqual(await service.pending(), [], "a failed start leaves no completion notification");
+  await sleep(30);
+  const afterFiles = await fs.promises.readdir(jobCacheDir).catch(() => []);
+  assert.deepEqual(
+    afterFiles.filter((name) => !beforeFiles.has(name)),
+    [],
+    "a failed start leaves no durable job record or log behind"
+  );
+  await service.destroy();
+}
+
+// ---------------------------------------------------------------------------
+// 21. Sync job-log host lands the first batch + header through the exit flush
+// ---------------------------------------------------------------------------
+{
+  const syncRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "command-job-sync-"));
+  const syncEnv = createEnv(syncRoot);
+  const toAbs = (p) => (path.isAbsolute(p) ? p : path.join(syncRoot, p));
+  syncEnv.fs.appendFileSync = (p, content) => fs.appendFileSync(toAbs(p), content, "utf8");
+  syncEnv.fs.mkdirSync = (p) => fs.mkdirSync(toAbs(p), { recursive: true });
+  syncEnv.fs.existsSync = (p) => fs.existsSync(toAbs(p));
+
+  const syncRegistry = new CommandJobRegistry(syncEnv, { ownerSessionId: "ses_sync_job" });
+  const syncJob = syncRegistry.create("sync-cmd");
+  syncRegistry.appendStdout(syncJob.id, "first-sync-batch\n");
+  flushExtensionExitFlushesSync();
+
+  const content = await fs.promises.readFile(toAbs(syncJob.logPath), "utf8");
+  assert.ok(content.startsWith("# sync-cmd\n# started "), "sync path creates the header");
+  assert.ok(content.includes("first-sync-batch"), "the exit flush lands the very first batch synchronously");
+  await syncRegistry.destroyAll();
+  await fs.promises.rm(syncRoot, TEMP_RM_OPTIONS);
 }
 
 console.log("command-job-registry validation passed");

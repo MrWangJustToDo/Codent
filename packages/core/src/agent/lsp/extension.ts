@@ -166,6 +166,9 @@ export function createLspExtension(options?: LspExtensionConfig): ExtensionAPI {
   let shutdownCurrent: (() => Promise<void>) | undefined;
   let shutdownTreeSitter: (() => void) | undefined;
   let disposeFileSync: (() => void) | undefined;
+  // One token per activation: an activation evicted by a disable/re-enable must not overwrite
+  // the handles the newer incarnation owns. Its late managers/file-syncs are disposed instead.
+  let activationSeq = 0;
   return {
     id: "codent-lsp",
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
@@ -176,10 +179,16 @@ export function createLspExtension(options?: LspExtensionConfig): ExtensionAPI {
     description:
       "Language Server Protocol tools: diagnostics, hover, definition, references, symbols, rename, completions, code actions + auto file-sync",
     async activate(ctx) {
+      const seq = ++activationSeq;
+      const isAlive = (): boolean => seq === activationSeq;
       const inactive = await activateLsp(
         ctx,
         options,
         (manager) => {
+          if (!isAlive()) {
+            void manager.shutdownAll().catch(() => {});
+            return;
+          }
           // The manager is swapped on session:start; this closure always points at the
           // one the extension currently owns, so deactivate never shuts down a stale one.
           shutdownCurrent = () => manager.shutdownAll().catch(() => {});
@@ -187,17 +196,27 @@ export function createLspExtension(options?: LspExtensionConfig): ExtensionAPI {
           options?.onManager?.(manager);
         },
         (treeSitter) => {
+          if (!isAlive()) {
+            treeSitter.shutdown();
+            return;
+          }
           shutdownTreeSitter = () => treeSitter.shutdown();
         },
         (fileSync) => {
+          if (!isAlive()) {
+            fileSync.dispose();
+            return;
+          }
           // `deactivate` is the extension-disable path, where `session:shutdown` never runs; a
           // deferred-sync poll left behind here can spawn a language server after teardown.
           disposeFileSync = () => fileSync.dispose();
-        }
+        },
+        isAlive
       );
       if (inactive !== undefined) return { inactive };
     },
     async deactivate() {
+      activationSeq += 1;
       const shutdown = shutdownCurrent;
       const shutdownTs = shutdownTreeSitter;
       const disposeSync = disposeFileSync;
@@ -216,7 +235,8 @@ async function activateLsp(
   options?: LspExtensionConfig,
   onManager?: (manager: LspManager) => void,
   onTreeSitter?: (treeSitter: TreeSitterManager) => void,
-  onFileSync?: (fileSync: FileSync) => void
+  onFileSync?: (fileSync: FileSync) => void,
+  isAlive?: () => boolean
 ): Promise<string | undefined> {
   const env = ctx.coreEnv;
   const corePath = env.path ?? defaultPath;
@@ -320,6 +340,7 @@ async function activateLsp(
   };
 
   const runtimeEnv = await env.getEnv().catch(() => ({}) as Record<string, string | undefined>);
+  if (isAlive && !isAlive()) return "activation superseded";
   const getEnvVar = (key: string) => runtimeEnv[key];
 
   // ---- Tree-sitter layer (runtime-agnostic via injected env) ----
@@ -396,6 +417,12 @@ async function activateLsp(
 
   // ---- Project config (.lsp.json) ----
   let projectConfig: ProjectLspConfig | null = await loadProjectConfig(ctx, manager);
+  if (isAlive && !isAlive()) {
+    fileSync.dispose();
+    await manager.shutdownAll().catch(() => {});
+    treeSitter.shutdown();
+    return "activation superseded";
+  }
   if (projectConfig?.autoStart?.length) {
     manager.startEagerly(projectConfig.autoStart);
   }
@@ -421,15 +448,16 @@ async function activateLsp(
   ctx.registerInterceptor("session:bootstrap", async (event) => {
     const payload = (event as { payload?: { cwd?: string } }).payload;
     if (!payload?.cwd) return;
+    if (isAlive && !isAlive()) return;
     const newRoot = corePath.resolve(payload.cwd);
     // The bootstrap `session:start` uses the same cwd that activate() just set up. Rebuilding
     // there starts every eager language server twice (and loses the first diagnostics window).
     if (corePath.resolve(getManager().resolvePath(".")) === newRoot) return;
 
+    const managerAtStart = getManager();
     // Shut down the old manager before swapping.
-    await getManager()
-      .shutdownAll()
-      .catch(() => {});
+    await managerAtStart.shutdownAll().catch(() => {});
+    if (isAlive && !isAlive()) return;
 
     const newManager = createManager(newRoot);
     activeManager = newManager;
@@ -438,6 +466,10 @@ async function activateLsp(
     // The index was built against the previous root; symbols from it must not survive the swap.
     workspaceIndex.reset(newRoot);
     const cfg = await loadProjectConfig(ctx, newManager);
+    if (isAlive && !isAlive()) {
+      await newManager.shutdownAll().catch(() => {});
+      return;
+    }
     projectConfig = cfg;
     if (cfg?.autoStart?.length) newManager.startEagerly(cfg.autoStart);
   });

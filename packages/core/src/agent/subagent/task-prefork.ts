@@ -20,21 +20,23 @@
  * coordinator already owns — otherwise the row would time while merely waiting.
  */
 
-import { SUBAGENT_PARENT_RUN_NOTICE } from "./subagent-stop-reason.js";
+import { resolveSubagentStopReason, subagentStopNotice, SUBAGENT_PARENT_RUN_NOTICE } from "./subagent-stop-reason.js";
 
 import type { SubagentResult } from "./types.js";
 
 /** Max subagent runs executing LLM loops concurrently per parent. */
 export const MAX_ACTIVE_TASK_PREFORKS = 4;
 
-function cancelledStubResult(): SubagentResult {
+export function cancelledStubResult(reason?: unknown): SubagentResult {
+  const stopReason = resolveSubagentStopReason({
+    aborted: true,
+    ...(reason !== undefined ? { reason } : {}),
+  });
   return {
     subagentId: "",
-    // A discard is the run lifecycle moving on — never a user cancel. This used to read
-    // `[Task cancelled.]` with no reason at all, which is the same misattribution the
-    // notice taxonomy exists to fix, one layer down: the caller had no way to say what
-    // happened, so a reader could only assume the operator did it.
-    output: SUBAGENT_PARENT_RUN_NOTICE,
+    // A cancel/discard is classified by its actual abort reason (user cancel, session end,
+    // parent run moving on) instead of assuming one cause for every caller.
+    output: subagentStopNotice(stopReason),
     truncated: false,
     iterations: 0,
     // No run happened, so there is no budget to report against the count.
@@ -45,15 +47,13 @@ function cancelledStubResult(): SubagentResult {
     // `incomplete` means "finished, but not cleanly" — `deriveSubagentRunStats` only ever
     // sets it on the `!aborted` path, so a cancel can never carry it.
     //
-    // This stub IS reachable: it is the result a discarded QUEUED pre-fork settles to (an
-    // admitted one returns its own run's result instead). It is not joined by the tool phase
-    // — `abortAll` clears the entry, so a later `join` gets `null` and spawns a fresh
-    // subagent — but it is the coordinate's declared shape for "this run was thrown away",
-    // so it still has to be honest about why. `incomplete` stays false because it is not
-    // cancel-aware: a stale flag here would read as "stalled" rather than "stopped".
+    // A `runWithSlot` result for a session switch/tool-phase abort is returned directly by the
+    // `task` tool (`onCancelled: () => cancelledStubResult(signal.reason)`), so the model gets an
+    // honest stop reason instead of spawning a fresh subagent after the caller is gone. An admitted
+    // pre-fork that is discarded still settles through its own queued-entry path.
     incomplete: false,
     aborted: true,
-    stopReason: "parent-run",
+    stopReason,
   };
 }
 
@@ -121,7 +121,7 @@ export class TaskPreforkCoordinator {
   private readonly detached = new Map<string, PreforkEntry>();
   private readonly waiting = new Set<PreforkEntry>();
   /** Serial `task` calls waiting for the same cap (they are not registered pre-forks). */
-  private readonly serialWaiters: Array<() => void> = [];
+  private readonly serialWaiters: Array<(admitted: boolean) => void> = [];
   private active = 0;
   /**
    * Bumped when a session switch discards the conversation these slots belonged to.
@@ -356,7 +356,7 @@ export class TaskPreforkCoordinator {
     // decrement the counter the next session is already filling.
     this.slotGeneration += 1;
     this.active = 0;
-    for (const resolve of waiters) resolve();
+    for (const resolve of waiters) resolve(false);
     if (waiters.length > 0) this.notify();
   }
 
@@ -442,9 +442,17 @@ export class TaskPreforkCoordinator {
    * applies to every task path. The run is not registered in `entries`, so it cannot be joined or
    * accidentally reported as a discarded pre-fork.
    */
-  async runWithSlot<T>(factory: () => Promise<T>): Promise<T> {
+  async runWithSlot<T>(factory: () => Promise<T>, onCancelled?: () => T, signal?: AbortSignal): Promise<T> {
     const generation = this.slotGeneration;
-    await this.acquireSlot();
+    const admitted = await this.acquireSlot(generation, signal);
+    if (!admitted || generation !== this.slotGeneration || signal?.aborted) {
+      if (admitted) {
+        this.releaseSlot(generation);
+        this.notify();
+      }
+      if (onCancelled) return onCancelled();
+      throw new Error(SUBAGENT_PARENT_RUN_NOTICE);
+    }
     try {
       return await factory();
     } finally {
@@ -453,13 +461,27 @@ export class TaskPreforkCoordinator {
     }
   }
 
-  private acquireSlot(): Promise<void> {
+  private acquireSlot(generation: number, signal?: AbortSignal): Promise<boolean> {
+    if (generation !== this.slotGeneration || signal?.aborted) return Promise.resolve(false);
     if (this.active < this.getMaxActive()) {
       this.active += 1;
-      return Promise.resolve();
+      return Promise.resolve(true);
     }
-    return new Promise<void>((resolve) => {
-      this.serialWaiters.push(resolve);
+    return new Promise<boolean>((resolve) => {
+      const onAbort = (): void => {
+        const index = this.serialWaiters.indexOf(waiter);
+        if (index !== -1) {
+          this.serialWaiters.splice(index, 1);
+          this.notify();
+        }
+        waiter(false);
+      };
+      const waiter = (admitted: boolean): void => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(admitted);
+      };
+      this.serialWaiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -483,7 +505,7 @@ export class TaskPreforkCoordinator {
     const waiter = this.serialWaiters.shift();
     if (waiter) {
       // The slot is transferred directly; active stays unchanged.
-      waiter();
+      waiter(true);
       return;
     }
     this.active = Math.max(0, this.active - 1);
@@ -647,7 +669,7 @@ export class TaskPreforkCoordinator {
         // slot. Leaving `active` unchanged (the shape of a release-time TRANSFER) under-counted every
         // serial run admitted from here, letting the cap drift upward.
         this.active += 1;
-        waiter();
+        waiter(true);
         admitted = true;
       }
       if (!admitted) break;

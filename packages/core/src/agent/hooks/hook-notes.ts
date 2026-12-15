@@ -152,8 +152,9 @@ export function registerNotes(ctx: ExtensionContext, config: HooksConfig): void 
         if (Array.isArray(base)) return [...base, { type: "text" as const, content: suffix }];
         return base;
       },
-      // The note belongs to the row, not to the implementation: keep applying after a user extension
-      // shadows a built-in name, exactly like the LSP diagnostics decorator.
+      // The note belongs to the row, not to the implementation: `followIncumbent` keeps it on the
+      // built-in while it is the incumbent (re-applies after a shadowing extension is removed),
+      // exactly like the LSP diagnostics decorator.
       { followIncumbent: true }
     );
   }

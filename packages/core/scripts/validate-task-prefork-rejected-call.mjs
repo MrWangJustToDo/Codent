@@ -15,7 +15,12 @@
 
 import assert from "node:assert/strict";
 
-import { createTaskPreforkMiddleware, getTaskPreforkCoordinator, TaskPreforkCoordinator } from "../dist/dev.mjs";
+import {
+  TaskPreforkCoordinator,
+  cancelledStubResult,
+  createTaskPreforkMiddleware,
+  getTaskPreforkCoordinator,
+} from "../dist/dev.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -185,6 +190,73 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   assert.equal(await second, "second");
   assert.equal(maxRunning, 1, "the serial fallback never exceeds the cap");
   assert.equal(coordinator.activeCount, 0, "both slots are released");
+}
+
+// --- a session switch cancels serial waiters instead of promoting them into the next session ---
+{
+  const coordinator = new TaskPreforkCoordinator(() => 1);
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let firstStarted = false;
+  const first = coordinator.runWithSlot(async () => {
+    firstStarted = true;
+    await firstGate;
+    return "first";
+  });
+  await sleep(5);
+  assert.equal(firstStarted, true, "the first serial run holds the only slot");
+
+  let secondFactoryCalled = false;
+  const second = coordinator.runWithSlot(
+    async () => {
+      secondFactoryCalled = true;
+      return "second";
+    },
+    () => "cancelled"
+  );
+  await sleep(5);
+  coordinator.resetForSessionSwitch();
+  assert.equal(await second, "cancelled", "the old waiter resolves through onCancelled");
+  assert.equal(secondFactoryCalled, false, "its factory is never called by the new session");
+  releaseFirst();
+  assert.equal(await first, "first", "the in-flight run settles normally");
+}
+
+// --- a parent-run abort cancels a queued serial waiter too ---
+{
+  const coordinator = new TaskPreforkCoordinator(() => 1);
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const first = coordinator.runWithSlot(async () => {
+    await firstGate;
+    return "first";
+  });
+  await sleep(5);
+  let secondFactoryCalled = false;
+  const abort = new AbortController();
+  const second = coordinator.runWithSlot(
+    async () => {
+      secondFactoryCalled = true;
+      return "second";
+    },
+    () => cancelledStubResult(abort.signal.reason),
+    abort.signal
+  );
+  await sleep(5);
+  abort.abort("user-cancelled");
+  const cancelled = await second;
+  assert.equal(cancelled.aborted, true, "aborting the parent cancels the queued waiter");
+  assert.equal(cancelled.stopReason, "user", "the cancelled stub carries the real user-cancel reason");
+  assert.equal(secondFactoryCalled, false, "the aborted waiter never calls its factory");
+  releaseFirst();
+  assert.equal(await first, "first");
+
+  const sessionStub = cancelledStubResult("session-switch");
+  assert.equal(sessionStub.stopReason, "parent-stop", "a session switch is not misreported as parent-run");
 }
 
 console.log("task-prefork rejected-call validation passed");

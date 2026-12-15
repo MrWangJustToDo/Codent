@@ -586,14 +586,11 @@ export class AgentStatusController {
         // Batched INCLUDING the abort: `setError` + `reset` + `interrupt` would otherwise publish
         // three frames (`error` with empty text, `idle`, `aborted`) and the parent's subagent
         // projection read a flicker. The batch publishes once, at the final verdict.
-        this.deps.beginStateBatch?.();
-        try {
+        this.withStateBatch(() => {
           this.deps.setError("");
           this.dispatch({ type: "reset" });
           this.onRunAbort();
-        } finally {
-          this.deps.endStateBatch?.();
-        }
+        });
       } else {
         this.onRunAbort();
       }

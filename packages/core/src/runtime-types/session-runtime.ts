@@ -134,7 +134,7 @@ export interface SessionSidecarPort {
    */
   resetBackgroundWork(reason: string): Promise<void> | void;
   resumeBackgroundWork?(): void;
-  warn?(message: string, data?: Record<string, unknown>): void;
+  warn?(message: string, data?: Record<string, unknown>, options?: { sessionId?: string }): void;
 }
 
 export interface SessionRuntime {

@@ -665,8 +665,10 @@ export class SessionLockController {
     const lock = this.lock;
     if (!lock) return;
     try {
-      if (previousId !== undefined && previousId !== targetId) await this.lockSession(previousId, env);
-      else await lock.release(targetId);
+      if (previousId === undefined) await lock.release(targetId);
+      else if (previousId !== targetId) await this.lockSession(previousId, env);
+      // `previousId === targetId` is a same-session reload: the lock is still the active session's
+      // own lock, so releasing it here would leave a live writer unguarded and let a peer append.
     } catch {
       // The hand-back failed, so this process can no longer prove it owns the departure's log —
       // most often a live peer took it over while the restore was reading. Continuing to append is

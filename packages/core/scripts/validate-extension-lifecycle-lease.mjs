@@ -532,6 +532,7 @@ const toolDef = (name) => ({
   await runner.loadExtension(api);
   const extensionRows = () => logEntries.filter((entry) => entry.message.includes("[extension:logger-loop]"));
   assert.equal(extensionRows().length, 1, "the first log is recorded");
+  assert.equal(extensionRows()[0].category, "extension", "ctx.logger output is categorized `extension`, not `hooks`");
   assert.equal(observed, 1, "the observer saw that one event");
 
   const ctx = runner.contextFor("logger-loop");
@@ -719,6 +720,78 @@ const toolDef = (name) => ({
   const refusals = logEntries.filter((entry) => entry.message.includes("ui.notify()"));
   assert.equal(refusals.length, 1, "a post-disable `ctx.ui.notify` is reported through the runner");
   assert.equal(refusals[0].level, "warn");
+  await runner.destroyAll();
+}
+
+// ============================================================================
+// 6. A partial teardown retry still releases residual artifacts
+// ============================================================================
+// The first disable deleted the lease and then failed in a host unregister callback; the residual
+// ledger stays for retry. The retry must still release residual artifacts, while a superseded
+// incarnation (a newer context already owns the id) must not be touched.
+{
+  let failUnregister = true;
+  const unregistered = [];
+  const { runner, tools } = makeRunner({
+    onRegisterTool: (def, ownerId) => tools.set(def.name, { ownerId, def }),
+    onUnregisterTool: (name, ownerId) => {
+      if (failUnregister) {
+        failUnregister = false;
+        throw new Error("host unregister failed once");
+      }
+      unregistered.push(name);
+      if (tools.get(name)?.ownerId === ownerId) tools.delete(name);
+    },
+  });
+  await runner.loadExtension({
+    id: "retry-clean",
+    name: "retry-clean",
+    activate(ctx) {
+      ctx.registerTool(toolDef("retry-clean-tool"));
+    },
+  });
+  const disabled = await runner.setEnabled("retry-clean", false);
+  assert.equal(disabled.ok, false, "the teardown reports the host callback failure");
+  assert.equal(runner.contextFor("retry-clean"), undefined, "the lease was revoked");
+  assert.equal(tools.has("retry-clean-tool"), true, "the failed host unregister left the artifact");
+
+  const enabled = await runner.setEnabled("retry-clean", true);
+  assert.equal(enabled.ok, true, "a retry enable succeeds");
+  assert.deepEqual(unregistered, ["retry-clean-tool"], "the retry cleanup released the residual registration");
+  assert.deepEqual(runner.getExtensionInfos()[0].tools, ["retry-clean-tool"], "no duplicate ledger entry");
+  assert.equal(tools.has("retry-clean-tool"), true, "the new incarnation registered its tool");
+  await runner.destroyAll();
+}
+
+// Same retry guarantee for a command whose host unregister callback failed once: the stack can
+// already be gone on retry, yet the host must still be told to remove the ghost command.
+{
+  let failUnregister = true;
+  const unregistered = [];
+  const { runner, commands } = makeRunner({
+    onRegisterCommand: (cmd) => commands.set(cmd.name, cmd),
+    onUnregisterCommand: (name) => {
+      if (failUnregister) {
+        failUnregister = false;
+        throw new Error("host command unregister failed once");
+      }
+      unregistered.push(name);
+      commands.delete(name);
+    },
+  });
+  await runner.loadExtension({
+    id: "retry-command",
+    name: "retry-command",
+    activate(ctx) {
+      ctx.registerCommand({ name: "retrycmd", description: "retry command", execute: async () => {} });
+    },
+  });
+  const disabled = await runner.setEnabled("retry-command", false);
+  assert.equal(disabled.ok, false, "the command teardown reports the host callback failure");
+  const enabled = await runner.setEnabled("retry-command", true);
+  assert.equal(enabled.ok, true, "retry enable succeeds");
+  assert.deepEqual(unregistered, ["retrycmd"], "the retry still notifies the host to remove the command");
+  assert.equal(commands.has("retrycmd"), true, "the new incarnation's command is registered");
   await runner.destroyAll();
 }
 

@@ -2,6 +2,7 @@
  * ProviderManager — Manages search providers, auto-detection, spreading, and fallback.
  */
 
+import { ExecutionError } from "../../../../../env/types.js";
 import { toError } from "../../../../../utils/errors.js";
 
 import { PROVIDER_KEY_FIELDS } from "./key-fields.js";
@@ -168,30 +169,50 @@ export class ProviderManager {
    * other available providers. Throws only if all providers fail.
    */
   async search(query: string, options?: SearchOptions): Promise<SearchOutcome> {
+    const startedAt = Date.now();
     const primary = await this.selectProvider();
     let lastError: Error | null = null;
     // Bind the key lookup to THIS manager so a provider reads the keys configured for the
     // agent/runtime this search belongs to, not the process-global manager (see SearchOptions.getApiKey).
     const scopedOptions: SearchOptions = { ...options, getApiKey: (name) => this.getApiKey(name) };
+    // One overall deadline shared by the primary and every fallback: each provider's own timeout is
+    // capped to the remaining budget, so a 5s request cannot turn into N × 5s across providers.
+    const totalTimeoutMs = scopedOptions.timeoutMs;
+    const deadline = totalTimeoutMs !== undefined ? startedAt + totalTimeoutMs : undefined;
+    const timeoutError = (): ExecutionError =>
+      new ExecutionError(
+        "timeout",
+        totalTimeoutMs !== undefined ? `Search timed out after ${totalTimeoutMs}ms` : "Search timed out"
+      );
+    const optionsForAttempt = (): SearchOptions | undefined => {
+      if (deadline === undefined) return scopedOptions;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return undefined;
+      return { ...scopedOptions, timeoutMs: remaining };
+    };
 
+    const primaryOptions = optionsForAttempt();
+    if (!primaryOptions) throw timeoutError();
     try {
-      const results = await primary.search(query, scopedOptions);
+      const results = await primary.search(query, primaryOptions);
       return { results, provider: primary.name };
     } catch (err) {
       lastError = toError(err);
 
       // A user abort is not a provider failure: do not fall back to another provider, and do not
       // mask the abort behind an "all providers failed" message. The abort must survive to the
-      // caller, which classifies it against the run signal (`isAbortError`). A genuine timeout
-      // is different — it aborts the provider's own controller, not `options.signal`, so the
-      // fallback still runs for it.
+      // caller, which classifies it against the run signal (`isAbortError`). A provider timeout is
+      // still eligibility for fallback ONLY while the overall deadline has remaining budget.
       if (options?.signal?.aborted) throw lastError;
 
       for (const provider of this.providers) {
         if (provider === primary) continue;
+        if (deadline !== undefined && deadline - Date.now() <= 0) throw timeoutError();
         if (!(await this.isProviderAvailable(provider))) continue;
+        const attemptOptions = optionsForAttempt();
+        if (!attemptOptions) throw timeoutError();
         try {
-          const results = await provider.search(query, scopedOptions);
+          const results = await provider.search(query, attemptOptions);
           return { results, provider: provider.name };
         } catch (fallbackErr) {
           lastError = toError(fallbackErr);
@@ -200,6 +221,10 @@ export class ProviderManager {
       }
     }
 
+    if ((lastError as { code?: unknown } | null)?.code === "timeout") {
+      if (deadline !== undefined) throw timeoutError();
+      throw lastError!;
+    }
     throw new Error(`All search providers failed. Last error: ${lastError?.message ?? "unknown"}`);
   }
 

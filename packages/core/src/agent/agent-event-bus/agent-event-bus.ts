@@ -51,7 +51,13 @@ class EventBusScopeNode {
     /** Cleared by the disposer; a snapshot taken before an await must not run a removed entry. */
     active: boolean;
   }> = [];
-  readonly retained = new Map<string, () => unknown>();
+  /**
+   * Retained providers per event type, with an owner count.
+   *
+   * Re-registering the SAME provider keeps one entry with an incremented count, so either
+   * registration's disposer only drops the type once both owners have released it.
+   */
+  readonly retained = new Map<string, { provider: () => unknown; refs: number }>();
 
   constructor(
     readonly id: string,
@@ -118,6 +124,13 @@ interface InterceptorRewrite {
    * otherwise be attributed to the interceptor as "it decided to deny".
    */
   reason?: unknown;
+  /**
+   * A handler may set `skip` (or the deprecated `skipDefault`) before throwing. That partial
+   * verdict belongs to the failed handler and must be rolled back too, otherwise a crashed
+   * fail-open hook can still veto the message it never completed a decision on.
+   */
+  skip?: unknown;
+  skipDefault?: unknown;
 }
 
 function readInterceptorRewrite(event: object): InterceptorRewrite {
@@ -126,6 +139,8 @@ function readInterceptorRewrite(event: object): InterceptorRewrite {
     modifiedResult?: unknown;
     payload?: { modifiedResult?: unknown };
     reason?: unknown;
+    skip?: unknown;
+    skipDefault?: unknown;
   };
   let payloadResult: unknown;
   try {
@@ -139,6 +154,8 @@ function readInterceptorRewrite(event: object): InterceptorRewrite {
     modifiedResult: mutable.modifiedResult,
     payloadResult,
     reason: mutable.reason,
+    skip: mutable.skip,
+    skipDefault: mutable.skipDefault,
   };
 }
 
@@ -148,6 +165,8 @@ function writeInterceptorRewrite(event: object, value: InterceptorRewrite): void
     modifiedResult?: unknown;
     payload?: { modifiedResult?: unknown };
     reason?: unknown;
+    skip?: unknown;
+    skipDefault?: unknown;
   };
   try {
     mutable.modifiedArgs = value.modifiedArgs;
@@ -161,6 +180,16 @@ function writeInterceptorRewrite(event: object, value: InterceptorRewrite): void
   }
   try {
     mutable.reason = value.reason;
+  } catch {
+    // See above.
+  }
+  try {
+    mutable.skip = value.skip;
+  } catch {
+    // See above.
+  }
+  try {
+    mutable.skipDefault = value.skipDefault;
   } catch {
     // See above.
   }
@@ -434,9 +463,9 @@ export class DefaultAgentEventBus implements AgentEventBus {
     // "One provider per type" is what makes a retained replay meaningful (one channel, one
     // snapshot owner). `Map.set` used to overwrite silently: a second module retaining the same
     // event left the first provider unreachable and the channel replaying someone else's snapshot,
-    // with nothing to notice. Re-registering the SAME provider is silent (still one owner), but note
-    // the map is keyed by type: either registration's disposer then drops the type for both.
-    if (existing !== undefined && existing !== stored) {
+    // with nothing to notice. Re-registering the SAME provider is silent (still one owner) and
+    // shares the entry via refs, so one disposer cannot drop the type while the other still lives.
+    if (existing && existing.provider !== stored) {
       const key = `${this.node.id}\0${type}`;
       if (!this.reportedRetainedConflicts.has(key)) {
         // Bounded like `reportedFailures`: a long-lived process with many scopes must not grow it.
@@ -447,10 +476,16 @@ export class DefaultAgentEventBus implements AgentEventBus {
         );
       }
     }
-    this.node.retained.set(type, stored);
+    const entry = existing && existing.provider === stored ? existing : { provider: stored, refs: 0 };
+    entry.refs += 1;
+    this.node.retained.set(type, entry);
+    let disposed = false;
     return () => {
-      // Only clear if this node still owns the same provider.
-      if (this.node.retained.get(type) === stored) this.node.retained.delete(type);
+      if (disposed) return;
+      disposed = true;
+      if (this.node.retained.get(type) !== entry) return;
+      entry.refs -= 1;
+      if (entry.refs <= 0) this.node.retained.delete(type);
     };
   }
 
@@ -750,8 +785,8 @@ export class DefaultAgentEventBus implements AgentEventBus {
     includeParents = false
   ): { node: EventBusScopeNode; provider: () => unknown } | undefined {
     for (let node: EventBusScopeNode | null = this.node; node; node = includeParents ? node.parent : null) {
-      const provider = node.retained.get(type);
-      if (provider) return { node, provider };
+      const entry = node.retained.get(type);
+      if (entry) return { node, provider: entry.provider };
     }
     return undefined;
   }

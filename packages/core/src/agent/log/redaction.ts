@@ -169,13 +169,24 @@ export function redactLogValue(
     budget.remaining -= text.length;
     return text;
   }
-  // `ancestors` is the CURRENT path, not every object ever seen. A true cycle is returned as-is so
-  // the serializer still rejects the whole entry (the documented contract: an unserializable value
-  // is dropped, never written as a placeholder). A DAG — the same object referenced twice on
+  // Functions are not JSON values and are dropped: a surviving own `toJSON` would be invoked by
+  // `JSON.stringify` in the sink AFTER redaction/budgeting, writing its raw return value outside
+  // both the secret scan and the size cap.
+  if (typeof value === "function") return undefined;
+  // `ancestors` is the CURRENT path, not every object ever seen. A true cycle is returned as a
+  // fresh self-referential placeholder: the serializer still rejects the whole entry (the
+  // documented contract: an unserializable value is dropped, never written as a placeholder), but
+  // returning the ORIGINAL object would let `JSON.stringify` invoke a surviving own `toJSON` after
+  // redaction and bypass the secret scan/budget. A DAG — the same object referenced twice on
   // sibling branches — is NOT a cycle, so it is walked again and redacted at both occurrences
   // instead of the second one leaking because the first put it in a global `seen` set.
+  const cyclicPlaceholder = (): unknown => {
+    const marker: Record<string, unknown> = {};
+    marker.self = marker;
+    return marker;
+  };
   if (Array.isArray(value)) {
-    if (ancestors.has(value)) return value;
+    if (ancestors.has(value)) return cyclicPlaceholder();
     ancestors.add(value);
     const kept = value.slice(0, MAX_LOG_DATA_ARRAY);
     const out = kept.map((item) => redactLogValue(item, depth + 1, ancestors, budget));
@@ -186,7 +197,7 @@ export function redactLogValue(
     return out;
   }
   if (value && typeof value === "object") {
-    if (ancestors.has(value)) return value;
+    if (ancestors.has(value)) return cyclicPlaceholder();
     ancestors.add(value);
     const out: Record<string, unknown> = {};
     // An `Error`'s `name`/`message`/`stack` are own NON-enumerable (or prototype) fields, so the
@@ -221,7 +232,15 @@ export function redactLogValue(
       // Only an Error's own fields are duplicated by the explicit capture above; a plain object's
       // `name`/`message`/`stack` are ordinary data and must survive.
       if (isError && (key === "name" || key === "message" || key === "stack" || key === "cause")) continue;
-      out[key] = isSensitiveKey(key) ? "[redacted]" : redactLogValue(item, depth + 1, ancestors, budget);
+      // Functions cannot be serialized and an own `toJSON` FUNCTION would be invoked by the sink's
+      // `JSON.stringify` after redaction. A plain string/number field merely named `toJSON` is data.
+      if (typeof item === "function") continue;
+      if (isSensitiveKey(key)) {
+        out[key] = "[redacted]";
+        continue;
+      }
+      const redacted = redactLogValue(item, depth + 1, ancestors, budget);
+      if (redacted !== undefined) out[key] = redacted;
     }
     if (entries.length > MAX_LOG_DATA_KEYS) {
       out.__omittedKeys = entries.length - MAX_LOG_DATA_KEYS;

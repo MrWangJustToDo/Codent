@@ -26,6 +26,11 @@ import type { ModelMessage } from "@tanstack/ai";
 export interface MemoryExtractionInput {
   getMessagesForLLM: () => ModelMessage[];
   /**
+   * Optional explicit telemetry sink for this extraction, capturing the asking run/session
+   * identity so post-await events stay attributed to the turn that spent the tokens.
+   */
+  emitEvent?: MemoryTelemetry;
+  /**
    * Telemetry sink for the extraction / consolidation queries (`side-query:*`).
    *
    * The queries report a structured fact (the mode chosen, a failure with the raw excerpt) that the
@@ -145,15 +150,21 @@ export class MemoryService implements MemorySelectionPort {
   async prefetchRelevantMemories(input: MemoryPrefetchInput): Promise<void> {
     const { messages, complete, signal, log } = input;
     const manager = this.manager;
+    const current = (): boolean => input.isCurrent?.() !== false;
+    const emitPrefetch = (payload: Record<string, unknown>): void => {
+      if (current()) this.emitEvent?.("memory:prefetch", payload as never);
+    };
     if (!manager) {
-      this.emitEvent?.("memory:prefetch", { status: "skip-no-manager" });
+      emitPrefetch({ status: "skip-no-manager" });
       return;
     }
 
+    // Already stale before any work: do not touch the shared selection state owned by a newer turn.
+    if (!current()) return;
     if (signal?.aborted) {
       this.relevantContent = "";
       this.pendingSurfacedFilenames = [];
-      this.emitEvent?.("memory:prefetch", { status: "aborted" });
+      emitPrefetch({ status: "aborted" });
       return;
     }
 
@@ -161,7 +172,7 @@ export class MemoryService implements MemorySelectionPort {
     if (!query.trim()) {
       this.relevantContent = "";
       this.pendingSurfacedFilenames = [];
-      this.emitEvent?.("memory:prefetch", { status: "skip-no-query" });
+      emitPrefetch({ status: "skip-no-query" });
       return;
     }
 
@@ -171,13 +182,13 @@ export class MemoryService implements MemorySelectionPort {
       if (remainingBudget === 0) {
         this.relevantContent = "";
         this.pendingSurfacedFilenames = [];
-        this.emitEvent?.("memory:prefetch", { status: "skip-budget" });
+        emitPrefetch({ status: "skip-budget" });
         return;
       }
       // Announced BEFORE the query, not only after it: the selection is a side completion that runs
       // ahead of the turn's first model call, and a host renders it as live activity (the footer
       // badge). A terminal status alone could only report it once nobody was waiting any more.
-      this.emitEvent?.("memory:prefetch", { status: "start" });
+      emitPrefetch({ status: "start" });
       const relevant = await findRelevantMemories(
         query,
         manager,
@@ -189,18 +200,20 @@ export class MemoryService implements MemorySelectionPort {
       );
 
       // An abort mid-call makes the helper fall back to keyword selection; that result belongs
-      // to a turn nobody is waiting for, so drop it instead of injecting it.
+      // to a turn nobody is waiting for, so drop it instead of injecting it. A stale turn must not
+      // clear a newer turn's state either.
+      if (!current()) return;
       if (signal?.aborted) {
         this.relevantContent = "";
         this.pendingSurfacedFilenames = [];
-        this.emitEvent?.("memory:prefetch", { status: "aborted" });
+        emitPrefetch({ status: "aborted" });
         return;
       }
 
       if (relevant.length === 0) {
         this.relevantContent = "";
         this.pendingSurfacedFilenames = [];
-        this.emitEvent?.("memory:prefetch", { status: "empty" });
+        emitPrefetch({ status: "empty" });
         return;
       }
 
@@ -210,25 +223,31 @@ export class MemoryService implements MemorySelectionPort {
       // Counted from the actual injected body (the formatter's wrapper included), so the budget tracks
       // what the context really grew by.
       this.pendingSurfacedBytes = manager.getEnv().byteLength(content, "utf-8");
-      this.emitEvent?.("memory:prefetch", {
+      emitPrefetch({
         status: "selected",
         count: relevant.length,
         filenames: this.pendingSurfacedFilenames,
         byteSize: defaultByteLength(content, "utf-8"),
       });
     } catch (err) {
+      if (!current()) return;
       this.relevantContent = "";
       this.pendingSurfacedFilenames = [];
-      this.emitEvent?.("memory:prefetch", { status: "error", error: errorMessage(err) });
+      emitPrefetch({ status: "error", error: errorMessage(err) });
     }
   }
 
   runExtraction(input: MemoryExtractionInput): void {
     if (!this.manager) return;
+    const telemetry = input.emitEvent ?? this.emitEvent;
+    const sessionCurrent = (): boolean => input.epoch?.isCurrent() ?? true;
+    const emitStart = (payload: Record<string, unknown>): void => {
+      if (sessionCurrent()) telemetry?.("memory:extract", payload as never);
+    };
     if (this.extractionInProgress) {
       // Keep only the latest request — rapid turns should not drop the newest extract.
       this.pendingExtraction = input;
-      this.emitEvent?.("memory:extract", { status: "queued" });
+      emitStart({ status: "queued" });
       return;
     }
 
@@ -236,24 +255,21 @@ export class MemoryService implements MemorySelectionPort {
     // Prefer projected LLM view; fall back to a longer tail if projection is short.
     const MIN_MESSAGES_FOR_EXTRACT = 8;
     if (llmMessages.length < MIN_MESSAGES_FOR_EXTRACT) {
-      this.emitEvent?.("memory:extract", { status: "skip-short", count: llmMessages.length });
+      emitStart({ status: "skip-short", count: llmMessages.length });
       return;
     }
 
     const messages = llmMessages.slice(-80);
     const memoryManager = this.manager;
     const { onSideQuery, resolveTextAdapter, abortSignal, usage } = input;
-    // The session that will be charged. A switch can complete before the query returns, and the
-    // tracker is re-seeded for the new session at adoption — see `MemoryExtractionInput.epoch`.
-    const sessionCurrent = (): boolean => input.epoch?.isCurrent() ?? true;
     // Post-await events belong to the asking session; a switch makes them stale (the queued
     // extraction for the NEW session re-emits its own start/complete rows).
     const emit = (type: "memory:extract" | "memory:consolidate", payload: Record<string, unknown>): void => {
-      if (sessionCurrent()) this.emitEvent?.(type, payload as never);
+      if (sessionCurrent()) telemetry?.(type, payload as never);
     };
 
     this.extractionInProgress = true;
-    this.emitEvent?.("memory:extract", { status: "start" });
+    emitStart({ status: "start" });
 
     (async () => {
       try {

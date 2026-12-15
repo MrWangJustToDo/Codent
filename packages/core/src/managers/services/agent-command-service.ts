@@ -25,7 +25,6 @@ import {
   formatBackgroundJobsSection,
   TURN_CONTEXT_KINDS,
 } from "../../agent/turn-context";
-import { errorMessage } from "../../utils/errors.js";
 
 import type {
   BackgroundWorkChangeSink,
@@ -108,6 +107,7 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
     }
     const job = registry.create(command, toolCallId);
     let handleKill: (() => Promise<void>) | undefined;
+
     try {
       const handle = await coreEnv.startCommand(command, {
         cwd,
@@ -130,7 +130,8 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
       if (handleKill && (this.closing || registry.get(job.id) === undefined)) {
         await handleKill().catch(() => {});
       } else {
-        registry.markFailed(job.id, errorMessage(err));
+        // Never expose a phantom failed job/completion for a jobId the caller never received.
+        await registry.forget(job.id).catch(() => undefined);
       }
       throw err;
     }

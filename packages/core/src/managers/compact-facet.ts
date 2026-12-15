@@ -338,16 +338,10 @@ export async function runManualCompact(
       };
     }
 
-    // An abort can land between apply and persistence; the new session must not receive the old
-    // compaction's checkpoint or state write.
-    if (!owned() || abortSignal?.aborted) {
-      host.compactions.release(host.lease);
-      return { ok: false, error: "Compaction aborted" };
-    }
-
-    // Past this point the checkpoint IS on the channel: a failure in the tail (a host writer, the
-    // persist, the window seed) must not roll the transcript back to the caller's input, which
-    // would leave the summary applied and the window usage measuring a transcript that is gone.
+    // Past this point the checkpoint IS on the channel: a failure or abort in the tail (a host
+    // writer, the persist, the window seed) must not report "aborted" while leaving the summary
+    // applied and unpersisted, nor roll the transcript back to the caller's input. Complete the
+    // persistence and report the fact that happened.
     landed = true;
 
     const tokensBefore = result.tokensBefore ?? tokensBeforeEstimate;

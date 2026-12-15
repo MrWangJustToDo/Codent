@@ -91,6 +91,7 @@ export {
   envOverrideKeys,
   executionSelectingEnvKeys,
   envOverrideApprovalReason,
+  inlineEnvAssignmentKeys,
   subagentEnvOverrideMessage,
 } from "./agent/tools/builtin/shell/safety/env-override-safety.js";
 export { commandPrefix, normalizedCommand } from "./agent/tools/builtin/shell/safety/command-arity.js";

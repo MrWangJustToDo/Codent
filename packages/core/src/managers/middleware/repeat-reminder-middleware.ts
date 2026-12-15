@@ -27,6 +27,8 @@ export interface RepeatReminderMiddlewareDeps {
   argumentsPreviewChars?: number;
   /** Live access to the UI channel (to persist the synthetic reminder). */
   getUIChannel: () => AgentUIChannel | undefined;
+  /** True while a session switch (unload → load) is in progress. */
+  isSessionSwitching?: () => boolean;
   /** Persist the updated UI messages (no-op for subagents without a session store). */
   persistMessages: (next: UIMessage[]) => void;
   /** Timeline sink for the `context:inject` diagnostic row. */
@@ -46,7 +48,7 @@ export function createRepeatReminderMiddleware(deps: RepeatReminderMiddlewareDep
     onConfig: async (_ctx, config) => {
       const messages = config.messages as ModelMessage[];
       // Same staleness rule as the turn-context middleware (see the todo nag for why).
-      const isStaleSession = captureSessionStaleness(deps.getUIChannel());
+      const isStaleSession = captureSessionStaleness(deps.getUIChannel(), deps.isSessionSwitching);
       const resolved = resolveRepeatReminder(messages, {
         thresholds: deps.thresholds,
         excludeTools: deps.excludeTools,

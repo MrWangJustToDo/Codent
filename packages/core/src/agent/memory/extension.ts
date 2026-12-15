@@ -332,12 +332,21 @@ creating a duplicate (check memory_list first).`,
    * reset/commit rules remain in the conversation lifecycle.
    */
   const produceSelection = async (): Promise<string | undefined> => {
+    // Capture the owning session/run synchronously; the context getters are live, so a switch or
+    // newer run during the side query makes the late prefetch events stale (they must not be booked
+    // to the new session/run).
+    const ownerSessionId = ctx.sessionId;
+    const ownerSignal = ctx.signal;
+    const isCurrent = (): boolean =>
+      ctx.sessionId === ownerSessionId && (ownerSignal === undefined || ctx.signal === ownerSignal);
     await selection.prefetchRelevantMemories({
       messages: ctx.getMessages(),
       complete,
       log,
+      isCurrent,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
+    if (!isCurrent()) return undefined;
     const content = selection.getRelevantContent();
     // Same reason as the index: an absent selection would leave the previous turn's matches in the
     // wire, where the model reads them as current.
