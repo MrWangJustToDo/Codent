@@ -15,7 +15,7 @@ export function buildModeInactivePrompt(): string {
 export function buildPlanModePlanningPrompt(): string {
   return [
     '<plan_mode phase="planning">',
-    "You are in **plan mode** — exploring (read-only). Same idea as Cursor Plan: research first, then produce a reviewable plan.",
+    "You are in **plan mode** — exploring (read-only). Research first, then produce a reviewable plan.",
     "",
     "Goals:",
     "- Understand the codebase and requirements before proposing changes.",
@@ -44,7 +44,7 @@ export function buildPlanModePlanningPrompt(): string {
 export function buildPlanModeExecutingPrompt(planMarkdown: string | null, planFilePath?: string | null): string {
   const parts = [
     '<plan_mode phase="executing">',
-    "You are **building** the approved plan (Cursor Build). Execute step-by-step. Update the todo list as you progress.",
+    "You are **executing** the approved plan step-by-step. Update the todo list as you progress.",
     "First read the plan's **Key files** — they are your file anchors; start there before editing.",
     "Do not expand scope without asking the user.",
     "Mark completed steps via the `todo` tool (preferred) or `[DONE:n]` markers (1-based).",
@@ -74,7 +74,7 @@ export function buildPlanExecuteSteerMessage(_planMarkdown: string | null, _plan
 export function buildPlanModeReadyPrompt(planMarkdown: string | null, planFilePath?: string | null): string {
   const parts = [
     '<plan_mode phase="ready">',
-    "A plan is ready for **review** (still read-only). Stay read-only until the user runs `/mode execute` (Build).",
+    "A plan is ready for **review** (still read-only). Stay read-only until the user runs `/mode execute`.",
     "Revise with `update_plan` (preferred) or a new `## Plan` section if the user asks — updates overwrite the plan file.",
     "Prefer `task` for any further read-only research before revising.",
     "Do not replace the plan with a vague chat overview — the plan file and ready-banner preview are the source of truth.",

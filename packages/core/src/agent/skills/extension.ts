@@ -77,7 +77,8 @@ export const SKILL_DESCRIPTION_MAX_CHARS = 160;
  * which is the lazy tool this index already advertises.
  */
 export function buildSkillsIndexContent(
-  skills: readonly { name: string; description: string; source: string }[]
+  skills: readonly { name: string; description: string; source: string }[],
+  options: { toolsEnabled?: boolean } = {}
 ): string {
   if (skills.length === 0) {
     // Section admission is hash-based and has no retraction: returning `undefined` left the PREVIOUS
@@ -86,16 +87,26 @@ export function buildSkillsIndexContent(
     return "<skills>No skills are currently available.</skills>";
   }
 
-  const header = [
-    "<skills>",
-    "Use `load_skill` to load any of these skills when relevant to the user's task.",
-    "The index lists name + description summaries only — do not infer or follow a skill's instructions until its full content has been loaded via `load_skill`.",
-    `list_skills is a lazy tool — discover it via ${DISCOVERY_TOOL_NAME} before calling.`,
-    "",
-  ];
+  const toolsEnabled = options.toolsEnabled !== false;
+  const header = toolsEnabled
+    ? [
+        "<skills>",
+        "Use `load_skill` to load any of these skills when relevant to the user's task.",
+        "The index lists name + description summaries only — do not infer or follow a skill's instructions until its full content has been loaded via `load_skill`.",
+        `list_skills is a lazy tool — discover it via ${DISCOVERY_TOOL_NAME} before calling.`,
+        "",
+      ]
+    : [
+        "<skills>",
+        "The index lists available skills (name + description summaries only). Skill loading tools are disabled in this session.",
+        "",
+      ];
   // The footer and the closing tag are part of the payload, so they are reserved BEFORE the first
   // skill line is admitted — otherwise a "12 KB" budget emitted slightly more than 12 KB.
-  const FOOTER_RESERVE_BYTES = utf8ByteLength("… +9999 more (list_skills shows the rest)\n</skills>");
+  const omittedFooter = toolsEnabled
+    ? "… +9999 more (list_skills shows the rest)\n</skills>"
+    : "… +9999 more\n</skills>";
+  const FOOTER_RESERVE_BYTES = utf8ByteLength(omittedFooter);
   let used = utf8ByteLength(header.join("\n")) + FOOTER_RESERVE_BYTES;
   const lines: string[] = [];
   let omitted = 0;
@@ -111,7 +122,9 @@ export function buildSkillsIndexContent(
     lines.push(line);
     used += cost;
   }
-  if (omitted > 0) lines.push(`… +${omitted} more (list_skills shows the rest)`);
+  if (omitted > 0) {
+    lines.push(toolsEnabled ? `… +${omitted} more (list_skills shows the rest)` : `… +${omitted} more`);
+  }
   return [...header, ...lines, "</skills>"].join("\n");
 }
 
@@ -223,8 +236,9 @@ that help you complete specific types of tasks.`,
 
   // Inject the available-skills index into per-turn context (progressive disclosure).
   if (config?.indexDisabled !== true) {
+    const toolsEnabled = config?.toolsDisabled !== true;
     ctx.registerContextProvider({
-      content: () => buildSkillsIndexContent(visibleSkills()),
+      content: () => buildSkillsIndexContent(visibleSkills(), { toolsEnabled }),
       disabledContent: () =>
         "Skills extension is disabled — list_skills/load_skill tools and the available-skills index injected into turn context are unavailable.",
     });

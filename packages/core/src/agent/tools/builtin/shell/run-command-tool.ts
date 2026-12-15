@@ -221,7 +221,7 @@ export const createRunCommandTool = (options?: { subagentSafe?: boolean; context
       "Large outputs are saved to disk — use read_file with the cachedOutputPath to read specific sections. " +
       (subagentSafe
         ? "Subagent commands are restricted: only read-only, project-internal commands are allowed; write, background, or external-path commands are denied."
-        : "Commands are safety-checked before approval: read-only commands run automatically, while write or external-path commands require user approval."),
+        : "Commands are safety-checked: read-only commands run automatically, while write or external-path commands may require approval depending on the current mode."),
     inputSchema: z.object({
       command: z.string().describe("The shell command to execute."),
       cwd: z

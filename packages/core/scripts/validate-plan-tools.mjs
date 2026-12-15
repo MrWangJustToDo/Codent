@@ -56,6 +56,13 @@ assert.ok(/trustworthy|extendable/i.test(planning), "planning prompt must mentio
 assert.ok(!/static summary/i.test(planning), "planning prompt should not advertise tool-output static summary");
 
 const ready = buildPlanModeReadyPrompt("## Plan\n1. Do thing", ".agents/plans/x.md");
+for (const [label, text] of [
+  ["planning", planning],
+  ["ready", ready],
+]) {
+  assert.ok(!/Cursor/i.test(text), `${label} must not reference a competitor product`);
+  assert.ok(!/Shift\+Tab/.test(text), `${label} must not leak a TUI-only keybinding`);
+}
 assert.ok(ready.includes("task"));
 assert.ok(ready.includes("update_plan"));
 assert.ok(ready.includes("/mode execute"));

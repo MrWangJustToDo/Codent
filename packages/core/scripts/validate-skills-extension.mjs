@@ -298,12 +298,15 @@ assert.equal(toolsOnlyProvider, null, "indexDisabled removes turn-context provid
 const indexOnlyApi = createSkillsExtension({ skillRegistry: registry, config: { toolsDisabled: true } });
 const indexOnlyTools = [];
 const indexOnlyCommands = [];
+let indexOnlyProvider = null;
 await indexOnlyApi.activate({
   z: (await import("zod")).z,
   registerTool: (def) => indexOnlyTools.push(def),
   registerCommand: (cmd) => indexOnlyCommands.push(cmd),
   registerInterceptor: () => () => {},
-  registerContextProvider: () => () => {},
+  registerContextProvider: (provider) => {
+    indexOnlyProvider = provider;
+  },
   logger: { info: () => {}, warn: () => {}, error: () => {} },
 });
 assert.equal(indexOnlyTools.length, 0, "toolsDisabled removes both tools");
@@ -311,6 +314,19 @@ assert.ok(
   indexOnlyCommands.some((c) => c.name === "skill"),
   "toolsDisabled still registers /skill command"
 );
+{
+  // The index must not advertise tool names the session does not register: with toolsDisabled
+  // `load_skill` / `list_skills` cannot be called, so the copy must not point at them.
+  const indexOnly = await indexOnlyProvider.content();
+  assert.ok(indexOnly.includes(first.name), "toolsDisabled index still lists the available skills");
+  assert.doesNotMatch(indexOnly, /`?load_skill`?/, "toolsDisabled index never names load_skill");
+  assert.doesNotMatch(indexOnly, /`?list_skills`?/, "toolsDisabled index never names list_skills");
+  assert.doesNotMatch(
+    indexOnly,
+    /__lazy__tool__discovery__/,
+    "toolsDisabled index does not advertise the lazy discovery route"
+  );
+}
 
 await rm(fixtureRoot, TEMP_RM_OPTIONS);
 

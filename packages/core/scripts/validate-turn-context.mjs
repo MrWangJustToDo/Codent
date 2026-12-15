@@ -63,6 +63,7 @@ assert.ok(SYSTEM_PROMPT_DYNAMIC_BOUNDARY.includes("DYNAMIC"));
 // ---------------------------------------------------------------------------
 const autoPrompt = buildAutoModePrompt();
 assert.match(autoPrompt, /<auto_mode>/);
+assert.doesNotMatch(autoPrompt, /Shift\+Tab/, "core prompt must not leak a TUI-only keybinding");
 
 const sections = buildTurnContextSections({
   currentDate: "September 2, 2026",

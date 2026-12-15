@@ -86,10 +86,19 @@ import { buildExploreSystemPrompt, createRunCommandTool, createSubagentTools, cr
   );
 
   // The main agent keeps the capability — this is a subagent variant, not a removal.
+  const mainRun = createRunCommandTool();
   assert.match(
-    createRunCommandTool().description,
+    mainRun.description,
     /Set run_in_background=true/,
     "the main-agent run_command still documents background execution"
+  );
+  // Approval is mode-dependent (auto mode bypasses it): the description may say it can require
+  // approval, not that it always does.
+  assert.match(mainRun.description, /may require approval/, "main-agent run_command states approval is conditional");
+  assert.doesNotMatch(
+    mainRun.description,
+    /require user approval/,
+    "main-agent run_command does not promise an unconditional approval prompt"
   );
 }
 

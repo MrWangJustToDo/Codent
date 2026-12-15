@@ -255,6 +255,13 @@ for (const expected of ["write_file", "edit_file", "delete_file", "code_rewrite"
   for (const tool of [createWriteFileTool(), createEditFileTool(), createDeleteFileTool()]) {
     assert.equal(tool.needsApproval, true, `${tool.name}: a workspace-mutating tool must declare needsApproval`);
   }
+  // Approval policy is mode-dependent (auto mode bypasses it), so a tool description must not promise
+  // that the action always asks for the user.
+  assert.doesNotMatch(
+    createDeleteFileTool().description,
+    /requires user approval/i,
+    "delete_file does not hard-code the mode-dependent approval policy in its description"
+  );
 }
 
 console.log("plan-tool-boundary validation passed");

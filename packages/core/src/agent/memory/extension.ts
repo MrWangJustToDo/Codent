@@ -318,7 +318,9 @@ creating a duplicate (check memory_list first).`,
       "<memory_index>",
       "These are memories from previous sessions. Respect user preferences from memory.",
       "When the user says 'remember' or expresses a clear preference, it will be automatically extracted.",
-      `memory_list is a lazy tool — discover it via ${DISCOVERY_TOOL_NAME} before calling.`,
+      ...(config?.toolsDisabled === true
+        ? []
+        : [`memory_list is a lazy tool — discover it via ${DISCOVERY_TOOL_NAME} before calling.`]),
       "",
       index.trim(),
       "</memory_index>",

@@ -42,7 +42,13 @@ import {
   });
   assert.match(update, /<previous-summary>/);
   assert.match(update, /## Goal/);
-  assert.match(update, /UPDATE the Progress section/);
+  assert.match(update, /UPDATE "Accomplished"/);
+  assert.match(update, /UPDATE "Blocked"/);
+  assert.doesNotMatch(
+    update,
+    /UPDATE the Progress section|"In Progress"|"Next Steps"/,
+    "the update instructions name sections from the template, not a stale template's"
+  );
   // Archive lists are stripped from <previous-summary> (instruction text may still mention the section name).
   const prevBlock = update.match(/<previous-summary>\n([\s\S]*?)\n<\/previous-summary>/)?.[1] ?? "";
   assert.match(prevBlock, /## Goal/);

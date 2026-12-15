@@ -150,8 +150,8 @@ export const UPDATE_COMPACTION_PROMPT = `The conversation above contains new mes
 Update the existing structured summary with new information. RULES:
 - PRESERVE all existing information from the previous summary
 - ADD new progress, decisions, and context from the new messages
-- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
-- UPDATE "Next Steps" based on what was accomplished
+- UPDATE "Accomplished": move completed work out of in-progress and record what remains
+- UPDATE "Blocked": remove resolved blockers and add new ones
 - PRESERVE exact file paths, function names, and error messages
 - If something is no longer relevant, you may remove it
 

@@ -44,6 +44,18 @@ registerCoreEnv({
   // foreground sleep keeps the pump live and delays the very completion notification it waits for.
   assert.match(prompt, /Never run a foreground sleep/);
   assert.match(prompt, /end the turn instead/);
+
+  // The capability list is illustrative: a session may not register every tool.
+  assert.match(prompt, /use the tools you are actually given/, "the tool list names its actual-tool constraint");
+
+  // Project instructions are a conditional section: the frozen prompt omits `<project_instructions>`
+  // when no CLAUDE.md / AGENTS.md exists, so the guidance must not assume it is present.
+  assert.match(prompt, /if the context contains <project_instructions>/);
+  assert.match(prompt, /When the context includes <project_instructions>/);
+  assert.doesNotMatch(prompt, /check <project_instructions> above/);
+
+  // Core is runtime-agnostic: a TUI-only keybinding must not leak into the shared prompt.
+  assert.doesNotMatch(prompt, /Shift\+Tab/);
 }
 
 {

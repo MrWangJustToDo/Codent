@@ -442,11 +442,15 @@ const indexOnlyApi = createMemoryExtension({
 });
 const indexOnlyTools = [];
 const indexOnlyCommands = [];
+let indexOnlyProvider = null;
 await indexOnlyApi.activate(
   makeCtx({
     z: (await import("zod")).z,
     tools: indexOnlyTools,
     commands: indexOnlyCommands,
+    onProvider: (provider) => {
+      indexOnlyProvider = provider;
+    },
   }).ctx
 );
 assert.equal(indexOnlyTools.length, 0, "toolsDisabled removes all three tools");
@@ -454,6 +458,18 @@ assert.ok(
   indexOnlyCommands.some((c) => c.name === "memory"),
   "toolsDisabled still registers /memory command"
 );
+{
+  // With the tools disabled, `memory_list` is not registered — the index must not tell the model
+  // to discover/call it.
+  const indexOnlyIndex = await indexOnlyProvider.sections.find((entry) => entry.name === "index").content();
+  assert.ok(indexOnlyIndex.includes("user-prefers-tabs"), "toolsDisabled index still lists memories");
+  assert.doesNotMatch(indexOnlyIndex, /memory_list/, "toolsDisabled index never names memory_list");
+  assert.doesNotMatch(
+    indexOnlyIndex,
+    /__lazy__tool__discovery__/,
+    "toolsDisabled index does not advertise the lazy discovery route"
+  );
+}
 
 const noContextApi = createMemoryExtension({
   memoryManager: manager,
