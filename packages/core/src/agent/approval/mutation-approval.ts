@@ -19,6 +19,7 @@
  * these names keeps its own declarative gate.
  */
 
+import { toPosixPath } from "../../utils/posix-path.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 
 import type { ToolAuthorizationDecision } from "./authorize-tool-call.js";
@@ -82,7 +83,7 @@ export function parseMutationApprovalInput(toolName: string, args: unknown): Mut
  * This is a lexical policy check only; the host filesystem remains the containment authority.
  */
 function normalizePolicyPath(inputPath: string): string {
-  const raw = inputPath.replace(/\\/g, "/");
+  const raw = toPosixPath(inputPath);
   const absolute = raw.startsWith("/") || /^[A-Za-z]:\//.test(raw);
   const segments: string[] = [];
   for (const segment of raw.split("/")) {
