@@ -21,10 +21,54 @@ import { fakeModeState } from "./helpers/mode-state.mjs";
 
 /** A lease already active on `id`, like a live agent's before a switch. */
 function activeLease(id, onRelease = () => {}) {
-  const lease = new SessionLease("agent", { acquire: () => true, release: onRelease });
+  const lease = new SessionLease("agent", {
+    acquire: () => true,
+    release: onRelease,
+    releaseReservation: () => {},
+  });
   lease.claim(id);
   lease.commit();
   return lease;
+}
+
+/**
+ * Complete SessionStore double. The catalog has no optional-method degradation: every method the
+ * real store exposes must exist on a validator double.
+ */
+function makeStore(overrides = {}) {
+  return {
+    create: () => ({
+      id: `ses_auto_${Math.random().toString(36).slice(2, 8)}`,
+      name: "New Session",
+      uiMessages: [],
+      model: "m",
+      modelStyle: "openai",
+    }),
+    branchFrom: (source) => ({ ...source, id: `ses_branch_${Math.random().toString(36).slice(2, 8)}` }),
+    save: async () => {},
+    load: async () => null,
+    list: async () => [],
+    getLatest: async () => null,
+    getLatestEmpty: async () => null,
+    reserveSession: async () => {},
+    releaseReservation: async () => {},
+    exists: async () => false,
+    isDeleted: () => false,
+    assertUnlocked: async () => {},
+    delete: async () => true,
+    markDeleting: () => {},
+    unmarkDeleting: () => {},
+    clearCache: () => {},
+    getEnv: () => ({
+      rootPath: "/tmp/opencode/switch-safety",
+      path: {
+        join: (...parts) => parts.join("/"),
+        dirname: (value) => value.slice(0, value.lastIndexOf("/")) || "/",
+        basename: (value) => value.split("/").pop() ?? value,
+      },
+    }),
+    ...overrides,
+  };
 }
 
 /**
@@ -40,6 +84,7 @@ function runtime(host) {
       new SessionLease("agent", {
         acquire: host.acquireSessionOwnership ?? (() => true),
         release: host.releaseSessionOwnership ?? (() => {}),
+        releaseReservation: host.releaseSessionReservation ?? (() => {}),
       }),
     run: {
       run: host.run ?? { resetRunState: () => {}, resetTurnLifecycle: () => {} },
@@ -57,6 +102,7 @@ function runtime(host) {
     },
     transcript: {
       sessionPersistence: host.sessionPersistence,
+      lockSession: host.lockSession,
       getSessionData: host.getSessionData,
       setSessionData: host.setSessionData ?? (() => {}),
       getSessionStore: host.getSessionStore ?? (() => null),
@@ -110,7 +156,7 @@ const mediaWriteStarted = new Promise((resolve) => {
   markMediaWriteStarted = resolve;
 });
 let mediaWriteCount = 0;
-const store = {
+const store = makeStore({
   create: () => ({
     id: `ses_${existing.size + 1}`,
     name: "New Session",
@@ -140,7 +186,7 @@ const store = {
       },
     },
   }),
-};
+});
 
 const service = new SessionService();
 service.setStore(store, { modelStyle: "openai", model: "m" });
@@ -276,6 +322,7 @@ assert.equal(
     emitSessionSwitch: (from, to, messageCount, reason) => sessionSwitches.push({ from, to, messageCount, reason }),
     refreshState: () => {},
     sessionPersistence: {
+      isAvailable: () => true,
       restore: async (sessionId) => {
         restoreEntered = true;
         assert.equal(saveSettled, true, "restore must wait for the persist queued by stop()");
@@ -372,6 +419,7 @@ assert.equal(
     emitSessionSwitch: () => {},
     refreshState: () => {},
     sessionPersistence: {
+      isAvailable: () => true,
       maybeSave: async () => {
         maybeSaveCalls += 1;
         return false;
@@ -407,9 +455,7 @@ assert.equal(
   const newTarget = { id: "ses_new", name: "New Session", uiMessages: [], model: "m", modelStyle: "openai" };
   const newSessionLifecycle = new SessionLifecycleService(
     runtime({
-      getSessionStore: () => ({
-        create: () => newTarget,
-      }),
+      getSessionStore: () => makeStore({ create: () => newTarget }),
       getSessionData: () => ({
         id: "ses_old",
         uiMessages: [{ id: "old", role: "user", parts: [] }],
@@ -518,9 +564,10 @@ assert.equal(
       setSessionData: (data) => {
         adopted = data;
       },
-      getSessionStore: () => ({
-        create: () => ({ id: `ses_flag_new_${drains}`, uiMessages: [], model: "m", modelStyle: "openai" }),
-      }),
+      getSessionStore: () =>
+        makeStore({
+          create: () => ({ id: `ses_flag_new_${drains}`, uiMessages: [], model: "m", modelStyle: "openai" }),
+        }),
       lease: activeLease("ses_flag_old"),
       awaitSessionPersistIdle: () => drainGates[Math.min(drains++, drainGates.length - 1)],
       stopActiveRun: () => {},
@@ -669,6 +716,7 @@ assert.equal(
     getSessionData: () => session,
     lease: activeLease(session.id),
     sessionPersistence: {
+      isAvailable: () => true,
       restore: async (sessionId) => ({ ...session, id: sessionId }),
       resetTracker: () => {},
       clearRestorePlaceholder: () => {},
@@ -715,6 +763,7 @@ assert.equal(
     getSessionData: () => ({ ...session }),
     lease: activeLease(session.id),
     sessionPersistence: {
+      isAvailable: () => true,
       restore: async (sessionId) => ({ ...target, id: sessionId }),
       resetTracker: () => {},
       clearRestorePlaceholder: () => {},
@@ -739,14 +788,20 @@ assert.equal(
   };
   const target = { id: "ses_queue_target", uiMessages: [], model: "m", modelStyle: "openai" };
   const restoredQueues = [];
+  let releasedRestoredQueue = 0;
   let peeked = 0;
   let stopped = false;
   let restoreAttempts = 0;
   const host = {
     getSessionData: () => leaving,
     lease: activeLease(leaving.id),
-    getSessionStore: () => ({ exists: async () => true, clearCache: () => {} }),
-    getChatController: () => ({ restoreQueuedMessages: (snapshot) => restoredQueues.push(snapshot) }),
+    getSessionStore: () => makeStore({ exists: async () => true }),
+    getChatController: () => ({
+      restoreQueuedMessages: (snapshot) => restoredQueues.push(snapshot),
+      releaseRestoredQueue: () => {
+        releasedRestoredQueue += 1;
+      },
+    }),
     peekQueuedInput: () => {
       peeked += 1;
       assert.equal(stopped, false, "the queue snapshot is taken at the stop boundary");
@@ -757,6 +812,7 @@ assert.equal(
     },
     clearQueuedInput: () => ({ steer: [], followUp: [] }),
     sessionPersistence: {
+      isAvailable: () => true,
       pauseWrites: () => {},
       resumeWrites: () => {},
       restore: async () => {
@@ -776,6 +832,11 @@ assert.equal(
     restoredQueues,
     [{ steer: ["steer-a"], followUp: ["follow-a"] }],
     "a failed switch hands the cleared input back to the session that never left"
+  );
+  assert.equal(
+    releasedRestoredQueue,
+    1,
+    "the restored queue is released through the explicit session-recovery entry, not compaction-release"
   );
 }
 
@@ -874,7 +935,7 @@ assert.equal(
     runtime({
       getSessionData: () => leaving,
       lease: activeLease(leaving.id),
-      getSessionStore: () => ({ exists: async () => true }),
+      getSessionStore: () => makeStore({ exists: async () => true }),
       peekQueuedInput: () => ({ steer: [], followUp: [] }),
       stopActiveRun: () => {
         throw new Error("pump will not stop");
@@ -885,6 +946,7 @@ assert.equal(
         reasserted += 1;
       },
       sessionPersistence: {
+        isAvailable: () => true,
         pauseWrites: () => {},
         resumeWrites: () => {},
         restore: async () => {
@@ -923,10 +985,11 @@ assert.equal(
       getSessionData: () => live,
       lease: activeLease(live.id),
       getTranscriptMessages: () => live.uiMessages,
-      getSessionStore: () => ({ create: () => next, exists: async () => true, clearCache: () => {} }),
+      getSessionStore: () => makeStore({ create: () => next, exists: async () => true }),
       setSessionData: () => {},
       peekQueuedInput: () => ({ steer: [], followUp: [] }),
       sessionPersistence: {
+        isAvailable: () => true,
         pauseWrites: () => {},
         resumeWrites: () => {},
         maybeSave: async (messages, reason) => {
@@ -964,10 +1027,11 @@ assert.equal(
       getSessionData: () => live,
       lease: activeLease(live.id),
       getTranscriptMessages: () => live.uiMessages,
-      getSessionStore: () => ({ create: () => next, exists: async () => true, clearCache: () => {} }),
+      getSessionStore: () => makeStore({ create: () => next, exists: async () => true }),
       setSessionData: () => {},
       peekQueuedInput: () => ({ steer: [], followUp: [] }),
       sessionPersistence: {
+        isAvailable: () => true,
         pauseWrites: () => {},
         resumeWrites: () => {},
         maybeSave: async () => false,
@@ -997,10 +1061,11 @@ assert.equal(
       getSessionData: () => live,
       lease: activeLease(live.id),
       getTranscriptMessages: () => live.uiMessages,
-      getSessionStore: () => ({ create: () => next, exists: async () => true, clearCache: () => {} }),
+      getSessionStore: () => makeStore({ create: () => next, exists: async () => true }),
       setSessionData: () => {},
       peekQueuedInput: () => ({ steer: [], followUp: [] }),
       sessionPersistence: {
+        isAvailable: () => true,
         pauseWrites: () => {},
         resumeWrites: () => {},
         maybeSave: async () => undefined,
@@ -1012,6 +1077,221 @@ assert.equal(
   );
   await lifecycle.newSession("session-new");
   assert.deepEqual(warnings, [], "an unchanged transcript is skipped without a warning");
+}
+
+// ---------------------------------------------------------------------------
+// Regression: a restore that adopts BEFORE the switch timeout must run to completion.
+// The timeout covers only the pre-adoption phase; rejecting after adoption left the lease stuck in
+// `restoring` because resumeInner's catch saw "already on target" and skipped commit/post-commit.
+// ---------------------------------------------------------------------------
+{
+  const leaving = { id: "ses_adopt_leave", uiMessages: [], model: "m", modelStyle: "openai" };
+  const target = { id: "ses_adopt_target", uiMessages: [], model: "m", modelStyle: "openai" };
+  const lease = activeLease(leaving.id);
+  let current = leaving;
+  const host = {
+    getSessionData: () => current,
+    setSessionData: (data) => {
+      current = data;
+    },
+    lease,
+    getSessionStore: () => makeStore({ exists: async () => true }),
+    awaitSessionPersistIdle: async () => {},
+    stopActiveRun: () => {},
+    peekQueuedInput: () => ({ steer: [], followUp: [] }),
+    clearQueuedInput: () => ({ steer: [], followUp: [] }),
+    abortManualCompaction: () => {},
+    cascadeAbortToChildren: () => {},
+    discardPreforkRuns: () => {},
+    streamHub: { endAllCommands: () => {}, clearAll: () => {} },
+    mode: { reset: () => {} },
+    approvals: { clear: () => {} },
+    run: { resetRunState: () => {}, resetTurnLifecycle: () => {} },
+    getCompaction: () => ({ resetReactiveCompactRetries: () => {} }),
+    statusController: { resetToIdle: () => {} },
+    clearErrorAndRetry: () => {},
+    clearPendingApprovals: () => {},
+    memory: { resetState: () => {} },
+    usage: { reset: () => {} },
+    resetMediaHydrationMisses: () => {},
+    getTodoManager: () => ({ reset: () => {} }),
+    resetTurnContext: () => {},
+    resetSessionSyncTracker: () => {},
+    resetIterationProgress: () => {},
+    destroyChildAgents: () => {},
+    clearTaskRuns: () => {},
+    resetBackgroundWork: () => {},
+    emitSessionSwitch: () => {},
+    refreshState: () => {},
+    sessionPersistence: {
+      isAvailable: () => true,
+      pauseWrites: () => {},
+      resumeWrites: () => {},
+      clearRestorePlaceholder: () => {},
+      resetTracker: () => {},
+      restore: async (sessionId, restoreOptions) => {
+        const adopted = { ...target, id: sessionId };
+        host.setSessionData(adopted);
+        restoreOptions.onAdopted?.();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return adopted;
+      },
+    },
+  };
+  const lifecycle = new SessionLifecycleService(runtime(host), { switchTimeoutMs: 5 });
+  const restored = await lifecycle.resume(target.id);
+  assert.equal(restored.id, target.id, "a post-adoption delay does not fail the switch");
+  assert.equal(lease.getState(), "active", "the lease committed to active after adoption");
+  assert.equal(lease.getSessionId(), target.id);
+  assert.equal(lease.getGeneration(), 2, "the adopted switch advanced the generation once");
+  assert.equal(lifecycle.isTransitioning(), false, "the transition settled");
+}
+
+// ---------------------------------------------------------------------------
+// Regression: a branch prepare that times out and resolves later leaves no phantom branch file.
+// The timeout marks the prepare stale synchronously; the late result's branch is deleted.
+// ---------------------------------------------------------------------------
+{
+  const deleted = [];
+  let sawStale = false;
+  const branchStore = makeStore({
+    delete: async (id) => {
+      deleted.push(id);
+      return true;
+    },
+  });
+  const lifecycle = new SessionLifecycleService(
+    runtime({
+      getSessionData: () => ({ id: "ses_branch_src", uiMessages: [] }),
+      getSessionStore: () => branchStore,
+    }),
+    { switchTimeoutMs: 5 }
+  );
+  await assert.rejects(
+    () =>
+      lifecycle.branchTransaction("clone", async (context) => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        sawStale = context.isStale();
+        return { ok: true, sessionId: "ses_ghost_branch" };
+      }),
+    /session branch prepare did not settle/
+  );
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.equal(sawStale, true, "the late prepare observes the stale flag set at timeout");
+  assert.ok(deleted.includes("ses_ghost_branch"), "a late prepared branch is deleted so no ghost session remains");
+}
+
+// ---------------------------------------------------------------------------
+// Regression: lock handover failure is NOT a transcript-inconsistency block; critical post-commit
+// failures DO block writes and carry the reason/error.
+// ---------------------------------------------------------------------------
+{
+  const makeNewHost = (overrides = {}) => {
+    const next = { id: "ses_lock_new", name: "New Session", uiMessages: [], model: "m", modelStyle: "openai" };
+    let current = { id: "ses_lock_old", uiMessages: [], model: "m", modelStyle: "openai" };
+    return {
+      getSessionData: () => current,
+      setSessionData: (data) => {
+        current = data;
+      },
+      getSessionStore: () => makeStore({ create: () => next, exists: async () => true }),
+      lease: activeLease("ses_lock_old"),
+      peekQueuedInput: () => ({ steer: [], followUp: [] }),
+      clearQueuedInput: () => ({ steer: [], followUp: [] }),
+      awaitSessionPersistIdle: async () => {},
+      stopActiveRun: () => {},
+      abortManualCompaction: () => {},
+      cascadeAbortToChildren: () => {},
+      discardPreforkRuns: () => {},
+      streamHub: { endAllCommands: () => {}, clearAll: () => {} },
+      mode: { reset: () => {} },
+      approvals: { clear: () => {} },
+      run: { resetRunState: () => {}, resetTurnLifecycle: () => {} },
+      getCompaction: () => ({ resetReactiveCompactRetries: () => {} }),
+      statusController: { resetToIdle: () => {} },
+      clearErrorAndRetry: () => {},
+      clearPendingApprovals: () => {},
+      memory: { resetState: () => {} },
+      usage: { reset: () => {} },
+      resetMediaHydrationMisses: () => {},
+      getTodoManager: () => ({ reset: () => {} }),
+      resetTurnContext: () => {},
+      resetSessionSyncTracker: () => {},
+      resetIterationProgress: () => {},
+      destroyChildAgents: () => {},
+      clearTaskRuns: () => {},
+      resetBackgroundWork: () => {},
+      emitSessionNew: () => {},
+      refreshState: () => {},
+      refreshSubagents: () => {},
+      getChatController: () => ({ clearTranscript: () => {}, restoreQueuedMessages: () => {} }),
+      sessionPersistence: {
+        isAvailable: () => true,
+        pauseWrites: () => {},
+        resumeWrites: () => {},
+        clearRestorePlaceholder: () => {},
+        resetTracker: () => {},
+        maybeSave: async () => true,
+        blockWrites: () => {},
+        reportLockFailure: () => {},
+      },
+      ...overrides,
+    };
+  };
+
+  {
+    const blocked = [];
+    const lockFailures = [];
+    const host = makeNewHost({
+      lockSession: async () => {
+        throw new Error("held by another process");
+      },
+      sessionPersistence: {
+        isAvailable: () => true,
+        pauseWrites: () => {},
+        resumeWrites: () => {},
+        clearRestorePlaceholder: () => {},
+        resetTracker: () => {},
+        maybeSave: async () => true,
+        blockWrites: (...args) => blocked.push(args),
+        reportLockFailure: (sessionId, error) => lockFailures.push({ sessionId, error }),
+      },
+    });
+    const lifecycle = new SessionLifecycleService(runtime(host));
+    await lifecycle.newSession("session-new");
+    assert.deepEqual(blocked, [], "a lock handover failure must not latch blockWrites");
+    assert.equal(lockFailures.length, 1, "the lock failure is reported as lost-lock");
+    assert.equal(lockFailures[0].sessionId, "ses_lock_new");
+    assert.match(String(lockFailures[0].error?.message), /held by another process/);
+  }
+
+  {
+    const blocked = [];
+    const host = makeNewHost({
+      getChatController: () => ({
+        clearTranscript: () => {
+          throw new Error("transcript clear failed");
+        },
+        restoreQueuedMessages: () => {},
+      }),
+      sessionPersistence: {
+        isAvailable: () => true,
+        pauseWrites: () => {},
+        resumeWrites: () => {},
+        clearRestorePlaceholder: () => {},
+        resetTracker: () => {},
+        maybeSave: async () => true,
+        blockWrites: (...args) => blocked.push(args),
+        reportLockFailure: () => {},
+      },
+    });
+    const lifecycle = new SessionLifecycleService(runtime(host));
+    const started = await lifecycle.newSession("session-new");
+    assert.equal(started.id, "ses_lock_new");
+    assert.equal(blocked.length, 1, "a critical post-commit failure blocks writes");
+    assert.match(String(blocked[0][0]), /transcript clear failed after the session switch committed/);
+    assert.match(String(blocked[0][1]?.message), /transcript clear failed/);
+  }
 }
 
 console.log("session-switch-safety validation passed");

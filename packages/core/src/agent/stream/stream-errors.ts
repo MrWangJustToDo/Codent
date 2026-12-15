@@ -6,9 +6,6 @@ import { extractRunErrorMessage } from "./run-error-message.js";
 
 import type { StreamChunk } from "@tanstack/ai";
 
-/** Re-exported so existing importers keep working through this module. */
-export { extractRunErrorMessage } from "./run-error-message.js";
-
 /**
  * Return `error` carrying the `code` from an AG-UI RUN_ERROR chunk.
  *

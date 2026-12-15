@@ -3,6 +3,8 @@
  *
  * The controller orchestrates one conversation turn; it needs this narrow slice of the owning
  * agent, not the whole composition root. `ManagedAgent` satisfies it structurally.
+ * One of the five `runtime-types` port modules allowed to name `managers/` (type-only,
+ * enforced by `validate-layer-boundaries`).
  */
 
 import type { EmitAgentTelemetryFn } from "./agent-events.js";

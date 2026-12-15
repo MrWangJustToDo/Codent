@@ -1,7 +1,7 @@
 /**
  * Durable per-job log for background shell jobs.
  *
- * The in-memory registry is head-trimmed (see `command-job-registry.ts`) and is
+ * The in-memory registry is head-trimmed (see `registry.ts`) and is
  * not reachable from surfaces that can only read files — the code-mode sandbox
  * exposes `read_file` but not `get_command_output`. Background output is
  * therefore also tee'd to `.agents/cache/command-jobs/<jobId>.log`:
@@ -411,14 +411,19 @@ export async function appendJobLogFooter(
   status: string,
   exitCode: number | null,
   endedAt: number,
-  env?: ResolvedCoreEnv
+  env?: ResolvedCoreEnv,
+  /** Cancellation guard checked before/after each await (e.g. restore teardown epoch/owner). */
+  isCancelled?: () => boolean
 ): Promise<void> {
   try {
     const fs = (env ?? getEnv()).fs;
     if (!fs.appendFile) return;
+    if (isCancelled?.()) return;
     const stat = await fs.stat(path);
+    if (isCancelled?.()) return;
     const start = Math.max(0, stat.size - 1);
     const tail = fs.readFileRange ? await fs.readFileRange(path, start, stat.size) : "";
+    if (isCancelled?.()) return;
     const prefix = tail && !tail.endsWith("\n") ? "\n" : "";
     await fs.appendFile(
       path,

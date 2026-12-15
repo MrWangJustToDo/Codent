@@ -101,7 +101,7 @@ const registry = { get: (name) => (name === "purity_probe" ? getToolMetadata(pur
   const cache = new ToolCompactCache();
   await applyToolCompact(messages, { registry, cache }); // warm the cache
   assert.equal(
-    cache.get(toolCompactCacheKey("p2", 1, payload)) !== undefined,
+    cache.get(toolCompactCacheKey("p2", 1, payload, "purity_probe")) !== undefined,
     true,
     "first pass must populate the cache"
   );

@@ -41,8 +41,17 @@ function contentSignature(content: unknown): string {
  * after a compaction cut, and makes an edited result (an extension transformer) a miss
  * instead of a hit that reverts the edit.
  */
-export function toolCompactCacheKey(toolCallId: string, messageIndex: number, content: unknown): string {
-  return `${toolCallId}\u0000${messageIndex}\u0000${contentSignature(content)}`;
+export function toolCompactCacheKey(
+  toolCallId: string,
+  messageIndex: number,
+  content: unknown,
+  toolName: string
+): string {
+  if (typeof toolName !== "string" || toolName.length === 0) {
+    throw new Error("toolCompactCacheKey requires a non-empty toolName");
+  }
+  const base = `${toolCallId}\u0000${messageIndex}\u0000${contentSignature(content)}`;
+  return `${base}\u0000${toolName}`;
 }
 
 /** A cached projection plus the raw content it was computed from. */

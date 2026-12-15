@@ -12,6 +12,7 @@ import {
   AgentUIChannel,
   BUILTIN_SKILLS,
   AgentStreamHub,
+  SessionService,
   TodoManager,
   UsageTracker,
   createAgentEventBus,
@@ -33,6 +34,53 @@ function createFake(id, parentId, { bus: busOverride, todoProvider = true } = {}
   const bus = busOverride ?? createAgentEventBus(id);
   usage.setEventBus(bus);
   if (todoProvider) todoManager.setEventBus(bus);
+  /** Complete store double (the catalog requires every method). */
+  const fakeStore = {
+    create: (options) => ({
+      id: `ses_${id}`,
+      name: options.name ?? id,
+      version: 7,
+      modelStyle: options.modelStyle,
+      model: options.model,
+      uiMessages: [],
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      todos: [],
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    branchFrom: (source) => ({ ...source, id: `ses_${id}_branch` }),
+    save: async () => {},
+    load: async () => null,
+    list: async () => [],
+    getLatest: async () => null,
+    getLatestEmpty: async () => null,
+    reserveSession: async () => {},
+    releaseReservation: async () => {},
+    exists: async () => true,
+    isDeleted: () => false,
+    assertUnlocked: async () => {},
+    delete: async () => true,
+    markDeleting: () => {},
+    unmarkDeleting: () => {},
+    clearCache: () => {},
+    getEnv: () => ({ rootPath: "/tmp/opencode/local-agent-session", path: { join: (...parts) => parts.join("/") } }),
+  };
+  const sessionService = new SessionService();
+  sessionService.setStore(fakeStore, { modelStyle: "openai", model: "test-model" });
+  const sessionRecord = {
+    id: `ses_${id}`,
+    name: id,
+    version: 7,
+    modelStyle: "openai",
+    model: "test-model",
+    uiMessages: [{ id: "u1", role: "user", parts: [{ type: "text", content: "hello" }] }],
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    todos: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  sessionService.setSessionData(sessionRecord);
+  const fakeEpoch = { isCurrent: () => true, isStable: () => true };
   /** @type {any} */
   const managed = {
     id,
@@ -52,6 +100,7 @@ function createFake(id, parentId, { bus: busOverride, todoProvider = true } = {}
     log: null,
     getTodoManager: () => todoManager,
     streamHub: new AgentStreamHub(),
+    session: sessionService,
     sessionLifecycle: { stop: () => {} },
     getExtensionRunner: () => null,
     readInteractions: () => ({ approvals: [], askUser: [] }),
@@ -96,11 +145,24 @@ function createFake(id, parentId, { bus: busOverride, todoProvider = true } = {}
     },
     /** The switch guard `/rename` reads (a session switch during its awaited write). */
     captureEpoch() {
-      return { isCurrent: () => true };
+      return fakeEpoch;
     },
-    /** The write receipt: this double always "saves". */
+    getReasoningEffort() {
+      return undefined;
+    },
+    /** The write receipt goes through the same SessionService persistence gate. */
     async persistSessionNow() {
-      return true;
+      return sessionService.persistSession(
+        () => ({
+          usage,
+          todoManager,
+          planMode: null,
+          autoMode: false,
+          reasoningEffort: undefined,
+          epoch: fakeEpoch,
+        }),
+        { sessionId: sessionRecord.id, epoch: fakeEpoch }
+      );
     },
     /** Every recorded fact is an event now; the fake just needs a sink for them. */
     emitEvent() {},
@@ -186,10 +248,10 @@ function createFake(id, parentId, { bus: busOverride, todoProvider = true } = {}
       return { ok: true, message: "Compacted: 10 → 5 tokens (50% reduction)", tokensBefore: 10, tokensAfter: 5 };
     },
     getSessionData() {
-      return null;
+      return sessionService.getSessionData();
     },
     getSessionStore() {
-      return null;
+      return fakeStore;
     },
     toggleAutoMode() {
       managed.autoModeEnabled = !managed.autoModeEnabled;

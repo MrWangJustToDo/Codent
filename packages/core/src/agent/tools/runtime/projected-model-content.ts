@@ -16,7 +16,10 @@ import type { ModelToolContent } from "./contract.js";
  * `ModelToolContent` covers both shapes a projection may return, so both pass through — the
  * `read_file` text branch returns a JSON string, and every other built-in returns `ContentPart[]`.
  * A tool's RAW output is never wire-shaped content (each built-in's `outputSchema` is an object), so
- * this cannot shadow a projection that still has work to do.
+ * this cannot shadow a projection that still has work to do. Note that a caller which reparses a
+ * serialized tool message before consulting a projection (the compaction path) must keep its own
+ * provenance marker for string projections — see `apply-tool-compact.ts`; this predicate alone
+ * cannot distinguish projected JSON text from a raw JSON payload.
  *
  * Every `toModelOutput` opens with it; `validate:model-output-idempotency` drives each registered
  * projection with its own output, so one cannot be added without the check.

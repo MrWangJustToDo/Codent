@@ -107,7 +107,12 @@ export { readLocalAgentSessionSnapshot } from "./agent-session/local-session-sna
 export { findLastToolCallPart, isSettledToolCallPart } from "./agent/stream/message-parts.js";
 export { createLocalAgentSessionHost } from "./agent-session/local-agent-session-host.js";
 export { branchSession, startNewDiskSession } from "./agent-session/session-lifecycle-commands.js";
-export { generateId, resetGeneratedIdsForTesting } from "./utils/generate-id.js";
+export {
+  createSequentialIdGenerator,
+  generateId,
+  generateShortId,
+  resetGeneratedIdsForTesting,
+} from "./utils/generate-id.js";
 export { toPosixPath, toPosixPathKey } from "./utils/posix-path.js";
 export { clearCoreEnv, getEnv, registerCoreEnv } from "./env";
 export type { CoreEnv } from "./env";

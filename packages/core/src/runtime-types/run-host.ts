@@ -2,7 +2,8 @@
  * Port for the run lifecycle helpers (`agent/run/run-lifecycle.ts`).
  *
  * The composition root satisfies it structurally; manager-owned collaborators are type-only here,
- * so the helpers can live in the run domain without an `agent → managers` edge.
+ * so the helpers can live in the run domain without an `agent → managers` edge. One of the five
+ * `runtime-types` port modules allowed to name `managers/` (enforced by `validate-layer-boundaries`).
  */
 
 import type { EmitAgentTelemetryFn } from "./agent-events.js";

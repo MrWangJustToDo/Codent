@@ -18,7 +18,7 @@ import { EMPTY_SUMMARY } from "./subagent-output.js";
  * | `user` | the user cancelled (Esc) | `[Task cancelled by user.]` |
  * | `parent-run` | the parent's run moved on: a stream restart / force-submit discarded it, or the `chat()` invocation the subagent was streaming under ended while it streamed — an approval or client-tool wait ends the invocation that way, and the run then continues as a new pump | `[Task stopped with its parent run.]` |
  * | `parent-stop` | the parent agent was aborted or destroyed, taking its children with it | `[Task stopped with its parent agent.]` |
- * | `unknown` | aborted, but nothing recorded why | `[Task cancelled.]` |
+ * | `unknown` | not an abort at all (no stop to explain; callers must not request a notice for a finished run) | `[Task cancelled.]` (fallback notice only if forced) |
  *
  * The reason is read from the abort signal, which is the one channel every path
  * already flows through: `AbortController.abort(reason)` reaches the subagent as
@@ -30,19 +30,18 @@ import { EMPTY_SUMMARY } from "./subagent-output.js";
  *   none, landing as `"(no reason)"` — the stream restart behind the pre-fork orphan),
  * - `ManagedAgent.cascadeAbortToChildren` → `child.abort(reason ?? "parent-aborted")`,
  *   inheriting the parent's own reason when it has one, and
- * - `AgentManager.destroyAgent` → `abort("Agent destroyed")`.
+ * - `LifecycleCoordinator.destroy` → `abort(SUBAGENT_ABORT_REASONS.agentDestroyed)`.
  *
  * Reading the reason requires care about WHICH signal: the child's own
  * `run.currentAbortController.signal.reason` is where the abort/cascade paths land, while
  * the caller's `abortSignal` only carries it on the pre-fork route. Both are consulted at
  * the call site.
  *
- * `unknown` is reachable in exactly one way: an abort whose string matches nothing here
- * (an unlabelled caller). It is **not** the ".aborted but no reason recorded" slot the
- * table's wording suggests — a bare abort is classified `parent-run`, because that is the
- * lifecycle reset, and claiming "we know nothing" there would lose the distinction the
- * reason exists for. `unknown` is never returned for a non-aborted run: the caller must
- * not ask for a notice in that case at all.
+ * `unknown` is returned only when `aborted` is false: there is no stop to explain, and the
+ * caller must not ask for a notice for a finished run at all. It is **not** the "aborted
+ * but no reason recorded" slot: an aborted run with a bare, empty, or unrecognised reason is
+ * classified `parent-run`, because that is the lifecycle reset / caller-label fallback, and
+ * claiming "we know nothing" there would lose the distinction the reason exists for.
  *
  * **Before this, every abort was reported as `[Task cancelled by user.]`** — the
  * constant was applied unconditionally. An orphan created by a stream restart was
@@ -73,7 +72,7 @@ export const SUBAGENT_ABORT_REASONS = {
   userCancelled: "user-cancelled",
   /** `ManagedAgent.cascadeAbortToChildren` when the parent has no reason of its own. */
   parentAborted: "parent-aborted",
-  /** `AgentManager.destroyAgent` — the session/host tearing the agent down. */
+  /** `LifecycleCoordinator.destroy` — the session/host tearing the agent down. */
   agentDestroyed: "Agent destroyed",
   /**
    * `AgentChatController.forceSubmit` — Option/Ctrl+Enter, replacing the in-flight turn.
@@ -108,9 +107,16 @@ export const SUBAGENT_RUN_RESTART_REASONS: readonly string[] = [SUBAGENT_ABORT_R
  *
  * Producers: the abort handle a background task is detached with
  * (`controller.abort("session-ended")`, `task-background.ts`), the prefork middleware's background
- * handle, and `AgentChatController.stopIfActive("session-switch")` fed through the parent cascade.
+ * handle, `AgentChatController.stopIfActive("session-switch")` / cascade, and the session
+ * lifecycle's unload reasons (`session-new` / `session-resume`) forwarded through the parent
+ * cascade. The declared set is the complete vocabulary — there is no hardcoded side channel.
  */
-export const SUBAGENT_SESSION_END_REASONS: readonly string[] = ["session-ended", "session-switch"];
+export const SUBAGENT_SESSION_END_REASONS: readonly string[] = [
+  "session-ended",
+  "session-switch",
+  "session-new",
+  "session-resume",
+];
 
 export type SubagentStopReason = "user" | "parent-run" | "parent-stop" | "unknown";
 
@@ -152,9 +158,11 @@ export function resolveSubagentStopReason(info: SubagentAbortReason): SubagentSt
   if (reason === SUBAGENT_ABORT_REASONS.parentAborted) return "parent-stop";
   // Case-insensitive on the destroy label so the spelling the producer chose ("Agent
   // destroyed") cannot drift away from the classifier again.
-  if (/agent[\s_-]?destroyed/i.test(reason)) return "parent-stop";
+  if (/agent[\s_-]?destroy(?:ed)?/i.test(reason)) return "parent-stop";
   // A session switch/end is the conversation being torn down — the same event class as the destroy
-  // above, and NOT "the parent's run moved on".
+  // above, and NOT "the parent's run moved on". The declared set is the ONE vocabulary, including
+  // the lifecycle service's per-path reasons (`session-new` / `session-resume`). Agent-destroy
+  // spellings are already covered by the case-insensitive pattern above.
   if (SUBAGENT_SESSION_END_REASONS.includes(reason)) return "parent-stop";
   // A bare `abort()` is the run-lifecycle reset/restart path, which is where the
   // pre-fork orphan comes from. Any *other* string is a caller's own label; it is not

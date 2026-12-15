@@ -8,7 +8,16 @@
 
 import assert from "node:assert/strict";
 
-import { AgentLog, clearCoreEnv, ManagedAgent, registerCoreEnv, SessionService } from "../dist/dev.mjs";
+import {
+  AgentLog,
+  clearCoreEnv,
+  ManagedAgent,
+  registerCoreEnv,
+  restoreManagedSession,
+  SessionService,
+} from "../dist/dev.mjs";
+
+import { fakeModeState } from "./helpers/mode-state.mjs";
 
 registerCoreEnv({
   rootPath: "/tmp/opencode/restore-rollback",
@@ -31,6 +40,40 @@ registerCoreEnv({
   fetch: async () => new Response(),
 });
 
+const ROOT = "/tmp/opencode/restore-rollback";
+
+/** Complete in-memory store double (the catalog requires the full SessionStore interface). */
+function fullStore(overrides = {}) {
+  const env = {
+    rootPath: ROOT,
+    path: {
+      join: (...parts) => parts.join("/"),
+      dirname: (p) => p.slice(0, p.lastIndexOf("/")) || "/",
+      basename: (p) => p.split("/").pop() ?? p,
+    },
+  };
+  return {
+    create: () => ({ ...target, id: "ses_full", name: "Full", uiMessages: [] }),
+    branchFrom: (source) => ({ ...source, id: "ses_branch" }),
+    load: async () => null,
+    list: async () => [],
+    getLatest: async () => null,
+    getLatestEmpty: async () => null,
+    reserveSession: async () => {},
+    releaseReservation: async () => {},
+    save: async () => {},
+    exists: async () => true,
+    isDeleted: () => false,
+    assertUnlocked: async () => {},
+    delete: async () => true,
+    markDeleting: () => {},
+    unmarkDeleting: () => {},
+    clearCache: () => {},
+    getEnv: () => env,
+    ...overrides,
+  };
+}
+
 const target = {
   id: "ses_B",
   name: "B",
@@ -43,15 +86,13 @@ const target = {
   planMode: null,
   autoMode: false,
 };
-const store = {
+const store = fullStore({
   load: async (id) => (id === "ses_B" ? { ...target, uiMessages: [] } : null),
   // The post-swap save fails: data has already become B when this throws.
   save: async () => {
     throw new Error("disk full");
   },
-  exists: async () => true,
-  getEnv: () => ({ rootPath: "/tmp/opencode/restore-rollback", path: { join: (...parts) => parts.join("/") } }),
-};
+});
 
 const session = new SessionService();
 session.setStore(store, { modelStyle: "openai", model: "m" });
@@ -113,7 +154,7 @@ assert.deepEqual(released, ["ses_B"]);
   // data with the other's transcript.
   //
   // A store whose post-load rewrite succeeds, so the read can be observed on its own.
-  const workingStore = { ...store, save: async () => {} };
+  const workingStore = fullStore({ load: store.load });
   const detached = new SessionService();
   detached.setStore(workingStore, { modelStyle: "openai", model: "m" });
   detached.setSessionData({ ...target, id: "ses_A", name: "A" });
@@ -131,7 +172,7 @@ assert.deepEqual(released, ["ses_B"]);
   const loads = [];
   const leavingA = { ...target, id: "ses_A", name: "A", model: "mA", uiMessages: [] };
   const targetB = { ...target, id: "ses_B", name: "B", model: "mB", uiMessages: [] };
-  const recoverStore = {
+  const recoverStore = fullStore({
     load: async (id) => {
       loads.push(id);
       return id === "ses_B" ? { ...targetB } : id === "ses_A" ? { ...leavingA } : null;
@@ -140,9 +181,7 @@ assert.deepEqual(released, ["ses_B"]);
     save: async (session) => {
       if (session.id === "ses_B") throw new Error("disk full");
     },
-    exists: async () => true,
-    getEnv: () => ({ rootPath: "/tmp/opencode/restore-rollback", path: { join: (...parts) => parts.join("/") } }),
-  };
+  });
 
   const s = new SessionService();
   s.setStore(recoverStore, { modelStyle: "openai", model: "mA" });
@@ -184,15 +223,12 @@ assert.deepEqual(released, ["ses_B"]);
     model: "mA",
     uiMessages: [{ id: "unsaved-u1", role: "user", parts: [{ type: "text", text: "not on disk yet" }] }],
   };
-  const missingStore = {
+  const missingStore = fullStore({
     load: async (id) => {
       loads.push(id);
       return id === "ses_A" ? { ...leavingA, uiMessages: [] } : null;
     },
-    save: async () => {},
-    exists: async () => true,
-    getEnv: () => ({ rootPath: "/tmp/opencode/restore-rollback", path: { join: (...parts) => parts.join("/") } }),
-  };
+  });
   const s = new SessionService();
   s.setStore(missingStore, { modelStyle: "openai", model: "mA" });
   s.setSessionData({ ...leavingA });
@@ -223,6 +259,339 @@ assert.deepEqual(released, ["ses_B"]);
     "an unsaved in-memory message survives a failed /resume"
   );
   assert.equal(claims.get("ses_A"), m.id, "the departure claim was never handed over");
+}
+
+// A timed-out/superseded restore must not write the canonical form or repair transcript after the
+// stale flag is set, even while an in-flight load resolves later.
+{
+  let loads = 0;
+  let saves = 0;
+  let enteredLoad;
+  const loadStarted = new Promise((resolve) => {
+    enteredLoad = resolve;
+  });
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => {
+    releaseLoad = resolve;
+  });
+  const staleStore = fullStore({
+    load: async (id) => {
+      loads += 1;
+      if (id === "ses_stale_target") {
+        enteredLoad();
+        await loadGate;
+      }
+      return { ...target, id };
+    },
+    save: async () => {
+      saves += 1;
+    },
+  });
+  const svc = new SessionService();
+  svc.setStore(staleStore, { modelStyle: "openai", model: "m" });
+  svc.setSessionData({ ...target, id: "ses_A", name: "A" });
+
+  let stale = false;
+  const readPromise = svc.readSessionForRestore("ses_stale_target", { isStale: () => stale });
+  await loadStarted;
+  stale = true;
+  releaseLoad();
+  await assert.rejects(() => readPromise, /superseded/i);
+  assert.equal(loads, 1, "the in-flight load was observed");
+  assert.equal(saves, 0, "a stale read must not write the canonical form to the target");
+
+  // A stale read that fails at the READ after supersession must not be treated as a normal failed
+  // read that reloads a target lock; the caller already recovered. (Lock restoration is asserted
+  // with a real lock env in validate-session-lock.)
+  let loadFails = 0;
+  const lateFailStore = fullStore({
+    load: async () => {
+      loadFails += 1;
+      throw new Error("late read failure");
+    },
+  });
+  const svc2 = new SessionService();
+  svc2.setStore(lateFailStore, { modelStyle: "openai", model: "m" });
+  svc2.setSessionData({ ...target, id: "ses_A", name: "A" });
+  const failedRead = svc2.readSessionForRestore("ses_B", { isStale: () => true });
+  await assert.rejects(() => failedRead, /superseded/i);
+  assert.equal(loadFails, 0, "a stale read refuses before reading the target");
+
+  // saveRestoredMessages checks staleness before and after its write.
+  const repairStore = fullStore({
+    save: async () => {
+      saves += 1;
+    },
+  });
+  const svc3 = new SessionService();
+  svc3.setStore(repairStore, { modelStyle: "openai", model: "m" });
+  svc3.setSessionData({ ...target, id: "ses_A", name: "A" });
+  const repairSession = { ...target, id: "ses_B", uiMessages: [] };
+  const before = await svc3.saveRestoredMessages(repairSession, [], undefined, { isStale: () => true });
+  assert.equal(before, "stale", "a stale repair write is refused before touching disk");
+  assert.equal(saves, 0, "…and performs no save");
+
+  let staleDuringSave = false;
+  const flippingStore = fullStore({
+    save: async () => {
+      saves += 1;
+      staleDuringSave = true;
+    },
+  });
+  const svc4 = new SessionService();
+  svc4.setStore(flippingStore, { modelStyle: "openai", model: "m" });
+  svc4.setSessionData({ ...target, id: "ses_A", name: "A" });
+  const repairedMessages = [{ id: "m1", role: "user", parts: [{ type: "text", text: "x" }] }];
+  const during = await svc4.saveRestoredMessages(repairSession, repairedMessages, undefined, {
+    isStale: () => staleDuringSave,
+  });
+  assert.equal(during, "stale", "a repair that became stale during its save reports stale");
+}
+
+// Ordinary writes during a switch get NO ambient restore allowance. The restore's explicit
+// `session-restore` allowance is only passed at the correction call site; a previous restore no
+// longer leaks into a later `/new`/`/resume` transaction (the mode reset in `/new` must be refused
+// by the unstable-epoch gate like any other write).
+{
+  const captured = [];
+  const originalPersist = managed.sessionFacet.persistSession;
+  const originalSwitching = managed.isSessionSwitching;
+  managed.sessionFacet.persistSession = (options) => {
+    captured.push(options);
+  };
+  try {
+    managed.onSessionAdopted([]);
+    managed.sessionRestoreDepth = 0;
+    managed.isSessionSwitching = () => true;
+    // What a `/new` mode reset does while the transaction is settling: ordinary persist, no flag.
+    managed.setReasoningEffort(undefined);
+    assert.equal(
+      captured.at(-1),
+      undefined,
+      "an ordinary write during a switch after a restore carries no automatic restore allowance"
+    );
+    managed.persistSession();
+    assert.equal(captured.at(-1), undefined, "the flag does not leak into the next switch transaction");
+    // Only the restore's explicit post-commit correction passes the allowance.
+    managed.persistSession({ allowDuringSwitch: "session-restore" });
+    assert.deepEqual(
+      captured.at(-1),
+      { allowDuringSwitch: "session-restore" },
+      "the explicit restore write still carries the allowance"
+    );
+  } finally {
+    managed.sessionFacet.persistSession = originalPersist;
+    managed.isSessionSwitching = originalSwitching;
+    managed.sessionRestoreDepth = 0;
+  }
+}
+
+// A delayed post-adoption effort correction must run AFTER the restore helper returned and after
+// `lease.commit()` advanced the session generation again (adopt G→G+1, commit G+1→G+2). Its guard is
+// the adopted SessionData identity — not a pre-commit capture — and it must not touch a later
+// session.
+{
+  const buildHost = ({ switchAway = false } = {}) => {
+    let current = { ...target, id: "ses_delayed", name: "delayed", uiMessages: [] };
+    const adopted = current;
+    let resolveRefresh;
+    const refresh = new Promise((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const calls = { setEffort: [], persist: [] };
+    let generation = 0;
+    let switching = true;
+    const host = {
+      getToolCompactCache: () => ({ clear: () => {} }),
+      session: {
+        readSessionForRestore: async () => ({ session: adopted, uiMessages: [] }),
+        saveRestoredMessages: async () => "written",
+        adoptRestoredSession: () => {
+          generation += 1;
+        },
+        getSessionData: () => current,
+        isClosed: () => false,
+        abandonUnadoptedRestoreTarget: async () => {},
+      },
+      usage: {
+        reset: () => {},
+        restoreTotals: () => {},
+        setWindowUsage: () => {},
+        setTotalCostUsd: () => {},
+        getContextFillTokens: () => 0,
+      },
+      getTodoManager: () => null,
+      planMode: {
+        restoreState: () => {},
+        reapplyTodoBinding: () => {},
+        getPhase: () => "off",
+        getState: () => fakeModeState().snapshot().plan,
+      },
+      getModeState: () => fakeModeState(),
+      setAutoModeEnabled: () => {},
+      getApprovals: () => ({ restore: () => {} }),
+      getUI: () => ({ setMessages: () => {} }),
+      clearQueuedMessages: () => {},
+      syncInteractionStateFromUIMessages: () => {},
+      emitEvent: () => {},
+      getReasoningEffort: () => "high",
+      setReasoningEffort: (effort) => calls.setEffort.push(effort),
+      getModelInfo: () => ({
+        id: "m",
+        name: "m",
+        style: "openai",
+        apiModel: "m",
+        reasoningConfig: { effortValues: ["low"] },
+      }),
+      applyPersistedModel: () => ({ changed: true, model: "m" }),
+      refreshModelMetadata: () => refresh,
+      captureEpoch: () => ({
+        isCurrent: () => generation === 0,
+        isStable: () => switching && generation === 0,
+      }),
+      persistSession: (options) => calls.persist.push(options),
+    };
+    return {
+      host,
+      calls,
+      finish: async () => {
+        // Simulate `lease.commit()` advancing G+1→G+2 after the restore helper returned.
+        generation += 1;
+        switching = false;
+        if (switchAway) current = { ...target, id: "ses_other", name: "other", uiMessages: [] };
+        resolveRefresh();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      },
+    };
+  };
+
+  // `settlesWithin` unrefs its budget timer so it never keeps a real process alive; keep this
+  // standalone validator alive across the delayed metadata-refresh window explicitly.
+  const keepAlive = setInterval(() => {}, 500);
+  try {
+    const first = buildHost();
+    await restoreManagedSession(first.host, "ses_delayed");
+    // The restore itself writes the persisted (absent) effort once; only the DELAYED correction is
+    // under test here.
+    first.calls.setEffort.length = 0;
+    assert.deepEqual(first.calls.setEffort, [], "the correction waits for the delayed metadata refresh");
+    first.calls.persist.length = 0;
+    await first.finish();
+    assert.deepEqual(
+      first.calls.setEffort,
+      [undefined],
+      "the delayed effort correction runs exactly once after the switch commit"
+    );
+    assert.ok(
+      first.calls.persist.some((options) => options?.allowDuringSwitch === "session-restore"),
+      "the delayed correction's post-switch persist carries the explicit restore allowance"
+    );
+
+    const second = buildHost({ switchAway: true });
+    await restoreManagedSession(second.host, "ses_delayed");
+    second.calls.setEffort.length = 0;
+    await second.finish();
+    assert.deepEqual(second.calls.setEffort, [], "a correction landing after another session was adopted is ignored");
+  } finally {
+    clearInterval(keepAlive);
+  }
+}
+
+// A failed repair write and a gate refusal are distinct outcomes: failed was already reported by
+// saveToStore, refused was not; restoreManagedSession must only emit for the refusal.
+{
+  const failures = [];
+  const failingStore = fullStore({
+    save: async () => {
+      throw new Error("repair disk exploded");
+    },
+  });
+  const svc = new SessionService();
+  svc.setStore(failingStore, { modelStyle: "openai", model: "m" });
+  svc.setSessionData({ ...target, id: "ses_A", name: "A" });
+  const repairedMessages = [{ id: "m1", role: "user", parts: [{ type: "text", text: "x" }] }];
+  const emit = (type, payload) => failures.push({ type, payload });
+  const failed = await svc.saveRestoredMessages({ ...target, id: "ses_B", uiMessages: [] }, repairedMessages, emit);
+  assert.equal(failed, "failed", "a throwing store write reports failed, not refused");
+  assert.equal(
+    failures.filter((entry) => entry.type === "session:save-error").length,
+    1,
+    "the failed write emitted its one session:save-error inside saveToStore"
+  );
+
+  await svc.close();
+  const before = failures.length;
+  const refused = await svc.saveRestoredMessages({ ...target, id: "ses_B", uiMessages: [] }, repairedMessages, emit);
+  assert.equal(refused, "refused", "a closed writer reports refused");
+  assert.equal(failures.length, before, "a refusal emits no event inside saveRestoredMessages");
+}
+
+{
+  const makeRepairHost = (outcome, events) => {
+    const repairedInput = [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-call",
+            id: "call_1",
+            name: "read_file",
+            arguments: '{"path":"x"}',
+            state: "input-complete",
+          },
+        ],
+      },
+    ];
+    const restored = { ...target, id: "ses_repair", name: "repair", uiMessages: [] };
+    return {
+      getToolCompactCache: () => ({ clear: () => {} }),
+      session: {
+        readSessionForRestore: async () => ({ session: restored, uiMessages: repairedInput }),
+        saveRestoredMessages: async () => outcome,
+        adoptRestoredSession: () => {},
+      },
+      usage: {
+        reset: () => {},
+        restoreTotals: () => {},
+        setWindowUsage: () => {},
+        setTotalCostUsd: () => {},
+        getContextFillTokens: () => 0,
+      },
+      getTodoManager: () => null,
+      planMode: {
+        restoreState: () => {},
+        reapplyTodoBinding: () => {},
+        getPhase: () => "off",
+        getState: () => fakeModeState().snapshot().plan,
+      },
+      getModeState: () => fakeModeState(),
+      setAutoModeEnabled: () => {},
+      getApprovals: () => ({ restore: () => {} }),
+      getUI: () => ({ setMessages: () => {} }),
+      clearQueuedMessages: () => {},
+      syncInteractionStateFromUIMessages: () => {},
+      emitEvent: (type, payload) => events.push({ type, payload }),
+      getReasoningEffort: () => undefined,
+      setDisplayName: () => {},
+    };
+  };
+
+  const failedEvents = [];
+  await restoreManagedSession(makeRepairHost("failed", failedEvents), "ses_repair");
+  assert.equal(
+    failedEvents.filter((entry) => entry.type === "session:save-error").length,
+    0,
+    "a failed repair write is not reported a second time by the restore"
+  );
+
+  const refusedEvents = [];
+  await restoreManagedSession(makeRepairHost("refused", refusedEvents), "ses_repair");
+  assert.equal(
+    refusedEvents.filter((entry) => entry.type === "session:save-error").length,
+    1,
+    "a refused repair write is reported once by the restore"
+  );
 }
 
 clearCoreEnv();

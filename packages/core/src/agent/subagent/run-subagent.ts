@@ -19,7 +19,7 @@ import { BEGIN_SUMMARY_TOOL_NAME } from "./begin-summary-tool.js";
 import { buildExploreSystemPrompt } from "./explore-prompt.js";
 import { captureStreamFinishReason } from "./run-stats.js";
 import { EMPTY_SUMMARY } from "./subagent-output.js";
-import { beginTaskRun, enterTaskPhase } from "./subagent-runs.js";
+import { beginTaskRun, enterTaskPhase, getTaskRunState } from "./subagent-runs.js";
 import { resolveSubagentStopReason, subagentStopNotice } from "./subagent-stop-reason.js";
 import { finalizeSubagentTask, subagentPreviewOutput } from "./task-result.js";
 import { SUBAGENT_DEFAULT_MAX_ITERATIONS } from "./types.js";
@@ -129,7 +129,10 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
       ...(customTools !== undefined ? { subagentTools: customTools } : {}),
     },
     // The id is core's to assign (`subagent_…`) — passed as the internal channel, not as config.
-    subagentId
+    subagentId,
+    // Stamp the parent task call id on the child's log scope at construction time, before
+    // build-time diagnostics (`setModelInfo`, extension activation) are emitted.
+    taskCallId ? { taskCallId } : {}
   );
 
   // If the abort landed while spawnSubagent was awaiting, the child already exists. A user cancel
@@ -152,10 +155,12 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
     ...(taskCallId ? { taskCallId } : {}),
   });
 
-  // Task-level phase machine: authoritative running → summary transitions.
-  if (taskCallId) {
-    beginTaskRun(parentManaged, taskCallId);
-  }
+  // Task-level phase machine: authoritative running → summary transitions. The child id is the
+  // ownership token: a reused tool-call id replaces the previous invocation's state instead of
+  // inheriting its terminal phase / spawn run id. A child whose session moved on while spawn was
+  // awaiting must not register a stale task state into the new session's registry.
+  const taskState =
+    taskCallId && parentEpoch.isCurrent() ? beginTaskRun(parentManaged, taskCallId, subagentId) : undefined;
 
   const subagentManaged = manager.getAgent(subagentId);
   if (!subagentManaged) {
@@ -195,14 +200,24 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
     const compactLabel = compactSummaryStream?.label;
     const compactEpoch = compactSummaryStream?.epoch;
 
+    const isCurrentTask = (): boolean =>
+      !taskCallId ||
+      (taskState !== undefined && parentEpoch.isCurrent() && getTaskRunState(parentManaged, taskCallId) === taskState);
+
     /**
      * One-way running → terminal transition + telemetry (no-op once in that phase).
-     * `limit` upgrades a phase that was already left at `summary`: a subagent can
-     * call `begin_summary` and still exhaust the budget before the run closes.
+     * Ownership is checked through the registry: an old child whose tool-call id was reused by a
+     * newer task can neither advance that task's phase nor emit its phase event.
      */
     const enterPhase = (phase: "summary" | "limit") => {
-      if (!taskCallId) return;
-      if (enterTaskPhase(parentManaged, taskCallId, phase)) {
+      if (!taskCallId || !taskState || !isCurrentTask()) return;
+      if (
+        enterTaskPhase(parentManaged, taskCallId, phase, {
+          state: taskState,
+          ownerId: subagentId,
+          epoch: parentEpoch,
+        })
+      ) {
         subagent.emitEvent(
           "subagent:phase",
           { subagentId, phase, parentTaskToolCallId: taskCallId },
@@ -279,7 +294,11 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
       // Outcome applied below — abort ends the stream without throwing, so we must
       // not hardcode `finished` (that would clobber `aborted` / skip cancel notice).
       onAbort: () => {
-        aborted = true;
+        // A hook that fires after the child already reached a settled completion (or a late
+        // parent Esc) must not relabel a finished child as cancelled.
+        const state = subagentManaged.getAgentState?.();
+        const completed = state !== undefined && isSettledCompletion(state);
+        if (!completed) aborted = true;
       },
       onError: (message) => {
         failed = true;
@@ -299,6 +318,7 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
     const childState = subagentManaged.getAgentState?.();
     const childCompleted = childState !== undefined && isSettledCompletion(childState);
     aborted = aborted || (result.aborted && !childCompleted) || (abortSignal?.aborted === true && !childCompleted);
+    if (childCompleted) aborted = false;
     if (aborted) {
       failed = false;
       errorMessage = undefined;
@@ -361,6 +381,7 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
       ...(abortSignal ? { abortSignal } : {}),
       channel,
       enterPhase,
+      isCurrentTask,
       spawn: runSubagent,
     });
 

@@ -436,7 +436,11 @@ export class DefaultAgentEventBus implements AgentEventBus {
       // array for a node with no wildcard listener (the agent node in every session) was pure
       // garbage on the hottest emit path. One root wildcard (the log bridge) keeps this non-empty.
       if (node.wildcards.size === 0) continue;
-      for (const { listener } of [...node.wildcards]) {
+      for (const entry of [...node.wildcards]) {
+        // A previous wildcard listener may unsubscribe another during dispatch; same liveness rule
+        // as interceptors (a snapshot taken before the call must not run a removed entry).
+        if (!node.wildcards.has(entry)) continue;
+        const { listener } = entry;
         try {
           // A wildcard listener typed `void` may still be async (`agentManager.on("*", …)` is a
           // public entry). Its rejection is not caught here, so attach a handler like `Emitter`.

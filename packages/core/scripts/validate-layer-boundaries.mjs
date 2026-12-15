@@ -150,7 +150,7 @@ const ALLOWED_EDGES = {
     mode: "allow",
     reason:
       "side-text-query reuses the pure stream-error helper and the global usage history. Both are leaves: neither imports models/.",
-    onlyTargets: ["stream/stream-errors", "usage/usage-history-service"],
+    onlyTargets: ["stream/run-error-message", "usage/usage-history-service"],
   },
 
   // runtime-types is the shared leaf: types (+ tiny pure helpers) used by every

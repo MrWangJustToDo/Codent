@@ -323,6 +323,63 @@ console.log("rotation OK:", entries.join(", "));
 }
 
 // ----------------------------------------------------------------------------
+// 3c. A shared sink reports ONE failure per owning manager/extension group, not one
+//     per attached log (root + subagent logs share one batch failure).
+// ----------------------------------------------------------------------------
+{
+  const sharedFailRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agent-log-persist-shared-"));
+  const failingEnv = createEnv(sharedFailRoot, { withAppendFile: true });
+  failingEnv.fs.appendFile = async () => {
+    throw new Error("shared disk failure");
+  };
+  clearCoreEnv();
+  registerCoreEnv(failingEnv);
+  try {
+    const reportsA = [];
+    const reportsB = [];
+    const extensionA = createLogExtension({
+      resolveLog: () => null,
+      onPersistError: (log, info) => reportsA.push({ log, info }),
+    });
+    const extensionB = createLogExtension({
+      resolveLog: () => null,
+      onPersistError: (log, info) => reportsB.push({ log, info }),
+    });
+    const dir = path.join(sharedFailRoot, ".agents/logs/shared");
+    const logA1 = new AgentLog();
+    const logA2 = new AgentLog();
+    const logB1 = new AgentLog();
+    const detachA1 = extensionA.attachSink(logA1, { dir, flushIntervalMs: 10, env: failingEnv });
+    const detachA2 = extensionA.attachSink(logA2, { dir, flushIntervalMs: 10, env: failingEnv });
+    const detachB1 = extensionB.attachSink(logB1, { dir, flushIntervalMs: 10, env: failingEnv });
+    logA1.error("system", "manager-a-failure");
+    logA2.error("system", "manager-a-second-log");
+    logB1.error("system", "manager-b-failure");
+    await waitFor(
+      () => [reportsA.length, reportsB.length],
+      ([a, b]) => a > 0 && b > 0
+    );
+    await sleep(50);
+    assert.equal(reportsA.length, 1, "one manager with two logs receives one persist report, not two");
+    assert.equal(reportsB.length, 1, "another manager sharing the same sink receives its own single report");
+    assert.ok(
+      reportsA[0].log === logA1 || reportsA[0].log === logA2,
+      "the manager's report is attributed to one of its live logs"
+    );
+    detachA1();
+    detachA2();
+    detachB1();
+    extensionA.dispose();
+    extensionB.dispose();
+  } finally {
+    clearCoreEnv();
+    registerCoreEnv(createEnv(rootPath, { withAppendFile: true }));
+    await fs.promises.rm(sharedFailRoot, TEMP_RM_OPTIONS);
+  }
+  console.log("shared persist-error dedupe per manager group OK");
+}
+
+// ----------------------------------------------------------------------------
 // 4. Detach stops writes.
 // ----------------------------------------------------------------------------
 // Drain BEFORE detaching. `detach()` lands the pending buffer but queues whatever batch is already

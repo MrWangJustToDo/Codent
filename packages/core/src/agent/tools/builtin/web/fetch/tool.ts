@@ -97,6 +97,15 @@ interface RedirectFollowResult {
   finalUrl: string;
 }
 
+/** Best-effort release of an unread response body (error and retry branches). */
+async function cancelResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // A cancel failure must never mask the HTTP/validation error the caller is about to raise.
+  }
+}
+
 /** Follow redirects one hop at a time, validating every target before it is requested. */
 async function fetchWithValidatedRedirects(
   envFetch: (input: string, init?: RequestInit) => Promise<Response>,
@@ -111,7 +120,7 @@ async function fetchWithValidatedRedirects(
       const location = response.headers.get("location");
       if (!location) return { response, finalUrl: current };
       // Release the redirect body before the next hop (best-effort; a body-less 3xx is normal).
-      await response.body?.cancel().catch(() => {});
+      await cancelResponseBody(response);
       // Resolve relative to the URL that produced it, then validate BEFORE requesting it.
       current = assertPublicHttpUrl(new URL(location, current).toString()).toString();
       continue;
@@ -119,7 +128,14 @@ async function fetchWithValidatedRedirects(
 
     // A host that ignores `redirect: "manual"` still follows: validate where it landed. The
     // request has already happened on such a host, so this only withholds the body.
-    if (response.url && response.url !== current) assertPublicHttpUrl(response.url);
+    if (response.url && response.url !== current) {
+      try {
+        assertPublicHttpUrl(response.url);
+      } catch (error) {
+        await cancelResponseBody(response);
+        throw error;
+      }
+    }
     return { response, finalUrl: response.url || current };
   }
   throw new Error(`Too many redirects (limit: ${MAX_REDIRECTS})`);
@@ -224,6 +240,8 @@ Usage notes:
 
           // Retry with honest UA if blocked by Cloudflare bot detection
           if (response.status === 403 && response.headers.get("cf-mitigated") === "challenge") {
+            // The first response's body is not consumed; release it before issuing the retry.
+            await cancelResponseBody(response);
             ({ response, finalUrl } = await fetchWithValidatedRedirects(envFetch, finalUrl, {
               signal: controller.signal,
               headers: { ...headers, "User-Agent": "codent-webfetch" },
@@ -231,6 +249,7 @@ Usage notes:
           }
 
           if (!response.ok) {
+            await cancelResponseBody(response);
             throw new Error(`HTTP ${response.status}: ${response.statusText}`);
           }
 
@@ -239,12 +258,19 @@ Usage notes:
           // and a header that lies.
           const contentLengthHeader = response.headers.get("content-length");
           if (contentLengthHeader && parseInt(contentLengthHeader) > MAX_RESPONSE_SIZE) {
+            await cancelResponseBody(response);
             throw new Error(`Response too large: ${contentLengthHeader} bytes (limit: ${MAX_RESPONSE_SIZE})`);
           }
 
           // The real bound: stream the body and stop the moment it exceeds the limit, instead of
           // materialising it first (see readBodyBounded).
-          const bytes = await readBodyBounded(response, MAX_RESPONSE_SIZE);
+          let bytes: Uint8Array;
+          try {
+            bytes = await readBodyBounded(response, MAX_RESPONSE_SIZE);
+          } catch (error) {
+            await cancelResponseBody(response);
+            throw error;
+          }
 
           const contentType = response.headers.get("content-type") || "text/plain";
           const mime = contentType.split(";")[0]?.trim().toLowerCase() || "text/plain";

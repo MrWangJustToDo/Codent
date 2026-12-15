@@ -157,8 +157,10 @@ export class PlanModeController {
   }
 
   private notifyChange(): void {
-    // Session `plan` projection — the bus is the single change mechanism.
-    this.eventBus?.emit("session:plan", this.getState());
+    // Session `plan` projection — the bus is the single change mechanism. During hydration the
+    // todo list still belongs to the session being LEFT, so `getState().todosSeeded` would be
+    // judged against the wrong manager; the adoption path re-publishes after `reapplyTodoBinding`.
+    if (!this.restoring) this.eventBus?.emit("session:plan", this.getState());
     this.deps.onPhaseChange?.();
     // A phase reached while restoring came FROM disk; writing it back can only capture a
     // half-hydrated session (todos/UI messages are restored after this point).
@@ -199,7 +201,8 @@ export class PlanModeController {
    * unprompted one phase earlier.
    *
    * `todosSeeded` stays required in both: a phase stuck without the seeded list must not bypass
-   * approval (see `validate:plan-session`).
+   * approval (see `validate:plan-session`). This flag only bypasses ROUTINE approvals; the
+   * authorization pipeline's mutation hard gate (sensitive paths, delete, overwrite) still asks.
    */
   shouldAutoApproveTools(): boolean {
     return planExecutionAutoApproves(this.phase, this.planSeedVisible());
@@ -308,18 +311,32 @@ export class PlanModeController {
    * the target's items existed.
    */
   reapplyTodoBinding(): void {
-    if (this.phase !== "executing" && this.phase !== "retro" && this.phase !== "ready" && this.phase !== "planning") {
-      return;
-    }
-    if (!this.planSeedVisible()) {
-      // The claim has no live evidence (list cleared / replaced / never restored). Re-open
-      // auto-clear: leaving it off kept an unrelated list in the footer forever.
+    // `maybeEnterRetro` publishes its own `notifyChange` (session:plan + persist) when it flips
+    // executing → retro; track that so the final projection is emitted exactly once per call.
+    let published = false;
+    if (this.phase === "executing" || this.phase === "retro" || this.phase === "ready" || this.phase === "planning") {
+      if (!this.planSeedVisible()) {
+        // The claim has no live evidence (list cleared / replaced / never restored). Re-open
+        // auto-clear and drop any stale plan binding: leaving it on kept an unrelated list
+        // plan-owned forever.
+        this.setPlanTodoAutoClear(true);
+        this.deps.getTodoManager()?.setPlanBound(false);
+      } else {
+        this.setPlanTodoAutoClear(false);
+        this.deps.getTodoManager()?.setPlanBound(true);
+        if (this.phase === "executing") published = this.maybeEnterRetro();
+      }
+    } else {
+      // `off` (or a non-plan phase): the adoption's `restoreTodos` can carry a persisted
+      // `todoPlanBound: true` back onto the list after `restoreState` cleared it. Re-assert the
+      // post-restore invariant — no plan phase owns the list — so the stale binding does not keep
+      // tagging every later list as plan-owned; normal auto-clear applies again.
       this.setPlanTodoAutoClear(true);
-      return;
+      this.deps.getTodoManager()?.setPlanBound(false);
     }
-    this.setPlanTodoAutoClear(false);
-    this.deps.getTodoManager()?.setPlanBound(true);
-    if (this.phase === "executing") this.maybeEnterRetro();
+    // The pre-adoption restore suppressed `session:plan`; publish the final projection now that
+    // the target's TodoManager list is actually adopted — unless maybeEnterRetro already did.
+    if (!published) this.eventBus?.emit("session:plan", this.getState());
   }
 
   enable(): void {
@@ -331,10 +348,12 @@ export class PlanModeController {
 
   disable(): void {
     if (this.phase === "off") return;
+    const exitingPhase = this.phase;
     this.detachTodoListener();
     this.clearPlanTodos();
     this.resetPlanState("off", null);
-    this.deps.emitEvent?.("plan:exit", { phase: this.phase });
+    // Report the phase being exited; reading `this.phase` after the reset always emitted "off".
+    this.deps.emitEvent?.("plan:exit", { phase: exitingPhase });
     this.notifyChange();
   }
 
@@ -667,23 +686,24 @@ export class PlanModeController {
     );
   }
 
-  private maybeEnterRetro(): void {
+  /** @returns true when the phase moved to `retro` (and `notifyChange` already published). */
+  private maybeEnterRetro(): boolean {
     // During a restore the todo list still belongs to the session being LEFT — the target's list
     // is adopted later by `adoptRestoredSession`. Judging completeness here promoted the TARGET
     // phase to `retro` on the other session's list (and `retro` auto-approves tools). The
     // adoption's `session:todos` emission and `reapplyTodoBinding()` run the same check against
     // the real list.
-    if (this.restoring) return;
-    if (this.phase !== "executing") return;
-    if (!this.todosSeeded) return;
+    if (this.restoring) return false;
+    if (this.phase !== "executing") return false;
+    if (!this.todosSeeded) return false;
     const todoManager = this.deps.getTodoManager();
     // Plan identity is tracked via plan-bound/source, not the (authorable) title
     // string: the agent may update the list under a descriptive title while phase
     // is still `executing`, so gating on the exact "Plan" title would leave the
     // life/cycle stuck on `building n/m` forever. Gate on the source marker that
     // `todo` uses (isPlanBound(), or a restored "Plan"-titled seed).
-    if (!todoManager || todoManager.getSource() !== "plan") return;
-    if (!todoManager.isAllCompleted()) return;
+    if (!todoManager || todoManager.getSource() !== "plan") return false;
+    if (!todoManager.isAllCompleted()) return false;
 
     this.phase = "retro";
     this.deps.emitEvent?.("plan:retro", {
@@ -692,6 +712,7 @@ export class PlanModeController {
       planFilePath: this.planFilePath,
     });
     this.notifyChange();
+    return true;
   }
 
   private attachTodoListener(): void {

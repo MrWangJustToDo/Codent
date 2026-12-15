@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- cancel semantics are asserted across one shared harness so wire shapes and run outcomes stay consistent; splitting would duplicate setup. */
 /**
  * Validation: the user-cancel contract is one semantic with two wire shapes.
  *
@@ -47,12 +48,69 @@ import {
 import {
   formatToolOutput,
   getInlineSummary,
+  isAbortError,
   isCancelledOutputMarker,
   isCancelledToolCall,
   isSyntheticCancelOutput,
 } from "../dist/index.mjs";
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
+
+// The message-only abort branch must recognize every abort text the codebase actually produces
+// (after TanStack reduces a tool error to its message), while leaving path/ordinary failures alone.
+{
+  const abortMessages = [
+    "Aborted",
+    "Aborted.",
+    "aborted",
+    "The operation was aborted.",
+    "The extension completion was aborted.",
+    "Command aborted",
+    "Command aborted by user",
+    "Command aborted by user.",
+    "Compaction aborted",
+    "Compaction summarization aborted",
+    "Cancelled by user.",
+    "The user aborted the request.",
+    "signal is aborted without reason",
+    "tree walk stopped with the run",
+    '"src/index.ts" was stopped with the run',
+    // Known message-only producer shapes (ACP file/terminal, LSP request).
+    "/tmp/script.sh was cancelled",
+    "package.json was cancelled",
+    'Request "textDocument/hover" was cancelled',
+    'LSP request "textDocument/definition" was cancelled.',
+  ];
+  for (const message of abortMessages) {
+    assert.equal(
+      isAbortError(new Error(message), undefined),
+      true,
+      `message "${message}" is an abort (name/code absent after wrapping)`
+    );
+  }
+  const nonAbortMessages = [
+    "File not found: /workspace/src/abort.ts",
+    "File already exists: abort.md",
+    "Command timed out after 30s",
+    "The write was aborted by a disk error",
+    "Failed to abort transaction",
+    "The request was cancelled by policy",
+    "network error",
+    // Ordinary failures that merely contain "was cancelled" must stay failures, not cancels.
+    "The payment was cancelled.",
+    "Upload was cancelled",
+    "The job was cancelled by the server",
+    "Task was cancelled.",
+    "File copy was cancelled",
+  ];
+  for (const message of nonAbortMessages) {
+    assert.equal(
+      isAbortError(new Error(message), undefined),
+      false,
+      `message "${message}" must stay a failure, not a cancel`
+    );
+  }
+}
 
 // ============================================================================
 // 1. The marker tables: one semantic, two field names

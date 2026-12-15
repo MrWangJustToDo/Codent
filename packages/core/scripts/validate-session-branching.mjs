@@ -13,7 +13,7 @@
 
 import assert from "node:assert/strict";
 
-import { SessionStore, branchSession, clearCoreEnv, registerCoreEnv } from "../dist/dev.mjs";
+import { SessionCatalog, SessionStore, branchSession, clearCoreEnv, registerCoreEnv } from "../dist/dev.mjs";
 
 // ============================================================================
 // In-memory CoreEnv fs (relative workspace paths)
@@ -141,14 +141,13 @@ try {
   // the fake must expose that seam (and must NOT expose `restoreSession`: calling it would queue a
   // second switch behind the transaction in production).
   const fakeManaged = (session, { running = false } = {}) => ({
-    session: { awaitPersistIdle: async () => {} },
-    getSessionStore: () => store,
+    session: { awaitPersistIdle: async () => {}, getCatalog: () => SessionCatalog.fromStore(store) },
     getSessionData: () => session,
     getChatController: () => ({ isRunActive: () => running }),
     getUI: () => ({ getMessages: () => session.uiMessages }),
     sessionLifecycle: {
       branchTransaction: async (_reason, prepare) => {
-        const prepared = await prepare();
+        const prepared = await prepare({ isStale: () => false });
         if (!prepared.ok) return prepared;
         return { ok: true, session: await store.load(prepared.sessionId) };
       },

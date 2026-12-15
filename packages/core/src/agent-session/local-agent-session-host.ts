@@ -8,7 +8,7 @@
  * Mid-session switches should use `session.dispatch({ type: "session.resume", ... })`.
  */
 
-import { SessionStore } from "../agent/persistence/session-store.js";
+import { SessionCatalog } from "../agent/session/session-catalog.js";
 import { getEnv, type ResolvedCoreEnv } from "../env";
 import { DEFAULT_AGENT_MAX_ITERATIONS } from "../runtime-types/agent-limits.js";
 
@@ -23,6 +23,7 @@ import type {
 import type { LocalAgentSessionManager } from "./local-agent-session.js";
 import type { AgentSession } from "./types.js";
 import type { SessionMeta } from "../agent/persistence/types.js";
+import type { BootstrapSessionTarget } from "../agent/session/session-catalog.js";
 import type { AgentManager } from "../managers/agent-manager.js";
 import type { ManagedAgent, ManagedAgentConfig } from "../managers/managed-agent.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
@@ -117,21 +118,9 @@ function toManagedConfig(options: AgentSessionCreateOptions): ManagedAgentConfig
  * Returns `undefined` when a fresh session should be created. Best-effort: a
  * degraded/missing CoreEnv fs falls back to a fresh session.
  */
-interface BootstrapSessionTarget {
-  id: string;
-  /**
-   * Whether THIS call wrote the empty-session reservation.
-   *
-   * Only that reservation may be released when the create fails: an explicit `--resume`/continue
-   * target is never reserved here, and an empty session reserved by ANOTHER process must not have
-   * its claim cleared by a create that never owned it.
-   */
-  reserved: boolean;
-}
-
 async function resolveBootstrapSessionId(
   options: AgentSessionCreateOptions,
-  env: ResolvedCoreEnv,
+  catalog: SessionCatalog,
   /**
    * Whether a disk session is already being run by a live agent in this manager.
    *
@@ -144,19 +133,13 @@ async function resolveBootstrapSessionId(
 ): Promise<BootstrapSessionTarget | undefined> {
   if (options.resumeSessionId) return { id: options.resumeSessionId, reserved: false };
   try {
-    const store = new SessionStore(env);
-    if (options.continueSession) {
-      const latest = await store.getLatest();
-      // The same ownership rule as the empty branch: a session another live root is running is not
-      // a candidate, or `create` would fail with "already active in another live session" instead
-      // of starting the fresh session the caller asked for.
-      if (!latest || isTaken(latest.id)) return undefined;
-      return { id: latest.id, reserved: false };
-    }
-    const empty = await store.getLatestEmpty();
-    if (!empty || isTaken(empty.id)) return undefined;
-    await store.reserveSession(empty.id);
-    return { id: empty.id, reserved: true };
+    // The same ownership rule as the empty branch: a session another live root is running is not
+    // a candidate, or `create` would fail with "already active in another live session" instead
+    // of starting the fresh session the caller asked for.
+    return await catalog.findBootstrapTarget({
+      continueSession: options.continueSession,
+      isTaken,
+    });
   } catch {
     return undefined;
   }
@@ -171,12 +154,13 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
   }
 
   async create(options: AgentSessionCreateOptions): Promise<AgentSessionCreateResult> {
+    const catalog = SessionCatalog.fromEnv(this.storeEnv);
     // Resolve the reuse/resume target up front and pass it through as
     // `initialSessionId`, so the managed agent's session id (and thus the
     // session-scoped log sink) is correct before any bootstrap log entry.
     const target = await resolveBootstrapSessionId(
       options,
-      this.storeEnv,
+      catalog,
       (sessionId) =>
         this.manager.getSessionOwner?.(sessionId) !== undefined ||
         this.manager.getAgents().some((agent) => agent.getSessionData?.()?.id === sessionId)
@@ -219,6 +203,9 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
       // ownership there (the same rule `SessionLockController` applies when the fs lacks the
       // required capabilities).
       if (ensured) await managed.lockSession?.(ensured.id);
+      // If teardown ran while the lock was being acquired, do not init a chat controller on the
+      // dead runtime (the acquire itself is guarded and wrote no unowned sidecar).
+      if (managed.isDestroyed?.() === true) throw new Error("Agent was destroyed while its session was being created");
 
       // Chat controller stays behind Session; adapters must not call ManagedAgent.initChat.
       managed.initChat(this.manager as AgentManager, initial);
@@ -262,7 +249,7 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
         // failed before it claimed the id would leave this file reserved (and skipped by the next
         // `getLatestEmpty()`) until its TTL expires.
         try {
-          await new SessionStore(this.storeEnv).releaseReservation(target.id);
+          await catalog.releaseReservation(target.id);
         } catch {
           // Best-effort, same as the reservation itself.
         }
@@ -320,8 +307,7 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
 
   /** Disk catalog: the workspace's persisted sessions, not the live agents `list()` reports. */
   async listPersistedSessions(): Promise<SessionMeta[]> {
-    const store = new SessionStore(this.storeEnv);
-    return store.list();
+    return SessionCatalog.fromEnv(this.storeEnv).list();
   }
 
   /**
@@ -345,6 +331,7 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
     if (ownerId !== undefined && ownerId !== live?.id) {
       throw new Error(`Session "${sessionId}" is active in another live session and cannot be deleted here.`);
     }
+    const catalog = SessionCatalog.fromEnv(this.storeEnv);
     if (live) {
       // Do NOT release the disk-session claim here. `destroy` below releases it at the END of
       // teardown (after the pump is aborted, writes drained, log flushed). Releasing first opened
@@ -359,24 +346,25 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
       // that teardown returns, so the ordering this barrier was protecting still holds.
       // Record the deletion in the session's own log before teardown flushes it; a session with no
       // live agent has no sink to write to (and no log that would outlive the delete).
-      const store = new SessionStore(this.storeEnv);
-      // Tombstone BEFORE destroy releases ownership: the window between release and file removal
-      // otherwise let another live agent adopt an id whose every later save is refused.
-      store.markDeleting(sessionId);
-      live.emitEvent?.("session:deleted", { sessionId });
-      await this.destroy(live.id);
-      // `destroy` is NOT enough on its own: it releases a still-empty session's startup
-      // reservation but leaves the log file in place, so without this delete a live session that
-      // had already been persisted would survive `deleteSession` and keep appearing in
-      // `listPersistedSessions`.
-      // `delete()` owns the tombstone rollback for every refusal (lock held by another process, or
-      // a failed removal), so a surviving session is left exactly as it was; the rejection is the
-      // caller's to report and retry.
-      await store.delete(sessionId);
+      //
+      // The catalog owns the tombstone → lock-hold → teardown → delete → release ordering (see
+      // `SessionCatalog.deleteSession`).
+      await catalog.deleteSession(sessionId, {
+        onBeforeDestroy: () => {
+          live.emitEvent?.("session:deleted", { sessionId });
+        },
+        holdLock: () => {
+          live.session?.holdLockAcrossClose?.();
+        },
+        destroy: () => this.destroy(live.id),
+        releaseLock: async () => {
+          await live.session?.releaseSessionLock?.();
+        },
+      });
       // The session was live, so the caller's delete succeeded whether or not it had a file yet.
       return true;
     }
-    return new SessionStore(this.storeEnv).delete(sessionId);
+    return catalog.deleteSession(sessionId);
   }
 
   /** Find the live root agent currently holding `sessionId` (ownership table lookup). */

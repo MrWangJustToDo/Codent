@@ -12,23 +12,19 @@
  * `signal` is checked first and is the strongest evidence: if the run's controller is already
  * aborted, the throw is the abort, whatever the error looks like.
  *
- * The message branch is the last resort, and it matches an abort WORD rather than one exact
- * string — because by the time the error has crossed into a tool-call part only its message is
- * left (TanStack writes `{ error: message }`), and the two producers disagree on the text:
- * `native-run` throws `ExecutionError("aborted", "Command aborted")` and the node shell throws a
- * bare `Error("aborted")`. Matching `=== "aborted"` recognized only the second, so an abort that
- * reached the render layer as "Command aborted" was classified as a plain failure. The word
- * anchor keeps it from over-reaching: "abort" must appear as a word, and a timeout is not an
- * abort ("Command timed out after 30s" does not match).
+ * The message branch is the last resort, and uses {@link isAbortMessage}'s whole-message rules
+ * rather than a bare word: a real failure that merely names a path like `abort.ts` must stay a
+ * failure. Names and structured codes remain the strong signals for errors whose text differs.
  */
 export function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
   if (signal?.aborted) return true;
-  if (!(err instanceof Error)) return false;
-  if (err.name === "AbortError") return true;
+  if (err === null || typeof err !== "object") return false;
+  const record = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (record.name === "AbortError") return true;
   // A remote CoreEnv serializes `ExecutionError` as `{ name, code, message }` and rebuilds it
   // host-side; the plain-object shape is why this reads `code` instead of relying on `instanceof`.
-  if ((err as { code?: unknown }).code === "aborted") return true;
-  return /\babort(?:ed)?\b/i.test(err.message);
+  if (record.code === "aborted") return true;
+  return typeof record.message === "string" && isAbortMessage(record.message);
 }
 
 /**
@@ -40,11 +36,21 @@ export function isAbortError(err: unknown, signal?: AbortSignal | null): boolean
  * non-failing ACP status). Only a message that IS the abort qualifies.
  */
 const ABORT_MESSAGE_PATTERNS: readonly RegExp[] = [
-  /^abort(?:ed)?$/i,
+  /^abort(?:ed)?\.?$/i,
   /^(?:the |this )?(?:operation|request|signal) (?:was )?aborted\.?$/i,
   /^signal is aborted without reason$/i,
   /^(?:the )?user (?:cancelled|aborted)(?: (?:the|a|this) (?:run|request|operation))?\.?$/i,
-  /^(?:command|execution|tool call|run) aborted\.?$/i,
+  /^cancelled by user\.?$/i,
+  /^(?:command|execution|tool call|run) aborted(?: by (?:the )?user)?\.?$/i,
+  /^compaction(?: summarization)? aborted\.?$/i,
+  /^(?:the )?extension completion was aborted\.?$/i,
+  /^(?:tree walk stopped|.+ was stopped) with the run\.?$/i,
+  // Known producer shapes only. A bare `.+ was cancelled` also matched ordinary failures
+  // ("The payment was cancelled.", "Upload was cancelled") and rendered them as user cancels.
+  // LSP requests and ACP file/terminal cancellations are the real message-only producers; ACP's
+  // `ExecutionError` also carries `code: "aborted"`, which `isAbortError` checks before this list.
+  /^(?:lsp )?request "[^"]*" was cancelled\.?$/i,
+  /^(?:\(?["']?(?:[A-Za-z]:)?(?:[^\s"']*[\\/][^\s"']*|[^\s"']+\.[A-Za-z0-9]+)["']?\)?|"[^"]*(?:[\\/]|\.[A-Za-z0-9]+)[^"]*") was cancelled\.?$/i,
 ];
 
 /** Whether a message-only error is the abort (see {@link ABORT_MESSAGE_PATTERNS}). */

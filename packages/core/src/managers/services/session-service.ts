@@ -15,15 +15,20 @@ import { PersistGate } from "../../agent/persistence/persist-gate.js";
 import { SessionLockController } from "../../agent/persistence/session-lock.js";
 import { assertSafeSessionId } from "../../agent/persistence/types.js";
 import { TITLE_SYSTEM_PROMPT } from "../../agent/prompt/session-summary-prompts.js";
+import { SessionCatalog } from "../../agent/session/session-catalog.js";
 import { markRestoreReadFailure } from "../../agent/session/session-restore.js";
 import { runSideTextQuery } from "../../models/adapter/side-text-query.js";
 import { errorMessage } from "../../utils/errors.js";
 
 import type { SessionStore } from "../../agent/persistence/session-store.js";
-import type { SessionData } from "../../agent/persistence/types.js";
+import type { SessionData, SessionMeta } from "../../agent/persistence/types.js";
 import type { TodoManager } from "../../agent/todo";
 import type { ModelStyle } from "../../models/types.js";
-import type { SessionPersistInput } from "../../runtime-types/session-host.js";
+import type {
+  SessionPersistDispatchOptions,
+  SessionPersistAllowance,
+  SessionPersistInput,
+} from "../../runtime-types/session-host.js";
 import type { EmitAgentTelemetryFn } from "../telemetry/emit-agent-telemetry.js";
 import type { UsageTracker } from "../telemetry/usage-tracker.js";
 import type { UIMessage } from "@tanstack/ai";
@@ -31,6 +36,8 @@ import type { UIMessage } from "@tanstack/ai";
 export interface SessionRestoreInput {
   /** Report media refs that could not be hydrated from disk (read-side of media IO failure). */
   onMissingMedia?: (miss: MediaHydrationMiss) => void;
+  /** Caller's staleness predicate: a timed-out/superseded switch must not lock, write or adopt. */
+  isStale?: () => boolean;
 }
 
 /**
@@ -47,6 +54,10 @@ export interface RestoredSessionRead {
   session: SessionData;
   /** Hydrated messages for the UI channel, approvals and the sync tracker. */
   uiMessages: UIMessage[];
+  /** Cross-process lock attempt token acquired by the read (absent when no lock was taken). */
+  lockAttempt?: number;
+  /** Session id active when the read acquired the target lock (same-id reload guard). */
+  previousSessionId?: string;
 }
 
 export interface SessionAdoptInput {
@@ -57,14 +68,67 @@ export interface SessionAdoptInput {
 /**
  * Outcome of {@link SessionService.saveRestoredMessages}.
  *
- * `written` — on disk. `refused` — a write gate said no (nobody emitted an event). `failed` is not
- * returned: `saveToStore` already reported it. `canonicalize-failed` — the dehydrate pass threw, so
- * nothing was attempted.
+ * `written` — on disk. `failed` — the store write threw, so `saveToStore` already emitted the one
+ * `session:save-error` row. `refused` — a write gate said no (closed / placeholder / deleted / lost
+ * lock / blocked gate); nobody else emitted an event. `stale` — the restore was superseded around
+ * the write, so nothing may be reported/adopted. `canonicalize-failed` — the dehydrate pass threw,
+ * so nothing was attempted.
  */
-export type RestoredRepairOutcome = "written" | "refused" | "canonicalize-failed";
+export type RestoredRepairOutcome = "written" | "failed" | "refused" | "stale" | "canonicalize-failed";
+
+/** Internal result of one `saveToStore` attempt (gates vs actual write failure need different reports). */
+type SaveToStoreOutcome = "written" | "failed" | "refused";
+
+/** Epoch surface required by the session-name write path (captured `Epoch` satisfies it). */
+export interface SessionNameEpoch {
+  isCurrent(): boolean;
+  isStable(): boolean;
+}
+
+/** Input for the one session-name write path (rename `/rename` and manual title generation). */
+export interface SessionNameWriteInput {
+  name: string;
+  /** Restored if the write does not land (defaults to the record's name before this call). */
+  previousName?: string;
+  epoch?: SessionNameEpoch;
+  /** Additional guard evaluated after the await (the agent's destroyed flag). */
+  isStable?: () => boolean;
+  /** Persist the state snapshot; resolves true only when the write reached disk. */
+  persist: () => Promise<boolean>;
+  /** Broadcast the optimistic display name / its rollback. */
+  onDisplayName?: (name: string) => void;
+}
+
+export type SessionNameWriteOutcome = { ok: true; name: string; stable: boolean } | { ok: false; stable: boolean };
+
+/** Internal result of the auto-title side query; the caller emits the one `session:title` row. */
+interface AutoTitleOutcome {
+  title: string;
+  ok: boolean;
+  error?: string;
+}
+
+function epochIsStable(epoch: SessionNameEpoch | undefined): boolean {
+  return epoch ? epoch.isStable() : true;
+}
+
+/** Dispatch-time identity captured by `persistSession` for a queued write. */
+interface PersistDispatchContext {
+  data: SessionData | null;
+  sessionId?: string;
+  epoch?: SessionNameEpoch;
+  allowance?: SessionPersistAllowance;
+}
+
+interface PendingUiPersist {
+  resolve: () => SessionPersistInput;
+  context: PersistDispatchContext;
+}
 
 export class SessionService {
   private store: SessionStore | null = null;
+  /** Catalog/lifecycle view over {@link store}; the only path for reserve/list/delete/lock ops. */
+  private catalog: SessionCatalog | null = null;
   private data: SessionData | null = null;
   private config: { modelStyle: string; model: string } | null = null;
   /**
@@ -79,7 +143,7 @@ export class SessionService {
    * newest one is written now: the channel is append-only within a session, so the newest
    * snapshot is a superset of the ones it replaces.
    */
-  private pendingUiPersist: (() => SessionPersistInput) | null = null;
+  private pendingUiPersist: PendingUiPersist | null = null;
   /** Drain promise for the coalesced UI path; every caller of the burst joins it. */
   private uiPersistDrain: Promise<boolean> | null = null;
   /**
@@ -96,6 +160,14 @@ export class SessionService {
   /** In-flight {@link saveToStore} writes, including the async title write that bypasses the queue. */
   private readonly pendingSaves = new Set<Promise<boolean>>();
   /**
+   * In-process name revision per SessionData record.
+   *
+   * Two overlapping name writes (concurrent `/rename` calls, or a manual rename racing the async
+   * auto-title) must not roll each other back: a rollback is allowed only when this write is still
+   * the newest one that touched the record. WeakMap so a replaced session record is collectable.
+   */
+  private readonly nameRevisions = new WeakMap<object, number>();
+  /**
    * Sessions whose auto-title side query is already running.
    *
    * Two writes race on a brand-new session (the first user message, then the pump-complete
@@ -103,6 +175,21 @@ export class SessionService {
    * earlier title.
    */
   private readonly titleInFlight = new Set<string>();
+  /**
+   * Aborted by {@link close}: an in-flight auto-title side query is cancelled instead of being
+   * allowed to resolve into a closed writer (and its callbacks are independently closed-guarded).
+   */
+  private readonly titleAbort = new AbortController();
+  /** Keep the cross-process lock across {@link close} for a live delete (released after removal). */
+  private keepLockAcrossClose = false;
+  /**
+   * Target lock acquired by the most recent successful restore read and not adopted yet.
+   *
+   * Cleared on adoption or by {@link abandonUnadoptedRestoreTarget}. Kept here so a timeout/abort
+   * path that only knows the service (not the read result) can still release the unadopted target
+   * sidecar without touching a recovery that already re-acquired another session.
+   */
+  private pendingRestoreLock: { targetId: string; previousId?: string; attempt: number } | null = null;
 
   /**
    * Cross-process lock over the session logs this service opens.
@@ -131,7 +218,7 @@ export class SessionService {
    * The controller cannot emit telemetry itself (it has no bus); the agent wires this to
    * `session:save-error` / `session:diagnostic` so the takeover is visible instead of silent.
    */
-  setLockLostHandler(handler: ((sessionId: string) => void) | undefined): void {
+  setLockLostHandler(handler: ((sessionId: string, reason?: unknown) => void) | undefined): void {
     this.sessionLock.setLostHandler(handler);
   }
 
@@ -142,16 +229,36 @@ export class SessionService {
    * the next message, instead of leaving the session read-only until the process restarts.
    */
   async reacquireLostLock(): Promise<boolean> {
-    return this.sessionLock.reacquireLost(this.store?.getEnv());
+    return this.sessionLock.reacquireLost(this.catalog?.getEnv());
+  }
+
+  /**
+   * Mark the active session's cross-process lock as lost (e.g. a post-commit lock handover failed
+   * because another process holds the target). Writes are refused until the next write attempt
+   * reacquires the lock, and the lost handler reports the failure.
+   */
+  markLockLost(sessionId: string, reason?: unknown): void {
+    this.sessionLock.markLost(sessionId, reason);
   }
 
   setStore(store: SessionStore, config: { modelStyle: string; model: string }): void {
     this.store = store;
+    this.catalog = SessionCatalog.fromStore(store);
     this.config = config;
   }
 
+  /** The catalog entry for this service's store, or null before a store is bound. */
+  getCatalog(): SessionCatalog | null {
+    return this.catalog;
+  }
+
+  async listSessions(): Promise<SessionMeta[]> {
+    if (!this.catalog) return [];
+    return this.catalog.list();
+  }
+
   /**
-   * Take the cross-process lock for the session this service is now on.
+   * Take the cross-process lock for the session this service is now on (POST-COMMIT handover).
    *
    * Called after a COMMIT, not only from the restore read: a `/new` session never goes through
    * `readSessionForRestore`, and a session created and saved here could otherwise be resumed by
@@ -159,9 +266,31 @@ export class SessionService {
    *
    * Throws {@link SessionLockedError} when another process holds it; the caller runs it as a
    * post-commit step, where a failure is reported without undoing a switch that already happened.
+   * Because this runtime has ALREADY left the old session, a failed handover releases the old
+   * session's own lock (it must not keep heartbeating a session we no longer run) and keeps the
+   * new session marked lost so writes are refused until a later re-acquire succeeds.
    */
   async lockSession(sessionId: string): Promise<void> {
-    await this.sessionLock.lockSession(sessionId, this.store?.getEnv());
+    await this.sessionLock.handoverSession(sessionId, this.catalog?.getEnv());
+  }
+
+  /**
+   * Keep the cross-process session lock held across {@link close}.
+   *
+   * The live-delete path destroys the agent (whose teardown closes this service) and only then
+   * removes the log file. Releasing the lock at the end of `close()` opened a window in which
+   * another process could acquire the id before `SessionStore.delete`, making the delete fail with
+   * `SessionLockedError` and leaving the file behind. The caller must call
+   * {@link releaseSessionLock} after deleting the file.
+   */
+  holdLockAcrossClose(): void {
+    this.keepLockAcrossClose = true;
+  }
+
+  /** Release the cross-process lock retained by {@link holdLockAcrossClose}. */
+  async releaseSessionLock(): Promise<void> {
+    this.keepLockAcrossClose = false;
+    await this.sessionLock.releaseAll();
   }
 
   /**
@@ -173,6 +302,8 @@ export class SessionService {
    * `SessionService` belongs to one agent, and an agent whose session was deleted is destroyed.
    */
   async close(): Promise<void> {
+    // Any unadopted restore attempt is moot once the writer closes; its lock is released below.
+    this.pendingRestoreLock = null;
     // A side query that never settles must not pin a session id forever; after close there is no
     // continuation that could title it anyway.
     this.titleInFlight.clear();
@@ -180,6 +311,8 @@ export class SessionService {
     // submitted after this point, but writes already admitted must still run to completion.
     const admitted = this.persistQueue;
     this.closed = true;
+    // Cancel any in-flight auto-title side query; its closed/epoch guards also drop late results.
+    this.titleAbort.abort();
     try {
       await admitted;
       // A title save is a direct `saveToStore` call, not part of `persistQueue`; wait for those
@@ -190,8 +323,9 @@ export class SessionService {
     } finally {
       // Hand the disk session back only AFTER the writer has drained. Releasing earlier let another
       // process acquire the id and append while this one still had queued writes — the exact
-      // cross-process merge the lock exists to prevent.
-      await this.sessionLock.releaseAll();
+      // cross-process merge the lock exists to prevent. A live delete retains the lock until the
+      // file is removed (see holdLockAcrossClose).
+      if (!this.keepLockAcrossClose) await this.sessionLock.releaseAll();
     }
   }
 
@@ -228,6 +362,65 @@ export class SessionService {
     // Adopting any other session ends a restore placeholder's life (see
     // {@link setSessionDataPlaceholder}).
     if (this.restorePlaceholder && this.restorePlaceholder !== data) this.restorePlaceholder = null;
+  }
+
+  /**
+   * The one name write path for `/rename` and manual title generation.
+   *
+   * Mutates the record optimistically, broadcasts the display name, awaits the persist passed by
+   * the host, then checks the SAME guards as the write it is reporting (epoch stability, destroyed
+   * state, closed writer). A write that did not land is rolled back in memory; the display name is
+   * restored whenever this record is STILL the live session (`this.data === session`), even if a
+   * switch is merely in flight (`isStable` false), so the UI cannot show the rolled-back name while
+   * `SessionData` shows the old one. Once a switch adopted another record the display belongs to
+   * the target and is left untouched. The caller owns emitting the `session:title` outcome.
+   *
+   * Rollback is revision-guarded: if a newer name write (a concurrent `/rename` or the auto-title)
+   * landed while this persist awaited, this call neither overwrites the record nor broadcasts a
+   * stale display name.
+   */
+  async writeSessionName(input: SessionNameWriteInput): Promise<SessionNameWriteOutcome> {
+    const stable = () => epochIsStable(input.epoch) && (input.isStable?.() ?? true);
+    const session = this.data;
+    if (!session) return { ok: false, stable: stable() };
+    const priorName = session.name;
+    const revision = this.nextNameRevision(session);
+    session.name = input.name;
+    input.onDisplayName?.(input.name);
+    const persisted = await input.persist();
+    const stillStable = stable();
+    // A closed service has no durable writer: it must not report a landed rename even if a host
+    // double returned true for the persist callback.
+    const landed = persisted && stillStable && !this.closed;
+    if (!landed) {
+      // CAS on BOTH identity and revision: if another rename / auto-title landed while this write
+      // was awaiting, rolling back to the old name would overwrite the newer value.
+      const stillOwnsName = this.nameRevision(session) === revision && session.name === input.name;
+      if (stillOwnsName) {
+        session.name = input.previousName ?? priorName;
+        const stillCurrent = this.data === session && !this.closed;
+        if (stillCurrent) input.onDisplayName?.(session.name);
+      }
+      return { ok: false, stable: stillStable };
+    }
+    return { ok: true, name: input.name, stable: stillStable };
+  }
+
+  /** Current name revision of one session record. */
+  private nameRevision(session: SessionData): number {
+    return this.nameRevisions.get(session) ?? 0;
+  }
+
+  /** Advance and return the record's name revision (every name mutation claims a new one). */
+  private nextNameRevision(session: SessionData): number {
+    const next = this.nameRevision(session) + 1;
+    this.nameRevisions.set(session, next);
+    return next;
+  }
+
+  /** Whether the auto-title may still name this record (unset / whitespace / default label). */
+  private isAutoTitlePlaceholder(name: string | undefined): boolean {
+    return !name || !name.trim() || name === "New Session";
   }
 
   /**
@@ -287,14 +480,23 @@ export class SessionService {
     this.persistPaused = Math.max(0, this.persistPaused - 1);
   }
 
-  /** Refuse every write until the next session adoption (see `PersistGate`). */
+  /** Refuse every write until the next session adoption or an explicit recovery clear. */
   blockPersist(): void {
     this.persistGate.block();
   }
 
+  /**
+   * Explicit recovery path for a blocked writer: clear the latch once the caller has restored a
+   * coherent state. Also cleared by any later adoption (`setSessionData`).
+   */
+  unblockPersist(): void {
+    this.persistGate.clear();
+  }
+
   private ensureSession(): void {
-    if (this.data || !this.store || !this.config) return;
-    this.data = this.store.create({
+    const catalog = this.catalog;
+    if (this.data || !catalog || !this.config) return;
+    this.data = catalog.create({
       modelStyle: this.config.modelStyle,
       model: this.config.model,
     });
@@ -320,17 +522,21 @@ export class SessionService {
       /** The session this title belongs to; every event it emits names it explicitly. */
       sessionId?: string;
     }
-  ): Promise<string> {
-    const { usage, resolveTextAdapter, emitSessionTitle, emitEvent, sessionId, epoch, runId } = input;
+  ): Promise<AutoTitleOutcome> {
+    const { usage, resolveTextAdapter, emitEvent, sessionId, epoch, runId } = input;
     // Nothing to title. An empty prompt made the side LLM invent a title for a conversation
     // that does not exist yet; some providers answer with a plausible-looking name and some
     // reject the request outright (400 → the caller's fallback is also empty). The persist
     // path gates on this before calling, and the guard lives here too so no caller can hand
     // the summarizer an empty conversation.
-    if (!userMessage.trim()) return "";
+    if (!userMessage.trim() || this.closed || !epochIsStable(epoch)) {
+      return { title: "", ok: false, error: "no title generated" };
+    }
     try {
       const textAdapter = (await resolveTextAdapter?.()) ?? null;
-      if (!textAdapter) return userMessage.slice(0, 50);
+      if (!textAdapter || this.closed || !epochIsStable(epoch)) {
+        return { title: userMessage.slice(0, 50), ok: true };
+      }
       const { text, usage: queryUsage } = await runSideTextQuery(textAdapter, {
         // The ONE title prompt. The auto path used to inline a second copy without the
         // "same language" rule, so a Chinese conversation could get an English title while the
@@ -339,10 +545,14 @@ export class SessionService {
         userPrompt: userMessage.slice(0, 500),
         maxOutputTokens: 30,
         purpose: "title",
+        // Cancelled by `close()` so teardown does not wait for a paid side query that can no
+        // longer write anything.
+        abortSignal: this.titleAbort.signal,
         // The port's own facts reach the timeline like the manual `/title` path: without this, a
         // failed auto-title kept only `session:title{ok:false}` and lost mode/duration/raw/fallback
         // (the structured-mode retry was invisible).
         onEvent: (event) => {
+          if (this.closed || !epochIsStable(epoch)) return;
           const { type, ...payload } = event;
           // The side query resolves after the session may have switched, and after a later turn may
           // have begun: name the session AND the run it was started for, or the default would file
@@ -362,21 +572,21 @@ export class SessionService {
 
       // Book the spend to the session that asked. The tracker on `input` belongs to whatever
       // session is live NOW, so an unguarded add moved this conversation's title cost onto a
-      // session the user had just switched to (and left the source record short).
-      if (queryUsage && (epoch?.isCurrent() ?? true)) {
+      // session the user had just switched to (and left the source record short). The guard is
+      // `epochIsStable` (current session generation AND no switch in flight), matching the rest of
+      // the title path.
+      if (queryUsage && !this.closed && epochIsStable(epoch)) {
         usage.addTotal(queryUsage);
       }
 
-      return text.slice(0, 80) || userMessage.slice(0, 50);
+      return { title: text.slice(0, 80) || userMessage.slice(0, 50), ok: true };
     } catch (error) {
       // The port reports its own transport / model failures (`side-query:error`); this catch also
-      // covers adapter resolution and any non-LLM throw. A failed title is its own fact, not a
-      // side-query failure — the two answer different questions ("no title" vs "the model call
-      // broke"), and `session:title` is what a reader greps for.
-      // The failure path has the same async identity problem the success path's `this.data !==
-      // target` guard solves: without the explicit id the row landed in the target's log.
-      emitSessionTitle?.({ ok: false, error: errorMessage(error) }, sessionId);
-      return userMessage.slice(0, 50);
+      // covers adapter resolution and any non-LLM throw. The fallback title is still applied by the
+      // caller, but the generation FAILED: the caller emits exactly one `session:title{ok:false}`
+      // row for it (previously this catch emitted one and the outer resolution emitted a second,
+      // contradictory `ok:true` for the same attempt).
+      return { title: userMessage.slice(0, 50), ok: false, error: errorMessage(error) };
     }
   }
 
@@ -394,50 +604,65 @@ export class SessionService {
     emitEvent: EmitAgentTelemetryFn | undefined,
     data: SessionData,
     target: string,
-    options: { admitted?: boolean } = {}
-  ): Promise<boolean> {
-    const store = this.store;
+    options: { admitted?: boolean; epoch?: SessionPersistInput["epoch"] } = {}
+  ): Promise<SaveToStoreOutcome> {
+    const catalog = this.catalog;
     // A queued persist was admitted before `close()`; it must still land. Direct writers
     // (the async title save) are not admitted and must stop once the writer is closed.
-    if ((this.closed && !options.admitted) || !store) return false;
+    if ((this.closed && !options.admitted) || !catalog) return "refused";
+    // A title write belongs to the session that asked: a switch in flight (or a committed switch)
+    // must not let it land while the transcript is being handed over.
+    if (options.epoch && !epochIsStable(options.epoch)) return "refused";
     // Same rule for a restore stand-in: it is never a save target (see setSessionDataPlaceholder).
-    if (this.restorePlaceholder && data === this.restorePlaceholder) return false;
-    if (store.isDeleted?.(data.id) === true) return false;
+    if (this.restorePlaceholder && data === this.restorePlaceholder) return "refused";
+    if (catalog.isDeleted(data.id)) return "refused";
     // The direct writer (async title save) is not part of `persistQueue`, so it needs the same
     // lost-lock guard. It does not re-acquire: the queued path owns that recovery.
-    if (this.sessionLock.hasLost(data.id)) return false;
-    if (this.persistGate.isBlocked()) return false;
+    if (this.sessionLock.hasLost(data.id)) return "refused";
+    if (this.persistGate.isBlocked()) return "refused";
     // Track the direct write too: `generateSessionTitle` calls this outside `persistQueue`, and
     // `close()` must be able to wait for it before the log is deleted.
-    const run = (async () => {
+    const run = (async (): Promise<SaveToStoreOutcome> => {
       try {
-        await store.save(data);
-        return true;
+        if (options.epoch && !epochIsStable(options.epoch)) return "refused";
+        await catalog.save(data);
+        return "written";
       } catch (err) {
         const errorMsg = errorMessage(err);
         // This is the direct (queue-bypassing) writer — the async title save — so `data` may be a
         // session that was switched away from before the write failed. Name it explicitly; the
         // envelope default ("the current session") would file the failure under the target.
         emitEvent?.("session:save-error", { target, error: errorMsg }, { sessionId: data.id });
-        return false;
+        return "failed";
       }
     })();
-    this.pendingSaves.add(run);
+    const tracked = run.then(
+      (outcome) => outcome === "written",
+      () => false
+    );
+    this.pendingSaves.add(tracked);
     try {
       return await run;
     } finally {
-      this.pendingSaves.delete(run);
+      this.pendingSaves.delete(tracked);
     }
   }
 
   /**
    * Persist session MESSAGES and/or state.
    *
-   * Accepts a thunk so the payload can be resolved when the queued write actually
-   * runs. That matters for state-only persists: a mode switch dispatches one while
+   * Accepts a thunk so the payload can be resolved when the queued write actually runs.
+   * That matters for state-only persists: a mode switch dispatches one while
    * an earlier one is still queued (`dehydrateUIMessages` is async), and a payload
    * captured at dispatch time would write the *pre-switch* state over the newer
    * one. Resolving late means the last write always carries the newest state.
+   *
+   * Identity does NOT resolve late: `options.sessionId` / `options.epoch` (or the object input's
+   * fields) are captured at dispatch and checked BOTH at admission and inside the queued write.
+   * A thunk therefore cannot borrow the target session's epoch after a switch. `allowDuringSwitch`
+   * is a closed reason whitelist (`session-switch` for the leaving transcript flush,
+   * `session-restore` for the restore's own post-adoption writes); even then `isCurrent()` must
+   * still hold, so a same-id `/resume` cannot let an old transcript overwrite the adopted record.
    *
    * Callers with a message snapshot that must not move (`saveSessionUIMessages`)
    * still pass the exact messages; only the ambient state is re-read.
@@ -447,9 +672,20 @@ export class SessionService {
    */
   async persistSession(
     input: SessionPersistInput | (() => SessionPersistInput),
-    options: { coalesceUiMessages?: boolean } = {}
+    options: SessionPersistDispatchOptions = {}
   ): Promise<boolean> {
     if (this.closed) return false;
+    const staticInput = typeof input === "function" ? undefined : input;
+    const dispatchData = this.data;
+    const dispatchSessionId = options.sessionId ?? staticInput?.sessionId ?? dispatchData?.id;
+    const dispatchEpoch = options.epoch ?? staticInput?.epoch;
+    const allowance = options.allowDuringSwitch;
+    // Admission-time gate, for BOTH object inputs and thunks: a write aimed at another session or
+    // an unstable epoch is refused now, not only when the queue eventually reaches it.
+    if (dispatchSessionId !== undefined && this.data !== null && this.data.id !== dispatchSessionId) {
+      return false;
+    }
+    if (dispatchEpoch && !this.epochAllowed(dispatchEpoch, allowance)) return false;
     // A lock another process took over means this writer no longer owns the log. Try to take it back
     // first (the peer may have exited); appending behind a live peer is the merged-transcript failure
     // the lock exists to prevent, so refuse if it is still held.
@@ -461,11 +697,17 @@ export class SessionService {
     // leaving session while the setters already describe the target.
     if (this.restorePlaceholder || this.persistPaused > 0 || this.persistGate.isBlocked()) return false;
     const resolveInput = typeof input === "function" ? input : () => input;
+    const context: PersistDispatchContext = {
+      data: dispatchData,
+      ...(dispatchSessionId !== undefined ? { sessionId: dispatchSessionId } : {}),
+      ...(dispatchEpoch ? { epoch: dispatchEpoch } : {}),
+      ...(allowance ? { allowance } : {}),
+    };
 
     // State-only writes keep their own turn: they carry no transcript, so folding them into a
     // later UI snapshot would silently drop the write they were asked for.
     if (!options.coalesceUiMessages) {
-      const run = this.persistQueue.then(() => this.persistSessionInner(resolveInput()));
+      const run = this.persistQueue.then(() => this.persistSessionInner(resolveInput(), context));
       // Keep the stored chain non-rejecting so one failure cannot stall later saves.
       this.persistQueue = run.then(
         () => undefined,
@@ -475,10 +717,9 @@ export class SessionService {
     }
 
     // Coalesced path: the newest admitted snapshot wins, and the whole burst awaits one drain.
-    // No caller-side session filter here: admission reads `this.data` at call time, so a thunk
-    // that is stale by the time it runs is refused by `persistSessionInner` (which compares the
-    // captured target). Replacing the pending slot is what guarantees the newest snapshot lands.
-    this.pendingUiPersist = resolveInput;
+    // Replacing the pending slot is what guarantees the newest snapshot lands; the dispatch
+    // context rides with it so the identity checks stay bound to the snapshot owner.
+    this.pendingUiPersist = { resolve: resolveInput, context };
     const existing = this.uiPersistDrain;
     if (existing) return existing;
     const drain = this.persistQueue.then(() => this.drainUiPersists());
@@ -488,6 +729,29 @@ export class SessionService {
       () => undefined
     );
     return drain;
+  }
+
+  /**
+   * The one place that decides whether a captured epoch may write right now.
+   *
+   * `isCurrent()` is always required (the captured session generation must still be live). A
+   * switch in flight (`isStable()` false) is refused unless the write names one of the closed
+   * whitelist reasons.
+   */
+  private epochAllowed(epoch: SessionNameEpoch, allowance: SessionPersistAllowance | undefined): boolean {
+    if (!epoch.isCurrent()) return false;
+    if (epoch.isStable()) return true;
+    return allowance === "session-switch" || allowance === "session-restore";
+  }
+
+  private contextAllowed(context: PersistDispatchContext | undefined): boolean {
+    if (!context) return true;
+    if (context.data !== null && this.data !== context.data) return false;
+    if (context.sessionId !== undefined && this.data !== null && this.data.id !== context.sessionId) {
+      return false;
+    }
+    if (context.epoch && !this.epochAllowed(context.epoch, context.allowance)) return false;
+    return true;
   }
 
   /**
@@ -511,7 +775,7 @@ export class SessionService {
         const next = this.pendingUiPersist;
         this.pendingUiPersist = null;
         try {
-          ok = await this.persistSessionInner(next());
+          ok = await this.persistSessionInner(next.resolve(), next.context);
           failure = undefined;
         } catch (error) {
           ok = false;
@@ -542,9 +806,12 @@ export class SessionService {
     }
   }
 
-  private async persistSessionInner(input: SessionPersistInput): Promise<boolean> {
+  private async persistSessionInner(input: SessionPersistInput, context?: PersistDispatchContext): Promise<boolean> {
     // Reaching here means `persistSession` admitted this write before `close()`. Drain it:
     // rejecting at execution time would silently drop the final pump-complete on teardown.
+    // Identity is re-checked at execution: a queued write captured before a switch must not be
+    // retargeted onto the adopted session (even when the id is the same after a same-id /resume).
+    if (!this.contextAllowed(context)) return false;
     const {
       usage,
       todoManager,
@@ -557,16 +824,17 @@ export class SessionService {
       uiMessages,
       emitSessionTitle,
     } = input;
-    if (!this.store) return false;
+    const catalog = this.catalog;
+    if (!this.store || !catalog) return false;
     if (!this.data) {
       this.ensureSession();
-      return this.persistSessionInner(input);
+      return this.persistSessionInner(input, context);
     }
     // Capture the target object for the whole write. `this.data` may be replaced by a
     // resume/new while dehydrate/save is awaiting, and a stale write must never be
     // retargeted onto the newly adopted session.
     const data = this.data;
-    if (this.store.isDeleted?.(data.id) === true) return false;
+    if (catalog.isDeleted(data.id)) return false;
     if (input.sessionId !== undefined && data.id !== input.sessionId) {
       // A write captured before a session switch must not be retargeted onto the new session.
       return false;
@@ -576,6 +844,10 @@ export class SessionService {
     // Exact per-sample sum; see `SessionData.billedInputTokens` for why it is not derivable.
     data.billedInputTokens = usage.getBilledInputTokens();
     data.contextTokens = usage.getContextFillTokens();
+    // Lifetime measured LLM duration / generated output: plain optional fields on the persisted
+    // state snapshot (older sessions omit them and restore as 0). Guarded for partial test doubles.
+    if (typeof usage.getLlmDurationMs === "function") data.llmDurationMs = usage.getLlmDurationMs();
+    if (typeof usage.getLlmOutputTokens === "function") data.llmOutputTokens = usage.getLlmOutputTokens();
 
     if (todoManager) {
       data.todos = todoManager.getItems();
@@ -613,28 +885,23 @@ export class SessionService {
         // unhandled rejection. Keep persist best-effort: surface it like any save
         // failure and fall through with the previous messages, still saving the rest
         // of the session state.
-        const store = this.store;
-        if (!store) {
+        try {
+          const dehydrated = await dehydrateUIMessages(uiMessages, { env: catalog.getEnv() });
+          // A resume/new can replace `this.data` during the media write. Do not mutate or
+          // save the newly adopted session with the old session's transcript.
+          if (this.data !== data) return false;
+          data.uiMessages = dehydrated;
+        } catch (err) {
           messagesPersisted = false;
-        } else {
-          try {
-            const dehydrated = await dehydrateUIMessages(uiMessages, { env: store.getEnv() });
-            // A resume/new can replace `this.data` during the media write. Do not mutate or
-            // save the newly adopted session with the old session's transcript.
-            if (this.data !== data) return false;
-            data.uiMessages = dehydrated;
-          } catch (err) {
-            messagesPersisted = false;
-            emitEvent?.(
-              "session:save-error",
-              {
-                target: "session+uiMessages",
-                error: errorMessage(err),
-              },
-              // The write belongs to `data`, which may no longer be the live session.
-              { sessionId: data.id }
-            );
-          }
+          emitEvent?.(
+            "session:save-error",
+            {
+              target: "session+uiMessages",
+              error: errorMessage(err),
+            },
+            // The write belongs to `data`, which may no longer be the live session.
+            { sessionId: data.id }
+          );
         }
       }
     }
@@ -656,6 +923,9 @@ export class SessionService {
         // /resume during it swaps `this.data`. Without this guard the old session's
         // title would be written into (and persisted to) the new session.
         const target = data;
+        // Capture the name revision too: a manual `/rename` during the side query must win over
+        // the late automatic title (which would otherwise overwrite a user-chosen name).
+        const titleStartRevision = this.nameRevision(target);
         this.titleInFlight.add(target.id);
         this.generateSessionTitle(firstUserText, {
           usage,
@@ -666,33 +936,74 @@ export class SessionService {
           ...(emitSessionTitle ? { emitSessionTitle } : {}),
           ...(emitEvent ? { emitEvent } : {}),
         })
-          .then((title) => {
-            // The title belongs to the session that asked: a switch committed (or in flight) while
-            // the query ran means neither the name nor its broadcast may land on the target session.
-            // Hosts that do not capture an epoch keep the object-identity fallback.
-            if (input.epoch ? !input.epoch.isCurrent() : this.data !== target) return;
-            const trimmed = title.trim();
+          .then(async (outcome) => {
+            // The title belongs to the session that asked: closed writer, a switch committed (or in
+            // flight) while the query ran means neither the name nor its broadcast may land on the
+            // target session. Hosts that do not capture an epoch keep the object-identity fallback.
+            if (this.closed) return;
+            if (input.epoch ? !epochIsStable(input.epoch) : this.data !== target) return;
+            // A manual rename that landed while the side query ran owns the name now; abandon the
+            // automatic title instead of overwriting it.
+            if (this.nameRevision(target) !== titleStartRevision || !this.isAutoTitlePlaceholder(target.name)) {
+              return;
+            }
+            const trimmed = outcome.title.trim();
+            const canStillBroadcast = () =>
+              !this.closed && (input.epoch ? epochIsStable(input.epoch) : this.data === target);
             if (!trimmed) {
               // A whitespace-only provider reply. Keep "New Session" — and repair legacy
               // blank names so the UI never shows an empty label — until a later persist
               // regenerates the title.
               if (!target.name || !target.name.trim()) {
+                const previousName = target.name;
+                const blankRevision = this.nextNameRevision(target);
                 target.name = "New Session";
-                void this.saveToStore(emitEvent, target, "session-title");
+                const saved = await this.saveToStore(emitEvent, target, "session-title", {
+                  epoch: input.epoch,
+                });
+                if (saved !== "written") {
+                  if (this.nameRevision(target) === blankRevision && target.name === "New Session") {
+                    target.name = previousName;
+                  }
+                  if (this.nameRevision(target) === blankRevision && canStillBroadcast()) {
+                    emitSessionTitle?.({ ok: false, error: "the session title could not be saved" }, target.id);
+                  }
+                }
               }
               return;
             }
+            const previousName = target.name;
+            const titleRevision = this.nextNameRevision(target);
             target.name = trimmed;
+            // Persist FIRST: report success and broadcast the display name only after the write
+            // landed. A failed write rolls the in-memory name back (only if it is still ours) and
+            // emits `session:title{ok:false}` (the unified save path also emits `session:save-error`
+            // target `session-title`).
+            const saved = await this.saveToStore(emitEvent, target, "session-title", { epoch: input.epoch });
+            if (saved !== "written") {
+              if (this.nameRevision(target) === titleRevision && target.name === trimmed) {
+                target.name = previousName;
+              }
+              if (this.nameRevision(target) === titleRevision && canStillBroadcast()) {
+                emitSessionTitle?.({ ok: false, error: "the session title could not be saved" }, target.id);
+              }
+              return;
+            }
+            // A manual rename (or any newer name write) that started while the title save was in
+            // flight owns the name now — do not broadcast over it.
+            if (this.nameRevision(target) !== titleRevision || target.name !== trimmed) return;
+            if (!canStillBroadcast()) return;
             // Broadcast the new display name so live UI / snapshots see the
             // auto-generated title (the write above only touches SessionData).
             onTitleResolved?.(trimmed);
-            // The generated name is the fact both readers look for. Only the FAILURE branch used to
-            // emit, so the most common naming path (the first message) had no row while `/title` had
-            // one — the same fact with two visibilities.
-            emitSessionTitle?.({ ok: true, name: trimmed }, target.id);
-            // Reuse the unified save path so a title-write failure also emits
-            // `session:save-error` (target "session-title").
-            void this.saveToStore(emitEvent, target, "session-title");
+            // ONE outcome row per attempt. A failed generation may still apply its fallback name,
+            // but the event reports the failure (and never a contradictory `ok:true` as well).
+            emitSessionTitle?.(
+              outcome.ok
+                ? { ok: true, name: trimmed }
+                : { ok: false, error: outcome.error ?? "title generation failed" },
+              target.id
+            );
           })
           .finally(() => this.titleInFlight.delete(target.id));
       }
@@ -705,8 +1016,7 @@ export class SessionService {
     // computed above rides along with that write. This is also what keeps `/resume` free of
     // empty "New Session" rows. A skip is "nothing to write yet", not a failure — the caller
     // asked for state that is derived and will be written by the next content save.
-    const store = this.store;
-    if (store && data.uiMessages.length === 0 && !(await store.exists(data.id))) {
+    if (data.uiMessages.length === 0 && !(await catalog.exists(data.id))) {
       return messagesPersisted && this.data === data;
     }
     if (this.data !== data) return false;
@@ -715,7 +1025,7 @@ export class SessionService {
     // Await so callers that `await persistSession` observe durability; emit on
     // failure (do not rethrow — persist remains best-effort for fire-and-forget hosts).
     const saved = await this.saveToStore(emitEvent, data, saveTarget, { admitted: true });
-    return messagesPersisted && saved;
+    return messagesPersisted && saved === "written";
   }
 
   /**
@@ -725,11 +1035,20 @@ export class SessionService {
    * but `this.data` is untouched — see {@link RestoredSessionRead} for why the two are separate.
    */
   async readSessionForRestore(sessionId: string, input: SessionRestoreInput = {}): Promise<RestoredSessionRead> {
-    if (!this.store) throw new Error("Session store not available");
+    if (!this.store || !this.catalog) throw new Error("Session store not available");
+    const catalog = this.catalog;
+    const isStale = (): boolean => input.isStale?.() === true;
+    const assertNotStale = (): void => {
+      if (isStale()) throw markRestoreReadFailure(new Error("Session restore was superseded"));
+    };
 
     // Validate before touching the filesystem: the lock path is derived from the id, and an unsafe
     // id must fail as "invalid session id" rather than writing a lock file first.
     assertSafeSessionId(sessionId);
+    // A timed-out restore must not take a lock or write the canonical form after the timeout flag
+    // is set; the synchronous timer flag from restoreTargetSession is already visible here.
+    assertNotStale();
+    const previousId = this.data?.id;
     // Cross-process exclusivity. Two terminals resuming the same id used to both claim it (the
     // in-process table cannot see the other process) and append to one JSONL, which `load()` then
     // folded into a merged transcript. Acquired BEFORE the read so the refusal happens before
@@ -739,13 +1058,16 @@ export class SessionService {
     // Tagged as a READ failure: the refusal happens before anything of the target was read, so the
     // recovery must not reload the departure from disk (that would roll back an in-memory message
     // whose earlier persist failed) — the same rule the missing/corrupt branch below follows.
+    let lockAttempt: number | undefined;
     try {
-      await this.sessionLock.lockSession(sessionId, this.store.getEnv());
+      lockAttempt = await this.sessionLock.lockSessionForRestore(sessionId, catalog.getEnv());
     } catch (error) {
+      if (isStale()) throw markRestoreReadFailure(new Error("Session restore was superseded"));
       throw markRestoreReadFailure(error);
     }
 
     try {
+      assertNotStale();
       // Mark a missing/corrupt target. This is the `/resume <bad id>` case: nothing of the target
       // was read, so the recovery must not re-load the departure from disk (that would roll back an
       // in-memory message whose earlier persist failed). A later failure — including the canonical
@@ -753,8 +1075,9 @@ export class SessionService {
       // still owns the cleanup.
       let session: SessionData | null;
       try {
-        session = await this.store.load(sessionId);
+        session = await catalog.load(sessionId);
       } catch (error) {
+        if (isStale()) throw markRestoreReadFailure(new Error("Session restore was superseded"));
         throw markRestoreReadFailure(error);
       }
       if (!session) throw markRestoreReadFailure(new Error(`Session not found: ${sessionId}`));
@@ -767,10 +1090,10 @@ export class SessionService {
       try {
         hydrated = await hydrateUIMessages(session.uiMessages, {
           onMissing: input.onMissingMedia,
-          env: this.store.getEnv(),
+          env: catalog.getEnv(),
         });
         try {
-          const dehydrated = await dehydrateUIMessages(hydrated, { env: this.store.getEnv() });
+          const dehydrated = await dehydrateUIMessages(hydrated, { env: catalog.getEnv() });
           session.uiMessages = dehydrated;
         } catch {
           // Canonicalize is best-effort; keep the stored form when media writes fail.
@@ -787,14 +1110,36 @@ export class SessionService {
 
       // Persist the canonical rewrite BEFORE anyone adopts it: a save failure must leave the agent on
       // the session it was actually running, otherwise ownership/log/tracker and live state disagree.
-      await this.store.save(session);
+      assertNotStale();
+      await catalog.save(session);
+      assertNotStale();
 
-      return { session, uiMessages: hydrated };
+      const read: RestoredSessionRead = {
+        session,
+        uiMessages: hydrated,
+        ...(lockAttempt !== undefined ? { lockAttempt } : {}),
+        ...(previousId !== undefined ? { previousSessionId: previousId } : {}),
+      };
+      if (lockAttempt !== undefined) {
+        this.pendingRestoreLock = {
+          targetId: sessionId,
+          ...(previousId !== undefined ? { previousId } : {}),
+          attempt: lockAttempt,
+        };
+      }
+      return read;
     } catch (error) {
+      if (isStale()) {
+        // This attempt was already superseded. Do not restore the departure over whatever the
+        // recovery has since acquired; release only the TARGET sidecar belonging to THIS attempt's
+        // token (a recovery acquire of the departure may be queued/in flight now).
+        await this.sessionLock.abandonFailedReadTarget(previousId, sessionId, lockAttempt);
+        throw markRestoreReadFailure(new Error("Session restore was superseded", { cause: error }));
+      }
       // The target lock is already ours, but the load did not commit: hand the lock back to the
       // session that never left (a read failure must not leave the departure unlocked and a bogus
       // target locked). Best-effort — the TTL expires a stranded target lock.
-      await this.sessionLock.restoreAfterFailedRead(this.store.getEnv(), this.data?.id, sessionId);
+      await this.sessionLock.restoreAfterFailedRead(catalog.getEnv(), previousId, sessionId);
       throw error;
     }
   }
@@ -811,33 +1156,55 @@ export class SessionService {
    * (correctly) shows it settled. Only called when a repair actually changed the transcript (the
    * helpers are copy-on-write).
    *
-   * @returns the outcome, because WHO reports differs per cause: `saveToStore` already emits
-   * `session:save-error` for a failed write, so a second row for the same failure would double-count
-   * it. `"refused"` (a gate said no) and `"canonicalize-failed"` are silent there and must be
-   * reported by the caller.
+   * @returns the outcome, because WHO reports differs per cause: `"failed"` means the store write
+   * threw and `saveToStore` already emitted the one `session:save-error` row; the caller must not
+   * report it again. `"refused"` (a gate said no) and `"canonicalize-failed"` are silent there and
+   * must be reported by the caller; `"stale"` is handled by the caller as a superseded restore (no
+   * event, no adoption).
    */
   async saveRestoredMessages(
     session: SessionData,
     uiMessages: UIMessage[],
-    emitEvent?: EmitAgentTelemetryFn
+    emitEvent?: EmitAgentTelemetryFn,
+    options: { isStale?: () => boolean } = {}
   ): Promise<RestoredRepairOutcome> {
-    if (!this.store) return "refused";
+    const catalog = this.catalog;
+    if (!this.store || !catalog) return "refused";
+    const isStale = (): boolean => options.isStale?.() === true;
+    if (isStale()) return "stale";
     try {
-      session.uiMessages = await dehydrateUIMessages(uiMessages, { env: this.store.getEnv() });
+      session.uiMessages = await dehydrateUIMessages(uiMessages, { env: catalog.getEnv() });
     } catch {
       // Canonicalize is best-effort here too: the repaired in-memory form is still what the agent
       // adopts, and the next real save will canonicalize from the same arrays.
       return "canonicalize-failed";
     }
+    if (isStale()) return "stale";
     // Through the write gate, not a direct `store.save`: this used to bypass `closed`, the lost-lock
     // guard and `persistGate`. During a restore that window is exactly when another process may have
     // taken the log over, and appending the repair behind it is the merged-transcript failure the
     // lock exists to prevent. (`readSessionForRestore` still writes the canonical form directly —
     // it runs before adoption, on a transcript the gate does not describe.)
-    const landed = await this.saveToStore(emitEvent, session, "session+uiMessages");
-    // `saveToStore` reports its own write failure; a `false` return here is therefore a REFUSAL
-    // (closed / placeholder / deleted / lost lock / blocked gate), which nobody else reports.
-    return landed ? "written" : "refused";
+    const outcome = await this.saveToStore(emitEvent, session, "session+uiMessages");
+    if (isStale()) return "stale";
+    // Preserve the gate-vs-write distinction: a write failure was already reported by saveToStore,
+    // while a refusal (closed / placeholder / deleted / lost lock / blocked gate) was not.
+    return outcome === "written" ? "written" : outcome === "failed" ? "failed" : "refused";
+  }
+
+  /**
+   * Release the cross-process lock of a restore target that was read but never adopted.
+   *
+   * Attempt-scoped: if a failed-switch recovery has already re-acquired the departure (or another
+   * session), the token/slot no longer matches and this is a no-op — it never disturbs the recovery's
+   * lock. `targetId` narrows cleanup to the attempt this caller owns.
+   */
+  async abandonUnadoptedRestoreTarget(targetId?: string): Promise<void> {
+    const pending = this.pendingRestoreLock;
+    if (!pending) return;
+    if (targetId !== undefined && pending.targetId !== targetId) return;
+    this.pendingRestoreLock = null;
+    await this.sessionLock.abandonFailedReadTarget(pending.previousId, pending.targetId, pending.attempt);
   }
 
   /**
@@ -850,6 +1217,7 @@ export class SessionService {
    * held the previous transcript, and the next save rewrote the target's log with it).
    */
   adoptRestoredSession(restored: RestoredSessionRead, input: SessionAdoptInput): void {
+    if (this.pendingRestoreLock?.targetId === restored.session.id) this.pendingRestoreLock = null;
     // The restore's pre-adoption write pause ends HERE: everything after this commit targets the
     // adopted id and must persist normally (the model correction below, usage, the title).
     // One decrement, not a reset: the pause is nesting-safe and another owner may hold a level.
@@ -874,6 +1242,9 @@ export class SessionService {
     }
     if (session.cost != null) {
       usage.setTotalCostUsd(session.cost);
+    }
+    if (typeof usage.restoreLlmLifetime === "function") {
+      usage.restoreLlmLifetime(session.llmDurationMs, session.llmOutputTokens);
     }
 
     if (todoManager) {

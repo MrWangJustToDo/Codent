@@ -244,8 +244,9 @@ async function buildJobsSection(
  * is simply never looked up — but a second `tasks` attribute would be a field no reader has, i.e. a
  * promise that the notification carries something it does not.
  *
- * `Tool call:` is printed only when it differs from the headline id: a task's id IS its call id, while
- * a command's id is the `jobId` its tool result returned. Naming the call is what lets the model map
+ * `Tool call:` is printed when the unit id differs from the model-facing call id: a task's id is
+ * its unique invocation token while the tool call is the provider id the model issued, and a
+ * command's id is the `jobId` its tool result returned. Naming the call is what lets the model map
  * each unit in a multi-completion block back to the exact tool result that started it.
  */
 export function formatNotifications(items: BackgroundWorkCompletion[]): string {

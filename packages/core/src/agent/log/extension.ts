@@ -58,9 +58,11 @@ interface SharedSinkEntry {
   /**
    * Per-log persist-error reporters. A shared sink must report through the manager that owns a
    * LIVE log, not whichever manager happened to create the sink (that manager's registry may not
-   * contain the failing log, and its diagnostic would be dropped).
+   * contain the failing log, and its diagnostic would be dropped). The group token identifies one
+   * extension/manager: its logs share one sink failure, so they get one report per failure instead
+   * of N identical `session:save-error` events.
    */
-  reporters: Map<AgentLog, (info: LogPersistErrorInfo) => void>;
+  reporters: Map<AgentLog, { group: symbol; report: (info: LogPersistErrorInfo) => void }>;
 }
 
 /**
@@ -157,6 +159,8 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
   // handle here is what would let the two diverge — `dispose()` detached the sink and forgot the
   // seam, and the log then wrote into a dead buffer while its entries were retained by nobody.
   const sinks = new Map<AgentLog, () => void>();
+  /** Workspace key each live binding points at, so same-entry re-attach can keep its ref count. */
+  const bindingKeys = new Map<AgentLog, string>();
   /**
    * One physical sink per log file.
    *
@@ -178,6 +182,8 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
    * same "cannot append" failure. A workspace does not become writable mid-process.
    */
   const unavailableSinks = new Set<string>();
+  /** Identity for this extension instance's persist-error group (one manager owns one group). */
+  const reporterGroup = Symbol("log-extension-reporter-group");
 
   const flushSinksSync = (): void => {
     // Per-log containment: this runs in the process-exit finalizer, and one throwing sink used to
@@ -206,15 +212,20 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
         // (not `set`) keeps an explicit host level winning, as documented on the seam.
         for (const existing of sinks.keys()) existing.applyEnvMinLevel(level);
       }
-      // Re-pointing an already-attached log must release the previous binding first.
-      sinks.get(log)?.();
 
       const key = sinkKey(sinkOptions);
+      // Check the unavailable cache BEFORE resolving/creating anything or releasing an existing
+      // binding: a log bound to a writable workspace must keep that binding if a later attach
+      // names a workspace this process already found unwritable.
       if (unavailableSinks.has(key)) return () => {};
+
       let entry = workspaceSinks.get(key);
+      let createdEntry = false;
       if (!entry) {
         // The owner set is filled below; the callback resolves it lazily so a failure is reported
-        // through a LIVE log rather than whichever log happened to create the sink.
+        // through a LIVE log rather than whichever log happened to create the sink. Always inject
+        // the router, even when the FIRST caller passed no reporter: a later attach from a manager
+        // with `onPersistError` must still receive failures from the shared sink.
         const candidate: SharedSinkEntry = {
           sink: undefined as unknown as LogFileSink,
           refs: 0,
@@ -222,23 +233,34 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
         };
         const created = createJsonlFileSink({
           ...sinkOptions,
-          ...(options.onPersistError
-            ? {
-                onPersistError: (info: LogPersistErrorInfo) => {
-                  // Resolve at failure time: the first attached log may already be detached.
-                  const report = candidate.reporters.values().next().value;
-                  if (report) report(info);
-                  // No live reporter but the sink is still referenced (another manager's logs share
-                  // it and its extension had no reporter): the failure must not go dark entirely.
-                  else console.error(`[agent-log] persist failure (${info.stage}): ${info.error}`);
-                },
+          onPersistError: (info: LogPersistErrorInfo) => {
+            // Resolve at failure time: the first attached log may already be detached. Route once
+            // per owning extension/manager group — a manager with a root + subagent log shares one
+            // sink failure, and notifying every reporter produced N duplicate `session:save-error`
+            // events (and N log rows) for one failed batch.
+            if (candidate.reporters.size === 0) {
+              // No live reporter but the sink is still referenced (another manager's logs share
+              // it and its extension had no reporter): the failure must not go dark entirely.
+              console.error(`[agent-log] persist failure (${info.stage}): ${info.error}`);
+              return;
+            }
+            const notifiedGroups = new Set<symbol>();
+            for (const { group, report } of candidate.reporters.values()) {
+              if (notifiedGroups.has(group)) continue;
+              notifiedGroups.add(group);
+              try {
+                report(info);
+              } catch {
+                // A reporter that throws must not stop the remaining reporters.
               }
-            : {}),
+            }
+          },
         });
         // No sink means the env cannot append (CoreEnv optional capability). Do NOT attach a no-op:
         // it drained the pending buffer into nothing, reported `hasSink()` as true, and left the
         // operator with a healthy-looking session and no log file. Report once and leave the seam
-        // unbound so the entries stay buffered and the destroy-time warning can fire.
+        // unbound (and any previous binding intact) so the entries stay buffered and the destroy-time
+        // warning can fire.
         if (!created) {
           unavailableSinks.add(key);
           // The host reporter resolves the owning agent from the registry, but the FIRST bind
@@ -257,18 +279,34 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
         }
         candidate.sink = created;
         entry = candidate;
-        workspaceSinks.set(key, entry);
+        createdEntry = true;
       }
-      entry.refs += 1;
+
+      // The new sink/entry is guaranteed to exist now, so it is safe to release any previous
+      // binding for this log. A same-key re-attach pre-adds our reference so the old detach cannot
+      // delete the shared entry (and detach the sink) out from under the new binding.
+      const previousDetach = sinks.get(log);
+      const previousKey = bindingKeys.get(log);
+      let includesNewRef = false;
+      if (previousDetach) {
+        if (previousKey === key) {
+          entry.refs += 1;
+          includesNewRef = true;
+        }
+        previousDetach();
+      }
+      if (createdEntry) workspaceSinks.set(key, entry);
+      if (!includesNewRef) entry.refs += 1;
       if (options.onPersistError) {
         const reporter = (info: LogPersistErrorInfo): void => options.onPersistError?.(log, info);
-        entry.reporters.set(log, reporter);
+        entry.reporters.set(log, { group: reporterGroup, report: reporter });
       }
       const shared = entry;
 
       const detach = (): void => {
         if (sinks.get(log) !== detach) return; // superseded — nothing of ours to release
         sinks.delete(log);
+        bindingKeys.delete(log);
         shared.reporters.delete(log);
         log.detachSink(shared.sink.handleEntry);
         shared.refs -= 1;
@@ -280,6 +318,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
         }
       };
       sinks.set(log, detach);
+      bindingKeys.set(log, key);
       log.attachSink(shared.sink);
       return detach;
     },

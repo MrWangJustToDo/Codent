@@ -48,7 +48,10 @@ export const MODE_IDS: AgentMode[] = ["normal", "auto", "plan"];
 export const THOUGHT_LEVEL_DEFAULT = "off";
 export const MODE_META: Record<AgentMode, { name: string; description: string }> = {
   normal: { name: "Normal", description: "Ask before risky actions" },
-  auto: { name: "Auto", description: "Skip tool approvals (YOLO)" },
+  auto: {
+    name: "Auto",
+    description: "Skip routine approvals (sensitive paths, delete, overwrite still ask)",
+  },
   plan: { name: "Plan", description: "Explore read-only, then build a plan" },
 };
 

@@ -4,7 +4,8 @@
  * The helpers (`getSessionPersistInput`, `restoreManagedSession`, `saveSessionUIMessages`) live in
  * `agent/session/`; this hub owns the callbacks they need from the owning agent. It is a port hub:
  * the manager-side collaborators are type-only so the domain layer can depend on this file without
- * an `agent → managers` edge.
+ * an `agent → managers` edge. One of the five `runtime-types` port modules allowed to name
+ * `managers/` (enforced by `validate-layer-boundaries`).
  */
 
 import type { ModeCoordinator } from "../agent/mode/mode-coordinator.js";
@@ -25,6 +26,24 @@ import type { UsageTracker } from "../managers/telemetry/usage-tracker.js";
 import type { TextAdapterConfig } from "../models/adapter/adapter-factory.js";
 import type { ModelInfo, ModelStyle, ReasoningEffort } from "../models/types.js";
 import type { UIMessage, UIMessage as TanStackUIMessage } from "@tanstack/ai";
+
+/** Explicit reasons a write may bypass the "switch in flight" gate (never the epoch currency check). */
+export type SessionPersistAllowance = "session-switch" | "session-restore";
+
+/** Dispatch-time options for one `SessionService.persistSession` request. */
+export interface SessionPersistDispatchOptions {
+  coalesceUiMessages?: boolean;
+  /**
+   * Explicit reason whitelist for a write that legitimately lands while a switch is in flight:
+   * the leaving transcript's final flush (`session-switch`) and the restore's own post-adoption
+   * state writes (`session-restore`). Normal writes omit it and are refused while unstable.
+   */
+  allowDuringSwitch?: SessionPersistAllowance;
+  /** Session id captured at dispatch (required for thunk inputs to guard against a switch). */
+  sessionId?: string;
+  /** Epoch captured at dispatch, so a lazily-resolved thunk cannot borrow the target's epoch. */
+  epoch?: Epoch;
+}
 
 export interface SessionPersistInput {
   usage: UsageTracker;
@@ -86,6 +105,13 @@ export interface RestoredTaskSettlement {
   /** The exact value the settle wrote into the part (see `SubagentRuns` ledger). */
   output: unknown;
   display?: ToolDisplayPayload;
+  /**
+   * 0-based occurrence of the `task` tool-call part this row belongs to.
+   *
+   * Provider tool-call ids are reused, so a bare id can match several parts in one restored
+   * transcript; the occurrence keeps a settled older invocation from overwriting a newer part.
+   */
+  partOccurrence?: number;
 }
 
 export interface SessionHost {
@@ -140,7 +166,7 @@ export interface SessionHost {
    *
    * Optional for structural hosts; absent ⇒ the cancel marker is written (the previous behaviour).
    */
-  getSettledBackgroundTasks?: (sessionId: string) => ReadonlyMap<string, RestoredTaskSettlement>;
+  getSettledBackgroundTasks?: (sessionId: string) => ReadonlyMap<string, readonly RestoredTaskSettlement[]>;
   resolveTextAdapter?: () => Promise<TextAdapterConfig | null>;
   emitEvent: EmitAgentTelemetryFn;
   /** Update the agent's display name (broadcast via the state channel). */
@@ -148,7 +174,7 @@ export interface SessionHost {
   /** Re-emit the L1 state snapshot (after swapping the on-disk session id). */
   refreshState?: () => void;
   /** Persist current state only (no transcript) — used when a restore corrects the model. */
-  persistSession?: () => void;
+  persistSession?: (options?: { allowDuringSwitch?: SessionPersistAllowance }) => void;
   /** Adopt the model a resumed session was saved with (no-op under remote-provider). */
   applyPersistedModel?: (next: { model: string; modelStyle?: ModelStyle }) => AppliedPersistedModel;
   /** Re-resolve capabilities / context window / pricing for the configured model. */

@@ -20,6 +20,7 @@ export { shouldSuppressMessagesSnapshot } from "../agent/stream/suppress-message
 export { PendingMessageQueue } from "../agent/queue/pending-message-queue.js";
 export { SessionStore } from "../agent/persistence/session-store.js";
 export { autoCompact } from "../agent/compaction/auto-compact.js";
+export { findCutPointByBudget } from "../agent/compaction/cut-point.js";
 export { applyCompactionResult, findOrphanedToolCut } from "../agent/compaction/apply-compaction-result.js";
 export {
   boundedMergeInput,
@@ -32,9 +33,9 @@ export { CONTEXT_OVERFLOW_CODES, isPromptTooLongError, reactiveCompact } from ".
 export {
   attachRunErrorCode,
   attachRunErrorRetryAfterMs,
-  extractRunErrorMessage,
   throwOnRunError,
 } from "../agent/stream/stream-errors.js";
+export { extractRunErrorMessage } from "../agent/stream/run-error-message.js";
 export { AgentConfigSchema } from "../managers/agent-config.js";
 export { DEFAULT_AGENT_MAX_ITERATIONS, MAX_AGENT_ITERATIONS } from "../runtime-types/agent-limits.js";
 export { mergeModelsConfigToolConfig, websearchToolConfigFromEnv } from "../agent/tools/tool-config.js";
@@ -153,7 +154,6 @@ export {
   COMPACTION_PROMPT,
   COMPACTION_SYSTEM_PROMPT,
   deriveKeepRecentTokens,
-  findCutPointByBudget,
   createCompactionSummaryUIMessage,
   createCompactionConfig,
   findLatestSummaryIndex,

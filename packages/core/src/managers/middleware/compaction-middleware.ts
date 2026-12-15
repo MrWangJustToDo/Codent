@@ -22,8 +22,6 @@ import type { AgentUIChannel } from "../../agent/ui/ui-channel.js";
 import type { ResolvedCoreEnv } from "../../env";
 import type { AgentManager, EmitAgentTelemetryFn, UsageTracker } from "../../runtime-types";
 
-export { projectWireFromChannel, type WireProjectionSource } from "../../agent/compaction/wire-projection.js";
-
 export interface CompactionMiddlewareDeps {
   agentId: string;
   manager: AgentManager;

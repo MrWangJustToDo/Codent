@@ -84,12 +84,26 @@ assert.equal(AGENT_EVENT_META["subagent:error"]?.channel, "lifecycle");
   service.setStore(
     {
       create: () => ({ id: "ses_test", name: "New Session", usage: {}, cost: 0, contextTokens: 0, uiMessages: [] }),
+      branchFrom: (source) => ({ ...source, id: "ses_test_branch" }),
       // No file is ever written by this fake, so the session is "not on disk" — the
       // persist guard treats a content-less session with no file as nothing to write.
-      exists: async () => false,
       save: async (data) => {
         saved.push(data);
       },
+      load: async () => null,
+      list: async () => [],
+      getLatest: async () => null,
+      getLatestEmpty: async () => null,
+      reserveSession: async () => {},
+      releaseReservation: async () => {},
+      exists: async () => false,
+      isDeleted: () => false,
+      assertUnlocked: async () => {},
+      delete: async () => false,
+      markDeleting: () => {},
+      unmarkDeleting: () => {},
+      clearCache: () => {},
+      getEnv: () => ({ rootPath: "/tmp/opencode/l1-display", path: { join: (...parts) => parts.join("/") } }),
     },
     { modelStyle: "openai", model: "m" }
   );

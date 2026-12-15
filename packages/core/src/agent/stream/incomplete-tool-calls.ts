@@ -16,10 +16,15 @@ import { TOOL_CANCELLED_MESSAGE } from "../../runtime-types/abort.js";
 import { TRUNCATED_TOOL_CALL_MESSAGE } from "../../runtime-types/tool-truncation.js";
 import { tryParseToolArguments } from "../../utils/parse-tool-arguments.js";
 import { BUILTIN_TOOL_NAMES, isClientToolName, type ClientToolClassifier } from "../tools/catalog/tool-names.js";
+import {
+  upsertPairedResult,
+  type PatchableToolCallPart,
+  type PatchableToolResultPart,
+} from "../ui/duplicate-tool-calls.js";
 
 import { isSettledToolCallPart, isToolCallPart } from "./message-parts.js";
 
-import type { ToolCallPart, ToolResultPart, UIMessage } from "@tanstack/ai";
+import type { ToolCallPart, UIMessage } from "@tanstack/ai";
 
 /**
  * Why an approval was denied when the run ended for a reason the user did not choose.
@@ -263,41 +268,39 @@ function applyToolCallCancellation(
       // cancelled call was indistinguishable from a tool that failed mid-flight, so
       // `getInlineSummary` could not tell the user the run was cut short.
       const display = options.displayFor?.(part);
+      // The MODEL wire is built from the paired `tool-result`'s content, not from the call part's
+      // output (TanStack copies it verbatim into the `role: "tool"` message). A background command /
+      // task wrote its `running` handle through `addToolResult`, so that result already exists — and
+      // rewriting only the call part left the resumed session telling the model the job is still
+      // running forever. Replace the content when it is there, insert it when it is not.
+      //
+      // The pairing is occurrence-scoped: a message can hold two calls sharing one provider id, so
+      // the first result with that id may belong to the OTHER call. `upsertPairedResult` locates
+      // this call's own result (or inserts directly after its call), leaving sibling occurrences
+      // untouched. Pair BEFORE marking the call settled so its `output` still distinguishes it.
+      const resultIndex = upsertPairedResult(
+        parts as unknown as PatchableToolCallPart[],
+        part.id,
+        i,
+        (existing: PatchableToolResultPart | undefined) =>
+          ({
+            type: "tool-result",
+            toolCallId: part.id,
+            content: JSON.stringify(synthetic),
+            state: "complete",
+            // `outcome` / `error` described the result being replaced — keeping either would make the
+            // wire read "cancelled" while carrying a settled content, or vice versa.
+            ...(existing?.name !== undefined ? { name: existing.name } : {}),
+            ...(existing?.id !== undefined ? { id: existing.id } : {}),
+          }) as unknown as PatchableToolCallPart
+      );
       parts[i] = {
         ...part,
         state: options.state,
         output: synthetic,
         ...(display !== undefined ? { display } : options.clearDisplay ? { display: undefined } : {}),
       };
-
-      // The MODEL wire is built from the paired `tool-result`'s content, not from the call part's
-      // output (TanStack copies it verbatim into the `role: "tool"` message). A background command /
-      // task wrote its `running` handle through `addToolResult`, so that result already exists — and
-      // rewriting only the call part left the resumed session telling the model the job is still
-      // running forever. Replace the content when it is there, insert it when it is not.
-      const resultIndex = parts.findIndex((p) => p.type === "tool-result" && p.toolCallId === part.id);
-      if (resultIndex >= 0) {
-        const existing = parts[resultIndex] as ToolResultPart;
-        parts[resultIndex] = {
-          type: "tool-result",
-          toolCallId: part.id,
-          content: JSON.stringify(synthetic),
-          state: "complete",
-          // `outcome` / `error` described the result being replaced — keeping either would make the
-          // wire read "cancelled" while carrying a settled content, or vice versa.
-          ...(existing.name !== undefined ? { name: existing.name } : {}),
-          ...(existing.id !== undefined ? { id: existing.id } : {}),
-        };
-      } else {
-        const result: ToolResultPart = {
-          type: "tool-result",
-          toolCallId: part.id,
-          content: JSON.stringify(synthetic),
-          state: "complete",
-        };
-        parts.splice(i + 1, 0, result);
-        i += 1;
-      }
+      if (resultIndex === i + 1) i += 1;
     }
 
     if (!partsChanged) return uiMessage;

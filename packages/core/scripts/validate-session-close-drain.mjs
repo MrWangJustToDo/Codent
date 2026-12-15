@@ -24,14 +24,26 @@ const saved = [];
 
 const store = {
   create: () => ({ id: "ses_close", name: "test", uiMessages: [], model: "m", modelStyle: "openai" }),
-  exists: async () => true,
+  branchFrom: (source) => ({ ...source, id: "ses_close_branch" }),
   save: async (data) => {
     saveStarted();
     await saveGate;
     saved.push(data.id);
     return true;
   },
+  load: async () => null,
+  list: async () => [],
+  getLatest: async () => null,
+  getLatestEmpty: async () => null,
+  reserveSession: async () => {},
+  releaseReservation: async () => {},
+  exists: async () => true,
   isDeleted: () => false,
+  assertUnlocked: async () => {},
+  delete: async () => false,
+  markDeleting: () => {},
+  unmarkDeleting: () => {},
+  clearCache: () => {},
   getEnv: () => ({ rootPath: "/tmp/opencode/session-close", path: { join: (...parts) => parts.join("/") } }),
 };
 

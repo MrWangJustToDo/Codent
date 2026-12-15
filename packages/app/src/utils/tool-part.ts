@@ -1,9 +1,13 @@
 /**
  * Thin re-exports of the core-owned tool-part helpers, plus the app's own presentation predicates.
  *
- * The implementation moved to `@codent/core` (`agent/tools/presentation/state.ts` for the UI
- * predicates, `utils/parse-tool-arguments.ts` for `parseToolInput`) so hosts that render
- * off-process share exactly one implementation; this module keeps the app's public surface stable.
+ * The shared implementation lives in `@codent/core`, so hosts that render off-process cannot
+ * disagree about tool parts:
+ * - `agent/stream/message-parts.ts` — `isToolCallPart`
+ * - `agent/tools/presentation/state.ts` — UI-state predicates (`getUiToolState`, `isCancelledToolCall`, …)
+ * - `utils/parse-tool-arguments.ts` — `parseToolInput`
+ *
+ * This module keeps the app's import surface stable.
  */
 
 import type { UiToolState } from "@codent/core";

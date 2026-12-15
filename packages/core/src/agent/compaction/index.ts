@@ -108,11 +108,9 @@ export {
   boundedMergeInput,
   truncateMergeInput,
   truncatedSummaryNote,
-  findCutPointByBudget,
-  extractExistingSummary,
-  type BudgetedCutPointResult,
   type SummarizeOptions,
 } from "./auto-compact.js";
+export { findCutPointByBudget, extractExistingSummary, type BudgetedCutPointResult } from "./cut-point.js";
 export {
   buildSegmentedConversationText,
   serializeConversation,

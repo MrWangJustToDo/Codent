@@ -23,6 +23,7 @@ import { basename, dirname, extname, isAbsolute, join, normalize, parse, resolve
 import {
   createMemoryExtension,
   findRelevantMemories,
+  formatRelevantMemories,
   MemoryManager,
   MemoryService,
   registerCoreEnv,
@@ -322,6 +323,69 @@ function parseStored(raw) {
   );
 
   console.log("✓ memory_write: clamp reported in the result and in the model-facing text");
+}
+
+// ============================================================================
+// 6. Prompt-injection budgets are measured AFTER XML escaping
+// ============================================================================
+// `&` expands to `&amp;` (5 bytes) and `<` to `&lt;` (4), so budgeting the raw body let a tiny
+// body inject 4-5x the per-file/session limit. Both caps now bound the final rendered text and the
+// cut never splits an entity.
+{
+  const root = await newRoot("codent-memory-xml-budget-");
+  const manager = new MemoryManager({ rootPath: root });
+  await manager.initialize();
+
+  await manager.writeMemory("amp-note", "reference", "amp note query", "&".repeat(1200));
+  await manager.writeMemory("lt-note", "reference", "markup note query", "<".repeat(1200));
+  await manager.writeMemory("mix-a", "reference", "mix note a", "&<".repeat(300));
+  await manager.writeMemory("mix-b", "reference", "mix note b", "&<".repeat(300));
+
+  // Per-file cap measured on the final escaped `<memory>` block (envelope included) and no split entity.
+  const perFile = await findRelevantMemories("amp", manager, null, new Set(), {
+    maxBytesPerFile: 300,
+    maxSessionBytes: 10_000,
+  });
+  assert.equal(perFile.length, 1, "the amp-note is selected");
+  const perFileRendered = formatRelevantMemories(perFile);
+  const perFileBlock = /<memory[\s\S]*?<\/memory>/.exec(perFileRendered)?.[0] ?? "";
+  assert.ok(perFileBlock, "the rendered memory block exists");
+  assert.ok(bytes(perFileBlock) <= 300, `per-file budget bounds the escaped block (${bytes(perFileBlock)} <= 300)`);
+  assert.ok(perFileBlock.includes("&amp;"), "the body was XML-escaped before budgeting");
+  assert.match(perFileBlock, /\[truncated: exceeded byte limit\]/, "the byte cut is reported");
+  assert.doesNotMatch(perFileRendered, /&(?!amp;|lt;|gt;|quot;|apos;)/, "no entity is cut in half");
+
+  const ltFile = await findRelevantMemories("markup", manager, null, new Set(), {
+    maxBytesPerFile: 300,
+    maxSessionBytes: 10_000,
+  });
+  const ltRendered = formatRelevantMemories(ltFile);
+  assert.ok(
+    bytes(/<memory[\s\S]*?<\/memory>/.exec(ltRendered)?.[0] ?? "") <= 300,
+    "`<`-heavy content also stays inside the per-file cap after escaping"
+  );
+  assert.ok(ltRendered.includes("&lt;"), "`<` is escaped to &lt;");
+  assert.doesNotMatch(ltRendered, /&lt?\b(?![;])|&(?!amp;|lt;|gt;|quot;|apos;)/, "&lt; entities are whole");
+
+  // Session cap measured on the actual injected `<relevant_memories>` section (envelope + blocks).
+  const sessionCapped = await findRelevantMemories("mix", manager, null, new Set(), {
+    maxBytesPerFile: 400,
+    maxSessionBytes: 650,
+  });
+  assert.equal(sessionCapped.length, 1, "only one escaped block fits the session budget");
+  const sessionRendered = formatRelevantMemories(sessionCapped);
+  assert.ok(
+    bytes(sessionRendered) <= 650,
+    `session budget bounds the final injected bytes (${bytes(sessionRendered)} <= 650)`
+  );
+  assert.ok(sessionRendered.includes("&amp;&lt;"), "escaped content is what was counted");
+
+  const sessionRoomy = await findRelevantMemories("mix", manager, null, new Set(), {
+    maxBytesPerFile: 400,
+    maxSessionBytes: 5_000,
+  });
+  assert.equal(sessionRoomy.length, 2, "with enough budget both memories are injected");
+  assert.ok(bytes(formatRelevantMemories(sessionRoomy)) <= 5_000);
 }
 
 console.log("\nMemory boundaries validated.");

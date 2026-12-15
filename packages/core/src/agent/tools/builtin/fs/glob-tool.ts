@@ -18,6 +18,7 @@ import {
   isCommandNotFound,
   quoteForShell,
   resolveSearchPath,
+  searchProcessFailure,
 } from "./search/search-command.js";
 import {
   activeExcludeDirs,
@@ -249,9 +250,8 @@ async function runGlobSearch(
         signal: options.signal,
       });
       if (result.missing) continue;
-      if (result.killed && !result.truncated && result.stdout.length === 0) {
-        throw new ExecutionError("timeout", `${binary} was killed before it produced a complete result`);
-      }
+      const processError = searchProcessFailure(binary, result, options.signal);
+      if (processError) throw processError;
       // fd exits 1 for a clean no-match, but a malformed glob also exits non-zero with
       // a diagnostic and no stdout. Treat any such diagnostic-bearing result as "this
       // candidate cannot answer" and let find try the same pattern instead of returning
@@ -269,9 +269,8 @@ async function runGlobSearch(
           signal: options.signal,
         });
         if (!gitResult.missing) {
-          if (gitResult.killed && !gitResult.truncated && gitResult.stdout.length === 0) {
-            throw new ExecutionError("timeout", "git ls-files was killed before it produced a complete result");
-          }
+          const processError = searchProcessFailure("git ls-files", gitResult, options.signal);
+          if (processError) throw processError;
           if (gitResult.code !== 0 && gitResult.stdout.length === 0) {
             throw new ExecutionError(
               "unknown",
@@ -295,9 +294,8 @@ async function runGlobSearch(
       // "no candidates" is still a better answer than crashing the tool.
       return "";
     }
-    if (findResult.killed && !findResult.truncated && findResult.stdout.length === 0) {
-      throw new ExecutionError("timeout", "find was killed before it produced a complete result");
-    }
+    const findProcessError = searchProcessFailure("find", findResult, options.signal);
+    if (findProcessError) throw findProcessError;
     // `find` uses 0 even for no matches. A non-zero status with no stdout is a real
     // failure (missing path, unreadable root, bad predicate), not an empty result.
     if (findResult.code !== 0 && findResult.stdout.length === 0) {

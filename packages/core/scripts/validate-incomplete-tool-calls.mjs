@@ -468,6 +468,107 @@ assert.equal(settleInterruptedToolCalls(restoredMessages), restoredMessages, "a 
   assert.equal(describeToolCallBatch([{ id: "b4", role: "assistant", parts: repeat }]).messageId, "b4");
 }
 
+// Duplicate provider tool-call ids in one assistant message: each call occurrence settles its OWN
+// paired tool-result, whether the sibling already has a result or is itself missing one.
+{
+  const id = "call_duplicate";
+  const settledMessages = [
+    {
+      id: "dup-settled",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-call",
+          id,
+          name: "read_file",
+          arguments: "{}",
+          state: "complete",
+          output: { tag: "first" },
+        },
+        { type: "tool-result", toolCallId: id, content: '{"tag":"first"}', state: "complete" },
+        {
+          type: "tool-call",
+          id,
+          name: "read_file",
+          arguments: "{}",
+          state: "input-complete",
+        },
+      ],
+    },
+  ];
+  const repaired = settleInterruptedToolCalls(settledMessages);
+  const repairedParts = repaired[0].parts;
+  const repairedCalls = repairedParts.filter((part) => part.type === "tool-call" && part.id === id);
+  const repairedResults = repairedParts.filter((part) => part.type === "tool-result" && part.toolCallId === id);
+  assert.equal(repairedCalls[0].output?.tag, "first", "the already-settled older call keeps its output");
+  assert.equal(repairedResults.length, 2, "the missing occurrence inserts its own result next to its call");
+  assert.match(String(repairedResults[0].content), /first/, "the older result is not overwritten");
+  assert.match(
+    String(repairedResults[1].content),
+    /interrupted|Session restored/i,
+    "the new result carries the interrupted marker"
+  );
+  assert.equal(repairedCalls[1].output?.error, INTERRUPTED_RUN_MESSAGE, "the second call gets its own settled output");
+
+  // Newer occurrence already settled (result after it), older occurrence has no result: cancelling
+  // the older one must NOT find/overwrite the newer result via `findIndex`.
+  const newerSettled = [
+    {
+      id: "dup-newer",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-call",
+          id,
+          name: "read_file",
+          arguments: "{}",
+          state: "input-complete",
+        },
+        {
+          type: "tool-call",
+          id,
+          name: "read_file",
+          arguments: "{}",
+          state: "complete",
+          output: { tag: "newer-done" },
+        },
+        { type: "tool-result", toolCallId: id, content: '{"tag":"newer-done"}', state: "complete" },
+      ],
+    },
+  ];
+  const fixed = settleInterruptedToolCalls(newerSettled);
+  const fixedParts = fixed[0].parts;
+  const fixedCalls = fixedParts.filter((part) => part.type === "tool-call" && part.id === id);
+  const fixedResults = fixedParts.filter((part) => part.type === "tool-result" && part.toolCallId === id);
+  assert.equal(fixedResults.length, 2, "cancelling the older call inserts a second result");
+  assert.match(String(fixedResults[0].content), /Session restored/i, "result 0 belongs to the older call");
+  assert.match(String(fixedResults[1].content), /newer-done/, "the newer occurrence's result is untouched");
+  assert.equal(fixedCalls[0].output?.error, INTERRUPTED_RUN_MESSAGE);
+  assert.equal(fixedCalls[1].output?.tag, "newer-done", "the newer call's output is untouched");
+
+  // Both occurrences cancel from no results: each gets its own result, in call order.
+  const bothMissing = [
+    {
+      id: "dup-both",
+      role: "assistant",
+      parts: [
+        { type: "tool-call", id, name: "read_file", arguments: "{}", state: "input-complete" },
+        { type: "tool-call", id, name: "read_file", arguments: "{}", state: "input-complete" },
+      ],
+    },
+  ];
+  const both = settleInterruptedToolCalls(bothMissing);
+  const bothCalls = both[0].parts.filter((part) => part.type === "tool-call" && part.id === id);
+  const bothResults = both[0].parts.filter((part) => part.type === "tool-result" && part.toolCallId === id);
+  assert.equal(bothCalls.length, 2);
+  assert.equal(bothResults.length, 2, "both missing occurrences insert paired results");
+  for (const [index, result] of bothResults.entries()) {
+    assert.match(String(result.content), /Session restored/i, `result ${index} carries the settle marker`);
+  }
+  assert.equal(bothCalls[0].output?.error, INTERRUPTED_RUN_MESSAGE);
+  assert.equal(bothCalls[1].output?.error, INTERRUPTED_RUN_MESSAGE);
+}
+
 function normalCallPlaceholder() {
   return {
     type: "tool-call",

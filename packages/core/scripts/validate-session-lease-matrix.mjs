@@ -151,6 +151,7 @@ function activeLease(sessionId, options = {}) {
   const conflicting = new SessionLease("agent-2", {
     acquire: () => false,
     release: () => {},
+    releaseReservation: () => {},
   });
   conflicting.claim("ses_a");
   assert.equal(conflicting.getState(), "unclaimed", "a refused claim does not claim");

@@ -562,7 +562,13 @@ export class CompactionController {
       return;
     }
     // Auto/reactive continue the run they interrupted; a manual compaction that replaced another
-    // compaction likewise returns to "work is in flight".
+    // compaction likewise returns to "work is in flight". Preserve a fault outcome that landed
+    // while the lease owned the run: legacy hosts with no transition still have an agent state, and
+    // writing `running` over `error`/`aborted` erased the real verdict.
+    if (state && isFaultOutcome(state.outcome)) {
+      this.deps.setStatus(state.outcome === "error" ? "error" : "aborted", "compaction-end");
+      return;
+    }
     this.deps.setStatus("running", "compaction-end");
   }
 }

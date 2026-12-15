@@ -106,6 +106,7 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
       );
     }
     const job = registry.create(command, toolCallId);
+    registry.claimUnownedJobs();
     let handleKill: (() => Promise<void>) | undefined;
 
     try {
@@ -117,6 +118,9 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
         onExit: (exitCode) => registry.markExited(job.id, exitCode),
       });
       handleKill = handle.kill;
+      // The session id may have become available while startCommand awaited; claim before checking
+      // visibility or the new owner would hide (and mis-diagnose as cancelled) a live job.
+      registry.claimUnownedJobs();
       if (this.closing || registry.get(job.id) === undefined) {
         // The session was reset/destroyed while startCommand was awaiting. The
         // registry has already forgotten the job, so setKill would be a no-op and
@@ -162,14 +166,23 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
     };
   }
 
-  /** Non-creating read: a status snapshot must not mint a registry before any job exists. */
+  /**
+   * Non-creating read: a status snapshot must not mint a registry before any job exists.
+   * The registry applies the current owner-session filter, so a session switch / adoption cannot
+   * surface the previous conversation's background jobs in this session's snapshot.
+   */
   list(): SessionJobSummary[] {
-    return this.registryInstance?.list() ?? [];
+    const registry = this.registryInstance;
+    if (!registry) return [];
+    registry.claimUnownedJobs();
+    return registry.list();
   }
 
   /** Restore this session's durable job records once. */
   async ready(): Promise<void> {
-    await this.registry().ready();
+    const registry = this.registry();
+    await registry.ready();
+    registry.claimUnownedJobs();
   }
 
   /**
@@ -196,6 +209,7 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
    * `BackgroundWorkCompletion`, and this is the only place the two meet.
    */
   async pending(): Promise<BackgroundWorkCompletion[]> {
+    await this.ready();
     const completed = await this.registry().collectCompleted({ markNotified: false });
     return completed.map((job) => ({
       id: job.id,
@@ -212,6 +226,7 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
 
   /** Mark completions delivered after their synthetic message is persisted. */
   async markDelivered(completions: readonly BackgroundWorkCompletion[]): Promise<void> {
+    await this.ready();
     await this.registry().markNotified(completions.map((completion) => completion.id));
   }
 

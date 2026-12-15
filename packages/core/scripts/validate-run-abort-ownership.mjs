@@ -27,6 +27,7 @@ import {
 } from "../dist/dev.mjs";
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ---------------------------------------------------------------------------
 // 1. RunToken lifecycle
@@ -209,7 +210,7 @@ function createManaged(id) {
 // nothing else would stop those subagents.
 {
   /** A real agent with a chat controller, a seeded pre-fork, and its emitted discards captured. */
-  const abandonedRun = () => {
+  const abandonedRun = async () => {
     const managed = createManaged("prefork-parent");
     managed.initChat({ getAgent: () => undefined, on: () => {} }, []);
     const reported = [];
@@ -225,9 +226,12 @@ function createManaged(id) {
         cancelled += 1;
         controller.abort("discarded");
       },
-      () => new Promise(() => {})
+      (seat) => {
+        seat.recordSpawn("subagent-paused");
+        return new Promise(() => {});
+      }
     );
-    coordinator.recordSpawn("call-paused", "subagent-paused");
+    await sleep(0);
     // What a real pre-fork does at admission (see `task-prefork-middleware`): the run's controller
     // must be able to stop it whether or not the discard runs.
     managed.addPendingAbortController(controller);
@@ -253,7 +257,7 @@ function createManaged(id) {
     ["ManagedAgent.discardPreforkRuns() at turn end", (s) => s.managed.discardPreforkRuns("run-finish"), "run-finish"],
   ];
   for (const [label, act, cause] of seats) {
-    const seat = abandonedRun();
+    const seat = await abandonedRun();
     assert.equal(seat.size(), 1, `${label}: the eager run starts registered`);
     act(seat);
     assert.equal(seat.size(), 0, `${label}: the registered pre-fork is reclaimed`);

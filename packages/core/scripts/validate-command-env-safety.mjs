@@ -91,6 +91,7 @@ registerCoreEnv({
       const st = await fs.promises.stat(p);
       return { isDirectory: st.isDirectory(), isFile: st.isFile(), size: st.size, mtime: st.mtime };
     },
+    realpath: async (p) => p,
   },
   runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0, durationMs: 0 }),
   exec: async () => ({ stdout: "", stderr: "", code: 0 }),

@@ -1,11 +1,11 @@
 import { createLogExtension, type LogExtension } from "../agent/log/extension.js";
 import { SessionOwnership, sharedSessionOwnership } from "../agent/session/session-ownership.js";
+import { getDefaultSkillDirs } from "../agent/skills/skill-dirs.js";
 import { assertSubagentRunnableTools } from "../agent/subagent/subagent-tool-sets.js";
-import { getEnv, type ResolvedCoreEnv } from "../env";
-import { AGENT_DATA_DIR } from "../utils/workspace-paths.js";
 
 import { AgentEventBusScope } from "./agent-event-bus-scope.js";
 import { buildManagedAgent } from "./agent-factory.js";
+import { disposeRetainedAgentLogs } from "./agent-log-binding.js";
 import { AgentRegistry } from "./agent-registry.js";
 import { LifecycleCoordinator } from "./lifecycle-coordinator.js";
 import { runManagedAgentStream, type RunAgentStreamInput } from "./run-agent.js";
@@ -14,7 +14,7 @@ import { emitSessionBootstrapEvents } from "./session-bootstrap-events.js";
 import type { ManagedAgent, ManagedAgentConfig } from "./managed-agent.js";
 import type { AgentEventListener, AgentEventBus, AgentEventType } from "../agent/agent-event-bus";
 import type { AgentLog } from "../agent/agent-log/agent-log.js";
-import type { SkillDirectory } from "../agent/skills/skill-registry.js";
+import type { AgentLogDropInfo } from "../agent/agent-log/types.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import type { StreamChunk } from "@tanstack/ai";
 
@@ -32,9 +32,6 @@ export type { RunAgentStreamInput } from "./run-agent.js";
 // Types & Schemas
 // ============================================================================
 
-/** Environment variable for additional skill directories (comma-separated paths) */
-export const SKILL_DIRS_ENV_VAR = "AGENT_SKILL_DIRS";
-
 /**
  * Upper bound on the "wait for an in-flight build" step of `dispose()`.
  *
@@ -43,43 +40,6 @@ export const SKILL_DIRS_ENV_VAR = "AGENT_SKILL_DIRS";
  * therefore process exit — into a permanent hang.
  */
 const BUILD_WAIT_TIMEOUT_MS = 60_000;
-
-/**
- * Default skill directories to load, tagged with the source they are attributed to.
- *
- * Load order (first loaded wins for duplicate skill names):
- * 1. Environment variable paths (AGENT_SKILL_DIRS, comma-separated) — `user`
- * 2. User home directory: ~/.agents/skills — `user`
- * 3. Current project directory: .agents/skills — `project`
- *
- * Built-ins are registered **after** these (see `agent-factory.ts`), so they have the
- * lowest priority and a same-named user/project skill always wins.
- *
- * @returns Array of tagged skill directories (absolute or relative)
- */
-export async function getDefaultSkillDirs(env?: ResolvedCoreEnv): Promise<SkillDirectory[]> {
-  const e = env ?? getEnv();
-  const dirs: SkillDirectory[] = [];
-
-  const runEnv = await e.getEnv();
-
-  const envDirs = runEnv[SKILL_DIRS_ENV_VAR];
-  if (envDirs) {
-    const parsedDirs = envDirs
-      .split(",")
-      .map((d) => d.trim())
-      .filter((d) => d.length > 0);
-    dirs.push(...parsedDirs.map((path) => ({ path, source: "user" as const })));
-  }
-
-  const userSkillDir = e.path.join(await e.homedir(), AGENT_DATA_DIR, "skills");
-
-  dirs.push({ path: userSkillDir, source: "user" });
-
-  dirs.push({ path: `${AGENT_DATA_DIR}/skills`, source: "project" });
-
-  return dirs;
-}
 
 // ============================================================================
 // AgentManager Class
@@ -361,23 +321,11 @@ export class AgentManager {
     };
     await stage(() => this.lifecycle.reset());
     await stage(() => this.lifecycle.settleTeardowns());
-    await stage(async () => {
-      // A build that exceeded `BUILD_WAIT_TIMEOUT_MS` still holds its construction log here. The
-      // next stage detaches every shared sink, and `constructionLogs.clear()` would then drop the
-      // buffered bootstrap diagnostics with no record — exactly the entries the pending buffer
-      // exists for. Flush first; best-effort, like every other teardown write.
-      //
-      // `teardownLogs` is included for the same reason: `settleTeardowns` is BOUNDED, so a step that
-      // timed out may still be finishing and its last rows are the ones explaining the shutdown.
-      for (const log of [...this.constructionLogs.values(), ...this.teardownLogs.values()]) {
-        try {
-          log.flushSync();
-          await log.flush();
-        } catch {
-          // Non-fatal: keep flushing the remaining logs.
-        }
-      }
-    });
+    await stage(() =>
+      disposeRetainedAgentLogs([...this.constructionLogs.values(), ...this.teardownLogs.values()], {
+        onEntriesDropped: (log, info) => this.reportLogDrop(log, info),
+      })
+    );
     await stage(() => this.logExtension.dispose());
     await stage(() => this.busScope.dispose());
     if (firstError !== undefined) throw firstError;
@@ -493,6 +441,33 @@ export class AgentManager {
     return undefined;
   }
 
+  /**
+   * Report a retained log's never-bound pending buffer through the owning agent's session channel
+   * (or the root bus with the retained envelope identity when the agent is not registered).
+   *
+   * `disposeRetainedAgentLogs` covers construction/teardown leftovers that no `ManagedAgent` will
+   * flush itself; without this the bootstrap diagnostics explaining a failed/hung build were only
+   * a console warning a headless ACP/remote host never reads.
+   */
+  private reportLogDrop(log: AgentLog, info: AgentLogDropInfo): void {
+    const error =
+      `dropped ${info.count} buffered log entr${info.count === 1 ? "y" : "ies"} (no sink bound)` +
+      (info.capDropped ? ` (+${info.capDropped} cap-overflowed)` : "");
+    const owner = this.agents.all().find((candidate) => candidate.log === log);
+    if (owner) {
+      owner.emitEvent("session:save-error", { target: "agent log", error });
+      return;
+    }
+    const agentId = this.agentIdForLog(log);
+    if (!agentId) return;
+    const sessionId = this.retainedMeta.get(agentId)?.sessionId;
+    this.busScope.root.emit(
+      "session:save-error",
+      { target: "agent log", error },
+      { agentId, ...(sessionId ? { sessionId } : {}) }
+    );
+  }
+
   // ============================================================================
   // Agent Lifecycle
   // ============================================================================
@@ -507,7 +482,7 @@ export class AgentManager {
     config: ManagedAgentConfig,
     parentId?: string,
     id?: string,
-    options: { deferBootstrapEvents?: boolean } = {}
+    options: { deferBootstrapEvents?: boolean; taskCallId?: string } = {}
   ): Promise<ManagedAgent> {
     if (this.disposed) throw new Error("AgentManager has been disposed");
     // Refuse a duplicate id BEFORE building: `buildManagedAgent` calls `setEventBus` on the shared
@@ -537,6 +512,7 @@ export class AgentManager {
         getDefaultSkillDirs,
         runtime: this.runtime,
         ...(id ? { id } : {}),
+        ...(options.taskCallId ? { taskCallId: options.taskCallId } : {}),
       });
       managed = built.managed;
       const { bootstrap } = built;
@@ -645,7 +621,8 @@ export class AgentManager {
   async spawnSubagent(
     parentId: string,
     config: Partial<ManagedAgentConfig>,
-    subagentId?: string
+    subagentId?: string,
+    options: { taskCallId?: string } = {}
   ): Promise<ManagedAgent> {
     const parent = this.agents.get(parentId);
     if (!parent) {
@@ -669,7 +646,12 @@ export class AgentManager {
       profileId: config.profileId ?? "explore",
       ...(inheritedModelInfo ? { modelInfo: inheritedModelInfo } : {}),
     };
-    const subagent = await this.createManagedAgent(finalConfig, parentId, subagentId);
+    const subagent = await this.createManagedAgent(
+      finalConfig,
+      parentId,
+      subagentId,
+      options.taskCallId ? { taskCallId: options.taskCallId } : {}
+    );
     // Session-scoped task rows: an `autoDestroy:false` child from an earlier conversation must not
     // appear after the root switches sessions.
     subagent.setSessionScopeId(parent.getSessionData()?.id);

@@ -275,20 +275,20 @@ export class AgentLog {
       // Persistence-only: hand the entry to the attached sink, or retain it (bounded)
       // until one attaches. Bootstrap emits before the session sink exists, and those
       // entries are the ones that explain how bootstrap went.
-      if (this.sinkEntry) {
+      if (this.closed) {
+        // Teardown is over (even if the sink is still bound until the detach step): there is nowhere
+        // to write and nobody left to drain a buffer. Count it and say so once — silence here is how
+        // a broken shutdown loses its own explanation.
+        this.closedDropped += 1;
+        if (this.closedDropped === 1) {
+          console.warn("[agent] log is closed after teardown; entries emitted from here on are dropped");
+        }
+      } else if (this.sinkEntry) {
         // Separately guarded (`safeHandle`): `attachSink` accepts any `LogSink`, and a throwing sink
         // used to be caught by the CONSTRUCTION catch below — reported as "could not build log
         // entry" and, because that reporter fires once per process, every later entry vanished
         // silently. The pending-buffer DRAIN goes through the same helper.
         this.safeHandle(this.sinkEntry, entry);
-      } else if (this.closed) {
-        // Teardown is over and the sink is gone: there is nowhere to write and nobody left to drain
-        // a buffer. Count it and say so once — silence here is how a broken shutdown loses its own
-        // explanation.
-        this.closedDropped += 1;
-        if (this.closedDropped === 1) {
-          console.warn("[agent] log is closed after teardown; entries emitted from here on are dropped");
-        }
       } else {
         this.pendingEntries.push(entry);
         if (this.pendingEntries.length > MAX_PENDING_LOG_ENTRIES) {
@@ -449,8 +449,11 @@ export class AgentLog {
    * they are dropped and counted instead (see the `closed` branch in `log()`), so the loss is a
    * recorded fact rather than a silent gap.
    *
-   * A runtime that never bound a sink is skipped here — its buffer is the bootstrap diagnostics, and
-   * `AgentLogBinding` reports that case with the context this method cannot know.
+   * The pending buffer/counters are ALWAYS consumed here (even a never-attached log): leaving up to
+   * `MAX_PENDING_LOG_ENTRIES` entries retained after teardown kept reported records alive. Callers
+   * that report never-bound drops (`AgentLogBinding`) do so before `close()` and clear the buffer
+   * through {@link clearPendingEntries}; a direct close of a never-attached log still drops (and
+   * reports) its leftover buffer rather than leaking it.
    */
   close(): void {
     this.closed = true;
@@ -458,11 +461,20 @@ export class AgentLog {
     const dropped = this.pendingDropped;
     this.pendingEntries = [];
     this.pendingDropped = 0;
-    if (!this.everAttached || (buffered === 0 && dropped === 0)) return;
+    if (buffered === 0 && dropped === 0) return;
     console.warn(
       `[agent] log closed after teardown; ${buffered} late entr${buffered === 1 ? "y" : "ies"} could not be written` +
         (dropped > 0 ? ` (+${dropped} already overflowed)` : "")
     );
+  }
+
+  /**
+   * Drop the retained pre-sink buffer after a caller (the unbound-drop reporter) has accounted for
+   * it. Idempotent; does not close the seam or report anything itself.
+   */
+  clearPendingEntries(): void {
+    this.pendingEntries = [];
+    this.pendingDropped = 0;
   }
 
   /**
@@ -555,6 +567,17 @@ export class AgentLog {
   /** Whether any sink has been attached (false during a bootstrap that never reached binding). */
   hasSink(): boolean {
     return this.sinkEntry !== null;
+  }
+
+  /**
+   * Whether a sink was EVER attached, even if later detached.
+   *
+   * `hasSink()` alone cannot distinguish a log that never bound from one whose sink was released
+   * after `close()` already accounted for its buffer — the shared unbound-drop reporter uses this
+   * to avoid reporting late post-detach entries as "no sink was ever bound".
+   */
+  hasEverAttached(): boolean {
+    return this.everAttached;
   }
 
   /** Entries still retained because no sink has been attached (bootstrap diagnostics). */

@@ -36,6 +36,7 @@ export { RunFinalizer, countToolCalls } from "../managers/run-finalizer.js";
 export { ApprovalDecisionCoordinator } from "../agent/approval/approval-decision-coordinator.js";
 export { ModeCoordinator } from "../agent/mode/mode-coordinator.js";
 export { SessionPersistence } from "../agent/session/session-persistence.js";
+export { SessionCatalog } from "../agent/session/session-catalog.js";
 export { SessionOwnership } from "../agent/session/session-ownership.js";
 export { AgentRegistry } from "../managers/agent-registry.js";
 export { LifecycleCoordinator } from "../managers/lifecycle-coordinator.js";
@@ -161,4 +162,4 @@ export {
   saveSessionUIMessages,
 } from "../agent/session/session-restore.js";
 export { dispatchLocalAgentSessionCommand } from "../agent-session/local-session-dispatch.js";
-export { getDefaultSkillDirs } from "../managers/agent-manager.js";
+export { getDefaultSkillDirs } from "../agent/skills/skill-dirs.js";

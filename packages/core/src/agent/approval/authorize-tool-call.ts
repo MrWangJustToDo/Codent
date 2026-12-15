@@ -84,8 +84,9 @@ export async function authorizeToolCall(input: AuthorizeToolCallInput): Promise<
   }
 
   // 4. Auto modes (auto, or plan execution with seeded todos). This is a candidate, not a terminal
-  // allow: an extension hook may still deny (auto mode does not bypass a hard/extension deny), and
-  // command analysis is deliberately skipped to keep auto's "no prompts, no analyzer" behavior.
+  // allow: an extension hook may still deny, hard policy already ran, and a mutation-policy ask
+  // (sensitive path / delete / overwrite / malformed path) overrides it below. Command analysis is skipped in auto
+  // to keep auto's "no prompts, no analyzer" behavior.
   const autoApprove = facts.auto || facts.planExecutionAutoApprove;
   let candidate: ToolAuthorizationDecision | undefined = autoApprove
     ? { action: "allow", source: "auto", reason: facts.auto ? "auto mode" : "plan execution" }
@@ -106,12 +107,20 @@ export async function authorizeToolCall(input: AuthorizeToolCallInput): Promise<
     if (analyzed) candidate = analyzed;
   }
 
-  // 6b. Non-command input policy (for example workspace mutation path rules). Same contract as
-  // command analysis: a deny is terminal, while allow/ask replace the declarative candidate.
-  if (!autoApprove && input.analyzeMutation) {
+  // 6b. Non-command input policy (workspace mutation path rules). Always consulted, including in
+  // auto/plan-execution: its allow keeps auto's routine-edit fast path, but a deny or ask is a
+  // hard safety verdict (sensitive path, delete_file, overwrite, malformed/missing path,
+  // unverifiable symlink) that auto must not swallow.
+  if (input.analyzeMutation) {
     const analyzed = await input.analyzeMutation();
     if (analyzed?.action === "deny") return analyzed;
-    if (analyzed) candidate = analyzed;
+    if (analyzed) {
+      if (autoApprove) {
+        if (analyzed.action === "ask") candidate = analyzed;
+      } else {
+        candidate = analyzed;
+      }
+    }
   }
 
   // 7. Extension hooks: a skip is a deny (terminal), even over an earlier allow.

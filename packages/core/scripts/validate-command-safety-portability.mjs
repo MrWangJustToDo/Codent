@@ -73,6 +73,7 @@ registerCoreEnv({
       const st = await fs.promises.stat(p);
       return { isDirectory: st.isDirectory(), isFile: st.isFile(), size: st.size, mtime: st.mtime };
     },
+    realpath: async (p) => p,
   },
   runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0, durationMs: 0 }),
   exec: async () => ({ stdout: "", stderr: "", code: 0 }),
@@ -126,6 +127,56 @@ check("separator inside quotes is literal", t('echo "a && b"'), [["echo", "a && 
 check("quotes stripped", t("cat 'a b.txt'"), [["cat", "a b.txt"]]);
 check("redirection removed, command name intact", t("echo hello > out.txt"), [["echo", "hello"]]);
 check("fd redirection removed", t("echo x 2>&1"), [["echo", "x"]]);
+// An escaped quote never opens a quoted region, so the separator still splits commands.
+check("escaped double quote split", t('echo \\" ; rm -rf x'), [
+  ["echo", '"'],
+  ["rm", "-rf", "x"],
+]);
+check("escaped single quote split", t("echo \\' ; rm -rf x"), [
+  ["echo", "'"],
+  ["rm", "-rf", "x"],
+]);
+// Adjacent quoted segments decode as one shell word.
+check("concatenated quoted word", t('cat "/etc"/passwd'), [["cat", "/etc/passwd"]]);
+check("unquoted backslash escape", t("cat /et\\c/passwd"), [["cat", "/etc/passwd"]]);
+// Unquoted `#` comments are skipped to end of line (parens inside are inert).
+{
+  const commented = t("echo hi # )\nrm -rf x");
+  check("comment skips parens to newline", commented, [
+    ["echo", "hi"],
+    ["rm", "-rf", "x"],
+  ]);
+  const inSub = t('echo "$(echo hi # )\n rm -rf x)"');
+  check(
+    "comment inside command substitution preserves later command",
+    inSub.some((cmd) => cmd[0] === "rm" && cmd[1] === "-rf"),
+    true
+  );
+}
+// cmd.exe has no `#` comments: `#` stays an ordinary token and the chained command is still split.
+{
+  const cmdTokens = tokenizeCommandString("echo ok # && del x", { shellKind: "cmd" });
+  check("cmd keeps # and splits trailing command", cmdTokens, [
+    ["echo", "ok", "#"],
+    ["del", "x"],
+  ]);
+  const psTokens = tokenizeCommandString("echo ok # && del x", { shellKind: "powershell" });
+  check("powershell treats # as a comment", psTokens, [["echo", "ok"]]);
+}
+// Windows-shell words keep backslashes (separators), while POSIX words keep escape semantics.
+{
+  check("cmd preserves backslash path", tokenizeCommandString("type \\Windows\\win.ini", { shellKind: "cmd" }), [
+    ["type", "\\Windows\\win.ini"],
+  ]);
+  check(
+    "powershell preserves relative backslash path",
+    tokenizeCommandString("cat foo\\passwd", { shellKind: "powershell" }),
+    [["cat", "foo\\passwd"]]
+  );
+  check("bash keeps POSIX backslash escape", tokenizeCommandString("cat /et\\c/passwd", { shellKind: "bash" }), [
+    ["cat", "/etc/passwd"],
+  ]);
+}
 
 // --- POSIX regression (task 4.9) -------------------------------------------
 const posix = async (cmd) => analyzeCommand(cmd, { ...ctx, path: defaultPath, shellKind: "bash" });
@@ -218,6 +269,9 @@ for (const [label, cmd, external] of [
   ["input redirect with fd", "cat 0< /etc/passwd", true],
   ["input redirect no space", "cat</etc/passwd", true],
   ["input redirect no space inside", "cat<package.json", false],
+  ["operand quoted concatenation", 'cat "/etc"/passwd', true],
+  ["input redirect quoted concatenation", 'cat < "/etc"/passwd', true],
+  ["operand single-quote concatenation", "cat '/etc'/passwd", true],
   ["compound group redirect", "{ base64; } < /etc/shadow", true],
   ["subshell redirect", "( base64 ) < /etc/shadow", true],
   // …but a here-string / null device names nothing project-external, and a `<` inside a quoted
@@ -254,12 +308,19 @@ for (const [label, cmd, isWrite] of [
   ["combined redirect to null", "cmd &>/dev/null", false],
   // A null-device PREFIX is not the null device.
   ["null-device name prefix", "echo x >/dev/null.txt", true],
+  // The descriptor-duplication branch must end at the target: `>&1file` writes a file.
+  ["fd-dup prefix followed by word", "echo hi >&1file", true],
+  ["stderr fd-dup prefix followed by word", "echo hi 2>&1file", true],
+  ["fd close is benign", "echo hi 2>&-", false],
+  ["combined redirect to null with &>", "echo hi &>/dev/null", false],
 ]) {
   const report = await posix(cmd);
   check(`posix: ${label} write verdict`, report.anyWriteOp, isWrite);
   if (isWrite) {
     check(`posix: ${label} subagent deny`, evaluateCommandApproval(report, { agentKind: "subagent" }).action, "deny");
   }
+  const fallbackReport = await analyzeCommand(cmd, { ...ctx, path: defaultPath, shellKind: "powershell" });
+  check(`fallback: ${label} write verdict`, fallbackReport.anyWriteOp, isWrite);
 }
 
 // --- FALLBACK FAIL-SAFE INVARIANT (task 4.4) -------------------------------
@@ -298,6 +359,29 @@ r = await analyzeCommand("dir C:\\Users\\me\\proj", {
   cwd: "C:\\repo",
 });
 check("fallback: Windows path outside the root IS external", r.anyExternalDir, true);
+
+// Quoted Windows path and an unbalanced quote after it: quoting is stripped consistently, while
+// an unterminated quote stays fail-closed.
+r = await analyzeCommand('type "C:\\repo\\src"', {
+  ...ctx,
+  path: defaultPath,
+  shellKind: "powershell",
+  rootPath: "C:\\repo",
+  cwd: "C:\\repo",
+});
+check("fallback: quoted Windows path inside the root is not external", r.anyExternalDir, false);
+r = await analyzeCommand('type C:\\repo\\src"', {
+  ...ctx,
+  path: defaultPath,
+  shellKind: "powershell",
+  rootPath: "C:\\repo",
+  cwd: "C:\\repo",
+});
+check(
+  "fallback: unbalanced quote after Windows path is not allowed",
+  evaluateCommandApproval(r, { agentKind: "root" }).action === "allow",
+  false
+);
 
 r = await fallback("type notes.md");
 check(
@@ -375,6 +459,11 @@ const mustNotAllow = [
   ["read-only substitution", 'echo "$(cat /etc/passwd)"'],
   ["nested substitution", 'echo "$(cat $(rm -rf /tmp/x))"'],
   ["substitution in an assignment", "x=$(rm -rf /tmp/x)"],
+  // Escaped quotes must not merge the trailing command into the read-only one.
+  ["escaped quote before ;", 'echo \\" ; rm -rf /tmp/x'],
+  ["escaped single quote before ;", "echo \\' ; rm -rf /tmp/x"],
+  // Unterminated quote is fail-closed, never a partial read-only echo.
+  ["unterminated quote", 'echo "unterminated ; rm -rf /tmp/x'],
 ];
 
 for (const [label, cmd] of mustNotAllow) {

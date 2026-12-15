@@ -31,6 +31,8 @@ import { headDisplayLines } from "../../utils/display-lines.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
 import { isProjectedModelContent } from "../tools/runtime/projected-model-content.js";
 
+import { formatMemoryBlock } from "./memory-xml.js";
+
 import type { MemoryManager } from "./memory-manager.js";
 import type { MemoryCompletion, MemoryLog, MemorySelectionPort } from "./types.js";
 import type { ExtensionAPI, ExtensionContext, ExtensionContextSectionProvider } from "../extension/types.js";
@@ -121,9 +123,13 @@ function formatMemoryListDisplay(output: unknown): string | undefined {
 }
 
 function formatMemoryReadDisplay(output: unknown): string | undefined {
-  const memory = output as { content?: unknown } | undefined;
-  if (!memory || typeof memory.content !== "string" || memory.content.trim().length === 0) return undefined;
-  return headDisplayLines(memory.content, MEMORY_READ_DISPLAY_LINES);
+  const memory = output as { content?: unknown; body?: unknown } | undefined;
+  // Prefer the raw body field: `content` is the XML-escaped envelope sent to the model, so displaying
+  // it directly showed `&amp;`/`&lt;` entities instead of the memory's text in the transcript. Older
+  // results (persisted before `body` existed) fall back to `content`.
+  const text = typeof memory?.body === "string" && memory.body.trim().length > 0 ? memory.body : memory?.content;
+  if (typeof text !== "string" || text.trim().length === 0) return undefined;
+  return headDisplayLines(text, MEMORY_READ_DISPLAY_LINES);
 }
 
 function formatMemoryWriteDisplay(output: unknown): string | undefined {
@@ -217,7 +223,10 @@ memory. Returns the memory wrapped in <memory> tags.`,
         name: z.string(),
         type: z.string(),
         description: z.string(),
+        /** XML-escaped `<memory>` envelope sent to the model. */
         content: z.string(),
+        /** Raw unescaped body for transcript display; the model still receives `content`. */
+        body: z.string(),
       }),
       execute: async (input) => {
         const { name } = (input ?? {}) as { name?: string };
@@ -230,8 +239,13 @@ memory. Returns the memory wrapped in <memory> tags.`,
               : "No memories are currently stored.";
           throw new Error(`Unknown memory '${String(name)}'. ${available}`);
         }
-        const content = `<memory name="${match.name.replace(/"/g, "&quot;")}" type="${match.type}">\n${match.description}\n\n${match.body}\n</memory>`;
-        return { name: match.name, type: match.type, description: match.description, content };
+        const content = formatMemoryBlock({
+          name: match.name,
+          type: match.type,
+          description: match.description,
+          content: match.body,
+        });
+        return { name: match.name, type: match.type, description: match.description, content, body: match.body };
       },
       // Only send content to the LLM — name is echoed in the input.
       toModelOutput({ output }) {
@@ -431,7 +445,12 @@ creating a duplicate (check memory_list first).`,
       const match = findMemory(memories, name);
       if (!match) return undefined;
       const followup = args.slice(1).join(" ").trim();
-      const body = `<memory name="${match.name.replace(/"/g, "&quot;")}" type="${match.type}">\n${match.description}\n\n${match.body}\n</memory>`;
+      const body = formatMemoryBlock({
+        name: match.name,
+        type: match.type,
+        description: match.description,
+        content: match.body,
+      });
       if (!followup) return body;
       return `${body}\n\nUser request with this memory:\n${followup}`;
     },

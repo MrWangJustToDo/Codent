@@ -37,8 +37,20 @@ export class TaskRunState {
    * with a run that never spawned the child, so the parent index could not be sliced by run.
    */
   spawnRunId?: string;
+  /**
+   * Ownership token for the invocation that opened this state (the child subagent id).
+   *
+   * Provider tool-call ids are request-scoped and reused across turns, so the task's tool-call id
+   * is only a lookup key: an older child must not advance a newer invocation's phase.
+   */
+  readonly ownerId?: string;
 
-  constructor(readonly toolCallId: string) {}
+  constructor(
+    readonly toolCallId: string,
+    ownerId?: string
+  ) {
+    if (ownerId !== undefined) this.ownerId = ownerId;
+  }
 
   /** Enter a terminal phase; returns true when this call performed the transition. */
   enterPhase(next: TaskRunTerminalPhase): boolean {

@@ -50,7 +50,7 @@ export function pairToolResults(messages: ModelMessage[]): Map<number, ToolResul
     pairs.set(i, {
       messageIndex: i,
       toolCallId,
-      toolName: meta?.name ?? "tool",
+      toolName: meta?.name || "tool",
       input: meta?.input,
     });
   }

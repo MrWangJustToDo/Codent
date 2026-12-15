@@ -17,6 +17,114 @@ import type { AgentLog } from "../agent/agent-log";
 import type { AgentLogDropInfo, AgentLogFileSinkOptions } from "../agent/agent-log/types.js";
 import type { ResolvedCoreEnv } from "../env";
 
+/** Logs whose never-bound buffer was reported+delivered; the report is one-shot across every path. */
+const reportedUnboundDrops = new WeakSet<AgentLog>();
+/** Logs that already printed the unbound-drop warning (so a retried callback does not duplicate it). */
+const warnedUnboundDrops = new WeakSet<AgentLog>();
+
+/**
+ * Report a buffered batch from a log that never bound a sink.
+ *
+ * Shared by `AgentLogBinding.flushOnDestroy` (agent teardown) and `disposeRetainedAgentLogs`
+ * (construction/teardown leftovers when a manager disposes, including a build that timed out).
+ * Both used to keep their own notion of "should report", so the retained path dropped pending
+ * bootstrap diagnostics without any stderr/channel signal. The WeakSet makes the report one-shot
+ * even when both paths see the same log.
+ *
+ * A log that DID bind a sink is skipped: `AgentLog.close()` already reports its leftover buffer as
+ * late entries, and calling it "unbound" would produce a second contradictory warning.
+ */
+function reportUnboundLogDrop(
+  log: AgentLog,
+  onEntriesDropped?: (info: AgentLogDropInfo) => void,
+  options: { everBound?: boolean } = {}
+): AgentLogDropInfo | null {
+  if (options.everBound === true || log.hasEverAttached?.() === true) return null;
+  if (log.hasSink()) return null;
+  const count = log.getPendingEntryCount();
+  const dropped = log.getPendingDroppedCount();
+  if (count === 0 && dropped === 0) return null;
+  if (reportedUnboundDrops.has(log)) return null;
+  const info: AgentLogDropInfo = { stage: "unbound", count, ...(dropped > 0 ? { capDropped: dropped } : {}) };
+  // ALWAYS stderr, plus the channel when one exists. This branch is "no sink was ever bound",
+  // which is exactly the build that can fail before the agent's bus is wired — an event-only
+  // report would be counted as a dropped telemetry frame and leave nothing behind, which is what
+  // the console line was replacing. The warning is guarded separately from `reportedUnboundDrops`
+  // so a callback that throws can be retried without printing a second warning.
+  if (!warnedUnboundDrops.has(log)) {
+    console.warn(
+      `[agent] dropping ${count} buffered log entr${count === 1 ? "y" : "ies"}` +
+        `${dropped > 0 ? ` and ${dropped} already-overflowed entr${dropped === 1 ? "y" : "ies"}` : ""}` +
+        ": no sink was bound before teardown"
+    );
+    warnedUnboundDrops.add(log);
+  }
+  if (onEntriesDropped) {
+    // Delivery is caller-handled: a throw propagates to the caller (both teardown paths contain it)
+    // so the drop stays unmarked and its buffer retained for a retry, and the one-shot WeakSet is
+    // not polluted by a failed callback.
+    onEntriesDropped(info);
+  }
+  // Only after the report was delivered/accounted for: consume the retained buffer and mark the
+  // one-shot WeakSet.
+  log.clearPendingEntries?.();
+  reportedUnboundDrops.add(log);
+  return info;
+}
+
+export interface DisposeRetainedAgentLogsOptions {
+  /** Channel-backed report for a retained log that never bound a sink. */
+  onEntriesDropped?: (log: AgentLog, info: AgentLogDropInfo) => void;
+}
+
+/**
+ * Final flush/close/detach for logs still retained by construction/teardown bindings when a
+ * manager disposes (including a build that exceeded BUILD_WAIT_TIMEOUT_MS). Kept beside the
+ * binding lifecycle so a hung build cannot leave its log registered in the process-exit guard.
+ */
+export async function disposeRetainedAgentLogs(
+  logs: Iterable<AgentLog>,
+  options: DisposeRetainedAgentLogsOptions = {}
+): Promise<void> {
+  const pending = new Set(logs);
+  for (const log of pending) {
+    try {
+      log.flushSync();
+    } catch {
+      // Non-fatal: keep flushing the remaining logs.
+    }
+    try {
+      await log.flush();
+    } catch {
+      // Non-fatal: keep flushing the remaining logs.
+    }
+  }
+  for (const log of pending) {
+    let reportFailed = false;
+    try {
+      reportUnboundLogDrop(log, (info) => {
+        if (options.onEntriesDropped) options.onEntriesDropped(log, info);
+      });
+    } catch {
+      // Delivery failed: keep the log's pending buffer for a retry; still detach/unregister below.
+      reportFailed = true;
+    }
+    if (!reportFailed) {
+      try {
+        log.close();
+      } catch {
+        // Non-fatal: keep releasing the remaining logs.
+      }
+    }
+    try {
+      log.detachSink();
+    } catch {
+      // Non-fatal: keep releasing the remaining logs.
+    }
+    unregisterActiveAgentLog(log);
+  }
+}
+
 export interface AgentLogBindingDeps {
   getLog: () => AgentLog;
   getCoreEnv: () => ResolvedCoreEnv;
@@ -71,6 +179,15 @@ export class AgentLogBinding {
    */
   async flushOnDestroy(): Promise<void> {
     const log = this.deps.getLog();
+    log.flushSync();
+    try {
+      await log.flush();
+    } catch {
+      // A failed final write must not block releasing the sink.
+    }
+    // Report AFTER the async flush await so entries emitted while it was in flight are included in
+    // the pending count instead of being registered too early and missed.
+    //
     // A build that failed before the factory bound the sink drops its pending buffer with the
     // object. That buffer is exactly the bootstrap diagnostics the buffer exists for, so the loss
     // must at least be visible.
@@ -78,37 +195,21 @@ export class AgentLogBinding {
     // `everBound` is part of the condition: a log that DID have a sink is the shared case, and its
     // leftover buffer is reported by `log.close()` below ("late entries could not be written") with
     // the count that method consumes. Reporting it here as well produced two contradictory lines for
-    // one batch (and `stage: "unbound"` was false for it).
-    if (!this.everBound && !log.hasSink() && (log.getPendingEntryCount() > 0 || log.getPendingDroppedCount() > 0)) {
-      const count = log.getPendingEntryCount();
-      const dropped = log.getPendingDroppedCount();
-      const info: AgentLogDropInfo = { stage: "unbound", count, ...(dropped > 0 ? { capDropped: dropped } : {}) };
-      // ALWAYS stderr, plus the channel when one exists. This branch is "no sink was ever bound",
-      // which is exactly the build that can fail before the agent's bus is wired — an event-only
-      // report would be counted as a dropped telemetry frame and leave nothing behind, which is what
-      // the console line was replacing.
-      console.warn(
-        `[agent] dropping ${count} buffered log entr${count === 1 ? "y" : "ies"}` +
-          `${dropped > 0 ? ` and ${dropped} already-overflowed entr${dropped === 1 ? "y" : "ies"}` : ""}` +
-          ": no sink was bound before teardown"
-      );
-      if (this.deps.onEntriesDropped) {
-        try {
-          this.deps.onEntriesDropped(info);
-        } catch {
-          // Reporting must not block the rest of the teardown.
-        }
-      }
-    }
-    log.flushSync();
+    // one batch (and `stage: "unbound"` was false for it). The shared helper also makes the report
+    // one-shot across `agent-log-binding.ts`'s teardown and `agent-manager.ts`'s retained dispose.
+    let reportFailed = false;
     try {
-      await log.flush();
+      reportUnboundLogDrop(log, this.deps.onEntriesDropped, { everBound: this.everBound });
     } catch {
-      // A failed final write must not block releasing the sink.
+      // Delivery failed: leave the buffer for a retry; still release the sink/detach below.
+      reportFailed = true;
     }
-    // Close BEFORE detaching: from here on the seam has no sink, and anything emitted in the rest of
-    // teardown would otherwise be buffered for a drain that never comes.
-    log.close();
+    // A failed callback delivery keeps the buffer for a retry; do not close it away on this pass.
+    if (!reportFailed) {
+      // Close BEFORE detaching: from here on the seam has no sink, and anything emitted in the rest
+      // of teardown would otherwise be buffered for a drain that never comes.
+      log.close();
+    }
     this.detach();
     unregisterActiveAgentLog(log);
   }

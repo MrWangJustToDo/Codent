@@ -295,7 +295,7 @@ export class SessionStore {
 
     const data: SessionData = { ...state, uiMessages };
     if (Object.keys(approvalAt).length > 0) data.approvalTimes = approvalAt;
-    // The log's file name is the session identity (what list/delete/rename address),
+    // The log's file name is the session identity (what list/delete address),
     // so take it over a stale `state.id` — otherwise a later save would write a
     // second file under the embedded id and leave this one behind.
     if (data.id !== id) data.id = id;
@@ -323,7 +323,7 @@ export class SessionStore {
     for (const entry of entries) {
       if (entry.type !== "file" || !entry.name.endsWith(SESSION_LOG_SUFFIX)) continue;
 
-      // The file name IS the session identity: `load`/`delete`/`rename` all address
+      // The file name IS the session identity: `load`/`delete` both address
       // the log by it, so listing must not substitute a possibly-stale `state.id`
       // (a copied/renamed log would then be un-loadable).
       const id = entry.name.slice(0, -SESSION_LOG_SUFFIX.length);
@@ -421,15 +421,6 @@ export class SessionStore {
   }
 
   /**
-   * Find sessions by name (partial match, case-insensitive).
-   */
-  async findByName(query: string): Promise<SessionMeta[]> {
-    const all = await this.list();
-    const lower = query.toLowerCase();
-    return all.filter((s) => s.name.toLowerCase().includes(lower));
-  }
-
-  /**
    * Preflight: refuse a session id another PROCESS is writing, without touching any local state.
    *
    * `readSessionForRestore` acquires the same lock, but only after a switch has already unloaded the
@@ -461,7 +452,9 @@ export class SessionStore {
     // silently, with no `session:save-error`, because it is a rejection rather than a write
     // failure). The lock case matters as much as the removal one: `deleteSession` pre-marks the id
     // to close the adopt window before tearing the agent down, and the lock can be taken by another
-    // process in that gap — so this method, not its caller, owns the rollback for both.
+    // process in that gap — so this method owns its own rollback for both, and callers roll back
+    // their pre-mark if a teardown hook failed before this method ever ran (both `unmarkDeleting`
+    // calls are idempotent).
     try {
       await throwIfLockedByAnotherProcess(this.env, id);
     } catch (error) {
@@ -499,16 +492,6 @@ export class SessionStore {
   }
 
   /**
-   * Update session name.
-   */
-  async rename(id: string, name: string): Promise<void> {
-    const session = await this.load(id);
-    if (!session) return;
-    session.name = name;
-    await this.save(session);
-  }
-
-  /**
    * Clear in-memory delta/approval bookkeeping for a session.
    */
   clearCache(id: string): void {
@@ -534,7 +517,8 @@ export class SessionStore {
   }
 
   /**
-   * Undo {@link markDeleting} when the removal itself failed.
+   * Undo {@link markDeleting} when the removal itself failed, or when a live-delete hook failed
+   * before removal ran (idempotent with the caller's own rollback).
    *
    * The tombstone is process-permanent, so leaving it behind after a failed `remove` made a session
    * that still exists on disk unreadable and unwritable for the rest of the process (and it came

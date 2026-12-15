@@ -146,4 +146,53 @@ assert.equal(byId(afterEnable, "ext:sec:index").content, "INDEX-V2", "re-enable 
   await runner.setEnabled("sec", true);
 }
 
+// ── 7. a provider disabled during an awaited content call cannot land stale content ──
+{
+  const staleBus = createAgentEventBus();
+  const staleRunner = new ExtensionRunner({ eventBus: staleBus, getRuntime: () => runtime });
+  let releaseContent;
+  let signalStarted;
+  const contentGate = new Promise((resolve) => {
+    releaseContent = resolve;
+  });
+  const started = new Promise((resolve) => {
+    signalStarted = resolve;
+  });
+  await staleRunner.loadExtension({
+    id: "stale",
+    name: "Stale",
+    activate(ctx) {
+      ctx.registerContextProvider({
+        content: async () => {
+          signalStarted();
+          await contentGate;
+          return "STALE-CONTENT";
+        },
+        sections: [
+          {
+            name: "part",
+            content: async () => {
+              await contentGate;
+              return "STALE-SECTION";
+            },
+          },
+        ],
+      });
+    },
+  });
+  const collecting = staleRunner.collectBeforeAgentStart("hello", "ses");
+  await started;
+  await staleRunner.setEnabled("stale", false);
+  releaseContent();
+  const collected = await collecting;
+  assert.equal(
+    collected.turnContextSections?.some(
+      (section) => section.content === "STALE-CONTENT" || section.content === "STALE-SECTION"
+    ),
+    false,
+    "content that resolves after disable is discarded (no stale section under the live kind)"
+  );
+  await staleRunner.destroyAll();
+}
+
 console.log("extension context sections validation passed");

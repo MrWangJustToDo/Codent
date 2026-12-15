@@ -328,13 +328,11 @@ function isScreenshotContent(parts: ContentPart[]): boolean {
  * source would pin up to 256 full base64 payloads for the process life.
  */
 const MAX_ELIDED_SCREENSHOTS = 256;
-interface ElidedScreenshot {
-  /** The content the entry was built from; a hit must match it (arrays are compared by identity). */
-  readonly sourceContent: ModelMessage["content"];
-  /** The elided message (small — no images), returned by reference for byte-stable prefixes. */
-  readonly elided: ModelMessage;
-}
-const elidedByScreenshot = new Map<string, ElidedScreenshot>();
+// Only the ELIDED message is stored: keeping the source content pinned up to 256 full base64
+// payloads for the process life (the array/string content is compared through the digest key
+// instead, which is what also makes array-shaped content hit the cache — the transformer clones
+// that array before each call, so identity comparison always missed).
+const elidedByScreenshot = new Map<string, ModelMessage>();
 
 /** Two independent 32-bit FNV-style accumulators: a collision needs both to agree. */
 function hashContent(text: string): string {
@@ -391,15 +389,15 @@ function stripMessageImages(message: ModelMessage): ModelMessage {
   if (key === undefined) return elideMessageImages(message);
 
   const cached = elidedByScreenshot.get(key);
-  if (cached && cached.sourceContent === message.content) {
+  if (cached) {
     // Touch for LRU eviction order.
     elidedByScreenshot.delete(key);
     elidedByScreenshot.set(key, cached);
-    return cached.elided;
+    return cached;
   }
 
   const elided = elideMessageImages(message);
-  elidedByScreenshot.set(key, { sourceContent: message.content, elided });
+  elidedByScreenshot.set(key, elided);
   if (elidedByScreenshot.size > MAX_ELIDED_SCREENSHOTS) {
     const oldest = elidedByScreenshot.keys().next().value;
     if (oldest !== undefined) elidedByScreenshot.delete(oldest);

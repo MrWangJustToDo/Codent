@@ -4,11 +4,6 @@ import { isInterruptedToolOutput } from "../../../runtime-types/tool-truncation.
 
 import type { ImagePart, ToolCallPart, ToolCallState } from "@tanstack/ai";
 
-// Re-exported for this module's public-API consumers (`index.ts`). The definition stays in
-// `agent/stream/message-parts.ts` — the shared UIMessage-predicate layer — so the two copies that
-// had drifted apart (`null`-safe there, non-null-only here) are now one.
-export { isToolCallPart } from "../../stream/message-parts.js";
-
 /** UI-facing tool state labels (terminal rendering). */
 export type UiToolState =
   | "input-streaming"

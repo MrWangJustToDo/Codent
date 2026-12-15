@@ -26,6 +26,7 @@ import {
   flushExtensionExitFlushesSync,
   formatContextSectionUserContent,
   formatSectionTag,
+  getToolMetadata,
   createGetCommandOutputTool,
   createKillCommandTool,
   formatBackgroundJobsSection,
@@ -1121,6 +1122,147 @@ console.log("teardown log deletion OK");
   assert.equal(killCalls, 1, "reset kills a process that returned after the registry was destroyed");
 }
 
+// ---------------------------------------------------------------------------
+// Bounded memory trim: finished keeps tail + shifts cursor; running caps unpolled output + flags
+// ---------------------------------------------------------------------------
+{
+  const finishedTail = registry.create("echo finished-trim");
+  const markerTail = "TAIL-MARKER";
+  registry.appendStdout(finishedTail.id, "a".repeat(100_000 - markerTail.length) + markerTail);
+  assert.equal(finishedTail.stdout.length, 100_000, "fixture: 100k stdout buffered while running");
+  const firstPoll = registry.poll(finishedTail.id);
+  assert.equal(firstPoll.stdout.length, 100_000, "first poll returns all 100k");
+  registry.markExited(finishedTail.id, 0);
+  assert.ok(
+    finishedTail.stdout.length <= 64_000,
+    `finished trim caps retained stdout, got ${finishedTail.stdout.length}`
+  );
+  assert.equal(finishedTail.stdout.length, 64_000, "finished keeps exactly the configured tail");
+  assert.ok(finishedTail.stdout.endsWith(markerTail), "finished trim preserves the most recent output");
+  assert.ok(
+    finishedTail.stdoutReadOffset <= finishedTail.stdout.length,
+    `finished trim keeps cursor within the retained string (offset=${finishedTail.stdoutReadOffset}, len=${finishedTail.stdout.length})`
+  );
+  assert.equal(registry.poll(finishedTail.id).stdout, "", "already-polled finished tail is not re-delivered");
+  assert.ok(finishedTail.stdout.endsWith(markerTail), "retained tail still intact after cursor shift");
+}
+
+{
+  const runningBig = registry.create("echo running-big");
+  const tail = "END-OF-UNPOLLED-STREAM";
+  const chunk = "b".repeat(100_000);
+  for (let i = 0; i < 6; i += 1) registry.appendStdout(runningBig.id, chunk);
+  registry.appendStdout(runningBig.id, tail);
+  assert.ok(
+    runningBig.stdout.length <= 256_000 + tail.length + chunk.length,
+    `running unpolled stream is bounded (got ${runningBig.stdout.length})`
+  );
+  assert.ok(runningBig.stdout.length <= 512_000, "running stream never grows past the trim threshold unboundedly");
+  const polledBig = registry.poll(runningBig.id);
+  assert.equal(polledBig.stdoutTruncated, true, "over-cap unpolled running stream reports truncation");
+  assert.ok(polledBig.stdout.endsWith(tail), "poll returns the retained tail including newest output");
+  assert.ok(polledBig.stdout.length <= 256_000 + tail.length + chunk.length, "poll returns bounded stdout");
+  const afterPoll = registry.poll(runningBig.id);
+  assert.equal(afterPoll.stdoutTruncated, false, "truncation flag is reported once");
+  assert.equal(afterPoll.stdout, "", "cursor is at the end after poll");
+}
+
+// ---------------------------------------------------------------------------
+// Owner visibility fails closed and is enforced by get/poll/kill
+// ---------------------------------------------------------------------------
+{
+  let owner = "ses_owner_visibility";
+  const owned = new CommandJobRegistry(env, { ownerSessionId: () => owner });
+  await owned.ready();
+  const job = owned.create("echo owned", "call_owned");
+  owned.appendStdout(job.id, "owned output\n");
+  assert.ok(owned.get(job.id), "job visible to its owning session");
+  owner = undefined;
+  assert.equal(owned.get(job.id), undefined, "a known owner is hidden when current owner is undefined (fail closed)");
+  assert.equal(owned.poll(job.id), null, "poll hides a job whose owner does not match an undefined current");
+  assert.equal(await owned.kill(job.id), false, "kill cannot stop a job hidden by owner mismatch");
+  assert.deepEqual(owned.list(), [], "list hides the mismatched job");
+  owner = "ses_owner_visibility";
+  assert.ok(owned.get(job.id), "job returns when the current owner matches again");
+  await owned.kill(job.id);
+  await owned.clear();
+
+  // Both sides undefined is the ambient case and stays visible.
+  const ambient = new CommandJobRegistry(env);
+  const ambientJob = ambient.create("echo ambient");
+  assert.ok(ambient.get(ambientJob.id), "ambient job with neither owner side is visible");
+  await ambient.clear();
+
+  // An ownerless row is hidden once the registry's current owner becomes known.
+  let maybeOwner = undefined;
+  const ownerlessReg = new CommandJobRegistry(env, { ownerSessionId: () => maybeOwner });
+  const ownerless = ownerlessReg.create("echo truly ownerless");
+  maybeOwner = "ses_now_known";
+  assert.equal(ownerlessReg.get(ownerless.id), undefined, "an ownerless row is hidden when current becomes known");
+  assert.equal(ownerlessReg.poll(ownerless.id), null, "poll rejects an ownerless row under a known owner");
+  assert.equal(await ownerlessReg.kill(ownerless.id), false, "kill rejects an ownerless row under a known owner");
+  await ownerlessReg.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Restore verifies owner unchanged and cancellation guards footer writes
+// ---------------------------------------------------------------------------
+{
+  const ownerRace = "ses_restore_owner_race";
+  const seed = new CommandJobRegistry(env, { ownerSessionId: ownerRace });
+  await seed.ready();
+  const job = seed.create("echo restore-race", "call_race");
+  seed.appendStdout(job.id, "partial race output\n");
+  await waitForLog(job.logPath, "partial race output");
+  await waitForFileContent(`${COMMAND_JOB_CACHE_DIR}/${job.id}.json`, '"status":"running"');
+
+  let currentOwner = ownerRace;
+  let releaseStat;
+  let statEntered;
+  const statGate = new Promise((resolve) => {
+    releaseStat = resolve;
+  });
+  const statEnteredPromise = new Promise((resolve) => {
+    statEntered = resolve;
+  });
+  let logStatCalls = 0;
+  const raceEnv = {
+    ...env,
+    fs: {
+      ...env.fs,
+      stat: async (p) => {
+        if (p === job.logPath) {
+          logStatCalls += 1;
+          // Call 1 is readJobLogFooter; call 2 is appendJobLogFooter's pre-write stat (the
+          // cancellation guard must stop the footer write after owner changes here).
+          if (logStatCalls === 2) {
+            statEntered();
+            await statGate;
+          }
+        }
+        return env.fs.stat(p);
+      },
+    },
+  };
+  const raced = new CommandJobRegistry(raceEnv, { ownerSessionId: () => currentOwner });
+  const restoring = raced.ready();
+  await statEnteredPromise;
+  currentOwner = "ses_restore_owner_changed";
+  releaseStat();
+  await restoring;
+  assert.equal(raced.get(job.id), undefined, "owner change mid-restore abandons rather than committing the old row");
+  const logTextAfterRace = await waitForLog(job.logPath, "partial race output");
+  assert.ok(
+    !logTextAfterRace.includes("· interrupted ·"),
+    "cancelled restore does not append an interrupted footer after teardown/owner change"
+  );
+  // The abandoned restore promise was cleared, so ready() can retry for the new owner.
+  await raced.ready();
+  assert.equal(raced.get(job.id), undefined, "retry under the new owner restores nothing from the old owner");
+  await raced.clear();
+  await seed.clear();
+}
+
 await registry.destroyAll();
 
 // ---------------------------------------------------------------------------
@@ -1231,6 +1373,218 @@ await registry.destroyAll();
   assert.ok(content.includes("first-sync-batch"), "the exit flush lands the very first batch synchronously");
   await syncRegistry.destroyAll();
   await fs.promises.rm(syncRoot, TEMP_RM_OPTIONS);
+}
+
+// ---------------------------------------------------------------------------
+// 22. Cross-owner finish does not wake/report to the current owner
+// ---------------------------------------------------------------------------
+{
+  let owner = "ses_cross_owner_a";
+  const cross = new CommandJobRegistry(env, { ownerSessionId: () => owner });
+  await cross.ready();
+  const finishedIds = [];
+  cross.setChangeListener((change) => {
+    if (change.finished.length > 0) finishedIds.push(...change.finished);
+  });
+  const foreign = cross.create("echo foreign");
+  owner = "ses_cross_owner_b";
+  cross.markExited(foreign.id, 0);
+  assert.deepEqual(finishedIds, [], "finishing another session's job is not reported as finished to the current owner");
+  assert.deepEqual(cross.list(), [], "the other session's job is hidden from the current owner");
+  const own = cross.create("echo own");
+  cross.markExited(own.id, 0);
+  assert.deepEqual(finishedIds, [own.id], "finishing the current owner's job still reports the finished id");
+  await cross.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 23. AgentCommandService claims jobs created before the session owner was available
+// ---------------------------------------------------------------------------
+{
+  let owner;
+  let finishLate;
+  const service = new AgentCommandService({ env: () => env, ownerSessionId: () => owner });
+  const lateEnv = {
+    ...env,
+    startCommand: async (_command, options) => {
+      finishLate = () => options.onExit?.(0);
+      return { kill: async () => true, pid: 5151 };
+    },
+  };
+  const started = await service.startBackground({
+    command: "echo late-owner",
+    toolCallId: "call_late",
+    coreEnv: lateEnv,
+  });
+  owner = "ses_late_owner";
+  await service.ready();
+  assert.ok(
+    service.list().some((row) => row.jobId === started.jobId),
+    "job becomes visible once the owner is available"
+  );
+  const polled = await service.poll(started.jobId);
+  assert.equal(polled.running, true, "the claimed job remains pollable");
+  const record = await waitForFileContent(
+    `${COMMAND_JOB_CACHE_DIR}/${started.jobId}.json`,
+    '"ownerSessionId":"ses_late_owner"'
+  );
+  assert.ok(record.includes('"ownerSessionId":"ses_late_owner"'), "claiming persists the record under the real owner");
+  finishLate();
+  await waitForFileContent(`${COMMAND_JOB_CACHE_DIR}/${started.jobId}.json`, '"status":"exited"');
+  const completions = await service.pending();
+  assert.ok(
+    completions.some((entry) => entry.id === started.jobId),
+    "the claimed job's completion is delivered"
+  );
+  await service.markDelivered(completions);
+  await service.destroy();
+}
+
+{
+  // Owner becomes available while startCommand is still awaiting: the job must be claimed rather
+  // than treated as hidden/cancelled by the new owner.
+  let owner;
+  let releaseStart;
+  let startEnteredResolve;
+  const startEntered = new Promise((resolve) => {
+    startEnteredResolve = resolve;
+  });
+  const startGate = new Promise((resolve) => {
+    releaseStart = resolve;
+  });
+  let killCalls = 0;
+  const service = new AgentCommandService({ env: () => env, ownerSessionId: () => owner });
+  const raceEnv = {
+    ...env,
+    startCommand: async () => {
+      startEnteredResolve();
+      await startGate;
+      return {
+        pid: 6161,
+        kill: async () => {
+          killCalls += 1;
+        },
+      };
+    },
+  };
+  const starting = service.startBackground({
+    command: "echo owner-race",
+    toolCallId: "call_owner_race",
+    coreEnv: raceEnv,
+  });
+  await startEntered;
+  owner = "ses_owner_during_start";
+  releaseStart();
+  const started = await starting;
+  assert.equal(killCalls, 0, "a job started before the owner id exists is not killed when the owner appears");
+  assert.ok(
+    service.list().some((row) => row.jobId === started.jobId),
+    "the job is visible to the owner that appeared during start"
+  );
+  await service.destroy();
+}
+
+// ---------------------------------------------------------------------------
+// 24. Truncation flags survive persisted record round-trip
+// ---------------------------------------------------------------------------
+{
+  const owner = "ses_truncated_roundtrip";
+  const first = new CommandJobRegistry(env, { ownerSessionId: owner });
+  await first.ready();
+  const job = first.create("echo trunc", "call_trunc");
+  const chunk = "x".repeat(100_000);
+  for (let i = 0; i < 6; i += 1) first.appendStdout(job.id, chunk);
+  const record = await waitForFileContent(`${COMMAND_JOB_CACHE_DIR}/${job.id}.json`, '"stdoutTruncated":true');
+  assert.ok(record.includes('"stdoutTruncated":true'), "running trim persists the stdout truncation flag");
+  const resumed = new CommandJobRegistry(env, { ownerSessionId: owner });
+  await resumed.ready();
+  assert.equal(resumed.get(job.id)?.stdoutTruncated, true, "restore carries stdoutTruncated");
+  const polled = resumed.poll(job.id);
+  assert.equal(polled?.stdoutTruncated, true, "first poll after restart still reports the truncation once");
+  assert.equal(resumed.poll(job.id)?.stdoutTruncated, false, "the truncation flag is cleared after reporting");
+  await first.clear();
+  await resumed.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 25. Restore persist guard does not overwrite a record after the owner changes mid-write
+// ---------------------------------------------------------------------------
+{
+  const oldOwner = "ses_restore_guard_old";
+  const newOwner = "ses_restore_guard_new";
+  const jobId = "job_restore_guard";
+  const recordPath = `${COMMAND_JOB_CACHE_DIR}/${jobId}.json`;
+  await fs.promises.mkdir(abs(COMMAND_JOB_CACHE_DIR), { recursive: true });
+  await fs.promises.writeFile(
+    abs(recordPath),
+    JSON.stringify({
+      version: 1,
+      jobId,
+      command: "echo restore-guard",
+      status: "running",
+      exitCode: null,
+      startedAt: 1,
+      endedAt: null,
+      ownerSessionId: oldOwner,
+      logPath: null,
+      stdoutTail: "",
+      stderrTail: "",
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      notified: false,
+    }),
+    "utf8"
+  );
+  let calls = 0;
+  const raced = new CommandJobRegistry(env, {
+    ownerSessionId: () => {
+      calls += 1;
+      // Call 7 is persist's pre-write check inside the deferred `.then` (see restore()).
+      return calls >= 7 ? newOwner : oldOwner;
+    },
+  });
+  await raced.ready();
+  assert.equal(raced.get(jobId), undefined, "an owner change during restore does not commit the row");
+  const after = JSON.parse(await fs.promises.readFile(abs(recordPath), "utf-8"));
+  assert.equal(after.status, "running", "the guarded persist did not overwrite the record after owner changed");
+  await fs.promises.rm(abs(recordPath), { force: true });
+  await raced.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 26. get_command_output truncated notice respects a null cachedOutputPath
+// ---------------------------------------------------------------------------
+{
+  const tool = createGetCommandOutputTool({
+    context: {
+      getCommandService: () => ({
+        poll: async (jobId) => ({
+          jobId,
+          status: "running",
+          stdout: "tail only",
+          stderr: "",
+          exitCode: null,
+          running: true,
+          logPath: null,
+          stdoutTruncated: true,
+          stderrTruncated: false,
+        }),
+      }),
+    },
+  });
+  const out = await tool.execute({ jobId: "job_no_log" }, {});
+  assert.equal(out.cachedOutputPath, null, "a degraded host reports null log path");
+  const rendered = getToolMetadata(tool)?.toModelOutput?.({
+    toolCallId: "c",
+    input: { jobId: "job_no_log" },
+    output: out,
+  });
+  const text = rendered[0]?.content ?? "";
+  assert.ok(
+    text.includes("no durable log is available"),
+    "truncated notice says the full log is unavailable when path is null"
+  );
+  assert.ok(!text.includes("read cachedOutputPath"), "truncated notice does not point at a null cachedOutputPath");
 }
 
 console.log("command-job-registry validation passed");

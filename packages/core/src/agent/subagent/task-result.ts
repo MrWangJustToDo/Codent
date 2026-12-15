@@ -64,6 +64,8 @@ export interface FinalizeSubagentTaskInput {
   /** Run abort signal; stops an in-flight progress-summary after a session switch. */
   abortSignal?: AbortSignal;
   enterPhase: (phase: "summary" | "limit") => void;
+  /** Whether this child still owns the parent task call (reused tool-call ids replace state). */
+  isCurrentTask?: () => boolean;
   spawn: SummarizerSpawn;
 }
 
@@ -96,8 +98,10 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
     summaryGeneration,
     abortSignal,
     enterPhase,
+    isCurrentTask,
     spawn,
   } = input;
+  const taskCurrent = (): boolean => isCurrentTask?.() !== false;
 
   if (failed) {
     try {
@@ -155,6 +159,7 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
 
   if (
     summaryCurrent &&
+    taskCurrent() &&
     !customTools &&
     isProgressSummaryEligible(
       statusFlags.incomplete,
@@ -204,7 +209,8 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
     );
     // A session switch can land while the summarizer is running. Do not write the old task's
     // report into the new transcript or count its usage there.
-    const progressCurrent = !taskStream || parentManaged.getStreamHub().isCurrentGeneration(summaryGeneration);
+    const progressCurrent =
+      (!taskStream || parentManaged.getStreamHub().isCurrentGeneration(summaryGeneration)) && taskCurrent();
     if (hub && parentTaskToolCallId && progressCurrent) {
       hub.end(summaryKey, summaryGeneration);
     }

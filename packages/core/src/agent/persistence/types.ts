@@ -213,6 +213,10 @@ export interface SessionData {
    * changed (old sessions omit it and fall back to the aggregate reading).
    */
   billedInputTokens?: number;
+  /** Lifetime measured LLM duration (ms), persisted so `/usage` speed survives resume. */
+  llmDurationMs?: number;
+  /** Lifetime generated output tokens, paired with {@link llmDurationMs} for tok/s across resume. */
+  llmOutputTokens?: number;
   /** Last SDK-reported input tokens (actual context window fill for percentage display) */
   contextTokens?: number;
   /** Active todos */
@@ -235,7 +239,7 @@ export interface SessionData {
    * Omitted or null when plan mode is off. Older sessions omit this field.
    */
   planMode?: PlanModeState | null;
-  /** When true, skip all tool approvals (auto / YOLO mode). Older sessions omit this. */
+  /** When true, skip routine tool approvals (auto mode); hard safety gates still ask. Older sessions omit this. */
   autoMode?: boolean;
   /**
    * Source session id when this session was created by `/clone` or `/fork`.

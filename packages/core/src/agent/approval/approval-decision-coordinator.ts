@@ -22,8 +22,6 @@ import type { ToolApprovalRecord, ToolApprovalStatus } from "../persistence/type
 import type { CommandApprovalDecision } from "../tools/builtin/shell/safety/command-approval-policy.js";
 import type { UIMessage } from "@tanstack/ai";
 
-export type { RunCommandApprovalInput } from "./tool-authorization.js";
-
 export interface ApprovalDecisionCoordinatorDeps {
   getMessages: () => UIMessage[];
   /**

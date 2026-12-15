@@ -56,7 +56,10 @@ export function createTaskWorkSource(managed: ManagedAgent): BackgroundWorkSourc
       const registry = peek();
       if (!registry) return [];
       return registry.backgroundRows().map((run) => ({
-        jobId: run.toolCallId,
+        // The invocation token is the row identity: a reused provider toolCallId can have an
+        // older background invocation still running beside the new one, and both must remain
+        // distinct on the jobs channel and in job:changed transitions.
+        jobId: run.instanceId,
         kind: TASK_JOB_KIND,
         label: run.label,
         status: run.status,
@@ -73,10 +76,11 @@ export function createTaskWorkSource(managed: ManagedAgent): BackgroundWorkSourc
       const registry = peek();
       if (!registry) return [];
       return registry.pendingBackground().map((run) => ({
-        id: run.toolCallId,
+        // Delivery/dedupe identity is the invocation token, NOT the reused provider call id.
+        id: run.instanceId,
         kind: TASK_JOB_KIND,
-        // For a task the id IS the call id, so the notification needs no second line — but the field
-        // is set for the same reason it is on the command side: the shared renderer decides.
+        // The model-facing tool call is carried separately so the notification still names the
+        // exact call the model issued even when its id was reused across turns.
         toolCallId: run.toolCallId,
         label: run.label,
         // `pendingBackground` only returns settled rows; the shared narrow is a guard, not a hope.

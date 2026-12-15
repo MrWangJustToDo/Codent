@@ -286,4 +286,64 @@ async function disableText(runner, id) {
   assert.equal(named?.content, "selected memories", "the real named section wins over its notice");
 }
 
+// 9. A non-string disabledContent must not reject setEnabled after teardown.
+// Extensions are arbitrary JS: `disabledContent: () => 123` used to reach `.trim()` AFTER the
+// extension was torn down, so the disable failed with a TypeError and no generic notice landed.
+{
+  const runner = new ExtensionRunner({});
+  await runner.loadExtension({
+    id: "non-string",
+    name: "Non String",
+    version: "1.0.0",
+    description: "malformed disabledContent",
+    activate(ctx) {
+      ctx.registerContextProvider({
+        content: () => "active",
+        disabledContent: () => 123,
+      });
+    },
+  });
+  const result = await runner.setEnabled("non-string", false);
+  assert.equal(result.ok, true, "the disable still resolves instead of rejecting in .trim()");
+  const after = await runner.collectBeforeAgentStart("x", "id");
+  assert.match(
+    after.turnContextSections?.find((section) => section.id === "ext:non-string")?.content ?? "",
+    /is disabled/,
+    "the generic notice is used when the producer returns a non-string"
+  );
+}
+
+// 10. Disabling a HUNG activation announces the same custom disabled notice.
+// The revoke branch only wrote the generic notice; the provider's disabledContent and named
+// section notices were skipped, so "exit mid-activation" read differently from a normal disable.
+{
+  const runner = new ExtensionRunner({});
+  let releaseActivate;
+  const gate = new Promise((resolve) => {
+    releaseActivate = resolve;
+  });
+  const loading = runner.loadExtension({
+    id: "revoked-notice",
+    name: "Revoked Notice",
+    async activate(ctx) {
+      ctx.registerContextProvider({
+        content: () => "live",
+        disabledContent: () => "custom revoke notice",
+        sections: [{ name: "selection", content: () => "sel", disabledContent: () => "selection off" }],
+      });
+      await gate;
+    },
+  });
+  await Promise.resolve();
+  const result = await runner.setEnabled("revoked-notice", false);
+  assert.equal(result.ok, true, "the revoke disables the hung activation");
+  const after = await runner.collectBeforeAgentStart("next", "id");
+  const base = after.turnContextSections?.find((section) => section.id === "ext:revoked-notice");
+  const named = after.turnContextSections?.find((section) => section.id === "ext:revoked-notice:selection");
+  assert.equal(base?.content, "custom revoke notice", "revoke uses the provider's custom disabledContent");
+  assert.equal(named?.content, "selection off", "revoke uses the named section's disabledContent too");
+  releaseActivate();
+  await loading;
+}
+
 console.log("extension-disable-notice validation passed");

@@ -818,12 +818,18 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     // a failure with a whole paragraph of prose as its error. The level stays `error`; the
     // bridge downgrades a cancelled payload to `warn`, matching how `agent:tool-error`
     // handles the same two-way payload.
-    formatMessage: (event) =>
-      p(event).cancelled === true
-        ? `${SUBAGENT_STOP_WORDING[(p(event).stopReason as SubagentStopReason) ?? "unknown"]}: ${
-            p(event).subagentId ?? event.agentId
-          }${taskBindingSuffix(p(event))}`
-        : `Subagent error: ${p(event).error ?? "unknown"}${taskBindingSuffix(p(event))}`,
+    formatMessage: (event) => {
+      const d = p(event);
+      if (d.cancelled === true) {
+        const stopReason = d.stopReason as SubagentStopReason | undefined;
+        let wording = SUBAGENT_STOP_WORDING.unknown;
+        if (stopReason && Object.hasOwn(SUBAGENT_STOP_WORDING, stopReason)) {
+          wording = SUBAGENT_STOP_WORDING[stopReason];
+        }
+        return `${wording}: ${d.subagentId ?? event.agentId}${taskBindingSuffix(d)}`;
+      }
+      return `Subagent error: ${d.error ?? "unknown"}${taskBindingSuffix(d)}`;
+    },
   },
   "subagent:progress-summary-error": {
     level: "warn",

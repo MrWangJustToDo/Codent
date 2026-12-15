@@ -40,7 +40,15 @@ export interface AgentEventBusScopeDeps {
 export class AgentEventBusScope {
   readonly root: AgentEventBus;
   private readonly scopes = new Map<string, AgentEventBus>();
+  /**
+   * Semantic parent per scope id. `delete` moves the entry into {@link recentParents} instead of
+   * dropping it: teardown still emits `agent:event-handler-error` for the destroyed scope, and the
+   * diagnostic's parentId must stay truthful after the scope cache entry is gone.
+   */
   private readonly parents = new Map<string, string | undefined>();
+  /** Bounded retention of parents for recently deleted scopes (diagnostics only). */
+  private readonly recentParents = new Map<string, string>();
+  private readonly maxRecentParents = 1000;
   /** Set by {@link dispose}: a disposed manager must not mint durable subscriptions/scopes. */
   private disposed = false;
   /**
@@ -85,7 +93,7 @@ export class AgentEventBusScope {
     // gone (it must not mint one for a destroyed id), so this id can name a scope the tree no longer
     // holds. It stays the truthful "who spawned this agent" for the diagnostic, and no consumer reads
     // it as a tree position.
-    const parentId = ownerId ? this.parents.get(info.scopeId) : undefined;
+    const parentId = ownerId ? (this.parents.get(info.scopeId) ?? this.recentParents.get(info.scopeId)) : undefined;
     if (ownerId === undefined) {
       // Nothing owns an `AgentLog` here, so the emitted report cannot reach disk. Say it on stderr
       // instead of dropping the only evidence that a root listener is broken.
@@ -175,11 +183,20 @@ export class AgentEventBusScope {
     const bus = parent.scope(agentId);
     this.scopes.set(agentId, bus);
     this.parents.set(agentId, parentId);
+    this.recentParents.delete(agentId);
     return bus;
   }
 
-  /** Drop a destroyed agent's scope. */
+  /** Drop a destroyed agent's scope, keeping its semantic parent briefly for teardown diagnostics. */
   delete(agentId: string): void {
+    const parentId = this.parents.get(agentId);
+    if (parentId !== undefined) {
+      this.recentParents.set(agentId, parentId);
+      if (this.recentParents.size > this.maxRecentParents) {
+        const oldest = this.recentParents.keys().next().value;
+        if (oldest !== undefined) this.recentParents.delete(oldest);
+      }
+    }
     this.scopes.delete(agentId);
     this.parents.delete(agentId);
   }
@@ -206,5 +223,6 @@ export class AgentEventBusScope {
     this.disposed = true;
     this.scopes.clear();
     this.parents.clear();
+    this.recentParents.clear();
   }
 }

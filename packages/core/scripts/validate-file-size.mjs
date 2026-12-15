@@ -27,10 +27,6 @@ const ALLOWLIST = new Map([
     "Composition root: owns the object graph and its identity/lifecycle state. The file header names the remaining extraction seams (state publication, extension runtime access, background-work ownership) and why each is policy over the same graph rather than a field move.",
   ],
   [
-    "core/agent/extension/runner.ts",
-    "Extension registration/lifecycle orchestrator. The UI/context bridge, default renderer, observer surface, message-transformer registry, dispatch order and owner-id rule are already separate modules; what remains is the registration lifecycle itself, which the rollback paths require to stay in one class.",
-  ],
-  [
     "core/agent/run/chat-controller.ts",
     "Chat run orchestration: pump admission/continuation, mid-run queue, session-switch refusal contract, approval answering, stream-outcome finalization. Their ORDER is the invariant, so a split has to carry it; the refusal gate and queue drain helpers are the next unit.",
   ],

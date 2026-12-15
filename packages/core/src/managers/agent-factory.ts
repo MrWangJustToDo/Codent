@@ -32,6 +32,8 @@ export interface BuildManagedAgentOptions {
    * agent, which gets a minted id.
    */
   id?: string;
+  /** Parent task tool-call id, set on the child's log scope before the first build diagnostic. */
+  taskCallId?: string;
 }
 
 /**
@@ -45,6 +47,7 @@ export async function buildManagedAgent({
   getDefaultSkillDirs,
   runtime,
   id,
+  taskCallId,
 }: BuildManagedAgentOptions): Promise<BuildManagedAgentResult> {
   const {
     modelInfo: explicitModelInfo,
@@ -118,7 +121,13 @@ export async function buildManagedAgent({
     managed.setLog(log);
     // The workspace timeline is shared, so every row carries the agent identity: root and child,
     // and two runtimes over one workspace, stay distinguishable even before a session id exists.
-    log.setScope({ profile: profileId, agentId: managed.id });
+    // `taskCallId` is stamped here (before setModelInfo/bootstrap diagnostics) so a subagent's
+    // earliest rows are already attributed to its parent task tool call.
+    log.setScope({
+      profile: profileId,
+      agentId: managed.id,
+      ...(taskCallId ? { taskCallId } : {}),
+    });
     // The manager is needed before the construction-log snapshot (the child's event context
     // resolves its session through the parent) and before the sink bind; the registry link is
     // still assigned by `createManagedAgent` after the agent is fully built.

@@ -134,7 +134,15 @@ registerCoreEnv({
   getArch: async () => "arm64",
   getEnv: async () => ({ HOME: "/home/user" }),
   homedir: async () => "/home/user",
-  fs: {},
+  fs: {
+    realpath: async (p) => p,
+    stat: async (p) => ({
+      isDirectory: p === ROOT || p === `${ROOT}/packages/core`,
+      isFile: false,
+      size: 0,
+      mtime: new Date(),
+    }),
+  },
   runCommand: async () => ({}),
   exec: async () => ({}),
   fetch: async () => new Response(""),
@@ -249,7 +257,14 @@ for (const command of MUTATING_COMMANDS) {
     getEnv: async () => ({}),
     // The real helper (pathe-backed): the analyzer resolves globs and checks absoluteness through it.
     path: defaultPath,
-    fs: { readFile: async () => "", writeFile: async () => {}, readdir: async () => [], exists: async () => false },
+    fs: {
+      readFile: async () => "",
+      writeFile: async () => {},
+      readdir: async () => [],
+      exists: async () => false,
+      realpath: async (p) => p,
+      stat: async () => ({ isDirectory: true, isFile: false, size: 0, mtime: new Date() }),
+    },
     runCommand: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
     startCommand: async () => ({ pid: 1, kill: async () => {} }),
     commandExists: async () => true,

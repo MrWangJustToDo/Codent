@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- persistence/session save regressions share one save/store fixture; splitting would duplicate setup and make cases order-dependent. */
 /**
  * Regression gate for the persistence/session save bugs.
  *
@@ -33,6 +34,7 @@
 /* eslint-disable no-undef */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   SessionPersistence,
@@ -609,6 +611,257 @@ function newService() {
       (event) => event.type === "session:persist" && event.payload?.written === false && event.payload?.skipped === true
     ),
     "the fingerprint short-circuit is recorded as skipped, not as a silent success"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Auto-title only reports success after the title write lands; a failed save rolls the name
+//     back and emits `session:title{ok:false}`.
+// ---------------------------------------------------------------------------
+{
+  setupEnv();
+  const store = new SessionStore();
+  let failTitleSave = false;
+  const wrapped = new Proxy(store, {
+    get(target, prop) {
+      if (prop === "save") {
+        return async (session) => {
+          if (failTitleSave) throw new Error("title disk full");
+          return target.save(session);
+        };
+      }
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const service = new SessionService();
+  service.setStore(wrapped, { modelStyle: "openai", model: "test-model" });
+  const data = service.ensureSessionData();
+  data.name = "New Session";
+
+  let releaseAdapter;
+  const adapterGate = new Promise((resolve) => {
+    releaseAdapter = resolve;
+  });
+  const titleEvents = [];
+  const resolvedNames = [];
+  const saveErrors = [];
+  await service.persistSession({
+    usage: new UsageTracker(),
+    getTodoManager: () => null,
+    resolveTextAdapter: async () => {
+      await adapterGate;
+      return null;
+    },
+    onTitleResolved: (name) => resolvedNames.push(name),
+    emitSessionTitle: (payload) => titleEvents.push(payload),
+    emitEvent: (type, payload) => {
+      if (type === "session:save-error") saveErrors.push(payload);
+    },
+    uiMessages: [textMessage("m1", "hello there")],
+  });
+  // Main transcript is on disk now. Fail ONLY the title write, then let the title resolve.
+  failTitleSave = true;
+  releaseAdapter();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(data.name, "New Session", "a failed title write rolls the in-memory title back");
+  assert.deepEqual(resolvedNames, [], "a failed title write does not broadcast a display-name success");
+  assert.ok(
+    titleEvents.some((event) => event.ok === false && /could not be saved/i.test(event.error ?? "")),
+    "the title event reports the save failure"
+  );
+  assert.equal(
+    titleEvents.some((event) => event.ok === true),
+    false,
+    "no contradictory ok:true row is emitted when the save failed"
+  );
+  assert.ok(
+    saveErrors.some((event) => event.target === "session-title"),
+    "the unified save path reports the title write failure as session:save-error"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 12. A critical write block emits session:save-error and is lifted by the next adoption (or an
+//     explicit unblock); it is never a silent permanent read-only latch.
+// ---------------------------------------------------------------------------
+{
+  setupEnv();
+  const store = new SessionStore();
+  const service = new SessionService();
+  service.setStore(store, { modelStyle: "openai", model: "test-model" });
+  const data = service.ensureSessionData();
+  data.name = "block-gate";
+  const usage = new UsageTracker();
+  await service.persistSession({ usage, getTodoManager: () => null, uiMessages: [textMessage("m1", "first")] });
+
+  const events = [];
+  const host = {
+    usage,
+    getTodoManager: () => null,
+    planMode: { getPhase: () => "off", getState: () => null },
+    getModeState: () => fakeModeState(),
+    isAutoModeEnabled: () => false,
+    setAutoModeEnabled: () => {},
+    getReasoningEffort: () => undefined,
+    session: service,
+    emitEvent: (type, payload) => events.push({ type, payload }),
+    clearQueuedMessages: () => {},
+    syncInteractionStateFromUIMessages: () => {},
+  };
+  const persistence = new SessionPersistence(host);
+  persistence.blockWrites("critical step failed", new Error("inconsistent transcript"));
+  assert.ok(
+    events.some(
+      (event) =>
+        event.type === "session:save-error" &&
+        /critical step failed/.test(event.payload?.error ?? "") &&
+        /inconsistent transcript/.test(event.payload?.error ?? "")
+    ),
+    "blocking writes reports a session:save-error with the reason and error"
+  );
+  assert.equal(
+    await service.persistSession({
+      usage,
+      getTodoManager: () => null,
+      uiMessages: [textMessage("m1", "first"), textMessage("m2", "blocked")],
+      sessionId: data.id,
+    }),
+    false,
+    "writes are refused while blocked"
+  );
+  service.setSessionData({ ...data });
+  assert.equal(
+    await service.persistSession({
+      usage,
+      getTodoManager: () => null,
+      uiMessages: [textMessage("m1", "first"), textMessage("m2", "after adopt")],
+      sessionId: data.id,
+    }),
+    true,
+    "the next session adoption clears the write block"
+  );
+  persistence.blockWrites("second failure", new Error("again"));
+  service.unblockPersist();
+  assert.equal(
+    await service.persistSession({
+      usage,
+      getTodoManager: () => null,
+      uiMessages: [textMessage("m1", "first"), textMessage("m2", "after explicit unblock")],
+      sessionId: data.id,
+    }),
+    true,
+    "unblockPersist is the explicit recovery path"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 13. Dispatch-time identity gates thunks too: an old transcript write cannot overwrite a
+//     same-id adopted session even with the `session-switch` allowance.
+// ---------------------------------------------------------------------------
+{
+  const saved = [];
+  const fakeStore = {
+    create: (options) => ({
+      id: "ses_gate",
+      name: "Gate",
+      version: 7,
+      modelStyle: options.modelStyle,
+      model: options.model,
+      uiMessages: [],
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      todos: [],
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+    branchFrom: (source) => ({ ...source, id: "ses_gate_branch" }),
+    save: async (session) => {
+      saved.push({ id: session.id, messages: session.uiMessages.map((m) => m.id) });
+    },
+    load: async () => null,
+    list: async () => [],
+    getLatest: async () => null,
+    getLatestEmpty: async () => null,
+    reserveSession: async () => {},
+    releaseReservation: async () => {},
+    exists: async () => true,
+    isDeleted: () => false,
+    assertUnlocked: async () => {},
+    delete: async () => false,
+    markDeleting: () => {},
+    unmarkDeleting: () => {},
+    clearCache: () => {},
+    getEnv: () => ({ rootPath: "/tmp/opencode/persist-gate", path: { join: (...parts) => parts.join("/") } }),
+  };
+  const service = new SessionService();
+  service.setStore(fakeStore, { modelStyle: "openai", model: "m" });
+  const oldSession = {
+    id: "ses_gate",
+    name: "old",
+    uiMessages: [textMessage("old-1", "old transcript")],
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    todos: [],
+  };
+  service.setSessionData(oldSession);
+  let epochCurrent = true;
+  const capturedEpoch = { isCurrent: () => epochCurrent, isStable: () => false };
+  const oldUsage = new UsageTracker();
+  assert.equal(
+    await service.persistSession(
+      () => ({ usage: oldUsage, getTodoManager: () => null, uiMessages: oldSession.uiMessages, epoch: capturedEpoch }),
+      { sessionId: oldSession.id, epoch: capturedEpoch, allowDuringSwitch: "session-switch" }
+    ),
+    true,
+    "the explicit leaving-flush allowance still writes while the epoch is current"
+  );
+  // Same-id /resume adopts a new SessionData object and advances the generation (epoch stale).
+  const newSession = {
+    id: "ses_gate",
+    name: "new",
+    uiMessages: [textMessage("new-1", "adopted transcript")],
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    todos: [],
+  };
+  service.setSessionData(newSession);
+  epochCurrent = false;
+  saved.length = 0;
+  assert.equal(
+    await service.persistSession(
+      () => ({ usage: oldUsage, getTodoManager: () => null, uiMessages: oldSession.uiMessages, epoch: capturedEpoch }),
+      { sessionId: oldSession.id, epoch: capturedEpoch, allowDuringSwitch: "session-switch" }
+    ),
+    false,
+    "the same-id old transcript write is refused after adoption"
+  );
+  assert.deepEqual(saved, [], "the stale transcript never reaches the target's log");
+
+  // A thunk resolving a fresh stable epoch must not bypass the epoch captured at dispatch.
+  let thunkRan = false;
+  const freshEpoch = { isCurrent: () => true, isStable: () => true };
+  const rejected = await service.persistSession(
+    () => {
+      thunkRan = true;
+      return { usage: oldUsage, getTodoManager: () => null, uiMessages: newSession.uiMessages, epoch: freshEpoch };
+    },
+    { sessionId: newSession.id, epoch: { isCurrent: () => true, isStable: () => false } }
+  );
+  assert.equal(rejected, false, "a thunk dispatched during an unstable switch is refused at entry");
+  assert.equal(thunkRan, false, "the entry check runs without resolving the thunk's late input");
+  assert.deepEqual(saved, [], "no overwrite landed");
+}
+
+// ---------------------------------------------------------------------------
+// 14. Title usage accounting uses the stable epoch predicate (no isCurrent fallback).
+// ---------------------------------------------------------------------------
+{
+  const source = readFileSync(new URL("../src/managers/services/session-service.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /epochIsCurrent/, "the epoch-only fallback is gone");
+  assert.match(
+    source,
+    /if \(queryUsage && !this\.closed && epochIsStable\(epoch\)\)/,
+    "title usage accounting checks epoch stability, not just session currency"
   );
 }
 

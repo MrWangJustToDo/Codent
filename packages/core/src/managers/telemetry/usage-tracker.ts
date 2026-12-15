@@ -174,6 +174,21 @@ export class UsageTracker {
   }
 
   /**
+   * Restore the measured LLM lifetime counters persisted beside usage.
+   *
+   * Older sessions omit the fields; undefined/NaN/negative values degrade to 0 so a legacy resume
+   * does not show garbage in the footer / `/usage` rate.
+   */
+  restoreLlmLifetime(durationMs?: number, outputTokens?: number): void {
+    const validMs = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+    const validOut =
+      typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : 0;
+    this.totalLlmMs = validMs;
+    this.totalLlmOutputTokens = validOut;
+    this.emitChange();
+  }
+
+  /**
    * Add usage plus a precomputed cost to lifetime totals without re-pricing.
    * Used when aggregating a subagent's totals into its parent: the subagent
    * already computed each call's cost with its own model's pricing, so the

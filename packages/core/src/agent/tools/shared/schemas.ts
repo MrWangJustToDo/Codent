@@ -114,6 +114,18 @@ export const getCommandOutputSchema = z.object({
   stderr: z.string().describe("Stderr produced since the last poll (incremental)."),
   exitCode: z.number().nullable().describe("Exit code when finished; null while running."),
   running: z.boolean().describe("Whether the job is still running."),
+  stdoutTruncated: z
+    .boolean()
+    .optional()
+    .describe(
+      "True when an over-cap buffer dropped older unread stdout (full text is in cachedOutputPath when a durable log is available)."
+    ),
+  stderrTruncated: z
+    .boolean()
+    .optional()
+    .describe(
+      "True when an over-cap buffer dropped older unread stderr (full text is in cachedOutputPath when a durable log is available)."
+    ),
   ...toolOutputBaseSchema.shape,
 });
 

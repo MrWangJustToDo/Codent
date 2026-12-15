@@ -345,7 +345,7 @@ assert.equal(problems.length, 0, `presentation drift:\n  ${problems.join("\n  ")
   const runnerSource = readFileSync(join(SRC, "agent/extension/runner.ts"), "utf8");
   assert.match(
     runnerSource,
-    /onRegisterTool\?\.\(def, extensionId, rank, this\.isBuiltinExtensionId\(extensionId\)\)/,
+    /onRegisterTool\?\.\(def, ownerId, rank, this\.isBuiltinExtensionId\(extensionId\)\)/,
     "the runner forwards the marker to the registration callback"
   );
   assert.match(

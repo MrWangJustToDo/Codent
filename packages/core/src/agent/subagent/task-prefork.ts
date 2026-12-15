@@ -8,16 +8,25 @@
  * pre-fork middleware spawns it at `TOOL_CALL_END`; the tool phase's `execute`
  * later joins the already-running promise via the task tool.
  *
+ * Identity. A provider `toolCallId` is request-scoped and reused across turns
+ * (`call_0`), so it is a LOOKUP key here, not the seat identity: every `start`
+ * mints an internal seat id, and the maps are keyed by it. Callers that know the
+ * invocation boundary (the prefork middleware on `TOOL_CALL_START`) also pass a
+ * unique invocation token: an already-accepted token is refused even after its
+ * seat was detached (duplicate `TOOL_CALL_END`), while a fresh token for a
+ * reused id can coexist with an older detached seat without joining/dropping
+ * it; a stale finalizer forgets only its own seat. `has`/`hasForeground` answer
+ * only about the current run; `hasDetached`/`isDetachedChild` identify background
+ * seats without being masked by a reused id.
+ *
  * The pre-fork also caps concurrency: it is the throttle that keeps N parallel
  * `task` calls from opening N provider streams at once. Scheduling is a rolling
- * FIFO window — every registered run is accepted, and runs beyond
- * {@link MAX_ACTIVE_TASK_PREFORKS} queue until a slot frees, so the 5th+ starts
- * as soon as an earlier one finishes (not serially, and not all at once).
+ * FIFO window — every registered run is accepted, and runs beyond the cap queue
+ * until a slot frees, so the 5th+ starts as soon as an earlier one finishes.
  *
  * A queued run has not begun: it fires its `agent:tool-start` only when it
- * acquires a slot (see {@link TaskPreforkCoordinator.start}'s `onRunStart`), and
- * the extensions middleware skips its own eager `agent:tool-start` for a call the
- * coordinator already owns — otherwise the row would time while merely waiting.
+ * acquires a slot, and the extensions middleware skips its own eager
+ * `agent:tool-start` for a call the coordinator already owns.
  */
 
 import { resolveSubagentStopReason, subagentStopNotice, SUBAGENT_PARENT_RUN_NOTICE } from "./subagent-stop-reason.js";
@@ -46,11 +55,6 @@ export function cancelledStubResult(reason?: unknown): SubagentResult {
     reachedLimit: false,
     // `incomplete` means "finished, but not cleanly" — `deriveSubagentRunStats` only ever
     // sets it on the `!aborted` path, so a cancel can never carry it.
-    //
-    // A `runWithSlot` result for a session switch/tool-phase abort is returned directly by the
-    // `task` tool (`onCancelled: () => cancelledStubResult(signal.reason)`), so the model gets an
-    // honest stop reason instead of spawning a fresh subagent after the caller is gone. An admitted
-    // pre-fork that is discarded still settles through its own queued-entry path.
     incomplete: false,
     aborted: true,
     stopReason,
@@ -67,7 +71,40 @@ export interface PreforkDiscard {
   subagentIds: string[];
 }
 
+/** Handle to one detached seat, so a late finalizer can release ONLY its own seat. */
+export interface PreforkSeatHandle {
+  readonly seatId: string;
+  /** Invocation token this seat was started for (when the caller supplied one). */
+  readonly invocationId?: string;
+  readonly promise: Promise<SubagentResult>;
+  /** Most recent child subagent id recorded for this seat, if any. */
+  spawnedSubagentId(): string | undefined;
+  /** Drop this exact detached seat (never another call that reuses the same toolCallId). */
+  forget(): void;
+}
+
+/**
+ * The seat identity handed to a run's factory at admission.
+ *
+ * A provider tool-call id is reused across turns, so a toolCallId alone cannot name the seat a
+ * child belongs to (an older detached seat and a newer foreground seat can coexist under the same
+ * id). The factory records its spawned child through THIS seat's closure instead.
+ */
+export interface PreforkSeatContext {
+  readonly seatId: string;
+  /** Invocation token this seat was started for (when the caller supplied one). */
+  readonly invocationId?: string;
+  /** Record a child subagent spawned by this seat's run. */
+  recordSpawn(subagentId: string): void;
+}
+
+type PreforkFactory = (seat: PreforkSeatContext) => Promise<SubagentResult>;
+
 interface PreforkEntry {
+  readonly seatId: string;
+  readonly toolCallId: string;
+  readonly invocationId?: string;
+  readonly seq: number;
   /** "queued" until its gate opens, "running" once the factory may proceed. */
   state: "queued" | "running";
   /** Whether this entry currently occupies a concurrency slot. */
@@ -81,21 +118,14 @@ interface PreforkEntry {
    */
   generation: number;
   aborted: boolean;
-  /**
-   * Subagents this entry has spawned so far.
-   *
-   * Read by {@link TaskPreforkCoordinator.abortAll}'s caller so a discarded pre-fork can
-   * report which children it orphaned. Normally one, but the coordinator can be *reused*
-   * for the same tool call id when a duplicate `TOOL_CALL_END` arrives for an id whose
-   * entry was discarded mid-run — and an abandoned child is exactly what the report
-   * exists for.
-   */
+  /** The drive promise has settled (join may still read its result). */
+  settled: boolean;
+  /** Subagents this entry has spawned so far. */
   spawned: string[];
   gate: Promise<void>;
   openGate: () => void;
   /**
    * Cancels the run AND releases what the seat built before it could take a slot.
-   *
    * A seat discarded while still queued never runs the factory, so its parent-abort listener has to
    * be disarmed here — otherwise it lives on the signal for the rest of the run.
    */
@@ -106,60 +136,62 @@ interface PreforkEntry {
 }
 
 export class TaskPreforkCoordinator {
+  /** Foreground seats, keyed by their own seat id (latest lookup by toolCallId is a scan). */
   private readonly entries = new Map<string, PreforkEntry>();
   /**
    * Seats handed over to the background-work trunk (`run_in_background: true`).
-   *
-   * A detached seat is deliberately OUT of `entries`: every seat in `entries` may be thrown away by
-   * {@link abortAll} / {@link discard}, and those are the run-lifecycle boundaries that must NOT stop
-   * a background task (its parity is a background command: Esc does not kill it, a session switch
-   * does). Only {@link abortDetached} — reached from `SubagentRuns.reset()` — ends one.
-   *
-   * The entry object itself is shared with the map it came from: `drive()` still releases its slot in
-   * its `finally`, so moving a seat here changes nothing about concurrency accounting.
+   * Only {@link abortDetached} — reached from `SubagentRuns.reset()` — ends one.
    */
   private readonly detached = new Map<string, PreforkEntry>();
+  /**
+   * Seats already removed from `entries` by `join` but whose promise may still be pending.
+   * Keeping them here is what lets a session switch / abort clean up a joined queued run instead of
+   * leaving it orphaned in `waiting` (where it could later acquire a slot for a dead session).
+   */
+  private readonly joined = new Set<PreforkEntry>();
   private readonly waiting = new Set<PreforkEntry>();
   /** Serial `task` calls waiting for the same cap (they are not registered pre-forks). */
   private readonly serialWaiters: Array<(admitted: boolean) => void> = [];
   private active = 0;
   /**
    * Bumped when a session switch discards the conversation these slots belonged to.
-   *
    * `active` is zeroed at the same moment, so a slot claim from the previous generation must not
    * decrement or transfer it afterwards (see {@link PreforkEntry.generation}).
    */
   private slotGeneration = 0;
-
+  private seatSeq = 0;
+  /**
+   * Recently accepted invocation tokens per provider tool-call id.
+   *
+   * A provider tool-call id is reused across turns; the middleware mints a fresh invocation token
+   * on every `TOOL_CALL_START`. Remembering accepted tokens separates "the same invocation's
+   * duplicate `TOOL_CALL_END`" (refused: its seat may already be detached, so re-starting would
+   * create a second subagent and overwrite the ledger) from "a new turn reusing the id" (a fresh
+   * token, allowed while the old detached seat keeps running). The set is bounded PER id (and the
+   * number of ids is bounded too), so a non-reused id's history cannot be evicted by traffic on
+   * other ids; real middleware tokens are process-unique anyway, so evicting an ancient token
+   * cannot let a genuine duplicate through.
+   */
+  private readonly startedInvocations = new Map<string, string[]>();
+  private readonly MAX_STARTED_INVOCATIONS_PER_ID = 16;
+  private readonly MAX_STARTED_INVOCATION_IDS = 256;
   /** Set by {@link setOnChange}: announced on every queue/occupancy mutation. */
   private onChange?: () => void;
 
-  /**
-   * @param getMaxActive Concurrency cap provider, read per admission so a value
-   *   changed through `ManagedAgent.updateConfig` takes effect on the next run.
-   *   Defaults to the module constant so the class is usable stand-alone.
-   */
   constructor(private readonly getMaxActive: () => number = () => MAX_ACTIVE_TASK_PREFORKS) {}
 
-  /**
-   * Every seat this coordinator holds, foreground and background.
-   *
-   * Includes detached seats because they still occupy a concurrency slot and still belong to this
-   * agent; a caller asking "is there anything here?" usually means {@link foregroundSize} instead.
-   */
+  /** Every seat this coordinator holds, foreground (including pending joins) and background. */
   get size(): number {
-    return this.entries.size + this.detached.size;
+    return this.entries.size + this.detached.size + this.joined.size;
   }
 
   /**
    * Seats that belong to the CURRENT run — the ones a run-lifecycle boundary may throw away.
-   *
-   * This is the count run control must use: a detached seat has no pump and no joining tool phase, so
-   * treating it as "the run is active" made an idle agent look abortable and turned `/new` or
-   * `/resume` into a fabricated abort + finalize (see `stopIfActive`).
+   * Pending joined runs count too: cancel/discard must not skip cleanup when only a joined (or
+   * queued-joined) serial run remains, and `stopIfActive` must treat it as live work.
    */
   get foregroundSize(): number {
-    return this.entries.size;
+    return this.entries.size + this.joined.size;
   }
 
   /** Runs currently holding a concurrency slot (excludes queued runs). */
@@ -167,38 +199,23 @@ export class TaskPreforkCoordinator {
     return this.active;
   }
 
-  /**
-   * Tasks waiting for a slot, in admission order (the order they will start in).
-   *
-   * Read from `waiting` rather than the entries' `state`: an entry is admitted by opening its
-   * gate, and `state` only flips to `running` when the drive loop next runs — so `state` briefly
-   * reports "queued" for a run that already holds a slot.
-   */
+  /** Tasks waiting for a slot, in admission order (the order they will start in). */
   queuedToolCallIds(): string[] {
     const queued: string[] = [];
-    // Both maps: a background task waiting for a slot is still waiting — the one case where its row
-    // has to read `running` instead of "waiting to start" in the footer.
-    for (const map of [this.entries, this.detached]) {
-      for (const [toolCallId, entry] of map) {
-        if (!entry.aborted && this.waiting.has(entry)) queued.push(toolCallId);
-      }
+    const seen = new Set<string>();
+    for (const entry of this.waiting) {
+      if (entry.aborted || entry.generation !== this.slotGeneration) continue;
+      if (seen.has(entry.toolCallId)) continue;
+      seen.add(entry.toolCallId);
+      queued.push(entry.toolCallId);
     }
     return queued;
   }
 
-  /**
-   * Labels for the waiting calls, owned here so BOTH the live emission and the retained snapshot
-   * can build the same `subagent:queue` payload. The middleware used to keep the map privately,
-   * which left the retained provider (registered on the agent bus) unable to reproduce it.
-   */
   private queuedDescriptions = new Map<string, string>();
 
   /**
    * Merge the caller's labels for waiting calls, and drop labels for ids that are no longer waiting.
-   *
-   * Merge, not replace: a runner rebuild (model/depth switch) constructs a NEW middleware with an
-   * empty label map while the coordinator — and the calls still waiting in it — outlive that
-   * instance. Replacing would erase the labels of every already-queued task.
    */
   syncQueuedDescriptions(descriptions: ReadonlyMap<string, string>): void {
     for (const [toolCallId, description] of descriptions) {
@@ -218,14 +235,6 @@ export class TaskPreforkCoordinator {
     });
   }
 
-  /**
-   * Publish every mutation of the queue/occupancy to a host.
-   *
-   * A callback rather than a bus or a logger: this class stays transport-free (the middleware owns
-   * the event), and the callback is the ONLY place a snapshot is taken, so a new mutation cannot
-   * forget to announce itself — the failure mode would be a UI that keeps showing a task as
-   * waiting after it started, or a slot count that never drops.
-   */
   setOnChange(onChange: () => void): void {
     this.onChange = onChange;
   }
@@ -234,94 +243,187 @@ export class TaskPreforkCoordinator {
     this.onChange?.();
   }
 
-  /**
-   * Whether this call still has a seat — foreground OR detached.
-   *
-   * Both maps: a background task that was just detached is still registered for its call (its queue
-   * description, its concurrency slot), and answering `false` for it made the queue snapshot drop the
-   * label of a task that is still waiting for one.
-   */
-  has(toolCallId: string): boolean {
-    return this.entries.has(toolCallId) || this.detached.has(toolCallId);
+  /** Latest foreground seat for a tool-call id (background seats are on {@link detached}). */
+  private foregroundEntry(toolCallId: string): PreforkEntry | undefined {
+    let found: PreforkEntry | undefined;
+    for (const entry of this.entries.values()) {
+      if (entry.toolCallId !== toolCallId) continue;
+      if (!found || entry.seq > found.seq) found = entry;
+    }
+    return found;
+  }
+
+  /** Latest detached seat for a tool-call id. */
+  private detachedEntry(toolCallId: string): PreforkEntry | undefined {
+    let found: PreforkEntry | undefined;
+    for (const entry of this.detached.values()) {
+      if (entry.toolCallId !== toolCallId) continue;
+      if (!found || entry.seq > found.seq) found = entry;
+    }
+    return found;
+  }
+
+  private handleFor(entry: PreforkEntry): PreforkSeatHandle {
+    return {
+      seatId: entry.seatId,
+      ...(entry.invocationId ? { invocationId: entry.invocationId } : {}),
+      promise: entry.promise,
+      spawnedSubagentId: () => entry.spawned.at(-1),
+      forget: () => this.forgetDetached(entry.toolCallId, entry.seatId),
+    };
   }
 
   /**
-   * Record a subagent spawned by this tool call's run.
+   * Whether this call has a FOREGROUND seat for the current run.
    *
-   * The runner has the id and the coordinator is the only object that outlives a discarded
-   * run, so the record lands here: when {@link abortAll} throws the run away, the caller can
-   * say which subagents were orphaned instead of leaving that to be reconstructed from
-   * timestamps (which is what an orphan used to look like from the log — a subagent with no
-   * binding to the `task` call that spawned it). No-op for an unknown id (the run was never
-   * registered, e.g. the serial fallback path).
+   * Deliberately excludes detached background seats: a reused tool-call id from a new turn must
+   * not have its eager `agent:tool-start` deferred just because an older background invocation is
+   * still streaming under the same provider id.
    */
-  recordSpawn(toolCallId: string, subagentId: string): void {
-    const entry = this.entries.get(toolCallId) ?? this.detached.get(toolCallId);
-    if (!entry) return;
+  has(toolCallId: string): boolean {
+    return this.hasForeground(toolCallId);
+  }
+
+  /** Whether the current run has a foreground seat (including a settled seat awaiting join). */
+  hasForeground(toolCallId: string): boolean {
+    return this.foregroundEntry(toolCallId) !== undefined;
+  }
+
+  /** Whether a background-seat invocation exists for this tool-call id. */
+  hasDetached(toolCallId: string): boolean {
+    return this.detachedEntry(toolCallId) !== undefined;
+  }
+
+  /** Record a child against the exact seat that spawned it (never by reused toolCallId). */
+  private recordEntrySpawn(entry: PreforkEntry, subagentId: string): void {
+    if (!subagentId) return;
     entry.spawned.push(subagentId);
   }
 
   /**
-   * The most recent subagent id recorded for this call's run, if one has been recorded.
+   * Move the foreground seat for a call out to the background map and return its handle.
    *
-   * `undefined` means the seat exists but has not been admitted yet (the child is genuinely queued),
-   * which is what lets the `running` handle say "queued" instead of naming a run that does not exist.
-   * The LAST id wins: `spawned` can hold an orphan from a discarded eager run before the live one.
+   * Foreground-only on purpose: a reused toolCallId must never return an older detached seat
+   * (the serial fallback then starts/detaches a fresh one instead of joining the old run).
    */
-  spawnedSubagentId(toolCallId: string): string | undefined {
-    return (this.detached.get(toolCallId) ?? this.entries.get(toolCallId))?.spawned.at(-1);
+  detachSeat(toolCallId: string): PreforkSeatHandle | null {
+    const entry = this.foregroundEntry(toolCallId);
+    if (!entry) return null;
+    this.entries.delete(entry.seatId);
+    this.detached.set(entry.seatId, entry);
+    this.notify();
+    return this.handleFor(entry);
+  }
+
+  /** Move a registered pre-fork out of the discard / join paths. Returns its promise, or null. */
+  detach(toolCallId: string): Promise<SubagentResult> | null {
+    return this.detachSeat(toolCallId)?.promise ?? null;
   }
 
   /**
-   * Move a registered pre-fork out of the discard / join paths, so it outlives the run that started
-   * it. Returns its promise (the caller attaches the completion handler), or `null` when nothing is
-   * registered for that call — the serial fallback then starts one and detaches it.
+   * Whether any invocation for this tool-call id was handed to the background-work trunk.
    *
-   * A seat that has not been admitted yet keeps its place in the queue: this only changes which map
-   * owns it, so promotion still admits it and `drive` still releases the slot.
-   *
-   * Idempotent: detaching an already-detached call returns the SAME entry. Overwriting it would drop
-   * the abort handle (nothing could end that run) and the promise the first caller is already
-   * awaiting — one call would appear to have two runs.
+   * A foreground seat reusing the same id does NOT hide the detached one: both can coexist after
+   * a provider id is reused, and an abort cascade must never misclassify the background child.
+   * Callers that have a child agent should prefer {@link isDetachedChild}, which is exact per
+   * child rather than per reused id.
    */
-  detach(toolCallId: string): Promise<SubagentResult> | null {
-    const existing = this.detached.get(toolCallId);
-    if (existing) return existing.promise;
-    const entry = this.entries.get(toolCallId);
-    if (!entry) return null;
-    this.entries.delete(toolCallId);
-    this.detached.set(toolCallId, entry);
-    this.notify();
-    return entry.promise;
-  }
-
-  /** Whether this tool call's run was handed over to the background-work trunk. */
   isDetached(toolCallId: string | undefined): boolean {
-    return toolCallId !== undefined && this.detached.has(toolCallId);
+    if (toolCallId === undefined) return false;
+    return this.detachedEntry(toolCallId) !== undefined;
   }
 
-  /** Drop a detached seat after its run settled (nothing is aborted). */
-  forgetDetached(toolCallId: string): void {
-    if (!this.detached.delete(toolCallId)) return;
+  /** Whether this specific child belongs to a detached background seat. */
+  isDetachedChild(subagentId: string | undefined): boolean {
+    if (!subagentId) return false;
+    for (const entry of this.detached.values()) {
+      if (entry.spawned.includes(subagentId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Drop a detached seat after its run settled (nothing is aborted).
+   * When `seatId` is given, only that exact seat is dropped — a late finalizer for an old call can
+   * never remove the new session's seat that reuses the same toolCallId.
+   */
+  forgetDetached(toolCallId: string, seatId?: string): void {
+    let target: PreforkEntry | undefined;
+    if (seatId !== undefined) {
+      const candidate = this.detached.get(seatId);
+      if (candidate && candidate.toolCallId === toolCallId) target = candidate;
+    } else {
+      target = this.detachedEntry(toolCallId);
+    }
+    if (!target) return;
+    this.detached.delete(target.seatId);
     this.notify();
   }
 
   /**
    * End every background run and drop its seat.
-   *
-   * The one caller is the session-switch transaction (`SubagentRuns.reset()`) — the same boundary
-   * that kills a background *command*. {@link abortAll} must never reach these seats, and this must
-   * never be reached from a run boundary: otherwise Esc would kill the work it was told to leave
-   * running.
+   * The one caller is the session-switch transaction (`SubagentRuns.reset()`).
    */
   abortDetached(): void {
     const entries = [...this.detached.values()];
     this.detached.clear();
+    for (const entry of entries) this.abortEntry(entry);
+    this.notify();
+  }
+
+  /**
+   * Session switch: end every seat AND release the unregistered `runWithSlot` waiters.
+   */
+  resetForSessionSwitch(): void {
+    this.abortAll();
+    this.abortDetached();
+    // Any waiting entry not reached through the maps (e.g. a joined queued run already dropped
+    // from `entries`) must be cancelled through the SAME abort path so its abort handle and
+    // pre-admission cleanup run; opening the gate alone left the parent-signal listener and
+    // controller alive for the rest of the run.
+    for (const entry of [...this.waiting]) {
+      this.waiting.delete(entry);
+      this.abortEntry(entry);
+    }
+    this.joined.clear();
+    const waiters = this.serialWaiters.splice(0);
+    this.queuedDescriptions.clear();
+    // Bump the generation before old continuations run: a run from the left conversation must not
+    // decrement or promote into the next session's counter.
+    this.slotGeneration += 1;
+    this.active = 0;
+    for (const resolve of waiters) resolve(false);
+    if (waiters.length > 0) this.notify();
+  }
+
+  /** Throw away ONE registered run and report it. */
+  discard(toolCallId: string, cause: PreforkDiscardCause): PreforkDiscard | null {
+    const entry = this.foregroundEntry(toolCallId);
+    if (!entry) return null;
+    const discard: PreforkDiscard = { toolCallId, cause, subagentIds: [...entry.spawned] };
+    this.entries.delete(entry.seatId);
+    this.abortEntry(entry);
+    this.notify();
+    return discard;
+  }
+
+  /** Cancel every registered (foreground) run and reset. */
+  abortAll(cause?: PreforkDiscardCause): PreforkDiscard[] {
+    const discarded: PreforkDiscard[] = [];
+    const entries = [...this.entries.values()];
+    this.entries.clear();
     for (const entry of entries) {
+      if (cause && !entry.aborted) {
+        discarded.push({ toolCallId: entry.toolCallId, cause, subagentIds: [...entry.spawned] });
+      }
+      this.abortEntry(entry);
+    }
+    // A joined run has no registry entry, but a run boundary must still cancel its in-flight /
+    // queued work (never reporting it as a discarded pre-fork: the tool caller owns the promise).
+    for (const entry of [...this.joined]) {
       if (!entry.aborted) {
         entry.aborted = true;
         if (!entry.occupying) {
-          // Never started: settle without consuming a slot.
           this.waiting.delete(entry);
           entry.openGate();
         }
@@ -329,56 +431,14 @@ export class TaskPreforkCoordinator {
       try {
         entry.abortHandle();
       } catch {
-        // Cleanup must never mask the caller's own failure.
+        // Cleanup must never mask the original failure.
       }
     }
     this.notify();
+    return discarded;
   }
 
-  /**
-   * Session switch: end every seat AND release the unregistered `runWithSlot` waiters.
-   *
-   * The one caller is the session-switch transaction (`SubagentRuns.reset()`). `abortAll` /
-   * `abortDetached` only touch REGISTERED seats; a `runWithSlot` waiter is an unregistered promise
-   * parked on `acquireSlot`. Left alone it survived the switch and was promoted by the next
-   * session's first free slot — then ran with the ABORTED signal of a call the switch had already
-   * discarded, doing its duration/cache bookkeeping after the conversation it belonged to was gone.
-   */
-  resetForSessionSwitch(): void {
-    this.abortAll();
-    this.abortDetached();
-    const waiters = this.serialWaiters.splice(0);
-    // Labels describe tasks of the conversation being left; the next session must not inherit a
-    // queued `description` it will never run.
-    this.queuedDescriptions.clear();
-    // The slots those waiters were queued for belong to the conversation being left. Bump the
-    // generation too: a run from that conversation is still unwinding, and its release must not
-    // decrement the counter the next session is already filling.
-    this.slotGeneration += 1;
-    this.active = 0;
-    for (const resolve of waiters) resolve(false);
-    if (waiters.length > 0) this.notify();
-  }
-
-  /**
-   * Throw away ONE registered run and report it.
-   *
-   * The per-call half of {@link abortAll}: a `task` call can be refused after its pre-fork started
-   * (an extension interceptor's `event.skip`, a mode policy, a cache), and its siblings in the same
-   * turn are healthy. Discarding the whole set there would kill runs that are about to be joined.
-   *
-   * A run that never took a slot is removed from `waiting` and its gate opened, so `drive` settles
-   * it with the stale stub instead of a slot-holding run starting later — the same queue semantics
-   * `abortAll` relies on.
-   *
-   * @returns the discard record, or `null` when nothing was registered for `toolCallId` (already
-   * joined, or never pre-forked).
-   */
-  discard(toolCallId: string, cause: PreforkDiscardCause): PreforkDiscard | null {
-    const entry = this.entries.get(toolCallId);
-    if (!entry) return null;
-    const discard: PreforkDiscard = { toolCallId, cause, subagentIds: [...entry.spawned] };
-    this.entries.delete(toolCallId);
+  private abortEntry(entry: PreforkEntry): void {
     if (!entry.aborted) {
       entry.aborted = true;
       if (!entry.occupying) {
@@ -391,57 +451,9 @@ export class TaskPreforkCoordinator {
     } catch {
       // Cleanup must never mask the caller's own failure.
     }
-    this.notify();
-    return discard;
   }
 
-  /**
-   * Cancel every registered run (queued ones settle with a stub) and reset.
-   *
-   * @returns one record per discarded tool call when a cause is given — the tool call id
-   * and the subagents that were already spawned for it, so the caller can report the
-   * orphan instead of dropping the information on the floor. The coordinator itself stays
-   * silent (it has no logger and is deliberately transport-free), and an *accepted* join
-   * removes the entry first, so a call that completed normally is never reported.
-   */
-  abortAll(cause?: PreforkDiscardCause): PreforkDiscard[] {
-    const discarded: PreforkDiscard[] = [];
-    for (const [toolCallId, entry] of this.entries) {
-      if (cause && !entry.aborted) {
-        discarded.push({ toolCallId, cause, subagentIds: [...entry.spawned] });
-      }
-      if (entry.aborted) continue;
-      entry.aborted = true;
-      if (!entry.occupying) {
-        // Never started — settle immediately without consuming a slot.
-        this.waiting.delete(entry);
-        entry.openGate();
-      }
-    }
-    for (const entry of this.entries.values()) {
-      try {
-        entry.abortHandle();
-      } catch {
-        // Cleanup must never mask the original failure.
-      }
-    }
-    this.entries.clear();
-    // Every registered run is gone: announce it, or a host would keep rendering the queue it saw
-    // before the discard (including tasks whose attempt this just cancelled).
-    this.notify();
-    return discarded;
-  }
-
-  /**
-   * Run one non-preforked task under the same concurrency cap.
-   *
-   * The serial fallback used to call `runSubagent` directly when `join()` found no registered
-   * entry (parse failure, a discarded call, or a host without the pre-fork middleware). That
-   * bypassed the throttle entirely: N fallback tasks all opened provider streams at once. This
-   * method shares the same active-slot counter and FIFO waiters as prefork admission, so the cap
-   * applies to every task path. The run is not registered in `entries`, so it cannot be joined or
-   * accidentally reported as a discarded pre-fork.
-   */
+  /** Run one non-preforked task under the same concurrency cap. */
   async runWithSlot<T>(factory: () => Promise<T>, onCancelled?: () => T, signal?: AbortSignal): Promise<T> {
     const generation = this.slotGeneration;
     const admitted = await this.acquireSlot(generation, signal);
@@ -487,9 +499,7 @@ export class TaskPreforkCoordinator {
 
   /**
    * Release the slot one pre-fork entry occupies.
-   *
-   * A claim from the conversation being left was already zeroed by `resetForSessionSwitch`, so it
-   * must not decrement (or promote into) the counter the next session is filling.
+   * A claim from the conversation being left was already zeroed by `resetForSessionSwitch`.
    */
   private releaseEntrySlot(entry: PreforkEntry): void {
     if (entry.generation !== this.slotGeneration) return;
@@ -498,13 +508,9 @@ export class TaskPreforkCoordinator {
   }
 
   private releaseSlot(generation: number): void {
-    // A slot claimed by the conversation being left was already zeroed by `resetForSessionSwitch`:
-    // transferring it to a waiter (which is the branch below) would count a run that is leaving
-    // against the next session's cap.
     if (generation !== this.slotGeneration) return;
     const waiter = this.serialWaiters.shift();
     if (waiter) {
-      // The slot is transferred directly; active stays unchanged.
       waiter(true);
       return;
     }
@@ -513,37 +519,43 @@ export class TaskPreforkCoordinator {
   }
 
   /**
-   * Register a background run. Beyond the concurrency cap runs queue FIFO and roll forward as slots
-   * free.
-   *
-   * @returns `false` when this call registered NOTHING because a run for `toolCallId` is already
-   * registered. The caller's spawn is then a no-op, and it has to disarm whatever it built for it
-   * (its parent-signal listener and controller) — this return value is the only thing that tells it
-   * the run it believes it started is not the one that will be joined.
-   * @param abortHandle cancels the run (controller) — safe in any state.
-   * @param onRunStart fires when the run actually acquires a slot (not while queued).
+   * Register a foreground run.
+   * @returns `false` when this call registered NOTHING because a live foreground run for
+   * `toolCallId` is already registered (duplicate TOOL_CALL_END) or because this invocation token
+   * was already accepted (a duplicate event after the seat was detached). A detached seat with a
+   * different invocation token does not block: tool-call ids are reused across turns.
    */
   start(
     toolCallId: string,
     abortHandle: () => void,
-    factory: () => Promise<SubagentResult>,
+    factory: PreforkFactory,
     onRunStart?: () => void,
-    cleanup?: () => void
+    cleanup?: () => void,
+    invocationId?: string
   ): boolean {
-    // Both maps: a call already handed to the background trunk must not register a SECOND seat for the
-    // same id (a duplicate `TOOL_CALL_END`, a retried stream). The registration would shadow the
-    // detached entry in `detach()` — one run would be joined, the other left unobservable.
-    if (this.entries.has(toolCallId) || this.detached.has(toolCallId)) return false;
+    if (invocationId !== undefined) {
+      if (this.hasStartedInvocation(toolCallId, invocationId)) return false;
+      this.rememberStartedInvocation(toolCallId, invocationId);
+    }
+    const existing = this.foregroundEntry(toolCallId);
+    if (existing && !existing.aborted && !existing.settled) return false;
+    if (existing) this.entries.delete(existing.seatId);
 
     let openGate!: () => void;
     const gate = new Promise<void>((resolve) => {
       openGate = resolve;
     });
+    const seq = ++this.seatSeq;
     const entry: PreforkEntry = {
+      seatId: `seat-${seq}`,
+      toolCallId,
+      ...(invocationId !== undefined ? { invocationId } : {}),
+      seq,
       state: "queued",
       occupying: false,
       generation: this.slotGeneration,
       aborted: false,
+      settled: false,
       spawned: [],
       gate,
       openGate,
@@ -551,9 +563,6 @@ export class TaskPreforkCoordinator {
       ...(cleanup ? { cleanup } : {}),
       promise: undefined!,
     };
-    // Fold the release into the abort: every discard boundary already calls `abortHandle`, including
-    // the ones reached while the seat is still queued (so the factory never runs). One wrapper keeps
-    // those call sites unchanged and makes the release idempotent.
     entry.abortHandle = () => {
       try {
         abortHandle();
@@ -562,15 +571,8 @@ export class TaskPreforkCoordinator {
       }
       this.runCleanup(entry);
     };
+    this.entries.set(entry.seatId, entry);
     entry.promise = this.drive(entry, factory, onRunStart);
-    this.entries.set(toolCallId, entry);
-
-    // The registry owns this promise for its whole life, but nothing joins it when
-    // the run is aborted/queued away (`abortAll` settles the gate, not the promise)
-    // — and an unobserved rejection has no global handler, so a failing pre-fork
-    // would crash the host process instead of surfacing through the task tool.
-    // Attach a no-op catch: `join` still observes the real rejection through
-    // `entry.promise`, and this only marks the rejection as handled.
     void entry.promise.catch(() => {});
 
     if (this.active < this.getMaxActive()) {
@@ -578,34 +580,64 @@ export class TaskPreforkCoordinator {
     } else {
       this.waiting.add(entry);
     }
-    // Announce from here rather than from each branch: whether this call started immediately or
-    // joined the queue, its arrival changed what a host should show.
     this.notify();
     return true;
   }
 
   /**
-   * Join a registered run and drop bookkeeping. Returns null when the call was
-   * not registered (caller runs it serially).
+   * Join a registered run and drop bookkeeping. Returns null when the call was not registered.
+   * A still-pending entry stays reachable through {@link joined} until it settles.
    */
   async join(toolCallId: string): Promise<SubagentResult | null> {
-    const entry = this.entries.get(toolCallId);
+    const entry = this.foregroundEntry(toolCallId);
     if (!entry) return null;
-    this.entries.delete(toolCallId);
+    this.entries.delete(entry.seatId);
+    if (!entry.settled) this.joined.add(entry);
     this.notify();
     return entry.promise;
   }
 
-  private admit(entry: PreforkEntry): void {
+  private admit(entry: PreforkEntry): boolean {
+    if (entry.aborted || entry.generation !== this.slotGeneration) {
+      entry.aborted = true;
+      this.waiting.delete(entry);
+      entry.openGate();
+      return false;
+    }
     this.waiting.delete(entry);
     entry.occupying = true;
     this.active += 1;
     entry.openGate();
-    // No `notify()` here: every caller announces afterwards (the registering `start`, or `drive`'s
-    // finally after `promote`), and two snapshots for one transition would be pure noise.
+    return true;
   }
 
-  /** Release a seat's pre-admission resources once (clearing the field makes it idempotent). */
+  private hasStartedInvocation(toolCallId: string, invocationId: string): boolean {
+    return this.startedInvocations.get(toolCallId)?.includes(invocationId) === true;
+  }
+
+  private rememberStartedInvocation(toolCallId: string, invocationId: string): void {
+    let tokens = this.startedInvocations.get(toolCallId);
+    if (!tokens) {
+      tokens = [];
+      this.startedInvocations.set(toolCallId, tokens);
+    }
+    tokens.push(invocationId);
+    while (tokens.length > this.MAX_STARTED_INVOCATIONS_PER_ID) tokens.shift();
+    while (this.startedInvocations.size > this.MAX_STARTED_INVOCATION_IDS) {
+      const oldestId = this.startedInvocations.keys().next().value;
+      if (oldestId === undefined) break;
+      this.startedInvocations.delete(oldestId);
+    }
+  }
+
+  /** Remove a seat from every registration map without touching its abort handle. */
+  private dropEntry(entry: PreforkEntry): void {
+    if (this.entries.get(entry.seatId) === entry) this.entries.delete(entry.seatId);
+    if (this.detached.get(entry.seatId) === entry) this.detached.delete(entry.seatId);
+    this.joined.delete(entry);
+    this.waiting.delete(entry);
+  }
+
   private runCleanup(entry: PreforkEntry): void {
     const cleanup = entry.cleanup;
     entry.cleanup = undefined;
@@ -616,58 +648,64 @@ export class TaskPreforkCoordinator {
     }
   }
 
-  private async drive(
-    entry: PreforkEntry,
-    factory: () => Promise<SubagentResult>,
-    onRunStart?: () => void
-  ): Promise<SubagentResult> {
+  private async drive(entry: PreforkEntry, factory: PreforkFactory, onRunStart?: () => void): Promise<SubagentResult> {
     await entry.gate;
-    if (entry.aborted) {
+    if (entry.aborted || entry.generation !== this.slotGeneration) {
       if (entry.occupying) {
         entry.occupying = false;
         this.releaseEntrySlot(entry);
       }
+      entry.settled = true;
+      this.joined.delete(entry);
       this.notify();
       return cancelledStubResult();
     }
     entry.state = "running";
+    let enteredFactory = false;
     try {
-      // Inside the try: if the callback throws (a telemetry subscriber fault), the
-      // finally still releases the slot. Outside, the leak was permanent — `active`
-      // never dropped, so once it reached the cap admission stalled for the
-      // coordinator's whole lifetime (cached per agent).
       onRunStart?.();
-      return await factory();
+      if (entry.aborted || entry.generation !== this.slotGeneration) return cancelledStubResult();
+      enteredFactory = true;
+      const seat: PreforkSeatContext = {
+        seatId: entry.seatId,
+        ...(entry.invocationId !== undefined ? { invocationId: entry.invocationId } : {}),
+        recordSpawn: (subagentId) => this.recordEntrySpawn(entry, subagentId),
+      };
+      return await factory(seat);
+    } catch (error) {
+      // A throwing onRunStart means the run never began: drop the seat from the registration maps
+      // so size/has do not report it as live forever. A factory failure after it began stays
+      // joinable (the tool phase owns the promise/rejection).
+      if (!enteredFactory) this.dropEntry(entry);
+      throw error;
     } finally {
       entry.occupying = false;
       this.releaseEntrySlot(entry);
-      // Also covers `onRunStart` throwing before the factory runs: the factory's own `finally` is
-      // then never reached, and the seat's parent-abort listener would outlive the run.
       this.runCleanup(entry);
-      // After `promote`: a freed slot usually admits someone, so this announcement carries the
-      // post-promotion queue rather than a one-off intermediate state.
+      entry.settled = true;
+      this.joined.delete(entry);
       this.notify();
     }
   }
 
   private promote(): void {
-    // Admit up to the cap, re-reading the provider each time: a cap lowered mid-run
-    // must not be overshot by promotion, and a cap raised while runs wait should top
-    // up. One admission per completion (the common case) falls out of the loop.
     while (this.active < this.getMaxActive()) {
       let admitted = false;
-      for (const candidate of this.waiting) {
-        if (candidate.aborted) continue;
-        this.admit(candidate);
-        admitted = true;
-        break;
+      for (const candidate of [...this.waiting]) {
+        if (candidate.aborted || candidate.generation !== this.slotGeneration) {
+          this.waiting.delete(candidate);
+          candidate.aborted = true;
+          candidate.openGate();
+          continue;
+        }
+        if (this.admit(candidate)) {
+          admitted = true;
+          break;
+        }
       }
       if (!admitted) {
         const waiter = this.serialWaiters.shift();
         if (!waiter) break;
-        // `promote` only runs after a slot was RELEASED, so this admission has to claim that free
-        // slot. Leaving `active` unchanged (the shape of a release-time TRANSFER) under-counted every
-        // serial run admitted from here, letting the cap drift upward.
         this.active += 1;
         waiter(true);
         admitted = true;

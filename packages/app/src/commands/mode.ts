@@ -67,7 +67,11 @@ registerBuiltinCommand("mode", {
 
     if (mode === "normal") {
       return [
-        { label: "auto", value: "auto", description: "Enable auto mode — skip tool approvals (YOLO)" },
+        {
+          label: "auto",
+          value: "auto",
+          description: "Enable auto mode — skip routine approvals (sensitive/delete/overwrite still ask)",
+        },
         {
           label: "plan",
           value: "plan",
@@ -144,7 +148,10 @@ registerBuiltinCommand("mode", {
       if (!result.ok) return { ok: false, error: result.error };
       const applied = result.data?.mode ?? target;
       if (applied === "auto") {
-        return { ok: true, message: "Auto mode on — tools run without approval" };
+        return {
+          ok: true,
+          message: "Auto mode on — routine approvals skipped (sensitive paths, delete, overwrite still ask)",
+        };
       }
       if (applied === "plan") {
         return {
@@ -170,7 +177,10 @@ registerBuiltinCommand("mode", {
         if (!result.ok) return { ok: false, error: result.error };
         const applied = result.data?.mode ?? "normal";
         if (applied === "auto") {
-          return { ok: true, message: "Auto mode on — tools run without approval" };
+          return {
+            ok: true,
+            message: "Auto mode on — routine approvals skipped (sensitive paths, delete, overwrite still ask)",
+          };
         }
         if (applied === "plan") {
           return {

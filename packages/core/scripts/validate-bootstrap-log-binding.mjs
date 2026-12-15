@@ -18,7 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { AgentLog } from "../dist/dev.mjs";
+import { AgentLog, AgentLogBinding } from "../dist/dev.mjs";
 import { AgentManager, createLocalAgentSessionHost, registerCoreEnv } from "../dist/index.mjs";
 
 import { TEMP_RM_OPTIONS } from "./helpers/temp-cleanup.mjs";
@@ -205,6 +205,76 @@ assert.equal(manager.getConstructionLogCount(), 0, "teardown leaves no construct
   );
   log.close();
   detach();
+}
+
+// ----------------------------------------------------------------------------
+// A retained construction log that never bound a sink must report its pending buffer
+// through the session channel on manager dispose, once even across repeat dispose.
+// ----------------------------------------------------------------------------
+{
+  const droppedManager = new AgentManager();
+  const droppedLog = new AgentLog();
+  droppedLog.info("system", "hung-build-unbound-diagnostic");
+  droppedManager.bindConstructionLog("hung-unbound", droppedLog, { sessionId: "ses_hung_unbound" });
+  const saveErrors = [];
+  const off = droppedManager.on("session:save-error", (event) => saveErrors.push(event));
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (message) => warnings.push(String(message));
+  try {
+    await droppedManager.dispose();
+    await droppedManager.dispose();
+  } finally {
+    console.warn = originalWarn;
+    off();
+  }
+  const dropWarnings = warnings.filter((message) => /dropping 1 buffered log entry/.test(message));
+  assert.equal(dropWarnings.length, 1, "the retained unbound drop emits one warning across dispose retries");
+  const dropEvents = saveErrors.filter(
+    (event) => event.payload?.target === "agent log" && /dropped 1 buffered log entry/.test(event.payload?.error ?? "")
+  );
+  assert.equal(dropEvents.length, 1, "the dropped pending buffer is reported once as session:save-error");
+  assert.equal(dropEvents[0].agentId, "hung-unbound");
+  assert.equal(dropEvents[0].sessionId, "ses_hung_unbound");
+}
+
+// ----------------------------------------------------------------------------
+// A log already reported by AgentLogBinding.flushOnDestroy is not reported a second time
+// when the same log is later disposed through the manager's retained path.
+// ----------------------------------------------------------------------------
+{
+  const sharedManager = new AgentManager();
+  const sharedLog = new AgentLog();
+  sharedLog.info("system", "reported-by-binding");
+  let bindingDrops = 0;
+  const binding = new AgentLogBinding({
+    getLog: () => sharedLog,
+    getCoreEnv: () => ({}),
+    onEntriesDropped: () => {
+      bindingDrops += 1;
+    },
+  });
+  const saveErrors = [];
+  const off = sharedManager.on("session:save-error", (event) => saveErrors.push(event));
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (message) => warnings.push(String(message));
+  try {
+    await binding.flushOnDestroy();
+    assert.equal(bindingDrops, 1);
+    sharedManager.bindConstructionLog("hung-unbound-shared", sharedLog);
+    await sharedManager.dispose();
+  } finally {
+    console.warn = originalWarn;
+    off();
+  }
+  assert.equal(warnings.filter((message) => /dropping 1 buffered log entry/.test(message)).length, 1);
+  assert.equal(
+    saveErrors.filter((event) => /dropped 1 buffered log entry/.test(event.payload?.error ?? "")).length,
+    0,
+    "the shared one-shot helper suppresses a duplicate session:save-error"
+  );
+  assert.equal(bindingDrops, 1, "onEntriesDropped is not re-run by the retained dispose path");
 }
 
 console.log("bootstrap-log-binding validation passed");

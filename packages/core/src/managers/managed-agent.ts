@@ -216,7 +216,7 @@ import type { TelemetryEventType, EmitAgentTelemetryOptions, EmitPayloadArgs } f
 import type { AgentProfileId } from "../runtime-types/agent-profile.js";
 import type { AgentRetryState } from "../runtime-types/agent-retry.js";
 import type { AgentStatus, RunFinalizeReason } from "../runtime-types/agent-status.js";
-import type { RestoredTaskSettlement } from "../runtime-types/session-host.js";
+import type { RestoredTaskSettlement, SessionPersistAllowance } from "../runtime-types/session-host.js";
 import type {
   QueuedMessageContent,
   AgentIterationState,
@@ -509,6 +509,8 @@ export class ManagedAgent {
   private pendingApprovalCount: number;
   /** Nesting depth of a session restore (see `beginSessionRestore`). */
   private sessionRestoreDepth = 0;
+  /** Session adopted by the current restore transaction's tail (cleared at transaction edges). */
+  private sessionRestoreTailSession: SessionData | null = null;
   /**
    * Channel revision the retained `interaction` snapshot was last derived from.
    *
@@ -520,6 +522,15 @@ export class ManagedAgent {
   private interactionsRevision = -1;
   /** Set by {@link markDestroyed}: late async continuations must not start work on a dead runtime. */
   private destroyed = false;
+  /**
+   * Session generation captured when the UI channel is detached (teardown / explicit detach).
+   *
+   * Keeping the number on the agent lets `captureEpoch` stay independent of the channel binding:
+   * teardown releases the channel (approval subscription + bus retained provider) instead of
+   * pinning the old agent graph for the life of the process. Destroyed agents still return a
+   * non-comparable sentinel so even an epoch captured AFTER destroy is never current.
+   */
+  private finalSessionGeneration: number | undefined;
   /** Session-transition state coalescing: publish one L1 frame after unload/load commits. */
   private stateBatchDepth = 0;
   private stateBatchPending = false;
@@ -567,7 +578,7 @@ export class ManagedAgent {
   readonly runFinalizer: RunFinalizer;
   /** Plan mode (read-only planning → execute). Root agents only; subagents leave phase off. */
   readonly planMode: PlanModeController;
-  /** Auto / YOLO mode — skip all tool approvals. Cleared on reset / `/new`. */
+  /** Auto mode — skip routine tool approvals; hard mutation gates still ask. Cleared on reset / `/new`. */
   readonly autoMode: AutoModeController;
   /** Plan/auto mutual exclusion + mode persistence/restore. */
   readonly mode: ModeCoordinator;
@@ -819,11 +830,14 @@ export class ManagedAgent {
     // A cross-process lock can be taken over after a stale window (long event-loop block, paused
     // debugger). The heartbeat notices it; without a handler the takeover was silent and this process
     // kept appending to the same log. `SessionService` refuses writes from here on; this row says why.
-    this.session.setLockLostHandler((sessionId) => {
+    this.session.setLockLostHandler((sessionId, reason) => {
+      const cause =
+        reason === undefined
+          ? `another process took it over (stale for over ${Math.ceil(SESSION_LOCK_TTL_MS / 1000)}s)`
+          : `the lock handover failed (${errorMessage(reason)})`;
       const message =
-        `Lost the cross-process lock on session ${sessionId}: another process took it over ` +
-        `(stale for over ${Math.ceil(SESSION_LOCK_TTL_MS / 1000)}s). Writes are paused until that ` +
-        `process closes; the next message retries the lock.`;
+        `Lost the cross-process lock on session ${sessionId}: ${cause}. ` +
+        `Writes are paused until that process closes; the next message retries the lock.`;
       // ONE event. `session:save-error` is channel-backed (hosts surface it) AND log-backed, while
       // the `session:diagnostic` beside it had no channel and existed only so the timeline would
       // say the same sentence — two rows, one fact, and a reader could not tell whether the lock
@@ -840,9 +854,9 @@ export class ManagedAgent {
       acquire: (sessionId, ownerId) => this.manager?.acquireSessionOwnership(sessionId, ownerId) ?? true,
       release: (sessionId, ownerId) => this.manager?.releaseSessionOwnership(sessionId, ownerId),
       releaseReservation: (sessionId) => {
-        const store = this.getSessionStore();
-        if (!store) return Promise.resolve();
-        const pending = store.releaseReservation(sessionId).catch(() => undefined);
+        const catalog = this.session.getCatalog();
+        if (!catalog) return Promise.resolve();
+        const pending = catalog.releaseReservation(sessionId).catch(() => undefined);
         this.reservationReleases.set(sessionId, pending);
         void pending.then(() => {
           if (this.reservationReleases.get(sessionId) === pending) this.reservationReleases.delete(sessionId);
@@ -1029,156 +1043,163 @@ export class ManagedAgent {
       emitDiagnostic: (area, message, options) => this.emitDiagnostic(area, message, options),
     });
 
-    this.sessionLifecycle = new SessionLifecycleService({
-      lease: this.sessionLease,
-      run: {
-        run: this.run,
-        statusController: this.statusController,
-        stopActiveRun: (reason) => this.stopActiveRun(reason),
-        peekQueuedInput: () => this.getChatController()?.getQueuedMessages() ?? { steer: [], followUp: [] },
-        clearQueuedInput: () => this.clearQueuedMessages(),
-        abortManualCompaction: (reason) => {
-          this.compactions.abortForTeardown(reason);
-          // The retry floor is a fact about the session being left (its fill, its summarizer
-          // failures); the target session starts with a clean slate.
-          this.compactions.clearAutoRetryFloor();
+    this.sessionLifecycle = new SessionLifecycleService(
+      {
+        lease: this.sessionLease,
+        run: {
+          run: this.run,
+          statusController: this.statusController,
+          stopActiveRun: (reason) => this.stopActiveRun(reason),
+          peekQueuedInput: () => this.getChatController()?.getQueuedMessages() ?? { steer: [], followUp: [] },
+          clearQueuedInput: () => this.clearQueuedMessages(),
+          abortManualCompaction: (reason) => {
+            this.compactions.abortForTeardown(reason);
+            // The retry floor is a fact about the session being left (its fill, its summarizer
+            // failures); the target session starts with a clean slate.
+            this.compactions.clearAutoRetryFloor();
+          },
+          cascadeAbortToChildren: (reason) => this.cascadeAbortToChildren(reason),
+          discardPreforkRuns: () => this.discardPreforkRuns(),
+          resetRunOutcome: () => this.resetRunOutcome(),
+          clearErrorAndRetry: () => {
+            this.setError("");
+            this.run.setRetryState(null);
+          },
+          clearPendingApprovals: () => {
+            // Route through the one setter so the state frame is emitted; a bare field write left
+            // the snapshot/ACP badge on the old count whenever this ran outside a state batch.
+            this.setPendingApprovalCount(0);
+          },
+          syncInteractionStateFromUIMessages: (messages) => this.syncInteractionStateFromUIMessages(messages),
         },
-        cascadeAbortToChildren: (reason) => this.cascadeAbortToChildren(reason),
-        discardPreforkRuns: () => this.discardPreforkRuns(),
-        resetRunOutcome: () => this.resetRunOutcome(),
-        clearErrorAndRetry: () => {
-          this.setError("");
-          this.run.setRetryState(null);
+        transcript: {
+          sessionPersistence: this.sessionPersistence,
+          getSessionData: () => this.getSessionData(),
+          setSessionData: (data) => this.setSessionData(data),
+          setDisplayName: (name) => this.setDisplayName(name),
+          getSessionStore: () => this.getSessionStore(),
+          awaitPersistIdle: () => this.session.awaitPersistIdle(),
+          getTranscriptMessages: () => this.getUI()?.getMessages() ?? [],
+          advanceSessionGeneration: () => {
+            this.getUI()?.advanceSessionGeneration();
+          },
+          // Cross-process exclusivity after a commit: `/new` never passes through the restore read,
+          // so the session it just created would otherwise stay unlocked while another process could
+          // resume it. Idempotent for the restore path (it already holds the id).
+          lockSession: (sessionId) => this.session.lockSession(sessionId),
+          getChatController: () => this.getChatController(),
+          emitSessionNew: (sessionId, reason) => this.emitEvent("session:new", { sessionId, reason }),
+          emitSessionSwitch: (fromSessionId, toSessionId, messageCount, reason) =>
+            // The departure belongs to the session being left, so the envelope must say so: the log is
+            // one workspace-scoped file that is never re-pointed, and without the explicit id the
+            // envelope default would stamp the TARGET (the adoption already ran), making the line
+            // contradict its own payload.
+            this.emitEvent(
+              "session:switch",
+              { fromSessionId, toSessionId, messageCount, reason },
+              { sessionId: fromSessionId }
+            ),
+          refreshState: () => this.refreshState(),
+          refreshSubagents: () => this.refreshSubagents(),
+          beginStateBatch: () => this.beginStateBatch(),
+          endStateBatch: () => this.endStateBatch(),
+          beginSessionRestore: () => this.beginSessionRestore(),
+          endSessionRestore: () => this.endSessionRestore(),
+          resetSessionSyncTracker: () => this.resetSessionSyncTracker(),
+          resetIterationProgress: () => this.resetIterationProgress(),
         },
-        clearPendingApprovals: () => {
-          // Route through the one setter so the state frame is emitted; a bare field write left
-          // the snapshot/ACP badge on the old count whenever this ran outside a state batch.
-          this.setPendingApprovalCount(0);
+        mode: {
+          mode: this.mode,
+          approvals: this.approvals,
+          resetTurnContext: () => this.turnContext.resetTurnState(),
+          resetMediaHydrationMisses: () => this.setMediaHydrationMisses(0),
         },
-        syncInteractionStateFromUIMessages: (messages) => this.syncInteractionStateFromUIMessages(messages),
-      },
-      transcript: {
-        sessionPersistence: this.sessionPersistence,
-        getSessionData: () => this.getSessionData(),
-        setSessionData: (data) => this.setSessionData(data),
-        getSessionStore: () => this.getSessionStore(),
-        awaitPersistIdle: () => this.session.awaitPersistIdle(),
-        getTranscriptMessages: () => this.getUI()?.getMessages() ?? [],
-        advanceSessionGeneration: () => {
-          this.getUI()?.advanceSessionGeneration();
-        },
-        // Cross-process exclusivity after a commit: `/new` never passes through the restore read,
-        // so the session it just created would otherwise stay unlocked while another process could
-        // resume it. Idempotent for the restore path (it already holds the id).
-        lockSession: (sessionId) => this.session.lockSession(sessionId),
-        getChatController: () => this.getChatController(),
-        emitSessionNew: (sessionId, reason) => this.emitEvent("session:new", { sessionId, reason }),
-        emitSessionSwitch: (fromSessionId, toSessionId, messageCount, reason) =>
-          // The departure belongs to the session being left, so the envelope must say so: the log is
-          // one workspace-scoped file that is never re-pointed, and without the explicit id the
-          // envelope default would stamp the TARGET (the adoption already ran), making the line
-          // contradict its own payload.
-          this.emitEvent(
-            "session:switch",
-            { fromSessionId, toSessionId, messageCount, reason },
-            { sessionId: fromSessionId }
-          ),
-        refreshState: () => this.refreshState(),
-        refreshSubagents: () => this.refreshSubagents(),
-        beginStateBatch: () => this.beginStateBatch(),
-        endStateBatch: () => this.endStateBatch(),
-        beginSessionRestore: () => this.beginSessionRestore(),
-        endSessionRestore: () => this.endSessionRestore(),
-        resetSessionSyncTracker: () => this.resetSessionSyncTracker(),
-        resetIterationProgress: () => this.resetIterationProgress(),
-      },
-      mode: {
-        mode: this.mode,
-        approvals: this.approvals,
-        resetTurnContext: () => this.turnContext.resetTurnState(),
-        resetMediaHydrationMisses: () => this.setMediaHydrationMisses(0),
-      },
-      sidecars: {
-        getCompaction: () => this.compaction,
-        memory: this.memory,
-        usage: this.usage,
-        streamHub: this.streamHub,
-        getTodoManager: () => this.getTodoManager(),
-        getToolCompactCache: () => this.getToolCompactCache(),
-        clearExtensionUi: () => this.getExtensionRunner()?.clearUISlots(),
-        clearExtensionSessionNotices: () => this.getExtensionRunner()?.clearSessionNotices(),
-        // Task phase records and pre-fork seats belong to the conversation being left.
-        clearTaskRuns: () => clearTaskRuns(this),
-        clearToolBeforeHooks: () => this.toolBeforeHooks.clear(),
-        // The agents behind those tasks too: `autoDestroy: false` keeps a finished task for its
-        // preview, so a switch is the only point that can release the child (UI channel, log sink,
-        // tool state) without destroying a preview the user is still looking at.
-        destroyChildAgents: (reason) => {
-          const manager = this.manager;
-          if (!manager || this.childIds.length === 0) return;
-          for (const childId of [...this.childIds]) {
-            try {
-              manager.destroyAgent(childId);
-            } catch (error) {
-              this.emitDiagnostic("session", "Failed to destroy a subagent during a session switch", {
+        sidecars: {
+          getCompaction: () => this.compaction,
+          memory: this.memory,
+          usage: this.usage,
+          streamHub: this.streamHub,
+          getTodoManager: () => this.getTodoManager(),
+          getToolCompactCache: () => this.getToolCompactCache(),
+          clearExtensionUi: () => this.getExtensionRunner()?.clearUISlots(),
+          clearExtensionSessionNotices: () => this.getExtensionRunner()?.clearSessionNotices(),
+          // Task phase records and pre-fork seats belong to the conversation being left.
+          clearTaskRuns: () => clearTaskRuns(this),
+          clearToolBeforeHooks: () => this.toolBeforeHooks.clear(),
+          // The agents behind those tasks too: `autoDestroy: false` keeps a finished task for its
+          // preview, so a switch is the only point that can release the child (UI channel, log sink,
+          // tool state) without destroying a preview the user is still looking at.
+          destroyChildAgents: (reason) => {
+            const manager = this.manager;
+            if (!manager || this.childIds.length === 0) return;
+            for (const childId of [...this.childIds]) {
+              try {
+                manager.destroyAgent(childId);
+              } catch (error) {
+                this.emitDiagnostic("session", "Failed to destroy a subagent during a session switch", {
+                  level: "warn",
+                  data: { childId, reason },
+                  error: String(error),
+                });
+              }
+            }
+          },
+          // The teardown is asynchronous even though `destroyAgent` is not (extension deactivate,
+          // MCP/LSP shutdown, log flush). The switch awaits it so the leaving session's child teardown
+          // has FINISHED before the target is presented — otherwise a late `subagent:destroyed` row
+          // re-appears in the new timeline. Note what that buys and what it does not: the rows are
+          // emitted AFTER the session pointer moved, so their envelope carries the NEW session id (only
+          // the snapshot is corrected, by the `refreshSubagents` that follows). Waiting is about
+          // ordering, not attribution.
+          //
+          // Bounded but manager-wide (`settleTeardowns` awaits every in-flight teardown, not just these
+          // children): a concurrent slow teardown can delay a switch up to the per-step ceiling. Scoping
+          // it per destroyed child would need the coordinator to track teardowns by agent id.
+          settleChildTeardowns: () => this.manager?.settleTeardowns?.() ?? Promise.resolve(),
+          resetBackgroundWork: (reason) => {
+            // Drop the facade whole: its sources are closed/generation-bumped by `reset()`, and the
+            // next session builds a fresh pair (same lifecycle the command registry always had).
+            // Return the promise: the switch transaction awaits it before completing (a re-resume
+            // must not race a late job-record deletion).
+            //
+            // Only a REAL switch reaches this: a same-session reload keeps the facade, its rows and
+            // the dedupe map, because they describe the conversation that stays active.
+            const work = this.backgroundWork;
+            this.backgroundWork = undefined;
+            this.commandService = undefined;
+            this.backgroundWakeSignature = null;
+            this.jobTransitions.clear();
+            if (!work) return Promise.resolve();
+            return work.reset(reason).catch((error: unknown) => {
+              this.emitDiagnostic("jobs", "Failed to reset background work", {
                 level: "warn",
-                data: { childId, reason },
+                data: { reason },
                 error: String(error),
               });
-            }
-          }
-        },
-        // The teardown is asynchronous even though `destroyAgent` is not (extension deactivate,
-        // MCP/LSP shutdown, log flush). The switch awaits it so the leaving session's child teardown
-        // has FINISHED before the target is presented — otherwise a late `subagent:destroyed` row
-        // re-appears in the new timeline. Note what that buys and what it does not: the rows are
-        // emitted AFTER the session pointer moved, so their envelope carries the NEW session id (only
-        // the snapshot is corrected, by the `refreshSubagents` that follows). Waiting is about
-        // ordering, not attribution.
-        //
-        // Bounded but manager-wide (`settleTeardowns` awaits every in-flight teardown, not just these
-        // children): a concurrent slow teardown can delay a switch up to the per-step ceiling. Scoping
-        // it per destroyed child would need the coordinator to track teardowns by agent id.
-        settleChildTeardowns: () => this.manager?.settleTeardowns?.() ?? Promise.resolve(),
-        resetBackgroundWork: (reason) => {
-          // Drop the facade whole: its sources are closed/generation-bumped by `reset()`, and the
-          // next session builds a fresh pair (same lifecycle the command registry always had).
-          // Return the promise: the switch transaction awaits it before completing (a re-resume
-          // must not race a late job-record deletion).
-          //
-          // Only a REAL switch reaches this: a same-session reload keeps the facade, its rows and
-          // the dedupe map, because they describe the conversation that stays active.
-          const work = this.backgroundWork;
-          this.backgroundWork = undefined;
-          this.commandService = undefined;
-          this.backgroundWakeSignature = null;
-          this.jobTransitions.clear();
-          if (!work) return Promise.resolve();
-          return work.reset(reason).catch((error: unknown) => {
-            this.emitDiagnostic("jobs", "Failed to reset background work", {
-              level: "warn",
-              data: { reason },
-              error: String(error),
             });
-          });
+          },
+          // Runs AFTER the switch resolves (the facade is dropped by the reset, and a wake is refused
+          // mid-switch). It rebuilds the facade, restores un-notified records and starts the wake turn.
+          resumeBackgroundWork: () => this.resumeBackgroundWork(),
+          warn: (message, data, options) =>
+            this.emitEvent(
+              "session:diagnostic",
+              {
+                area: "session",
+                message,
+                level: "warn",
+                ...(typeof data?.error === "string" ? { error: data.error } : {}),
+                ...(data ? { details: diagnosticDetails(data) } : {}),
+              },
+              options?.sessionId ? { sessionId: options.sessionId } : undefined
+            ),
         },
-        // Runs AFTER the switch resolves (the facade is dropped by the reset, and a wake is refused
-        // mid-switch). It rebuilds the facade, restores un-notified records and starts the wake turn.
-        resumeBackgroundWork: () => this.resumeBackgroundWork(),
-        warn: (message, data, options) =>
-          this.emitEvent(
-            "session:diagnostic",
-            {
-              area: "session",
-              message,
-              level: "warn",
-              ...(typeof data?.error === "string" ? { error: data.error } : {}),
-              ...(data ? { details: diagnosticDetails(data) } : {}),
-            },
-            options?.sessionId ? { sessionId: options.sessionId } : undefined
-          ),
       },
-    });
+      {
+        onTransactionStart: () => this.clearSessionRestoreTail(),
+        onTransactionEnd: () => this.clearSessionRestoreTail(),
+      }
+    );
 
     if (config.setUp) {
       return config.setUp(this);
@@ -1611,12 +1632,26 @@ export class ManagedAgent {
    * session's rows in the ledger at restore time, and replaying those would put one conversation's
    * result into another's transcript.
    */
-  getSettledBackgroundTasks(sessionId: string): ReadonlyMap<string, RestoredTaskSettlement> {
-    const settled = new Map<string, RestoredTaskSettlement>();
-    for (const run of peekSubagentRuns(this)?.settledBackground() ?? []) {
+  getSettledBackgroundTasks(sessionId: string): ReadonlyMap<string, readonly RestoredTaskSettlement[]> {
+    const grouped = new Map<string, RestoredTaskSettlement[]>();
+    const runs = peekSubagentRuns(this);
+    if (!runs) return new Map();
+    // Keep EVERY settled invocation for a reused toolCallId, each with its part occurrence: a bare
+    // toolCallId map only held the latest one and mis-applied it to the wrong restored part.
+    for (const run of runs.backgroundRows()) {
       if (run.ownerSessionId !== sessionId) continue;
-      settled.set(run.toolCallId, { output: run.output, ...(run.display ? { display: run.display } : {}) });
+      if (run.status === "running" || run.output === undefined) continue;
+      const entry: RestoredTaskSettlement = {
+        output: run.output,
+        ...(run.display ? { display: run.display } : {}),
+        ...(run.partOccurrence !== undefined ? { partOccurrence: run.partOccurrence } : {}),
+      };
+      const list = grouped.get(run.toolCallId);
+      if (list) list.push(entry);
+      else grouped.set(run.toolCallId, [entry]);
     }
+    const settled = new Map<string, readonly RestoredTaskSettlement[]>();
+    for (const [toolCallId, list] of grouped) settled.set(toolCallId, list);
     return settled;
   }
 
@@ -2350,6 +2385,7 @@ export class ManagedAgent {
    * bootstrap restore may adopt the session the manager already committed.
    */
   onSessionAdopted(uiMessages: TanStackUIMessage[]): void {
+    this.sessionRestoreTailSession = this.getSessionData();
     this.sessionLease.adopt({ uiMessages });
   }
 
@@ -2365,7 +2401,7 @@ export class ManagedAgent {
       try {
         const pending = this.reservationReleases.get(sessionId);
         if (pending) await pending;
-        else await this.getSessionStore()?.releaseReservation(sessionId);
+        else await this.session.getCatalog()?.releaseReservation(sessionId);
       } catch {
         // Best-effort: the reservation expires on its own.
       }
@@ -2460,9 +2496,35 @@ export class ManagedAgent {
     this.sessionFacet.resetSessionSyncTracker(uiMessages);
   }
 
-  /** Persist model state only (usage, todos). Does not write `uiMessages`. */
-  persistSession(): void {
-    this.sessionFacet.persistSession();
+  /**
+   * Persist model state only (usage, todos). Does not write `uiMessages`.
+   *
+   * The explicit allowance is limited to a restore that has already ADOPTED its target: the
+   * post-adoption model/effort correction runs while the switch transaction is still settling.
+   * Before adoption the restore's pause gate refuses writes regardless, and ordinary callers never
+   * receive the allowance. There is deliberately no ambient "last restore adopted" fallback: it
+   * could outlive the transaction and let a later `/new`/`/resume` write pass the unstable-epoch gate
+   * under a stale restore reason.
+   */
+  persistSession(options?: { allowDuringSwitch?: SessionPersistAllowance }): void {
+    const allowance = options?.allowDuringSwitch;
+    this.sessionFacet.persistSession(allowance ? { allowDuringSwitch: allowance } : undefined);
+  }
+
+  /**
+   * @internal Whether `session` is the one adopted by the CURRENT restore transaction's tail.
+   *
+   * The post-commit effort/metadata correction may run before the switch transaction settles; this
+   * token tells it "still our transaction" versus a later `/new`/`/resume` switch whose unload window
+   * still has the same SessionData active. The window is started on adoption and cleared when the
+   * lifecycle transaction starts or settles.
+   */
+  isSessionRestoreTailActive(session: SessionData): boolean {
+    return this.sessionRestoreTailSession === session;
+  }
+
+  private clearSessionRestoreTail(): void {
+    this.sessionRestoreTailSession = null;
   }
 
   /** Awaitable state persist; used by rename/title where the caller reports success after disk. */
@@ -3451,9 +3513,10 @@ export class ManagedAgent {
       // A background task is not the run's to stop. Its parity is a background command: Esc leaves it
       // running and its own completion still arrives; `SubagentRuns.reset()` (the session-switch
       // transaction) is what ends it. Without this, one Esc would kill work the caller was explicitly
-      // told would keep running.
-      const taskCallId = child.parentTaskId;
-      if (taskCallId && peekTaskPreforkCoordinator(this)?.isDetached(taskCallId)) continue;
+      // told would keep running. Match by CHILD ID against detached seats, not by the reused
+      // provider taskCallId: a new foreground task reusing the id has its own child that must be
+      // stopped, while the older background child must keep running.
+      if (peekTaskPreforkCoordinator(this)?.isDetachedChild(childId)) continue;
       const status = child.getStatus();
       // Core's predicate, not a hand-written list: `waiting` / `awaiting_user` are active waits, and
       // a literal subset silently skipped a parked child when a new wait kind was added (it stayed
@@ -3564,7 +3627,15 @@ export class ManagedAgent {
    */
   captureEpoch(): Epoch {
     return createEpoch({
-      getSessionGeneration: () => this.getUI()?.getSessionGeneration() ?? 0,
+      // A destroyed agent is never current — INCLUDING for an epoch captured AFTER destroy. A
+      // fixed sentinel such as MAX_SAFE_INTEGER compares equal to itself, so a late capture after
+      // teardown passed `isCurrent()`; NaN never equals anything, making both pre-destroy captures
+      // (generation G vs NaN) and post-destroy captures (NaN === NaN is false) stale. The final
+      // generation is kept on the agent because teardown detaches the UI channel.
+      getSessionGeneration: () => {
+        if (this.isDestroyed()) return Number.NaN;
+        return this.getUI()?.getSessionGeneration() ?? this.finalSessionGeneration ?? 0;
+      },
       getLifecycleGeneration: () => this.getChatController()?.getLifecycleEpoch() ?? 0,
       getRunToken: () => this.run.getRunToken(),
       isSessionSwitching: () => this.isSessionSwitching(),
@@ -3634,6 +3705,7 @@ export class ManagedAgent {
    */
   markDestroyed(): void {
     this.destroyed = true;
+    this.finalSessionGeneration = this.getUI()?.getSessionGeneration() ?? this.finalSessionGeneration;
     // A destroyed agent is not "idle, writable, with N approvals pending". `teardown` projects
     // `idle` from the cleared axes, so the status alone cannot express it; `isIdle()` checks this
     // flag too, and the snapshot carries `state.lifecycle: "destroyed"`.
@@ -3985,11 +4057,15 @@ export class ManagedAgent {
 
   /** @internal Wire chat / subagent UI channel (hosts read via {@link getUI}). */
   setUIChannel(ui: AgentUIChannel | undefined): void {
-    // A destroyed agent allocates nothing. `ensureUIChannel` can run after teardown (a late producer
-    // in the pre-fork/subagent window), and re-binding here revived a channel that retained on a
-    // removed bus node and re-registered an approval listener — "resurrect a graph nobody will
-    // release", which every other entry point rejects.
-    if (this.destroyed) return;
+    // A destroyed agent allocates nothing — but detaching to undefined must still work so teardown
+    // can release the approval subscription and the bus-retained provider. `ensureUIChannel` can
+    // run after teardown (a late producer in the pre-fork/subagent window), and re-binding a
+    // channel there revived a graph nobody would release.
+    if (this.destroyed && ui !== undefined) return;
+    if (ui === undefined) {
+      const current = this.getUI();
+      if (current) this.finalSessionGeneration = current.getSessionGeneration();
+    }
     ui?.setToolPresentationResolver((name) => this.getToolPresentation(name));
     // The display fallback is keyed by name; only a core implementation (or an unregistered
     // historical name, "cannot tell") may drive it. One predicate with `AgentSession.isBuiltinTool`.

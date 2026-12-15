@@ -1,6 +1,6 @@
 import { chat } from "@tanstack/ai";
 
-import { extractRunErrorMessage } from "../../agent/stream/stream-errors.js";
+import { extractRunErrorMessage } from "../../agent/stream/run-error-message.js";
 import { sharedUsageHistory } from "../../agent/usage/usage-history-service.js";
 import { calculateCost, extractTanStackUsage, type TokenUsage } from "../../runtime-types/token-usage.js";
 import { errorMessage } from "../../utils/errors.js";

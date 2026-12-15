@@ -36,7 +36,7 @@
 import { cloneOwnedValue, MODEL_MESSAGE_OWNERSHIP_DEPTH } from "../../utils/model-messages.js";
 import { compareDispatchRank } from "../dispatch-order.js";
 
-import { EXTENSION_CALLBACK_TIMEOUT_MS, withCallbackTimeout } from "./callback-timeout.js";
+import { withCallbackTimeout } from "./callback-timeout.js";
 
 import type { DispatchRank } from "../dispatch-order.js";
 import type { ExtensionContext, MessageTransformContext, MessageTransformer } from "./types.js";
@@ -77,25 +77,29 @@ function cloneModelMessage(message: ModelMessage): ModelMessage {
 export interface MessageTransformerRegistryHost {
   /** Write a warning and emit `agent:extension-error` — supplied by the runner. */
   reportTransformerFailure(extensionId: string, err: unknown): void;
-  /** The extension's live context, for the transformer's second argument. */
-  getContext?: (extensionId: string) => ExtensionContext | undefined;
+  /** The extension's live context, resolved by incarnation owner id. */
+  getContext: (ownerId: string) => ExtensionContext | undefined;
   /**
    * The runner's configured callback bound. Lazy so it reads the runner's current value at apply
-   * time (the registry is a field initializer, before the runner constructor body assigns it);
-   * omitting it keeps the process default for standalone/validator harnesses.
+   * time (the registry is a field initializer, before the runner constructor body assigns it).
    */
-  timeoutMs?: number | (() => number);
+  timeoutMs: () => number;
 }
 
 export class MessageTransformerRegistry {
   /**
-   * Per-extension transformer (extension id → transformer + its dispatch rank). A Map, not an
-   * array, because the contract is "at most one per extension"; the chaining order is the
-   * declared dispatch order (rank), not insertion order.
+   * Per-incarnation transformer (owner id → transformer + its dispatch rank). Keyed by the
+   * incarnation-scoped owner id so an old incarnation's cleanup cannot delete the replacement's
+   * transformer; the contract exposed to one extension is still at most one transformer.
    */
   private transformers = new Map<
     string,
-    { transformer: MessageTransformer; rank: DispatchRank; context?: ExtensionContext }
+    {
+      extensionId: string;
+      transformer: MessageTransformer;
+      rank: DispatchRank;
+      context?: ExtensionContext;
+    }
   >();
 
   constructor(private readonly host: MessageTransformerRegistryHost) {}
@@ -108,30 +112,30 @@ export class MessageTransformerRegistry {
     return this.transformers.size > 0;
   }
 
-  /** Register (or replace) the transformer owned by an extension, with its dispatch rank. */
-  register(extensionId: string, transformer: MessageTransformer, rank: DispatchRank): void {
+  /** Register (or replace) the transformer owned by one incarnation, with its dispatch rank. */
+  register(ownerId: string, extensionId: string, transformer: MessageTransformer, rank: DispatchRank): void {
     // Capture the incarnation that registered it. The registration surface is lease-checked at
     // `register` time, but this registry is consumed by the wire seam on every model call and has no
     // per-call lease check of its own — so a disable that is mid-`deactivate()` (the slow LSP path)
     // would otherwise keep rewriting the wire until artifact teardown finished. Comparing the live
     // context is the same identity rule as every other registration.
-    const context = this.host.getContext?.(extensionId);
-    this.transformers.set(extensionId, { transformer, rank, ...(context ? { context } : {}) });
+    const context = this.host.getContext(ownerId);
+    this.transformers.set(ownerId, { extensionId, transformer, rank, ...(context ? { context } : {}) });
   }
 
   /**
-   * Drop an extension's transformer, but only when `transformer` is still the registered
-   * one — a stale disposer must not clear a later re-registration.
+   * Drop an incarnation's transformer, but only when `transformer` is still the registered one — a
+   * stale disposer must not clear a later re-registration.
    */
-  dispose(extensionId: string, transformer: MessageTransformer): boolean {
-    if (this.transformers.get(extensionId)?.transformer !== transformer) return false;
-    this.transformers.delete(extensionId);
+  dispose(ownerId: string, transformer: MessageTransformer): boolean {
+    if (this.transformers.get(ownerId)?.transformer !== transformer) return false;
+    this.transformers.delete(ownerId);
     return true;
   }
 
-  /** Remove every transformer registered by an extension (disable / destroy). */
-  clearExtension(extensionId: string): void {
-    this.transformers.delete(extensionId);
+  /** Remove one incarnation's transformer (disable / destroy). */
+  clearOwner(ownerId: string): void {
+    this.transformers.delete(ownerId);
   }
 
   clearAll(): void {
@@ -150,23 +154,19 @@ export class MessageTransformerRegistry {
   async apply(ctx: MessageTransformContext): Promise<ModelMessage[]> {
     // Fresh outer array + fresh message objects + fresh content containers (see ownership note).
     let current: ModelMessage[] = ctx.messages.map(cloneModelMessage);
-    const timeoutMs =
-      typeof this.host.timeoutMs === "function"
-        ? this.host.timeoutMs()
-        : (this.host.timeoutMs ?? EXTENSION_CALLBACK_TIMEOUT_MS);
+    const timeoutMs = this.host.timeoutMs();
 
     // Declared dispatch order, load sequence as the tie-break — not insertion order.
-    const ordered = Array.from(this.transformers, ([extensionId, entry]) => ({ extensionId, ...entry })).sort((a, b) =>
+    const ordered = Array.from(this.transformers, ([ownerId, entry]) => ({ ownerId, ...entry })).sort((a, b) =>
       compareDispatchRank(a.rank, b.rank)
     );
 
-    for (const { extensionId, transformer, context } of ordered) {
+    for (const { ownerId, extensionId, transformer, context } of ordered) {
       try {
-        const liveContext = this.host.getContext?.(extensionId);
-        // A stale incarnation's transformer must not reach the wire. Only enforced when both sides
-        // are observable: a host without `getContext` keeps the old (permissive) behaviour, which
-        // is the validator/embedded harness shape.
-        if (context !== undefined && liveContext !== context) continue;
+        const liveContext = this.host.getContext(ownerId);
+        // A stale incarnation's transformer must not reach the wire: the context identity is the
+        // registration lease.
+        if (context === undefined || liveContext !== context) continue;
         // This middleware runs inside EVERY model call, so an unbounded await belongs to the
         // "quit does not quit" class the callback timeout exists for: the documented example (an
         // external multimodal endpoint) is network I/O this process does not control. A timeout is

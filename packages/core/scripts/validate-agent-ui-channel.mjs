@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- UI channel duplicate tool-call, history snapshot and streaming assertions share one fixture; splitting would duplicate setup and make cases order-dependent. */
 /**
  * Validates AgentUIChannel stream → UIMessage[] conversion (text, tool-call, tool-result).
  *
@@ -751,6 +752,119 @@ assert.match(failErrorMessages[1].parts[0].content, /boom/);
   const plainChannel = new AgentUIChannel();
   const [plain] = await plainChannel.consumeRun({ stream: textRun("plain-1", "normal") });
   assert.equal(plain.metadata?.turnStart, undefined, "an unarmed run carries no boundary");
+}
+
+// --- occurrence-addressed result write patches the right reused-id part --------------
+{
+  const channel = new AgentUIChannel();
+  const id = "call_occurrence";
+  channel.setMessages([
+    {
+      id: "occ-m1",
+      role: "assistant",
+      parts: [
+        { type: "tool-call", id, name: "task", state: "complete", arguments: "{}", output: { tag: "old-running" } },
+      ],
+      createdAt: new Date(),
+    },
+    {
+      id: "occ-m2",
+      role: "assistant",
+      parts: [
+        { type: "tool-call", id, name: "task", state: "complete", arguments: "{}", output: { tag: "new-running" } },
+      ],
+      createdAt: new Date(),
+    },
+  ]);
+  channel.addToolResultAtOccurrence(id, 0, { tag: "old-done" });
+  const messages = channel.getMessages();
+  const oldCall = messages[0].parts.find((part) => part.type === "tool-call");
+  const newCall = messages[1].parts.find((part) => part.type === "tool-call");
+  assert.equal(oldCall?.output?.tag, "old-done", "the addressed older occurrence is updated");
+  assert.equal(newCall?.output?.tag, "new-running", "the newest occurrence is untouched");
+  const oldResult = messages[0].parts.find((part) => part.type === "tool-result" && part.toolCallId === id);
+  assert.ok(oldResult, "the paired tool-result is written into the addressed message");
+  assert.match(String(oldResult.content), /old-done/);
+  assert.equal(
+    messages[1].parts.some((part) => part.type === "tool-result"),
+    false,
+    "the newer message does not receive the older result"
+  );
+
+  channel.addToolResultAtOccurrence(id, 1, { tag: "new-done" });
+  assert.equal(
+    channel.getMessages()[1].parts.find((part) => part.type === "tool-call")?.output?.tag,
+    "new-done",
+    "the newest occurrence still uses the normal last-call write"
+  );
+
+  // Two calls + two paired results sharing one id in the SAME message: updating one occurrence must
+  // update its own result, never the first result with that id.
+  const shared = new AgentUIChannel();
+  shared.setMessages([
+    {
+      id: "occ-shared",
+      role: "assistant",
+      parts: [
+        { type: "tool-call", id, name: "task", state: "complete", arguments: "{}", output: { tag: "call-0" } },
+        { type: "tool-result", toolCallId: id, content: '{"tag":"result-0"}', state: "complete" },
+        { type: "tool-call", id, name: "task", state: "complete", arguments: "{}", output: { tag: "call-1" } },
+        { type: "tool-result", toolCallId: id, content: '{"tag":"result-1"}', state: "complete" },
+      ],
+      createdAt: new Date(),
+    },
+  ]);
+  shared.addToolResultAtOccurrence(id, 1, { tag: "call-1-done" });
+  let sharedParts = shared.getMessages()[0].parts;
+  let sharedResults = sharedParts.filter((part) => part.type === "tool-result" && part.toolCallId === id);
+  assert.match(String(sharedResults[0].content), /result-0/, "the first occurrence's paired result is untouched");
+  assert.match(String(sharedResults[1].content), /call-1-done/, "the last occurrence updates its own paired result");
+  shared.addToolResultAtOccurrence(id, 0, { tag: "call-0-done" });
+  sharedParts = shared.getMessages()[0].parts;
+  sharedResults = sharedParts.filter((part) => part.type === "tool-result" && part.toolCallId === id);
+  assert.match(String(sharedResults[0].content), /call-0-done/, "the older occurrence updates its own paired result");
+  assert.match(String(sharedResults[1].content), /call-1-done/, "the newer paired result is untouched");
+
+  // Arbitrary settlement order for two same-id calls with NO results yet: settling the newer
+  // occurrence first must insert its own result, and settling the older one later must insert a
+  // SECOND result instead of pairing to/overwriting result-1.
+  const makeTwoCalls = () => [
+    {
+      id: "occ-order",
+      role: "assistant",
+      parts: [
+        { type: "tool-call", id: "call_order", name: "task", state: "complete", arguments: "{}" },
+        { type: "tool-call", id: "call_order", name: "task", state: "complete", arguments: "{}" },
+      ],
+      createdAt: new Date(),
+    },
+  ];
+
+  for (const order of [
+    [1, 0],
+    [0, 1],
+  ]) {
+    const ch = new AgentUIChannel();
+    ch.setMessages(makeTwoCalls());
+    const outputs = { 0: { tag: "old-done" }, 1: { tag: "new-done" } };
+    for (const occurrence of order) {
+      ch.addToolResultAtOccurrence("call_order", occurrence, outputs[occurrence]);
+    }
+    const state = ch.getMessages();
+    const parts = state[0].parts;
+    const calls = parts.filter((p) => p.type === "tool-call" && p.id === "call_order");
+    const results = parts.filter((p) => p.type === "tool-result" && p.toolCallId === "call_order");
+    assert.equal(calls.length, 2, `order ${order.join("→")}: both calls remain`);
+    assert.equal(calls[0].output?.tag, "old-done", `order ${order.join("→")}: first call keeps its own output`);
+    assert.equal(calls[1].output?.tag, "new-done", `order ${order.join("→")}: second call keeps its own output`);
+    assert.equal(results.length, 2, `order ${order.join("→")}: each call gets its own result occurrence`);
+    assert.match(String(results[0].content), /old-done/, `order ${order.join("→")}: result 0 paired with call 0`);
+    assert.match(String(results[1].content), /new-done/, `order ${order.join("→")}: result 1 paired with call 1`);
+    ch.addToolResultAtOccurrence("call_order", 0, { tag: "old-updated" });
+    const updated = ch.getMessages()[0].parts.filter((p) => p.type === "tool-result" && p.toolCallId === "call_order");
+    assert.match(String(updated[0].content), /old-updated/, "re-updating call 0 leaves result order intact");
+    assert.match(String(updated[1].content), /new-done/, "and never overwrites the newer occurrence's result");
+  }
 }
 
 console.log("agent-ui-channel validation passed");

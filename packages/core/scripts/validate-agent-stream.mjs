@@ -333,4 +333,108 @@ import {
   );
 }
 
+// --- child events must not reopen the parent's command stream ---
+{
+  const hub = new AgentStreamHub();
+  const bus = createAgentEventBus("parent-agent");
+  hub.setEventBus(bus);
+  hub.appendCommand("call_0", "stdout", "parent output\n");
+  hub.endCommand("call_0");
+  const key = agentStreamKey("command", "call_0", "stdout");
+  assert.equal(hub.getSnapshot(key)?.status, "ended");
+
+  const childBus = bus.scope("child-agent");
+  childBus.emit("agent:tool-start", {
+    tool_name: "run_command",
+    tool_call_id: "call_0",
+    tool_input: { command: "child" },
+  });
+  hub.appendCommand("call_0", "stdout", "late parent chunk\n");
+  assert.equal(hub.getSnapshot(key)?.status, "ended", "a child's reused call_0 does not reopen the parent preview");
+  assert.deepEqual(
+    hub.getSnapshot(key)?.lines,
+    ["parent output"],
+    "the parent's closed tombstone still rejects late chunks"
+  );
+
+  // The parent's OWN new tool-start for a reused id still reopens it.
+  bus.emit("agent:tool-start", {
+    tool_name: "run_command",
+    tool_call_id: "call_0",
+    tool_input: { command: "parent again" },
+  });
+  hub.appendCommand("call_0", "stdout", "fresh\n");
+  assert.equal(hub.getSnapshot(key)?.status, "active", "the owning agent's new call opens a fresh preview");
+  assert.deepEqual(hub.getSnapshot(key)?.lines, ["fresh"]);
+}
+
+// --- stale-generation reset must not delete the current session's tombstone ---
+{
+  const hub = new AgentStreamHub();
+  hub.appendCommand("tombstoned", "stdout", "old\n");
+  hub.endCommand("tombstoned");
+  const staleGeneration = hub.getGeneration();
+  hub.clearAll();
+  hub.reset({ source: "command", toolCallId: "tombstoned", channel: "stdout", generation: staleGeneration });
+  hub.appendCommand("tombstoned", "stdout", "late\n");
+  assert.equal(
+    hub.getSnapshot(agentStreamKey("command", "tombstoned", "stdout")),
+    null,
+    "a stale-generation reset is ignored AND leaves the closed tombstone intact"
+  );
+}
+
+// --- disposed hub: endAllCommands / clearAll are no-ops ---
+{
+  const hub = new AgentStreamHub();
+  hub.appendCommand("x", "stdout", "x\n");
+  hub.dispose();
+  const generation = hub.getGeneration();
+  hub.endAllCommands();
+  hub.clearAll();
+  assert.equal(hub.getGeneration(), generation, "clearAll after dispose does not advance generation");
+  assert.equal(hub.listSnapshots().length, 0);
+}
+
+// --- reopening a reused command id clears the previous preview and app buffer ---
+{
+  const hub = new AgentStreamHub();
+  const bus = createAgentEventBus("owner-agent");
+  hub.setEventBus(bus);
+  const clears = [];
+  bus.on("tool:clear", (event) => clears.push(event.payload.toolCallId));
+  const key = agentStreamKey("command", "call_reuse_cmd", "stdout");
+
+  hub.appendCommand("call_reuse_cmd", "stdout", "old\n");
+  hub.endCommand("call_reuse_cmd");
+  assert.equal(hub.getSnapshot(key)?.status, "ended");
+
+  clears.length = 0;
+  bus.emit("agent:tool-start", {
+    tool_name: "run_command",
+    tool_call_id: "call_reuse_cmd",
+    tool_input: { command: "new" },
+  });
+  assert.equal(hub.getSnapshot(key), null, "the ended preview is removed when the id is reused");
+  assert.deepEqual(clears, ["call_reuse_cmd"], "the app is told to clear the old streaming buffer");
+  hub.appendCommand("call_reuse_cmd", "stdout", "fresh\n");
+  assert.deepEqual(hub.getSnapshot(key)?.lines, ["fresh"], "the new invocation starts with a clean buffer");
+
+  // A still-active leftover entry must not absorb the new invocation's chunks either.
+  hub.appendCommand("call_active_reuse", "stdout", "legacy\n");
+  const activeKey = agentStreamKey("command", "call_active_reuse", "stdout");
+  assert.equal(hub.getSnapshot(activeKey)?.status, "active");
+  clears.length = 0;
+  bus.emit("agent:tool-start", {
+    tool_name: "run_command",
+    tool_call_id: "call_active_reuse",
+    tool_input: { command: "new active" },
+  });
+  assert.equal(hub.getSnapshot(activeKey), null, "an old active preview is dropped too");
+  assert.deepEqual(clears, ["call_active_reuse"]);
+  hub.appendCommand("call_active_reuse", "stdout", "new-active\n");
+  assert.deepEqual(hub.getSnapshot(activeKey)?.lines, ["new-active"], "no legacy output leaks into the new run");
+  assert.equal(hub.getSnapshot(activeKey)?.status, "active");
+}
+
 console.log("agent-stream validation passed");

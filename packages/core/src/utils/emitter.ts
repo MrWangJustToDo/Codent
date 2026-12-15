@@ -47,6 +47,9 @@ export class Emitter<TEvents extends Record<string, unknown>> {
     const set = this.listeners.get(type);
     if (!set || set.size === 0) return;
     for (const listener of [...set]) {
+      // A listener removed by an earlier subscriber during this dispatch must not receive the
+      // current frame: the snapshot preserves stable iteration, not liveness.
+      if (!set.has(listener)) continue;
       // A subscriber typed `void` may still be async (the server's SSE writer is): the shared
       // delivery helper catches both the synchronous throw and the rejection, which Node's default
       // policy would otherwise turn into process exit.

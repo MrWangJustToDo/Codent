@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- the session-lock suite shares one temp workspace, fake fs and helper fixtures across the election/heartbeat/restore/handover race cases; splitting would duplicate setup and make cases order-dependent. */
 /**
  * Cross-process session exclusivity.
  *
@@ -33,6 +34,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   utimesSync,
@@ -46,10 +48,14 @@ import {
   SessionLock,
   SessionLockController,
   SessionLockedError,
+  SessionService,
+  SessionStore,
+  restoreManagedSession,
   sessionLockPath,
   throwIfLockedByAnotherProcess,
 } from "../dist/dev.mjs";
 
+import { fakeModeState } from "./helpers/mode-state.mjs";
 import { TEMP_RM_OPTIONS } from "./helpers/temp-cleanup.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "codent-lock-"));
@@ -89,6 +95,7 @@ function fakeEnv(base) {
           name: entry.name,
           type: entry.isDirectory() ? "directory" : "file",
         })),
+      rename: async (from, to) => renameSync(resolve(from), resolve(to)),
     },
     path: { dirname, basename, join },
   };
@@ -552,6 +559,499 @@ assert.throws(() => sessionLockPath("../escape"), /Invalid session id/, "the loc
   assert.equal(await controller.refreshOwnership(sameEnv), "held", "the lock is still held after the failure");
   await controller.releaseAll();
   rmSync(sameRoot, TEMP_RM_OPTIONS);
+}
+
+// ---------------------------------------------------------------------------
+// 12. refreshOwnership cleans up a write that lands after release; release cancels an in-flight
+//     initial acquire instead of letting its write resurrect the sidecar.
+// ---------------------------------------------------------------------------
+{
+  let blockNextWrite = false;
+  let reachedWrite;
+  const reached = new Promise((resolve) => {
+    reachedWrite = resolve;
+  });
+  let gateResolve;
+  const writeGate = new Promise((resolve) => {
+    gateResolve = resolve;
+  });
+  const slowWriteEnv = {
+    ...env,
+    fs: {
+      ...env.fs,
+      writeFile: async (rel, content) => {
+        if (blockNextWrite) {
+          blockNextWrite = false;
+          reachedWrite();
+          await writeGate;
+        }
+        return env.fs.writeFile(rel, content);
+      },
+    },
+  };
+  const lock = new SessionLock(slowWriteEnv, "refresh-race");
+  assert.deepEqual(await lock.acquire("ses-refresh-race"), { ok: true });
+  blockNextWrite = true;
+  const refresh = lock.refreshOwnership();
+  await reached;
+  await lock.release();
+  gateResolve();
+  assert.equal(await refresh, "held", "the refresh reports no held lock after release");
+  assert.equal(lock.getSessionId(), undefined, "release cleared the session slot");
+  assert.equal(
+    existsSync(lockPath("ses-refresh-race")),
+    false,
+    "a heartbeat write that lands after release is cleaned up, not resurrected"
+  );
+  lock.dispose();
+
+  // An initial acquire parked in writeFile must be cancelled by release() even when the lock has
+  // no current session yet.
+  let blockAcquireWrite = false;
+  let acquireReached;
+  const acquireStarted = new Promise((resolve) => {
+    acquireReached = resolve;
+  });
+  let acquireGateResolve;
+  const acquireGate = new Promise((resolve) => {
+    acquireGateResolve = resolve;
+  });
+  const slowAcquireEnv = {
+    ...env,
+    fs: {
+      ...env.fs,
+      writeFile: async (rel, content) => {
+        if (blockAcquireWrite && rel === sessionLockPath("ses-acquire-race")) {
+          blockAcquireWrite = false;
+          acquireReached();
+          await acquireGate;
+        }
+        return env.fs.writeFile(rel, content);
+      },
+    },
+  };
+  const contender = new SessionLock(slowAcquireEnv, "acquire-race");
+  blockAcquireWrite = true;
+  const acquiring = contender.acquire("ses-acquire-race");
+  await acquireStarted;
+  await contender.release();
+  acquireGateResolve();
+  const verdict = await acquiring;
+  assert.equal(verdict.ok, true, "the cancelled acquire reports nothing left to hold");
+  assert.equal(contender.getSessionId(), undefined, "a cancelled acquire does not adopt the lock");
+  assert.equal(
+    existsSync(lockPath("ses-acquire-race")),
+    false,
+    "a cancelled acquire's late sidecar write is cleaned up"
+  );
+  contender.dispose();
+  rmSync(lockPath("ses-acquire-race"), { force: true });
+  rmSync(lockPath("ses-refresh-race"), { force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 13. A synthesized lost-lock from a failed read restoration reports ONCE.
+// ---------------------------------------------------------------------------
+{
+  const notices = [];
+  const ctrl = new SessionLockController();
+  ctrl.setOwner("lost-once-agent");
+  ctrl.setLostHandler((sessionId) => notices.push(sessionId));
+  await ctrl.lockSession("ses-target-lost", env);
+  writeForeignLock("ses-prev-lost");
+  assert.equal(existsSync(lockPath("ses-target-lost")), true, "precondition: target lock held");
+  await ctrl.restoreAfterFailedRead(env, "ses-prev-lost", "ses-target-lost");
+  assert.deepEqual(notices, ["ses-prev-lost"], "failed restoration of the departure reports the lost lock");
+  assert.equal(existsSync(lockPath("ses-target-lost")), false, "the unadopted target lock is released");
+  await ctrl.restoreAfterFailedRead(env, "ses-prev-lost", "ses-target-lost");
+  assert.deepEqual(notices, ["ses-prev-lost"], "the lost handler is not fired a second time for the same id");
+  await ctrl.releaseAll();
+  rmSync(lockPath("ses-prev-lost"), { force: true });
+  rmSync(lockPath("ses-target-lost"), { force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 14. A stale restore read cleans up only its own target lock and never re-acquires the departure
+//     after timeout recovery.
+// ---------------------------------------------------------------------------
+{
+  const staleRoot = mkdtempSync(join(tmpdir(), "codent-stale-restore-"));
+  const staleEnv = fakeEnv(staleRoot);
+  const store = new SessionStore(staleEnv);
+  const departure = store.create({ modelStyle: "openai", model: "m", name: "dep" });
+  departure.uiMessages = [{ id: "d1", role: "user", parts: [] }];
+  const target = store.create({ modelStyle: "openai", model: "m", name: "tgt" });
+  target.uiMessages = [{ id: "t1", role: "user", parts: [] }];
+  await store.save(departure);
+  await store.save(target);
+
+  const depLockPath = join(staleRoot, sessionLockPath(departure.id));
+  const tgtLockPath = join(staleRoot, sessionLockPath(target.id));
+
+  const runStaleRead = async (failLoad) => {
+    const service = new SessionService();
+    service.setLockOwner("stale-restore");
+    service.setStore(store, { modelStyle: "openai", model: "m" });
+    service.setSessionData({ ...departure });
+    await service.lockSession(departure.id);
+    assert.equal(existsSync(depLockPath), true, "departure lock is held before the read");
+
+    let releaseLoad;
+    const loadGate = new Promise((resolve) => {
+      releaseLoad = resolve;
+    });
+    let loadEntered;
+    const loadStarted = new Promise((resolve) => {
+      loadEntered = resolve;
+    });
+    const originalLoad = store.load.bind(store);
+    const originalSave = store.save.bind(store);
+    let targetSaves = 0;
+    store.load = async (id) => {
+      if (id === target.id) {
+        loadEntered();
+        await loadGate;
+        if (failLoad) throw new Error("late load failure");
+      }
+      return originalLoad(id);
+    };
+    store.save = async (session) => {
+      if (session.id === target.id) targetSaves += 1;
+      return originalSave(session);
+    };
+    try {
+      let stale = false;
+      const pending = service.readSessionForRestore(target.id, { isStale: () => stale });
+      await loadStarted;
+      stale = true;
+      releaseLoad();
+      await assert.rejects(() => pending, /superseded/i);
+      assert.equal(targetSaves, 0, "a stale read does not write the target's canonical form");
+      assert.equal(existsSync(tgtLockPath), false, "the stale attempt releases its target lock");
+      assert.equal(
+        existsSync(depLockPath),
+        false,
+        failLoad
+          ? "a late failure after stale must not restore/re-acquire the departure lock"
+          : "the stale cleanup does not re-acquire the departure lock"
+      );
+    } finally {
+      store.load = originalLoad;
+      store.save = originalSave;
+      await service.close();
+    }
+  };
+
+  await runStaleRead(false);
+  await runStaleRead(true);
+  rmSync(staleRoot, TEMP_RM_OPTIONS);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Stale restore cleanup races a recovery acquire of the departure
+// ---------------------------------------------------------------------------
+// The superseded attempt's target acquisition may still be writing while timeout recovery acquires
+// the departure; cleanup must be serialized and attempt-scoped so the departure lock is retained and
+// the target lock is not stranded.
+{
+  const raceRoot = mkdtempSync(join(tmpdir(), "codent-lock-race-write-"));
+  const base = fakeEnv(raceRoot);
+  let blockTargetWrite = false;
+  let targetWriteEntered;
+  const targetWriteStarted = new Promise((resolve) => {
+    targetWriteEntered = resolve;
+  });
+  let releaseTargetWrite;
+  const targetWriteGate = new Promise((resolve) => {
+    releaseTargetWrite = resolve;
+  });
+  const raceEnv = {
+    ...base,
+    fs: {
+      ...base.fs,
+      writeFile: async (rel, content) => {
+        if (blockTargetWrite && rel === sessionLockPath("ses_race_tgt")) {
+          blockTargetWrite = false;
+          targetWriteEntered();
+          await targetWriteGate;
+        }
+        return base.fs.writeFile(rel, content);
+      },
+    },
+  };
+  const store = new SessionStore(raceEnv);
+  const departure = store.create({ modelStyle: "openai", model: "m", name: "dep" });
+  departure.uiMessages = [{ id: "d1", role: "user", parts: [] }];
+  const target = store.create({ modelStyle: "openai", model: "m", name: "tgt" });
+  target.uiMessages = [{ id: "t1", role: "user", parts: [] }];
+  // Pin ids so the write gate can match the session lock path.
+  departure.id = "ses_race_dep";
+  target.id = "ses_race_tgt";
+  await store.save(departure);
+  await store.save(target);
+
+  const depLockPath = join(raceRoot, sessionLockPath(departure.id));
+  const tgtLockPath = join(raceRoot, sessionLockPath(target.id));
+  const service = new SessionService();
+  service.setLockOwner("race-write");
+  service.setStore(store, { modelStyle: "openai", model: "m" });
+  service.setSessionData({ ...departure });
+  await service.lockSession(departure.id);
+  assert.equal(existsSync(depLockPath), true, "departure lock held before the restore");
+
+  blockTargetWrite = true;
+  let stale = false;
+  const pending = service.readSessionForRestore(target.id, { isStale: () => stale });
+  await targetWriteStarted;
+  stale = true;
+  // Recovery acquires the departure while the superseded target acquisition is still writing.
+  const recovery = service.lockSession(departure.id);
+  releaseTargetWrite();
+  await assert.rejects(() => pending, /superseded/i);
+  await recovery;
+  assert.equal(existsSync(depLockPath), true, "departure lock is retained after concurrent recovery");
+  assert.equal(existsSync(tgtLockPath), false, "superseded target lock is not left behind");
+  await service.close();
+  rmSync(raceRoot, TEMP_RM_OPTIONS);
+}
+
+{
+  const loadRoot = mkdtempSync(join(tmpdir(), "codent-lock-race-load-"));
+  const loadEnv = fakeEnv(loadRoot);
+  const store = new SessionStore(loadEnv);
+  const departure = store.create({ modelStyle: "openai", model: "m", name: "dep2" });
+  departure.id = "ses_load_dep";
+  departure.uiMessages = [{ id: "d1", role: "user", parts: [] }];
+  const target = store.create({ modelStyle: "openai", model: "m", name: "tgt2" });
+  target.id = "ses_load_tgt";
+  target.uiMessages = [{ id: "t1", role: "user", parts: [] }];
+  await store.save(departure);
+  await store.save(target);
+
+  const depLockPath = join(loadRoot, sessionLockPath(departure.id));
+  const tgtLockPath = join(loadRoot, sessionLockPath(target.id));
+  const originalLoad = store.load.bind(store);
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => {
+    releaseLoad = resolve;
+  });
+  let loadEntered;
+  const loadStarted = new Promise((resolve) => {
+    loadEntered = resolve;
+  });
+  store.load = async (id) => {
+    if (id === target.id) {
+      loadEntered();
+      await loadGate;
+    }
+    return originalLoad(id);
+  };
+  const service = new SessionService();
+  service.setLockOwner("race-load");
+  service.setStore(store, { modelStyle: "openai", model: "m" });
+  service.setSessionData({ ...departure });
+  await service.lockSession(departure.id);
+
+  let stale = false;
+  const pending = service.readSessionForRestore(target.id, { isStale: () => stale });
+  await loadStarted;
+  assert.equal(existsSync(tgtLockPath), true, "precondition: target lock acquired while load is pending");
+  stale = true;
+  // Timeout recovery re-opens the departure through the same restore read while the stale load is
+  // still parked.
+  await service.readSessionForRestore(departure.id);
+  releaseLoad();
+  await assert.rejects(() => pending, /superseded/i);
+  assert.equal(existsSync(depLockPath), true, "departure lock survives the late stale cleanup");
+  assert.equal(existsSync(tgtLockPath), false, "stale target cleanup removes only its own target lock");
+  store.load = originalLoad;
+  await service.close();
+  rmSync(loadRoot, TEMP_RM_OPTIONS);
+}
+
+// ---------------------------------------------------------------------------
+// 16. Post-commit lock handover failure releases the OLD lock and keeps lost-lock state
+// ---------------------------------------------------------------------------
+{
+  const handRoot = mkdtempSync(join(tmpdir(), "codent-lock-handover-"));
+  const handEnv = fakeEnv(handRoot);
+  const store = new SessionStore(handEnv);
+  const departure = store.create({ modelStyle: "openai", model: "m", name: "dep" });
+  departure.id = "ses_hand_dep";
+  departure.uiMessages = [{ id: "d1", role: "user", parts: [] }];
+  const target = store.create({ modelStyle: "openai", model: "m", name: "tgt" });
+  target.id = "ses_hand_tgt";
+  target.uiMessages = [{ id: "t1", role: "user", parts: [] }];
+  await store.save(departure);
+  await store.save(target);
+
+  const depLockPath = join(handRoot, sessionLockPath(departure.id));
+  const tgtLockPath = join(handRoot, sessionLockPath(target.id));
+  const notices = [];
+  const service = new SessionService();
+  service.setLockOwner("handover-agent");
+  service.setLockLostHandler((sessionId) => notices.push(sessionId));
+  service.setStore(store, { modelStyle: "openai", model: "m" });
+  service.setSessionData({ ...departure });
+  await service.lockSession(departure.id);
+  assert.equal(existsSync(depLockPath), true, "precondition: old session lock held");
+
+  mkdirSync(dirname(tgtLockPath), { recursive: true });
+  writeFileSync(
+    tgtLockPath,
+    JSON.stringify({ owner: "peer:holder", instance: "peer", pid: process.pid, since: Date.now() })
+  );
+  // Pre-commit probe/read refusal must keep the departure lock (the switch did not happen).
+  await assert.rejects(
+    () => service.readSessionForRestore(target.id),
+    (error) => error instanceof SessionLockedError,
+    "a pre-commit restore read refuses a foreign-held target"
+  );
+  assert.equal(existsSync(depLockPath), true, "pre-commit refusal retains the departure lock");
+  assert.equal(existsSync(tgtLockPath), true, "and leaves the peer's target lock alone");
+
+  // Simulate the committed switch: `data` is now the target when handover runs.
+  service.setSessionData({ ...target });
+  await assert.rejects(
+    () => service.lockSession(target.id),
+    (error) => error instanceof SessionLockedError,
+    "post-commit handover fails when a peer holds the target"
+  );
+  assert.equal(existsSync(depLockPath), false, "the old session's lock is released, not left heartbeating");
+  assert.equal(existsSync(tgtLockPath), true, "the peer's target lock is left intact");
+  assert.equal(JSON.parse(readFileSync(tgtLockPath, "utf8")).instance, "peer", "the target still belongs to the peer");
+  assert.deepEqual(notices, [target.id], "the handover failure is reported as lost for the target");
+
+  const usage = {
+    getTotal: () => ({ inputTokens: 0, outputTokens: 0, totalTokens: 0 }),
+    getTotalCostUsd: () => 0,
+    getContextFillTokens: () => 0,
+    getBilledInputTokens: () => 0,
+  };
+  assert.equal(
+    await service.persistSession({
+      usage,
+      todoManager: null,
+      uiMessages: [{ id: "t2", role: "user", parts: [] }],
+      sessionId: target.id,
+    }),
+    false,
+    "writes to the new session are refused while its lock is lost"
+  );
+  rmSync(tgtLockPath, { force: true });
+  assert.equal(await service.reacquireLostLock(), true, "once the peer is gone the handover can be retried");
+  assert.equal(notices.length, 1, "the lost notification was not duplicated");
+  assert.equal(existsSync(depLockPath), false, "the old lock stays released");
+  assert.equal(
+    await service.persistSession({
+      usage,
+      todoManager: null,
+      uiMessages: [{ id: "t2", role: "user", parts: [] }],
+      sessionId: target.id,
+    }),
+    true,
+    "writes resume after the target lock is re-acquired"
+  );
+  await service.close();
+  rmSync(handRoot, TEMP_RM_OPTIONS);
+}
+
+// ---------------------------------------------------------------------------
+// 17. A restore target read but never adopted must not leave its target lock behind
+// ---------------------------------------------------------------------------
+//
+// readSessionForRestore(B) hands the cross-process lock from the departure to B. If the restore
+// then fails BEFORE adoption and the departure is peer-held (so recovery cannot re-acquire it), the
+// lock slot stayed on B with its heartbeat running forever. The read result now records the attempt
+// token; abandoning the unadopted target releases only B and never touches the peer's A lock.
+{
+  const unadoptRoot = mkdtempSync(join(tmpdir(), "codent-unadopt-"));
+  const unadoptEnv = fakeEnv(unadoptRoot);
+  const store = new SessionStore(unadoptEnv);
+  const departure = store.create({ modelStyle: "openai", model: "m", name: "dep" });
+  departure.id = "ses_unadopt_dep";
+  departure.uiMessages = [{ id: "d1", role: "user", parts: [{ type: "text", content: "hi" }] }];
+  const target = store.create({ modelStyle: "openai", model: "m", name: "tgt" });
+  target.id = "ses_unadopt_tgt";
+  target.uiMessages = [{ id: "t1", role: "user", parts: [{ type: "text", content: "target" }] }];
+  await store.save(departure);
+  await store.save(target);
+
+  const depLockPath = join(unadoptRoot, sessionLockPath(departure.id));
+  const tgtLockPath = join(unadoptRoot, sessionLockPath(target.id));
+  const service = new SessionService();
+  service.setLockOwner("unadopt-target");
+  service.setStore(store, { modelStyle: "openai", model: "m" });
+  service.setSessionData({ ...departure });
+  await service.lockSession(departure.id);
+  // The departure is now held by a peer (e.g. another process took it over), so recovery of A will
+  // fail and cannot hand the lock back from B.
+  mkdirSync(dirname(depLockPath), { recursive: true });
+  writeFileSync(
+    depLockPath,
+    JSON.stringify({ owner: "peer:holder", instance: "peer", pid: process.pid, since: Date.now() })
+  );
+
+  const host = {
+    getToolCompactCache: () => ({ clear: () => {} }),
+    session: service,
+    usage: {
+      reset: () => {},
+      restoreTotals: () => {},
+      setWindowUsage: () => {},
+      setTotalCostUsd: () => {},
+      getContextFillTokens: () => 0,
+    },
+    getTodoManager: () => null,
+    planMode: {
+      restoreState: () => {},
+      reapplyTodoBinding: () => {},
+      getPhase: () => "off",
+      getState: () => fakeModeState().snapshot().plan,
+    },
+    getModeState: () => fakeModeState(),
+    setAutoModeEnabled: () => {},
+    getApprovals: () => ({ restore: () => {} }),
+    getUI: () => ({ setMessages: () => {} }),
+    clearQueuedMessages: () => {},
+    syncInteractionStateFromUIMessages: () => {},
+    emitEvent: () => {},
+    getReasoningEffort: () => undefined,
+    setReasoningEffort: () => {},
+    applyPersistedModel: () => {
+      throw new Error("model rejected before adoption");
+    },
+  };
+
+  await assert.rejects(() => restoreManagedSession(host, target.id), /model rejected/);
+  assert.equal(existsSync(tgtLockPath), false, "the unadopted target lock sidecar is cleaned up");
+  assert.equal(existsSync(depLockPath), true, "the peer's departure lock is left untouched");
+  assert.equal(JSON.parse(readFileSync(depLockPath, "utf8")).instance, "peer", "still owned by the peer");
+  await service.close();
+
+  // A successful adoption must NOT release the target lock: `abandonUnadoptedRestoreTarget` is a
+  // no-op after adopt, and the lock stays held until the writer closes.
+  const adoptService = new SessionService();
+  adoptService.setLockOwner("adopt-target");
+  adoptService.setStore(store, { modelStyle: "openai", model: "m" });
+  adoptService.setSessionData({ ...departure });
+  const read = await adoptService.readSessionForRestore(target.id);
+  assert.equal(existsSync(tgtLockPath), true, "precondition: read acquired target lock");
+  adoptService.adoptRestoredSession(read, {
+    usage: {
+      reset: () => {},
+      restoreTotals: () => {},
+      setWindowUsage: () => {},
+      setTotalCostUsd: () => {},
+      getContextFillTokens: () => 0,
+    },
+    todoManager: null,
+  });
+  await adoptService.abandonUnadoptedRestoreTarget(target.id);
+  assert.equal(existsSync(tgtLockPath), true, "a successful adopt does not let cleanup remove the held lock");
+  await adoptService.close();
+  assert.equal(existsSync(tgtLockPath), false, "the adopted lock is released only on close");
+  rmSync(unadoptRoot, TEMP_RM_OPTIONS);
 }
 
 rmSync(root, TEMP_RM_OPTIONS);

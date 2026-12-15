@@ -19,10 +19,11 @@
  *   P1-15) — until then a copied interface is a second source of truth for the exact
  *   surface the split is meant to shrink.
  *
- * So this module is the one place in `runtime-types/` allowed to name `managers/`,
- * and `validate-layer-boundaries` enforces that: the edge is registered `type-only`
- * and restricted to this file. Any other module here that reaches upward fails the
- * gate. Extracting these two ports outright is tracked as architecture debt.
+ * So the `runtime-types` port modules are the only files in this layer allowed to name `managers/`,
+ * and `validate-layer-boundaries` enforces that: the `runtime-types → managers` edge is registered
+ * `type-only` and restricted to the five port modules (`hosts.ts`, `chat-host.ts`, `run-host.ts`,
+ * `session-host.ts`, `session-runtime.ts`). Any other module here that reaches upward fails the
+ * gate. Extracting these ports outright is tracked as architecture debt.
  */
 
 export type { ManagedAgent } from "../managers/managed-agent.js";

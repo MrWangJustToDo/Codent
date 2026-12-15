@@ -23,13 +23,14 @@
 import { z } from "zod";
 
 import { getEnv, type ResolvedCoreEnv } from "../../env";
-import { truncateToUtf8Bytes, utf8ByteLength } from "../../utils/bytes.js";
+import { utf8ByteLength } from "../../utils/bytes.js";
 import { splitDisplayLines } from "../../utils/display-lines.js";
 import { errorMessage } from "../../utils/errors.js";
 import { extractTextFromContent } from "../../utils/message-content.js";
 import { formatSectionTag, isContextText } from "../turn-context/turn-context-message.js";
 
 import { isExpiredMemory } from "./memory-expiry.js";
+import { escapeXmlText, formatMemoryBlock, type MemoryBlockFields } from "./memory-xml.js";
 import {
   DEFAULT_MAX_MANIFEST_BYTES,
   DEFAULT_MAX_MEMORY_BYTES_PER_FILE,
@@ -178,6 +179,9 @@ const SELECTION_RESULT = z
  */
 const SELECTION_SCHEMA = z.preprocess(unwrapSingleKeyWrapper, SELECTION_RESULT) as unknown as typeof SELECTION_RESULT;
 
+/** Inner tag for the selected-memory block (the extension's section carries the `<ctx kind>`). */
+const MEMORY_SELECTION_TAG = "relevant_memories";
+
 // ============================================================================
 // Manifest Formatting
 // ============================================================================
@@ -280,15 +284,42 @@ function filterExpired(memories: Memory[], logger?: MemoryLog): Memory[] {
 // ============================================================================
 
 /**
- * Truncate memory body to per-file budget (lines and bytes).
+ * Truncate a raw memory body by a byte budget measured on its XML-escaped representation.
+ *
+ * Escaping `&`/`<` expands one character to five/four bytes, so budgeting the raw text let a body
+ * inject up to 5x `maxBytes`. Iterating the RAW code points and charging each escaped fragment keeps
+ * the cut on a character boundary and never splits an entity (`&amp;` / `&lt;`).
+ */
+function truncateEscapedBody(raw: string, maxEscapedBytes: number, byteLength: (value: string) => number): string {
+  if (maxEscapedBytes <= 0) return "";
+  let out = "";
+  let used = 0;
+  for (const ch of raw) {
+    const escaped = escapeXmlText(ch);
+    const cost = byteLength(escaped);
+    if (used + cost > maxEscapedBytes) break;
+    used += cost;
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Truncate a memory body to the per-file budget (lines and bytes).
+ *
+ * The byte cap is the FINAL rendered `<memory>` block's byte size (escaped content + envelope +
+ * description), not the raw body's: a body full of `&` or `<` therefore cannot expand past the cap
+ * once formatted for the prompt.
  */
 function truncateBody(
   body: string,
+  fields: Pick<MemoryBlockFields, "name" | "type" | "description">,
   maxLines: number = DEFAULT_MAX_MEMORY_LINES_PER_FILE,
   maxBytes: number = DEFAULT_MAX_MEMORY_BYTES_PER_FILE,
   env?: ResolvedCoreEnv
 ): string {
   const byteLength = (value: string) => (env ?? getEnv()).byteLength(value, "utf-8");
+  const blockBytes = (content: string): number => byteLength(formatMemoryBlock({ ...fields, content }));
 
   // Raw line count: CRLF is not folded and a final newline keeps its trailing empty segment,
   // matching the previous `split("\n")` exactly.
@@ -296,12 +327,22 @@ function truncateBody(
   const lineCapped =
     lines.length > maxLines ? lines.slice(0, maxLines).join("\n") + "\n[truncated: exceeded line limit]" : body;
 
-  if (byteLength(lineCapped) <= maxBytes) return lineCapped;
+  if (blockBytes(lineCapped) <= maxBytes) return lineCapped;
 
-  // Reserve exactly the notice's own bytes inside the budget. A hand-counted "~30" was 33 bytes
-  // with the newline, so the result could exceed `maxBytes` by three.
   const notice = "\n[truncated: exceeded byte limit]";
-  return truncateToUtf8Bytes(lineCapped, Math.max(0, maxBytes - byteLength(notice)), { byteLength }).text + notice;
+  // The envelope (name/type/description/padding) is fixed overhead; the content budget is what is
+  // left of the block cap. If even the envelope busts the cap, keep the block minimal rather than
+  // overflowing (the caller's session budget still bounds the injected text).
+  const baseBytes = blockBytes("");
+  const available = maxBytes - baseBytes;
+  if (available <= 0) return "";
+  const noticeBytes = byteLength(escapeXmlText(notice));
+  if (noticeBytes > available) {
+    // No room for the marker: a shorter marker-less cut still obeys the cap.
+    return truncateEscapedBody(lineCapped, available, byteLength);
+  }
+  const rawBudget = available - noticeBytes;
+  return truncateEscapedBody(lineCapped, rawBudget, byteLength) + notice;
 }
 
 // ============================================================================
@@ -491,7 +532,7 @@ export async function findRelevantMemories(
     resolved.push(mem);
   }
 
-  // Non-empty but unresolvable LLM picks used to skip keyword fallback — fix that.
+  // Non-empty but unresolvable LLM picks still fall through to the keyword fallback.
   if (resolved.length === 0 && selectionMethod === "llm" && selectedFilenames.length > 0) {
     const fallback = selectWithKeywords(query, candidates, maxItems);
     if (fallback.length > 0) {
@@ -506,16 +547,42 @@ export async function findRelevantMemories(
 
   const results: RelevantMemory[] = [];
   let totalBytes = 0;
+  // Budget the actual text `formatRelevantMemories` will inject: the section envelope plus each
+  // rendered `<memory>` block (escaped name/description/content included), with the "\n\n" separators.
+  const sectionEnvelopeBytes = resolvedEnv.byteLength(
+    formatSectionTag(MEMORY_SELECTION_TAG, [
+      "The following memories were selected as relevant to the current conversation.",
+      "Apply any user preferences, project facts, or conventions described below.",
+      "",
+      "",
+    ]),
+    "utf-8"
+  );
 
   for (const mem of resolved) {
-    const content = truncateBody(mem.body, maxLinesPerFile, maxBytesPerFile, resolvedEnv);
-    const contentBytes = resolvedEnv.byteLength(content, "utf-8");
-
-    // Enforce session-level budget
-    if (totalBytes + contentBytes > maxSessionBytes) {
+    const content = truncateBody(
+      mem.body,
+      { name: mem.name, type: mem.type, description: mem.description },
+      maxLinesPerFile,
+      maxBytesPerFile,
+      resolvedEnv
+    );
+    const blockBytes = resolvedEnv.byteLength(
+      formatMemoryBlock({
+        name: mem.name,
+        type: mem.type,
+        description: mem.description,
+        content,
+      }),
+      "utf-8"
+    );
+    const separatorBytes = results.length > 0 ? 2 : 0;
+    const projectedBytes = totalBytes + blockBytes + separatorBytes;
+    // Enforce the session budget against the final injected bytes (section envelope + blocks).
+    if (sectionEnvelopeBytes + projectedBytes > maxSessionBytes) {
       break;
     }
-    totalBytes += contentBytes;
+    totalBytes = projectedBytes;
 
     results.push({
       filename: mem.filename,
@@ -540,9 +607,6 @@ export async function findRelevantMemories(
 // Formatting for Injection
 // ============================================================================
 
-/** Inner tag for the selected-memory block (the extension's section carries the `<ctx kind>`). */
-const MEMORY_SELECTION_TAG = "relevant_memories";
-
 /**
  * Format relevant memories into injectable text.
  *
@@ -555,9 +619,13 @@ const MEMORY_SELECTION_TAG = "relevant_memories";
 export function formatRelevantMemories(memories: RelevantMemory[]): string {
   if (memories.length === 0) return "";
 
-  const parts = memories.map(
-    (m) =>
-      `<memory name="${m.name.replace(/"/g, "&quot;")}" type="${m.type}">\n${m.description}\n\n${m.content}\n</memory>`
+  const parts = memories.map((m) =>
+    formatMemoryBlock({
+      name: m.name,
+      type: m.type,
+      description: m.description,
+      content: m.content,
+    })
   );
 
   return formatSectionTag(MEMORY_SELECTION_TAG, [

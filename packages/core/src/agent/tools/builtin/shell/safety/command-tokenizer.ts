@@ -37,10 +37,34 @@
  * and only the outer `cat` was ever classified. `cat <(rm -rf src)` reported `readOnly: true` and
  * was auto-approved on exactly the hosts this fallback serves (no grammar → remote env / Windows).
  * The body is a command that really runs, so it is split out like `$(…)`.
+ *
+ * Each command also carries the connecting operator that preceded it (start / `;` / newline /
+ * `&&` / `||` / `|` / `&`), so the analyzer can tell an unconditional command from a conditional
+ * right-hand side. Only a command in an unconditional position may update the tracked `cwd`.
  */
+
+import { createShellQuoteState, decodeShellWord, shellEscapeLength } from "./shell-word.js";
+
+import type { ShellKind } from "./command-parser.js";
 
 /** Separators that begin a new command within a compound command string. */
 const COMMAND_SEPARATORS = [";", "&&", "||", "|", "\n", "&"];
+
+/** The operator (or start of input) that introduces a command. */
+export type CommandConnector = "start" | ";" | "\n" | "&&" | "||" | "|" | "&";
+
+/** One tokenized command plus the connector context that introduced it. */
+export interface TokenizedCommand {
+  tokens: string[];
+  connector: CommandConnector;
+  /** True when this command came from a command/process substitution body. */
+  substitution: boolean;
+}
+
+export interface TokenizeOptions {
+  /** Target shell. cmd.exe does not support `#` comments, and Windows shells keep `\` literal. */
+  shellKind?: ShellKind;
+}
 
 /**
  * Stands in for a substitution's output in the outer token stream.
@@ -54,6 +78,11 @@ const SUBSTITUTION_PLACEHOLDER = "__substitution__";
 /** Bound on substitution nesting, so a pathological input cannot recurse without limit. */
 const MAX_SUBSTITUTION_DEPTH = 8;
 
+/** Only shells with `#` comments may treat a word-start `#` as comment-to-end-of-line. cmd does not. */
+function commentsEnabled(options: TokenizeOptions): boolean {
+  return options.shellKind !== "cmd";
+}
+
 /**
  * Split a command string into per-command token arrays.
  *
@@ -63,28 +92,42 @@ const MAX_SUBSTITUTION_DEPTH = 8;
  * Commands inside a command substitution are emitted as their own entries, because they really
  * do execute — see the security note above.
  */
-export function tokenizeCommandString(command: string): string[][] {
-  const commands: string[][] = [];
-  collectCommands(command, commands, 0);
+export function tokenizeCommandString(command: string, options: TokenizeOptions = {}): string[][] {
+  return tokenizeCommandEntries(command, options).map((entry) => entry.tokens);
+}
+
+/**
+ * Like {@link tokenizeCommandString}, but keeps each command's leading connector and whether it
+ * came from a substitution body, so the analyzer can compute per-command `cwdUpdateSafe`.
+ */
+export function tokenizeCommandEntries(command: string, options: TokenizeOptions = {}): TokenizedCommand[] {
+  const commands: TokenizedCommand[] = [];
+  collectCommands(command, commands, 0, options, false);
   return commands;
 }
 
 /** Tokenize `command`, then recurse into each command substitution's body. */
-function collectCommands(command: string, out: string[][], depth: number): void {
+function collectCommands(
+  command: string,
+  out: TokenizedCommand[],
+  depth: number,
+  options: TokenizeOptions,
+  fromSubstitution: boolean
+): void {
   if (depth > MAX_SUBSTITUTION_DEPTH) {
     // Too deeply nested to reason about. Emit the raw text as one unrecognised command, which
     // is not read-only — never grant on a structure this module cannot follow.
-    out.push([command]);
+    out.push({ tokens: [command], connector: "start", substitution: fromSubstitution });
     return;
   }
 
-  const { flattened, substitutions } = extractSubstitutions(command);
+  const { flattened, substitutions } = extractSubstitutions(command, commentsEnabled(options));
 
   // The outer command goes first so a denial message names what the user actually typed.
-  out.push(...splitTopLevelCommands(flattened));
+  out.push(...splitTopLevelCommands(flattened, options, fromSubstitution));
 
   for (const body of substitutions) {
-    collectCommands(body, out, depth + 1);
+    collectCommands(body, out, depth + 1, options, true);
   }
 }
 
@@ -97,9 +140,12 @@ function collectCommands(command: string, out: string[][], depth: number): void 
  * it says nothing about the whole string. Exposed so the fallback and the AST path cannot
  * disagree about what counts as a substitution.
  */
-export function hasCommandSubstitution(command: string): boolean {
-  return extractSubstitutions(command).substitutions.length > 0;
+export function hasCommandSubstitution(command: string, options: TokenizeOptions = {}): boolean {
+  return extractSubstitutions(command, commentsEnabled(options)).substitutions.length > 0;
 }
+
+/** Marker emitted for an unbalanced substitution so the report can never auto-approve it. */
+const UNTERMINATED_SUBSTITUTION = "__unterminated_substitution__";
 
 /**
  * Replace every command substitution with a placeholder, returning the bodies separately.
@@ -108,43 +154,59 @@ export function hasCommandSubstitution(command: string): boolean {
  * (`<(…)` / `>(…)` / `=(…)`). A `$((...))` arithmetic expansion is *not* a command substitution
  * and is left as ordinary text. Substitutions inside single quotes are literal to a shell, so
  * they are left untouched.
+ *
+ * Unquoted `#` at the start of a shell word opens a comment to end of line; parens/quotes inside a
+ * comment are inert. Dropping the comment text here keeps a `# )` from closing a `$(` early and
+ * swallowing a real command on the next line. cmd.exe has no `#` comment, so there `#` is kept as
+ * an ordinary character and the following command stays in the classified stream.
  */
-function extractSubstitutions(command: string): { flattened: string; substitutions: string[] } {
+function extractSubstitutions(command: string, comments: boolean): { flattened: string; substitutions: string[] } {
   const substitutions: string[] = [];
   let flattened = "";
-  let singleQuoted = false;
-  let doubleQuoted = false;
+  const state = createShellQuoteState();
+  let atWordStart = true;
 
   for (let i = 0; i < command.length; i += 1) {
     const char = command[i]!;
-
-    // A backslash escapes the next character outside single quotes.
-    if (char === "\\" && !singleQuoted && i + 1 < command.length) {
-      flattened += char + command[i + 1]!;
-      i += 1;
+    const escape = shellEscapeLength(command, i, state);
+    if (escape > 0) {
+      const end = i + escape;
+      flattened += command.slice(i, end);
+      if (command[end - 1] !== "\n") atWordStart = false;
+      i = end - 1;
       continue;
     }
 
-    if (char === "'" && !doubleQuoted) {
-      singleQuoted = !singleQuoted;
+    if (state.inSingle) {
+      if (char === "'") state.inSingle = false;
       flattened += char;
       continue;
     }
 
-    if (singleQuoted) {
+    if (char === "'" && !state.inDouble) {
+      state.inSingle = true;
+      atWordStart = false;
       flattened += char;
       continue;
     }
 
     if (char === '"') {
-      doubleQuoted = !doubleQuoted;
+      state.inDouble = !state.inDouble;
+      atWordStart = false;
       flattened += char;
+      continue;
+    }
+
+    if (comments && !state.inDouble && atWordStart && char === "#") {
+      // Comment to end of line; leave the newline for the tokenizer as a command separator.
+      while (i + 1 < command.length && command[i + 1] !== "\n") i += 1;
       continue;
     }
 
     // Arithmetic expansion `$((...))`, not a command substitution.
     if (char === "$" && command[i + 1] === "(" && command[i + 2] === "(") {
       flattened += char;
+      atWordStart = false;
       continue;
     }
 
@@ -152,61 +214,86 @@ function extractSubstitutions(command: string): { flattened: string; substitutio
     // that really executes, so it is classified like `$(…)` rather than treated as text.
     // Unlike `$(…)`, process substitution is literal inside double quotes, so it is only
     // recognised outside them.
-    if (!doubleQuoted && (char === "<" || char === ">" || char === "=") && command[i + 1] === "(") {
-      const end = findMatchingParen(command, i + 1);
+    if (!state.inDouble && (char === "<" || char === ">" || char === "=") && command[i + 1] === "(") {
+      const end = findMatchingParen(command, i + 1, comments);
       if (end !== -1) {
         substitutions.push(command.slice(i + 2, end));
         flattened += SUBSTITUTION_PLACEHOLDER;
         i = end;
+        atWordStart = false;
         continue;
       }
       // Unbalanced: everything after it may be the body. Classify the remainder as its own
-      // command so no part of it can be granted read-only status, then stop flattening.
-      substitutions.push(command.slice(i + 2));
+      // command and force a non-read-only marker so no part can be granted read-only status.
+      substitutions.push(command.slice(i + 2), UNTERMINATED_SUBSTITUTION);
       flattened += SUBSTITUTION_PLACEHOLDER;
       break;
     }
 
     if (char === "$" && command[i + 1] === "(") {
-      const end = findMatchingParen(command, i + 1);
+      const end = findMatchingParen(command, i + 1, comments);
       if (end !== -1) {
         substitutions.push(command.slice(i + 2, end));
         flattened += SUBSTITUTION_PLACEHOLDER;
         i = end;
+        atWordStart = false;
         continue;
       }
-      // Unbalanced: leave it as text so it cannot be mistaken for a complete command.
-      flattened += char;
-      continue;
+      // Unbalanced: fail closed by classifying the remainder as a substitution body rather than
+      // leaving it as inert text on a read-only outer command.
+      substitutions.push(command.slice(i + 2), UNTERMINATED_SUBSTITUTION);
+      flattened += SUBSTITUTION_PLACEHOLDER;
+      break;
     }
 
     if (char === "`") {
-      const end = findClosingBacktick(command, i + 1);
+      const end = findClosingBacktick(command, i + 1, comments);
       if (end !== -1) {
         substitutions.push(command.slice(i + 1, end));
         flattened += SUBSTITUTION_PLACEHOLDER;
         i = end;
+        atWordStart = false;
         continue;
       }
-      flattened += char;
-      continue;
+      substitutions.push(command.slice(i + 1), UNTERMINATED_SUBSTITUTION);
+      flattened += SUBSTITUTION_PLACEHOLDER;
+      break;
     }
 
     flattened += char;
+    if (state.inDouble) {
+      atWordStart = false;
+    } else {
+      atWordStart =
+        /\s/.test(char) ||
+        char === ";" ||
+        char === "&" ||
+        char === "|" ||
+        char === "(" ||
+        char === ")" ||
+        char === "<" ||
+        char === ">";
+    }
   }
 
   return { flattened, substitutions };
 }
 
-/** Index of the `)` matching the `(` at `openIndex`, or -1. Ignores quoted and escaped parens. */
-function findMatchingParen(command: string, openIndex: number): number {
+/**
+ * Index of the `)` matching the `(` at `openIndex`, or -1. Ignores quoted/escaped parens and
+ * unquoted comments (`#` at a word start to end of line): a `)` inside a comment must not close
+ * the substitution early and leave the following command outside the classified body.
+ */
+function findMatchingParen(command: string, openIndex: number, comments: boolean): number {
   let depth = 0;
   let quote: '"' | "'" | null = null;
+  let atWordStart = true;
 
   for (let i = openIndex; i < command.length; i += 1) {
     const char = command[i]!;
 
     if (char === "\\" && quote !== "'") {
+      if (quote === null && command[i + 1] !== "\n") atWordStart = false;
       i += 1;
       continue;
     }
@@ -214,78 +301,160 @@ function findMatchingParen(command: string, openIndex: number): number {
       if (char === quote) quote = null;
       continue;
     }
-    if (char === '"' || char === "'") {
-      quote = char;
+    if (comments && char === "#" && atWordStart) {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i += 1;
       continue;
     }
-    if (char === "(") depth += 1;
-    else if (char === ")") {
+    if (char === '"' || char === "'") {
+      quote = char;
+      atWordStart = false;
+      continue;
+    }
+    if (char === "(") {
+      depth += 1;
+      atWordStart = true;
+      continue;
+    }
+    if (char === ")") {
       depth -= 1;
       if (depth === 0) return i;
+      atWordStart = true;
+      continue;
     }
+    atWordStart = /\s/.test(char) || char === ";" || char === "&" || char === "|" || char === "<" || char === ">";
   }
 
   return -1;
 }
 
 /** Index of the backtick closing the one at `startIndex`, or -1. An escaped backtick is literal. */
-function findClosingBacktick(command: string, startIndex: number): number {
+function findClosingBacktick(command: string, startIndex: number, comments: boolean): number {
+  let quote: '"' | "'" | null = null;
+  let atWordStart = true;
   for (let i = startIndex; i < command.length; i += 1) {
     const char = command[i]!;
-    if (char === "\\") {
+    if (char === "\\" && quote !== "'") {
+      if (quote === null && command[i + 1] !== "\n") atWordStart = false;
       i += 1;
       continue;
     }
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (comments && char === "#" && atWordStart) {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      atWordStart = false;
+      continue;
+    }
     if (char === "`") return i;
+    atWordStart = /\s/.test(char) || char === ";" || char === "&" || char === "|" || char === "<" || char === ">";
   }
   return -1;
 }
 
 /** The original quote-aware split: separators, redirection stripping, whitespace. */
-function splitTopLevelCommands(command: string): string[][] {
-  const commands: string[][] = [];
+function splitTopLevelCommands(
+  command: string,
+  options: TokenizeOptions,
+  fromSubstitution: boolean
+): TokenizedCommand[] {
+  const comments = commentsEnabled(options);
+  const commands: TokenizedCommand[] = [];
   let current: string[] = [];
   let token = "";
-  let quote: '"' | "'" | null = null;
+  const state = createShellQuoteState();
+  let atWordStart = true;
+  let pendingConnector: CommandConnector = "start";
 
   const flushToken = () => {
     if (token.length > 0) {
-      current.push(stripQuotes(token));
+      const decoded = decodeShellWord(token, { shellKind: options.shellKind });
+      let value = decoded.complete ? decoded.value : token;
+      // Keep the original quoting/escaping when braces are present so the analyzer can still tell
+      // literal quoted/escaped braces from unquoted brace expansion (decodeShellWord alone drops
+      // that distinction).
+      if (/[{}]/.test(token) && /['"\\]/.test(token)) value = token;
+      current.push(value);
       token = "";
     }
   };
 
   const flushCommand = () => {
     flushToken();
-    if (current.length > 0) commands.push(current);
+    if (current.length > 0) {
+      commands.push({ tokens: current, connector: pendingConnector, substitution: fromSubstitution });
+    }
     current = [];
   };
 
-  for (let i = 0; i < command.length; i += 1) {
-    const char = command[i];
+  const consumeSeparator = (connector: CommandConnector) => {
+    const hadCommand = current.length > 0 || token.length > 0;
+    flushCommand();
+    // A newline right after `&&` / `||` / `|` / `&` continues the same conditional list; keep the
+    // conditional connector so the command on the next line is not mistaken for unconditional.
+    if (connector === "\n" && !hadCommand && isConditionalConnector(pendingConnector)) {
+      return;
+    }
+    pendingConnector = connector;
+  };
 
-    if (quote) {
+  for (let i = 0; i < command.length; i += 1) {
+    const char = command[i]!;
+
+    // Shared quote/escape state machine: a quote escaped by a preceding backslash never opens a
+    // quoted region, so `echo \" ; rm -rf x` still splits at the semicolon.
+    const escape = shellEscapeLength(command, i, state);
+    if (escape > 0) {
+      token += command.slice(i, i + escape);
+      if (command[i + escape - 1] !== "\n") atWordStart = false;
+      i += escape - 1;
+      continue;
+    }
+
+    if (state.inSingle) {
       token += char;
-      if (char === quote) quote = null;
+      if (char === "'") state.inSingle = false;
+      continue;
+    }
+    if (state.inDouble) {
+      token += char;
+      if (char === '"') state.inDouble = false;
       continue;
     }
 
     if (char === '"' || char === "'") {
-      quote = char;
+      if (char === '"') state.inDouble = true;
+      else state.inSingle = true;
+      atWordStart = false;
       token += char;
+      continue;
+    }
+
+    // Unquoted `#` at a word start begins a comment to end of line; punctuation inside it is inert.
+    // cmd.exe has no `#` comments: the character stays in the token so any command after it is
+    // still split out and classified.
+    if (comments && atWordStart && char === "#") {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i += 1;
       continue;
     }
 
     // Two-character separators first so `&&` is not read as two `&`.
     const two = command.slice(i, i + 2);
     if (two === "&&" || two === "||") {
-      flushCommand();
+      consumeSeparator(two);
+      atWordStart = true;
       i += 1;
       continue;
     }
 
-    if (COMMAND_SEPARATORS.includes(char!)) {
-      flushCommand();
+    if (COMMAND_SEPARATORS.includes(char)) {
+      consumeSeparator(char as CommandConnector);
+      atWordStart = true;
       continue;
     }
 
@@ -301,35 +470,67 @@ function splitTopLevelCommands(command: string): string[][] {
       if (command[i] === ">" || command[i] === "<") i += 1; // `>>`, `<<`
       if (command[i] === "&") i += 1; // `>&`, `<&`
       while (i < command.length && /\s/.test(command[i]!)) i += 1;
-      // Consume the target word (the `&1` of `>&1` is already behind us).
-      while (i < command.length && !/\s/.test(command[i]!) && !COMMAND_SEPARATORS.includes(command[i]!)) {
+      // Consume the target word, honouring quotes/escapes so a separator inside a quoted target
+      // does not split the command.
+      const targetState = createShellQuoteState();
+      while (i < command.length) {
+        const c = command[i]!;
+        const targetEscape = shellEscapeLength(command, i, targetState);
+        if (targetEscape > 0) {
+          i += targetEscape - 1;
+          i += 1;
+          continue;
+        }
+        if (targetState.inSingle) {
+          if (c === "'") targetState.inSingle = false;
+          i += 1;
+          continue;
+        }
+        if (targetState.inDouble) {
+          if (c === '"') targetState.inDouble = false;
+          i += 1;
+          continue;
+        }
+        if (c === "'") {
+          targetState.inSingle = true;
+          i += 1;
+          continue;
+        }
+        if (c === '"') {
+          targetState.inDouble = true;
+          i += 1;
+          continue;
+        }
+        if (/\s/.test(c) || COMMAND_SEPARATORS.includes(c)) break;
         i += 1;
       }
       i -= 1; // the for-loop increment moves past what we consumed
+      atWordStart = true;
       continue;
     }
 
-    if (/\s/.test(char!)) {
+    if (/\s/.test(char)) {
       flushToken();
+      atWordStart = true;
       continue;
     }
 
     token += char;
+    atWordStart = false;
   }
 
-  flushCommand();
+  flushToken();
+  if (current.length > 0) {
+    commands.push({ tokens: current, connector: pendingConnector, substitution: fromSubstitution });
+  }
+  if (state.inSingle || state.inDouble) {
+    // An unterminated quote swallowed the rest of the line; never let the partial outer command
+    // pass as read-only. The marker is an unrecognised command name.
+    commands.push({ tokens: ["__unterminated_quote__"], connector: pendingConnector, substitution: fromSubstitution });
+  }
   return commands;
 }
 
-/** Strip one matching outer quote pair, and unescape the shell's `\"` inside double quotes. */
-function stripQuotes(token: string): string {
-  if (token.length >= 2) {
-    const first = token[0];
-    const last = token[token.length - 1];
-    if ((first === '"' || first === "'") && first === last) {
-      const inner = token.slice(1, -1);
-      return first === '"' ? inner.replace(/\\(["\\$`])/g, "$1") : inner;
-    }
-  }
-  return token;
+function isConditionalConnector(connector: CommandConnector): boolean {
+  return connector === "&&" || connector === "||" || connector === "|" || connector === "&";
 }

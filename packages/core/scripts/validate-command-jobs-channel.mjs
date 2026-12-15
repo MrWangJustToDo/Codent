@@ -150,11 +150,7 @@ function summary({
     scoped.markExited(job.id, 0);
     assert.equal(scoped.list()[0].pendingPickup, true, "(c) this session's finished job is pending");
     owner = "ses-b";
-    assert.equal(
-      scoped.list()[0].pendingPickup,
-      false,
-      "(c) …but one owned by another session is not, since it can never be delivered here"
-    );
+    assert.deepEqual(scoped.list(), [], "(c) another session's job is not surfaced in this session's snapshot at all");
   }
 
   // (b) A finished job stays `pendingPickup` until its completion is handed to the message window,

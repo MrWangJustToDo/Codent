@@ -73,19 +73,31 @@ export class LifecycleCoordinator {
       }
     };
 
+    // Stop accepting switches and invalidate epoch captures (advance the transcript generation)
+    // SYNCHRONOUSLY, before the UI channel is detached below: `settle()`'s synchronous prefix runs
+    // while `getUI()?.advanceSessionGeneration()` still reaches the channel. The returned promise is
+    // awaited later in the teardown chain before persistence closes.
+    let sessionSwitchSettlement: Promise<void> | undefined;
+    try {
+      sessionSwitchSettlement = managedAgent.sessionLifecycle?.settle?.();
+    } catch {
+      // Best-effort; the teardown chain retries the settle step below.
+    }
     // Deny pending approvals BEFORE dropping the scope: nothing can answer them after teardown, and
     // the refusal must be emitted while the registry / bus still resolve this agent. `markDestroyed`
     // repeats it for the bootstrap-failure path; a second deny finds nothing and emits nothing.
     attempt(() => managedAgent.denyPendingApprovalsForTeardown?.());
     attempt(() => this.deps.clearAgentScope(id));
-    // Release the UI channel's subscriptions (approval-request, retained providers) while the graph
-    // is still alive. A host that keeps the `AgentSession` around used to pin the whole object graph
-    // (transcript, runner, tool registry, log sink) until the next connect, because nothing ever
-    // passed `undefined` to `setUIChannel`.
-    attempt(() => managedAgent.setUIChannel(undefined));
-    // Same rule for the stream hub: it holds a reference to the scoped bus (`clearAgentScope` just
-    // deleted it) plus the retained command/task buffers. Releasing it here also advances its
-    // generation, so a producer that starts late cannot recreate a buffer on a destroyed agent.
+    // Detach the UI channel AFTER `settle()`'s synchronous prefix advanced the generation;
+    // `setUIChannel(undefined)` snapshots that final generation onto the agent. Keeping the channel
+    // bound just so `captureEpoch` could read its generation retained the approval subscription and
+    // the bus-retained provider (the old agent graph) for the life of the process. `captureEpoch`
+    // now reads the agent's saved generation (and returns a non-comparable NaN once destroyed), so
+    // the channel can be released here. Structural test fakes may omit the method.
+    attempt(() => managedAgent.setUIChannel?.(undefined));
+    // The stream hub holds a reference to the scoped bus (`clearAgentScope` just deleted it) plus
+    // the retained command/task buffers. Releasing it here also advances its generation, so a
+    // producer that starts late cannot recreate a buffer on a destroyed agent.
     attempt(() => managedAgent.getStreamHub().dispose());
     // The MCP children and LSP servers are killed SYNCHRONOUSLY here — a host that exits without
     // settling the async teardown must not orphan them (`validate:lifecycle-coordinator` asserts the
@@ -128,7 +140,7 @@ export class LifecycleCoordinator {
       attempt(() => {
         if (managedAgent.parentTaskId) {
           const parent = this.deps.registry.get(parentId);
-          if (parent) clearTaskRuns(parent, managedAgent.parentTaskId);
+          if (parent) clearTaskRuns(parent, managedAgent.parentTaskId, id);
         }
         managedAgent.emitEvent(
           "subagent:destroyed",
@@ -184,7 +196,10 @@ export class LifecycleCoordinator {
       // A switch can still be between its awaits. Let it finish before closing persistence,
       // flushing the sink, and releasing the disk-session claim; otherwise it can adopt a new
       // session and re-bind writers after teardown has already run.
-      await settleStep("session switch settlement", () => managedAgent.sessionLifecycle?.settle?.());
+      await settleStep(
+        "session switch settlement",
+        () => sessionSwitchSettlement ?? managedAgent.sessionLifecycle?.settle?.()
+      );
 
       // ORDER MATTERS: let the aborted run finish BEFORE removing what it writes through. The
       // pump's final tool results/usage land through registrations, and doing extension teardown

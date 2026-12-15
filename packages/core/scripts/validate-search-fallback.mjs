@@ -645,6 +645,126 @@ try {
 }
 check("a null execFile result does not crash the tool", !crashed);
 
+// ---------------------------------------------------------------------------
+// killed/truncated always fail with a unified typed ExecutionError (never a partial success)
+// ---------------------------------------------------------------------------
+{
+  const expectExecutionError = async (label, fn, expectedCode, pattern) => {
+    try {
+      await fn();
+      check(label, false, "expected an ExecutionError, got a result");
+    } catch (err) {
+      check(
+        label,
+        err instanceof Error && err.name === "ExecutionError" && err.code === expectedCode && pattern.test(err.message),
+        `name=${err?.name} code=${err?.code} message=${JSON.stringify(err?.message)}`
+      );
+    }
+  };
+
+  // grep: killed process with non-empty stdout prefix is still a timeout error, not success.
+  clearCoreEnv();
+  registerCoreEnv({
+    ...envWithoutRipgrep(),
+    execFile: async (file) => {
+      if (file === "rg") {
+        return { stdout: "src/a.ts:1:hit\n", stderr: "", code: null, killed: true };
+      }
+      return { stdout: "", stderr: "", code: 1 };
+    },
+  });
+  await expectExecutionError(
+    "grep: killed with partial stdout throws ExecutionError(timeout)",
+    () => createGrepTool().execute({ pattern: "hit", path: "src" }, { toolCallId: "t-grep-killed" }),
+    "timeout",
+    /killed before it produced a complete result/
+  );
+
+  // grep: truncated capture is the same code as glob (unknown), not timeout.
+  clearCoreEnv();
+  registerCoreEnv({
+    ...envWithoutRipgrep(),
+    execFile: async (file) => {
+      if (file === "rg") return { stdout: "partial\n", stderr: "", code: 0, truncated: true };
+      return { stdout: "", stderr: "", code: 1 };
+    },
+  });
+  await expectExecutionError(
+    "grep: truncated output throws ExecutionError(unknown)",
+    () => createGrepTool().execute({ pattern: "hit", path: "src" }, { toolCallId: "t-grep-truncated" }),
+    "unknown",
+    /truncated before it produced a complete result/
+  );
+
+  // glob: killed/truncated keep the identical codes and throw even with partial stdout.
+  clearCoreEnv();
+  registerCoreEnv({
+    ...envWithoutRipgrep(),
+    execFile: async (file) => {
+      if (file === "fd" || file === "fdfind") {
+        return { stdout: "src/a.ts\n", stderr: "", code: null, killed: true };
+      }
+      return { stdout: "", stderr: "", code: 1 };
+    },
+  });
+  await expectExecutionError(
+    "glob: killed with partial stdout throws ExecutionError(timeout)",
+    () => createGlobTool().execute({ pattern: "**/*.ts", path: "." }, { toolCallId: "t-glob-killed" }),
+    "timeout",
+    /killed before it produced a complete result/
+  );
+
+  clearCoreEnv();
+  registerCoreEnv({
+    ...envWithoutRipgrep(),
+    execFile: async (file) => {
+      if (file === "fd" || file === "fdfind") {
+        return { stdout: "src/a.ts\n", stderr: "", code: 0, truncated: true };
+      }
+      return { stdout: "", stderr: "", code: 1 };
+    },
+  });
+  await expectExecutionError(
+    "glob: truncated output throws ExecutionError(unknown)",
+    () => createGlobTool().execute({ pattern: "**/*.ts", path: "." }, { toolCallId: "t-glob-truncated" }),
+    "unknown",
+    /truncated before it produced a complete result/
+  );
+
+  // Abort classification wins over timeout: an aborted signal with a killed result surfaces as a
+  // cancelled search result, not a timeout error.
+  clearCoreEnv();
+  let releaseKilled;
+  registerCoreEnv({
+    ...envWithoutRipgrep(),
+    execFile: async (file) => {
+      if (file === "rg") {
+        return await new Promise((resolve) => {
+          releaseKilled = () => resolve({ stdout: "partial\n", stderr: "", code: null, killed: true });
+        });
+      }
+      return { stdout: "", stderr: "", code: 1 };
+    },
+  });
+  const controller = new AbortController();
+  const pending = createGrepTool().execute(
+    { pattern: "hit", path: "src" },
+    { toolCallId: "t-grep-aborted", abortSignal: controller.signal }
+  );
+  for (let i = 0; i < 200 && !releaseKilled; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  check("fixture: rg execFile started before abort", typeof releaseKilled === "function");
+  controller.abort();
+  releaseKilled();
+  const abortedResult = await pending;
+  check(
+    "grep: aborted signal with killed child is classified cancelled, not timeout",
+    abortedResult.cancelled === true,
+    JSON.stringify(abortedResult)
+  );
+}
+
 console.log(
   failures === 0 ? "\nvalidate-search-fallback: ok" : `\nvalidate-search-fallback FAILED (${failures} case(s))`
 );

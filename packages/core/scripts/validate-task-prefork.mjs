@@ -169,13 +169,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   coordinator.start(
     "iter-2-call",
     () => {},
-    async () => {
+    async (seat) => {
+      seat.recordSpawn("sub-eager");
       started += 1;
       await sleep(10);
       return { subagentId: "sub-eager", output: "findings" };
     }
   );
-  coordinator.recordSpawn("iter-2-call", "sub-eager");
   await sleep(2); // the eager run is now in flight, one iteration boundary later
   const joined = await coordinator.join("iter-2-call");
   assert.ok(joined, "the tool phase still joins the run started on an earlier iteration");
@@ -191,9 +191,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   coordinator.start(
     "dead-attempt-call",
     () => aborted.push("dead-attempt-call"),
-    () => new Promise(() => {})
+    (seat) => {
+      seat.recordSpawn("sub-orphan");
+      return new Promise(() => {});
+    }
   );
-  coordinator.recordSpawn("dead-attempt-call", "sub-orphan");
+  await sleep(0);
   const discarded = coordinator.abortAll("run-start");
   assert.equal(discarded.length, 1, "the restart reports what it discarded");
   assert.equal(discarded[0].cause, "run-start", "named as the restarted stream, not a run end");
@@ -372,7 +375,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     });
 
   /** Seed a registered pre-fork for `managed`, as the eager start would have left it. */
-  const seed = (managed, toolCallId) => {
+  const seed = async (managed, toolCallId) => {
     let cancelled = 0;
     const coordinator = getTaskPreforkCoordinator(managed);
     coordinator.start(
@@ -380,16 +383,19 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       () => {
         cancelled += 1;
       },
-      () => new Promise(() => {})
+      (seat) => {
+        seat.recordSpawn("sub-unjoined");
+        return new Promise(() => {});
+      }
     );
-    coordinator.recordSpawn(toolCallId, "sub-unjoined");
+    await sleep(0);
     return { coordinator, cancelled: () => cancelled };
   };
 
   // (a) An approval wait: the next pump's tool phase joins the run, so nothing may be discarded.
   {
     const managed = fakeParent(conversation([APPROVAL_PENDING]));
-    const { coordinator, cancelled } = seed(managed, "call-waiting");
+    const { coordinator, cancelled } = await seed(managed, "call-waiting");
     await middlewareFor(managed).onFinish();
     assert.equal(coordinator.size, 1, "a pausing invocation keeps the registered pre-fork");
     assert.equal(cancelled(), 0, "…and does not abort it — the joining tool phase is still coming");
@@ -399,7 +405,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   {
     const managed = fakeParent(conversation([ALL_DONE]));
     const reported = [];
-    const { coordinator, cancelled } = seed(managed, "call-finished");
+    const { coordinator, cancelled } = await seed(managed, "call-finished");
     await middlewareFor(managed, reported).onFinish();
     assert.equal(coordinator.size, 0, "an invocation with nothing pending discards");
     assert.equal(cancelled(), 1, "…and cancels the run");
@@ -414,7 +420,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // can still be reached by an abort, a discarded one cannot be recovered.
   {
     const managed = fakeParent([], { noChannel: true });
-    const { coordinator, cancelled } = seed(managed, "call-unknown");
+    const { coordinator, cancelled } = await seed(managed, "call-unknown");
     await middlewareFor(managed).onFinish();
     assert.equal(coordinator.size, 1, "an unreadable channel keeps the run");
     assert.equal(cancelled(), 0);
@@ -423,7 +429,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // (d) Abandonment is unconditional: a wait being pending changes nothing there.
   for (const hook of ["onAbort", "onError"]) {
     const managed = fakeParent(conversation([APPROVAL_PENDING]));
-    const { coordinator, cancelled } = seed(managed, `call-${hook}`);
+    const { coordinator, cancelled } = await seed(managed, `call-${hook}`);
     await middlewareFor(managed)[hook]();
     assert.equal(coordinator.size, 0, `${hook} discards even with a wait pending`);
     assert.equal(cancelled(), 1, `${hook} cancels the run`);
@@ -544,15 +550,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   coordinator.start(
     "discarded",
     () => {},
-    () => new Promise(() => {})
+    (seat) => {
+      seat.recordSpawn("subagent-orphan");
+      return new Promise(() => {});
+    }
   );
-  coordinator.recordSpawn("discarded", "subagent-orphan");
   coordinator.start(
     "finished",
     () => {},
-    async () => ({ subagentId: "subagent-real", output: "done" })
+    async (seat) => {
+      seat.recordSpawn("subagent-real");
+      return { subagentId: "subagent-real", output: "done" };
+    }
   );
-  coordinator.recordSpawn("finished", "subagent-real");
+  await sleep(0);
 
   // A call that completed normally is joined away — it must never be reported.
   const joined = await coordinator.join("finished");
@@ -583,16 +594,39 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   assert.deepEqual(again, [], "a reset after a reset discards nothing");
 }
 
-// --- recordSpawn is a no-op for an unregistered call ---
-
+// --- bounded per-id invocation tokens still reject a recent duplicate ---
 {
-  const coordinator = new TaskPreforkCoordinator();
-  // The serial fallback path runs the subagent without registering a pre-fork; recording
-  // must not create an entry (the tool call would then be reported as discarded on the
-  // next reset even though nothing was ever thrown away).
-  coordinator.recordSpawn("never-registered", "subagent-x");
-  assert.equal(coordinator.has("never-registered"), false, "recordSpawn does not register an entry");
-  assert.deepEqual(coordinator.abortAll("new-attempt"), [], "and nothing is reported for it");
+  const coordinator = new TaskPreforkCoordinator(() => 100);
+  for (let i = 0; i < 20; i++) {
+    const token = `call-bounded:inv-${i}`;
+    assert.equal(
+      coordinator.start(
+        "call-bounded",
+        () => {},
+        () => new Promise(() => {}),
+        undefined,
+        undefined,
+        token
+      ),
+      true,
+      `invocation ${i} registers`
+    );
+    const seat = coordinator.detachSeat("call-bounded");
+    assert.ok(seat);
+    seat.forget();
+  }
+  assert.equal(
+    coordinator.start(
+      "call-bounded",
+      () => {},
+      () => new Promise(() => {}),
+      undefined,
+      undefined,
+      "call-bounded:inv-19"
+    ),
+    false,
+    "the most recent invocation token is still remembered for its id"
+  );
 }
 
 // --- queued run aborted before admission never runs ---
@@ -900,6 +934,260 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   assert.equal(coordinator.size, 1, "…and registers nothing: the first run is still the one to be joined");
   await sleep(5);
   assert.equal(factoryRuns, 1, "the duplicate did not run a second subagent");
+}
+
+// --- duplicate TOOL_CALL_END after background detach must not restart the run ---
+//
+// A duplicate invocation event must be distinguished from a NEW turn reusing the same provider id:
+// the invocation token is accepted once, so duplicate events are refused even after the seat was
+// moved to the detached background map; a fresh token for a reused id is accepted and coexists with
+// the old detached seat.
+{
+  const coordinator = new TaskPreforkCoordinator();
+  let factoryRuns = 0;
+  const token = "call-dup-bg:inv-1";
+  assert.equal(
+    coordinator.start(
+      "call-dup-bg",
+      () => {},
+      async () => {
+        factoryRuns += 1;
+        return { subagentId: "sub-old", output: "old" };
+      },
+      undefined,
+      undefined,
+      token
+    ),
+    true,
+    "the first invocation token registers"
+  );
+  const detached = coordinator.detachSeat("call-dup-bg");
+  assert.ok(detached, "the seat moved to background");
+  assert.equal(coordinator.has("call-dup-bg"), false, "no foreground seat remains");
+  assert.equal(coordinator.hasForeground("call-dup-bg"), false);
+  assert.equal(coordinator.hasDetached("call-dup-bg"), true);
+  assert.equal(coordinator.isDetached("call-dup-bg"), true);
+
+  assert.equal(
+    coordinator.start(
+      "call-dup-bg",
+      () => {},
+      async () => {
+        factoryRuns += 1;
+        return { subagentId: "sub-dup", output: "dup" };
+      },
+      undefined,
+      undefined,
+      token
+    ),
+    false,
+    "the SAME invocation token is refused even though its seat is detached"
+  );
+  await sleep(5);
+  assert.equal(factoryRuns, 1, "the duplicate event did not start a second child");
+
+  assert.equal(
+    coordinator.start(
+      "call-dup-bg",
+      () => {},
+      async () => {
+        factoryRuns += 1;
+        return { subagentId: "sub-new", output: "new" };
+      },
+      undefined,
+      undefined,
+      "call-dup-bg:inv-2"
+    ),
+    true,
+    "a NEW invocation token for a reused id registers alongside the old detached seat"
+  );
+  assert.equal(coordinator.hasForeground("call-dup-bg"), true);
+  assert.equal(coordinator.hasDetached("call-dup-bg"), true, "the old detached seat is not hidden");
+  await sleep(0);
+  assert.equal(factoryRuns, 2, "only the new invocation ran");
+  const joinedNew = await coordinator.join("call-dup-bg");
+  assert.equal(joinedNew?.subagentId, "sub-new");
+  detached.forget();
+  assert.equal(coordinator.hasDetached("call-dup-bg"), false);
+}
+
+// --- foregroundSize includes pending joined seats; abortAll still cancels them ---
+{
+  const coordinator = new TaskPreforkCoordinator();
+  let release;
+  const aborts = [];
+  let cleanups = 0;
+  coordinator.start(
+    "joined-run",
+    () => {
+      aborts.push("joined-run");
+      release?.({ subagentId: "sub-joined", output: "stopped" });
+    },
+    () => new Promise((resolve) => (release = resolve)),
+    undefined,
+    () => {
+      cleanups += 1;
+    }
+  );
+  await sleep(0);
+  const pendingJoin = coordinator.join("joined-run");
+  assert.equal(coordinator.foregroundSize, 1, "a pending joined run is still foreground work");
+  assert.equal(coordinator.size, 1, "and counts toward size");
+  coordinator.abortAll("run-abort");
+  assert.deepEqual(aborts, ["joined-run"], "abortAll reaches a joined run's abort handle");
+  assert.equal(cleanups, 1, "and releases its cleanup");
+  await pendingJoin;
+}
+
+// --- resetForSessionSwitch cancels a joined queued waiter through abortHandle + cleanup ---
+{
+  const coordinator = new TaskPreforkCoordinator(() => 1);
+  let aborts = 0;
+  let cleanups = 0;
+  coordinator.start(
+    "blocker",
+    () => {},
+    () => new Promise(() => {})
+  );
+  coordinator.start(
+    "queued-joined",
+    () => {
+      aborts += 1;
+    },
+    async () => ({ subagentId: "q", output: "q" }),
+    undefined,
+    () => {
+      cleanups += 1;
+    }
+  );
+  const joined = coordinator.join("queued-joined");
+  assert.equal(coordinator.foregroundSize, 2, "blocker + pending joined queued run");
+  coordinator.resetForSessionSwitch();
+  await sleep(0);
+  const result = await joined;
+  assert.equal(aborts, 1, "the queued joined waiter's abort handle ran on session switch");
+  assert.equal(cleanups, 1, "and its pre-admission cleanup ran (not just openGate)");
+  assert.equal(result?.aborted, true, "it returned a cancelled stub, not a real run");
+  assert.equal(coordinator.activeCount, 0, "the slot generation reset cleared occupancy");
+  assert.equal(coordinator.size, 0, "no seats survive the session switch");
+}
+
+// --- a throwing onRunStart drops the settled seat from the registration maps ---
+{
+  const coordinator = new TaskPreforkCoordinator();
+  let cleanups = 0;
+  coordinator.start(
+    "boom-drop",
+    () => {},
+    async () => ({ subagentId: "unused", output: "x" }),
+    () => {
+      throw new Error("telemetry boom");
+    },
+    () => {
+      cleanups += 1;
+    }
+  );
+  await sleep(10);
+  assert.equal(cleanups, 1);
+  assert.equal(coordinator.has("boom-drop"), false, "a failed start does not remain foreground-live");
+  assert.equal(coordinator.hasForeground("boom-drop"), false);
+  assert.equal(coordinator.size, 0, "size reports no live seat after onRunStart throws");
+  assert.equal(coordinator.foregroundSize, 0);
+  assert.equal(coordinator.activeCount, 0);
+}
+
+// --- concurrent reused toolCallId: each seat records its OWN child ---
+//
+// Regression: `recordSpawn(toolCallId, ...)` attributed to the highest-seq seat. With a cap of 1,
+// an older background seat sat queued while a new foreground seat reused the same provider id; when
+// the blocker freed, the old seat's child was recorded on the NEW seat (so the detached child lost
+// its protection from Esc and the new seat claimed an orphan).
+{
+  const coordinator = new TaskPreforkCoordinator(() => 1);
+  let releaseBlocker;
+  coordinator.start(
+    "blocker",
+    () => {},
+    () =>
+      new Promise((resolve) => {
+        releaseBlocker = resolve;
+      })
+  );
+  await sleep(5);
+  let resolveOld;
+  let resolveNew;
+  const oldPromise = new Promise((resolve) => {
+    resolveOld = resolve;
+  });
+  const newPromise = new Promise((resolve) => {
+    resolveNew = resolve;
+  });
+  assert.equal(
+    coordinator.start(
+      "call_0",
+      () => {},
+      (seat) => {
+        seat.recordSpawn("old-child");
+        return oldPromise;
+      },
+      undefined,
+      undefined,
+      "call_0:inv-old"
+    ),
+    true
+  );
+  const oldSeat = coordinator.detachSeat("call_0");
+  assert.ok(oldSeat, "the old background seat detached while queued");
+  assert.equal(
+    coordinator.start(
+      "call_0",
+      () => {},
+      (seat) => {
+        seat.recordSpawn("new-child");
+        return newPromise;
+      },
+      undefined,
+      undefined,
+      "call_0:inv-new"
+    ),
+    true
+  );
+
+  releaseBlocker({ subagentId: "blocker", output: "b" });
+  await sleep(5);
+  coordinator.discard("blocker", "run-finish");
+  assert.equal(coordinator.isDetachedChild("old-child"), true, "the old child belongs to the detached seat");
+  assert.equal(
+    coordinator.isDetachedChild("new-child"),
+    false,
+    "the new child does not belong to the old detached seat"
+  );
+  assert.equal(oldSeat.spawnedSubagentId(), "old-child", "the detached handle names its own child");
+
+  resolveOld({ subagentId: "old-child", output: "old" });
+  await oldSeat.promise;
+  await sleep(5);
+  assert.equal(coordinator.isDetachedChild("old-child"), true, "the old child stays detached after it settles");
+  assert.equal(coordinator.isDetachedChild("new-child"), false);
+
+  const discarded = coordinator.abortAll("run-finish");
+  assert.equal(discarded.length, 1, "only the foreground seat is discarded");
+  assert.deepEqual(discarded[0].subagentIds, ["new-child"], "the foreground seat owns only its own child");
+  assert.equal(coordinator.isDetachedChild("old-child"), true, "abortAll does not touch the detached child");
+  resolveNew({ subagentId: "new-child", output: "new" });
+  await newPromise;
+}
+
+// --- the early UI mirror targets the invocation's own part occurrence ---
+{
+  const src = readFileSync(join(SRC, "managers/middleware/task-prefork-middleware.ts"), "utf8");
+  assert.match(
+    src,
+    /addToolResultAtOccurrence\(toolCallId, args\.partOccurrence, output\)/,
+    "the early mirror writes the captured occurrence, not blindly the newest part with a reused id"
+  );
+  assert.match(src, /seat\.recordSpawn\(subagentId\)/, "the eager run records its child on its own seat context");
+  assert.doesNotMatch(src, /latestEntry|coordinator\.recordSpawn\(/, "no toolCallId-based spawn attribution remains");
 }
 
 console.log("task-prefork validation passed");

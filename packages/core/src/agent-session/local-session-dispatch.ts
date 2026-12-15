@@ -6,6 +6,13 @@ import { withCallbackTimeout } from "../agent/extension/callback-timeout.js";
 import { describeToolPresentations } from "../agent/tools/presentation/describe.js";
 import { errorMessage } from "../utils/errors.js";
 
+import {
+  applySessionRename,
+  branchSession,
+  generateAndApplySessionTitle,
+  startNewDiskSession,
+} from "./session-lifecycle-commands.js";
+
 import type { AgentSessionCommand, AgentSessionCommandResult } from "./types.js";
 import type { ManagedAgent } from "../managers/managed-agent.js";
 
@@ -225,14 +232,12 @@ export async function dispatchLocalAgentSessionCommand(
         return result.ok ? { ok: true, data: result } : { ok: false, code: "failed", error: result.error };
       }
       case "rename": {
-        const { applySessionRename } = await import("./session-lifecycle-commands.js");
         const result = await applySessionRename(managed, command.name);
         return result.ok
           ? { ok: true, data: { name: result.name } }
           : { ok: false, code: "failed", error: result.error };
       }
       case "rename.generate": {
-        const { generateAndApplySessionTitle } = await import("./session-lifecycle-commands.js");
         const result = await generateAndApplySessionTitle(managed);
         return result.ok
           ? { ok: true, data: { name: result.name } }
@@ -408,11 +413,11 @@ export async function dispatchLocalAgentSessionCommand(
         };
       }
       case "session.list": {
-        const store = managed.getSessionStore();
-        if (!store) {
+        const catalog = managed.session.getCatalog();
+        if (!catalog) {
           return { ok: false, code: "failed", error: "Session store not available" };
         }
-        const sessions = await store.list();
+        const sessions = await catalog.list();
         return {
           ok: true,
           data: {
@@ -427,14 +432,12 @@ export async function dispatchLocalAgentSessionCommand(
         };
       }
       case "session.new": {
-        const { startNewDiskSession } = await import("./session-lifecycle-commands.js");
         const result = await startNewDiskSession(managed);
         return result.ok
           ? { ok: true, data: { sessionId: result.sessionId } }
           : { ok: false, code: "failed", error: result.error };
       }
       case "session.clone": {
-        const { branchSession } = await import("./session-lifecycle-commands.js");
         const result = await branchSession(managed, {
           mode: "clone",
           ...(command.name ? { name: command.name } : {}),
@@ -452,7 +455,6 @@ export async function dispatchLocalAgentSessionCommand(
           : { ok: false, code: "failed", error: result.error };
       }
       case "session.fork": {
-        const { branchSession } = await import("./session-lifecycle-commands.js");
         const result = await branchSession(managed, {
           mode: "fork",
           upToMessageId: command.upToMessageId,

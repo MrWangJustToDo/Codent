@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 
-import { clearCoreEnv, registerCoreEnv, SessionStore } from "../dist/dev.mjs";
+import { clearCoreEnv, registerCoreEnv, SessionCatalog, SessionStore } from "../dist/dev.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -241,6 +241,69 @@ assert.equal(loaded.name, "after-failure");
   files.delete(`.agents/sessions/${held.id}.session.lock`);
   await store.save(held);
   assert.ok(await store.load(held.id), "the session is readable and writable again");
+}
+
+// A live delete whose teardown/hook throws must also lift the tombstone. The pre-mark happens
+// BEFORE `onBeforeDestroy` / `holdLock` / `destroy`; leaving it behind made a session that still
+// existed on disk permanently unreadable and unwritable.
+{
+  const catalog = SessionCatalog.fromStore(store);
+  const cases = [
+    {
+      label: "onBeforeDestroy throws",
+      hooks: () => ({
+        onBeforeDestroy: () => {
+          throw new Error("hook failed");
+        },
+        destroy: async () => {},
+      }),
+      pattern: /hook failed/,
+      retained: false,
+    },
+    {
+      label: "holdLock throws",
+      hooks: () => ({
+        holdLock: () => {
+          throw new Error("hold lock failed");
+        },
+        destroy: async () => {},
+      }),
+      pattern: /hold lock failed/,
+      retained: false,
+    },
+    {
+      label: "destroy throws",
+      hooks: () => ({
+        destroy: async () => {
+          throw new Error("destroy failed");
+        },
+      }),
+      pattern: /destroy failed/,
+      retained: true,
+    },
+  ];
+  for (const [index, entry] of cases.entries()) {
+    const live = store.create({ modelStyle: "openai", model: "test-model", name: `live-delete-fail-${index}` });
+    live.uiMessages = [{ id: `ld-${index}`, role: "user", parts: [{ type: "text", content: "hello" }] }];
+    await store.save(live);
+    let released = 0;
+    const hooks = {
+      ...entry.hooks(live.id),
+      releaseLock: async () => {
+        released += 1;
+      },
+    };
+    await assert.rejects(() => catalog.deleteSession(live.id, hooks), entry.pattern, entry.label);
+    assert.equal(store.isDeleted(live.id), false, `${entry.label}: tombstone is rolled back`);
+    assert.equal(
+      released,
+      entry.retained ? 1 : 0,
+      `${entry.label}: the held lock is released in finally only when holdLock succeeded`
+    );
+    live.uiMessages.push({ id: `ld-${index}-after`, role: "user", parts: [{ type: "text", content: "after" }] });
+    await store.save(live);
+    assert.ok(await store.load(live.id), `${entry.label}: the surviving session is still readable and writable`);
+  }
 }
 
 console.log("session-store-errors validation passed");

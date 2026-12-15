@@ -149,6 +149,13 @@ export class BackgroundWorkService {
     // channel of the session being left. `reset()` closes the facade before touching any source, so
     // anything arriving after that point is already too late to be valid.
     if (this.closing) return;
-    this.options.onChange({ jobs: this.list(), finished: [...finished] });
+    const jobs = this.list();
+    // A source may report a completion from an owner the current session cannot see (a late command
+    // row from the session being left, before its reset reaches the registry). That must update
+    // nothing and must NOT wake the new session: only ids present in the current visible snapshot
+    // are completions this session owns.
+    const visible = new Set(jobs.map((row) => row.jobId));
+    const visibleFinished = finished.filter((id) => visible.has(id));
+    this.options.onChange({ jobs, finished: visibleFinished });
   }
 }

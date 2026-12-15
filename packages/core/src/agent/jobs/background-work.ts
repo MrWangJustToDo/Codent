@@ -85,15 +85,21 @@ export const SESSION_END_CANCELLED_MESSAGE = "Cancelled because the session ende
  * two notification formats that drift; rendering none would leak one kind's vocabulary into the other.
  */
 export interface BackgroundWorkCompletion {
-  /** Id of the unit that finished (command job id / task run id). */
+  /**
+   * Unique invocation/unit id that finished (command job id / task invocation token).
+   *
+   * This is the delivery + dedupe key (`jobs` attribute, `markDelivered`); provider tool-call
+   * ids are request-scoped and reused, so they must not stand in for it.
+   */
   id: string;
   kind: BackgroundJobKind;
   /**
-   * The tool call that started it, when that is a different identifier.
+   * The model-facing tool call that started it, when that is a different identifier.
    *
-   * A task's id IS its tool call id, so it needs no extra line. A command's id is the `jobId` its
-   * tool result returned — naming the call as well is what lets the model map a notification back to
-   * the exact tool result when several background units finish in one block.
+   * A command's id is the `jobId` its tool result returned. A task's id is its invocation token,
+   * while its toolCallId is the provider call id the model issued (reused across turns). Naming
+   * the call is what lets the model map a notification back to the exact tool result when several
+   * background units finish in one block.
    */
   toolCallId?: string;
   /** Human label: the command line, or the task's description / prompt first line. */
@@ -146,16 +152,18 @@ export interface BackgroundWorkSource {
 /**
  * Whether a row owned by `ownerSessionId` belongs on the surfaces of `currentSessionId`.
  *
- * Both sources must answer this the same way, and both must let an unowned row through: the ambient
- * / standalone path has no session id, and dropping every row there would make the footer empty in
- * exactly the environments that cannot restore anything anyway.
+ * Both sources must answer this the same way. Only the ambient / standalone path (neither side has
+ * a session id) matches; if either side is known the ids must be equal.
  *
  * A row owned by *another* session is not "hidden for tidiness" — this session's model can never be
  * handed its completion (`pending()` filters the same way), so showing it would be a row whose
  * `pendingPickup` could never clear.
  */
 export function isVisibleToSession(ownerSessionId: string | undefined, currentSessionId: string | undefined): boolean {
-  return !ownerSessionId || !currentSessionId || ownerSessionId === currentSessionId;
+  // Only an ambient job with NO owner on either side is visible without a session match. When one
+  // side is known and the other is not (or they differ), the row stays hidden: fail closed rather
+  // than exposing every session's jobs to a registry whose current owner is still undefined.
+  return ownerSessionId === currentSessionId;
 }
 
 /**

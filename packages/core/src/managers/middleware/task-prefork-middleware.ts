@@ -42,11 +42,17 @@ import {
 import { buildTaskOutput } from "../../agent/subagent/task-output.js";
 import { SUBAGENT_NO_TRUNCATE } from "../../agent/subagent/types.js";
 import { BUILTIN_TOOL_NAMES, clientToolClassifier } from "../../agent/tools/catalog/tool-names.js";
+import { countToolCallOccurrences } from "../../agent/ui/duplicate-tool-calls.js";
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
 import { generateId } from "../../utils/generate-id.js";
 
 import type { ToolRunContext } from "../../agent/runner/run-context.js";
-import type { PreforkDiscard, PreforkDiscardCause, TaskPreforkCoordinator } from "../../agent/subagent/task-prefork.js";
+import type {
+  PreforkDiscard,
+  PreforkDiscardCause,
+  PreforkSeatContext,
+  TaskPreforkCoordinator,
+} from "../../agent/subagent/task-prefork.js";
 import type { ResolvedCoreEnv } from "../../env";
 import type { AgentUIChannel, ManagedAgent, AgentManager } from "../../runtime-types";
 import type { EmitAgentTelemetryFn } from "../telemetry/emit-agent-telemetry.js";
@@ -71,6 +77,15 @@ export interface TaskPreforkMiddlewareDeps {
 interface PendingTaskCall {
   /** Args accumulated from TOOL_CALL_ARGS deltas. */
   argsText: string;
+  /**
+   * Unique identity for THIS tool-call invocation (provider ids are reused across turns).
+   *
+   * Minted on `TOOL_CALL_START`; the duplicate `TOOL_CALL_END` protection and a new turn reusing
+   * the same id are distinguished by this token rather than by the bare toolCallId.
+   */
+  invocationId: string;
+  /** 0-based occurrence of this call's tool part at `TOOL_CALL_END`, for the early UI mirror. */
+  partOccurrence?: number;
 }
 
 export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): ChatMiddleware<ToolRunContext> {
@@ -186,7 +201,12 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
         // asked for it. `isIncumbentTool` answers "is the seeded built-in still live", which is the
         // only identity that survives a shadow.
         if (chunk.toolCallName === BUILTIN_TOOL_NAMES.task && isLiveIncumbentTask()) {
-          pendingCalls.set(chunk.toolCallId, { argsText: "" });
+          pendingCalls.set(chunk.toolCallId, {
+            argsText: "",
+            // Process-unique rather than a per-middleware counter: the middleware instance is
+            // rebuilt with the runner while the coordinator (and its accepted-token set) persists.
+            invocationId: generateId("task-inv"),
+          });
         }
         return chunk;
       }
@@ -202,6 +222,13 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
       if (chunk.type === "TOOL_CALL_END") {
         const pending = pendingCalls.get(chunk.toolCallId);
         if (pending) {
+          // Consume the start once: a duplicate TOOL_CALL_END for the same invocation must never
+          // spawn a second subagent after the first seat was handed to the background trunk.
+          pendingCalls.delete(chunk.toolCallId);
+          const channel = managed.getUI?.() ?? deps.getUIChannel?.();
+          const messages = channel?.getMessages() ?? managed.getChatController?.()?.getMessages() ?? [];
+          const occurrence = countToolCallOccurrences(messages, chunk.toolCallId) - 1;
+          if (occurrence >= 0) pending.partOccurrence = occurrence;
           trySpawn(deps, managed, chunk.toolCallId, pending, chunk.input, {
             coordinatorFor,
             remember: (toolCallId, description) => {
@@ -349,14 +376,20 @@ function trySpawn(
     // discards, which are not a user cancel either, but that is the pre-existing shape and not this
     // change's to reclassify.
     runInBackground ? () => controller.abort("session-ended") : () => controller.abort(),
-    () =>
+    (seat) =>
       runPreForked(
         deps,
         managed.id,
         toolCallId,
-        { prompt: prompt as string, description, background: runInBackground },
+        {
+          prompt: prompt as string,
+          description,
+          background: runInBackground,
+          ...(pending.partOccurrence !== undefined ? { partOccurrence: pending.partOccurrence } : {}),
+        },
         controller,
-        removeParentAbort
+        removeParentAbort,
+        seat
       ),
     // Fires when the queued run actually acquires a concurrency slot.
     () => {
@@ -373,7 +406,8 @@ function trySpawn(
     // Pre-admission cleanup. A seat discarded while still queued never runs the factory, so the
     // listener registered above would otherwise live on the parent's signal for the rest of the run
     // (and trip `MaxListenersExceededWarning` once a turn queues more than ten discarded tasks).
-    removeParentAbort
+    removeParentAbort,
+    pending.invocationId
   );
   if (!started) {
     // A duplicate id — the pre-fork for this call is already registered, so this spawn is a
@@ -387,18 +421,20 @@ async function runPreForked(
   deps: TaskPreforkMiddlewareDeps,
   parentAgentId: string,
   toolCallId: string,
-  args: { prompt: string; description?: string; background?: boolean },
+  args: { prompt: string; description?: string; background?: boolean; partOccurrence?: number },
   controller: AbortController,
-  cleanup: () => void
+  cleanup: () => void,
+  seat: PreforkSeatContext
 ): ReturnType<typeof runSubagent> {
   // The parent's own `ManagedAgent` — also the handle on the run's abort surface below.
   const managed = deps.getManagedAgent?.();
   try {
     // Pre-allocate the id so the coordinator can record it before the run starts: a spawn
     // that is discarded while queued never reaches `runSubagent`, and one discarded right
-    // after starting must still be reportable as an orphan.
+    // after starting must still be reportable as an orphan. Recorded on THIS seat (never by
+    // reused toolCallId): an older detached seat and a newer foreground seat can share an id.
     const subagentId = generateId("subagent", { exists: (id) => deps.manager.getAgent(id) != null });
-    if (managed) getTaskPreforkCoordinator(managed).recordSpawn(toolCallId, subagentId);
+    seat.recordSpawn(subagentId);
 
     // Register with the RUN's abort surface, not only with the signal captured at spawn time.
     //
@@ -453,7 +489,14 @@ async function runPreForked(
         // the tool phase runs. A spill/addToolResult failure here must not turn a SUCCESSFUL
         // subagent into a bare tool error (the same rule `task-background` applies at settle).
         try {
-          channel.addToolResult(toolCallId, await buildTaskOutput(env, toolCallId, result));
+          const output = await buildTaskOutput(env, toolCallId, result);
+          // Target THIS invocation's part (reused ids can coexist); the older occurrence patch is
+          // copy-on-write and never refreshes the run-boundary text-suppression snapshot.
+          if (typeof channel.addToolResultAtOccurrence === "function") {
+            channel.addToolResultAtOccurrence(toolCallId, args.partOccurrence, output);
+          } else {
+            channel.addToolResult(toolCallId, output);
+          }
         } catch {
           // The authoritative result still lands; only the early row is skipped.
         }

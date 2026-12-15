@@ -17,7 +17,7 @@
  *     its observers.
  */
 
-import { detachRegistration } from "./registration-ledger.js";
+import { releaseTrackedRegistration, trackRegistration } from "./registration-ledger.js";
 import { observableExtensionEvents } from "./types.js";
 
 import type {
@@ -67,7 +67,7 @@ export interface ObserverSurfaceDeps {
  * Build the observer accessors bound to one extension's registrations.
  *
  * The returned disposers are pushed onto `registrations.unsubObservers` so
- * `unregisterInstanceArtifacts` releases them on disable/destroy.
+ * the incarnation teardown releases them on disable/destroy.
  */
 export function createObserverSurface(
   deps: ObserverSurfaceDeps,
@@ -75,15 +75,18 @@ export function createObserverSurface(
 ): ExtensionObserverSurface {
   const track = (unsub: () => void): (() => void) => {
     const list = registrations?.unsubObservers;
-    list?.push(unsub);
+    trackRegistration(list, unsub);
     return () => {
       // Revocation covers the registration surface: a disposer the extension retained must not
       // reach a runner that already dropped this context (the rule every `register*` follows).
       // This is cleanup, not a new registration, so it does not report a refusal.
       if (deps.isLive && !deps.isLive()) return;
-      unsub();
-      // A self-retired observer is no longer an artifact.
-      detachRegistration(list, unsub);
+      // Release FIRST then retire the ledger entry, through the one shared rule: a throwing unsub
+      // stays tracked for the next teardown attempt; a self-retired observer is no longer an
+      // artifact.
+      releaseTrackedRegistration(list, unsub, () => {
+        unsub();
+      });
     };
   };
 

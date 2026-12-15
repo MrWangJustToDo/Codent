@@ -37,6 +37,7 @@
  * Both are non-fatal by contract: a failed delete never fails the tool call.
  */
 
+import { toPosixPath } from "../../../../utils/posix-path.js";
 import { AGENT_CACHE_DIR } from "../../../../utils/workspace-paths.js";
 import { truncateToolOutput } from "../output-limits.js";
 
@@ -85,9 +86,25 @@ let cacheFileSeq = 0;
 // while making the name unique per writer; the id prefix stays the readable join key.
 const cacheProcessToken = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 
+/**
+ * Sanitize a caller-supplied id before embedding it in a spill filename.
+ *
+ * Provider ids can contain `/`, `\`, `..` or other characters that would turn the spill path into
+ * a traversal or a path separator once joined under `.agents/cache/tool-output/`. Keep the
+ * readable alphabet (letters, digits, `.`, `_`, `-`), collapse `..` runs, and map everything else
+ * to `_`. The unique suffix is still appended by {@link uniqueCacheEntryName}.
+ */
+function sanitizeCacheEntryId(id: string): string {
+  const sanitized = id
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/\.{2,}/g, "_")
+    .replace(/^\.+/, "_");
+  return sanitized.length > 0 ? sanitized : "output";
+}
+
 function uniqueCacheEntryName(id: string): string {
   cacheFileSeq += 1;
-  return `${id}-${cacheProcessToken}${cacheFileSeq.toString(36)}`;
+  return `${sanitizeCacheEntryId(id)}-${cacheProcessToken}${cacheFileSeq.toString(36)}`;
 }
 
 /** Number of lines to show from the start of the output */
@@ -186,10 +203,16 @@ export function buildCachedPreview(
     return content;
   }
 
-  // Line-based truncation — show first N and last N lines
+  // Line-based truncation — show first N and last N lines. The joined blocks still obey the
+  // same head/tail CHARACTER budget as the char branch below: 200 lines that each hold a
+  // multi-hundred-KB payload (minified code, huge JSON rows) would otherwise produce a preview
+  // larger than the char branch's fixed 5k + 2k window.
   if (totalLines > headLines + tailLines) {
-    const head = lines.slice(0, headLines).join("\n");
-    const tail = lines.slice(-tailLines).join("\n");
+    const headSource = lines.slice(0, headLines).join("\n");
+    const tailSource = tailLines > 0 ? lines.slice(-tailLines).join("\n") : "";
+    const head = headSource.length > DEFAULT_HEAD_CHARS ? headSource.slice(0, DEFAULT_HEAD_CHARS) : headSource;
+    const tail =
+      tailSource.length > DEFAULT_TAIL_CHARS ? tailSource.slice(tailSource.length - DEFAULT_TAIL_CHARS) : tailSource;
     const omitted = totalLines - headLines - tailLines;
 
     return [
@@ -326,18 +349,47 @@ function boundUncached(
 }
 
 /**
- * A reference is collectable only when it points INSIDE the tool-output cache.
- *
- * The walker matches on the field NAME (`cachedOutputPath`), and background command results use
- * that same field for their durable job log (`.agents/cache/command-jobs/<id>.log`). Matching the
- * name alone meant a compaction deleted a finished job's log — that reference was never a cache
- * reference, and the job's later appends recreated a file with no header and no history. The
- * suffix check mirrors {@link toolOutputSweeper}, so both cleanup paths agree on what is
- * collectable.
+ * Normalize a referenced path to a canonical relative POSIX path, or `null` when it is absolute or
+ * escapes its starting point via `..`. Used as the containment gate for reference-based cleanup.
  */
-function isToolOutputCachePath(path: string): boolean {
-  const normalized = path.replace(/^\.\//, "");
-  return normalized.startsWith(`${TOOL_OUTPUT_CACHE_DIR}/`) && normalized.endsWith(CACHE_ENTRY_SUFFIX);
+function normalizeCacheReferencePath(input: string): string | null {
+  const posix = toPosixPath(input);
+  if (posix.startsWith("/") || /^[A-Za-z]:\//.test(posix)) return null;
+  const out: string[] = [];
+  for (const segment of posix.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (out.length === 0) return null;
+      out.pop();
+      continue;
+    }
+    out.push(segment);
+  }
+  return out.length > 0 ? out.join("/") : null;
+}
+
+/**
+ * Canonicalize a reference to a collectable tool-output spill path, or `null` when it is outside
+ * the cache directory.
+ *
+ * A reference is collectable only when it points INSIDE the tool-output cache. The walker matches
+ * on the field NAME (`cachedOutputPath`), and background command results use that same field for
+ * their durable job log (`.agents/cache/command-jobs/<id>.log`); matching the name alone deleted a
+ * finished job's log. A plain prefix/suffix test (`startsWith(".agents/cache/tool-output/")` +
+ * `.txt`) also accepted `.agents/cache/tool-output/../../x.txt`: the string passed both checks
+ * while the filesystem resolved it to `.agents/cache/x.txt` (or worse, a workspace file) and
+ * deleted it. Containment is decided AFTER segment normalization, and only direct entries of the
+ * cache directory qualify; the suffix check mirrors `toolOutputSweeper`, so both cleanup paths
+ * agree on what is collectable.
+ */
+function normalizeToolOutputCachePath(path: string): string | null {
+  const normalized = normalizeCacheReferencePath(path);
+  if (!normalized) return null;
+  const prefix = `${TOOL_OUTPUT_CACHE_DIR}/`;
+  if (!normalized.startsWith(prefix) || !normalized.endsWith(CACHE_ENTRY_SUFFIX)) return null;
+  const entry = normalized.slice(prefix.length);
+  if (entry.length === 0 || entry.includes("/")) return null;
+  return normalized;
 }
 
 /**
@@ -414,7 +466,8 @@ export async function cleanupOrphanedToolCache(
     collectCachedPathsFromValue(msg.content, found);
     // Only cache-owned files: the field name is shared with background job logs.
     for (const path of found) {
-      if (isToolOutputCachePath(path)) pathsToDelete.add(path);
+      const normalized = normalizeToolOutputCachePath(path);
+      if (normalized) pathsToDelete.add(normalized);
     }
   }
 

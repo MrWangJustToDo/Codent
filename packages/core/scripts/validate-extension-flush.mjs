@@ -14,7 +14,7 @@
  *   3. Disabling one extension runs its flush and leaves the others alone.
  *   4. `registerExitFlush` runs on the exit path (fatal handler + `exit`), best-effort.
  *   5. A throwing exit flush is contained — the exit path still completes.
- *   6. Releasing an extension stops its exit flush (unregisterInstanceArtifacts).
+ *   6. Releasing an extension stops its exit flush (incarnation artifact teardown).
  *   7. The log extension's sink is flushed by the exit path (the built-in consumer on both hooks).
  *
  * Run: pnpm --filter @codent/core run validate:extension-flush
@@ -488,6 +488,40 @@ if (process.platform === "win32") {
     fs.readFileSync(hostedFile, "utf-8"),
     /written-before-sigterm/,
     "the guard still flushes before stepping aside"
+  );
+
+  // Guard listener runs first (ownsTermination=false), then the host handler calls process.exit(7).
+  // The exit hook must not run the same exit-flush registration a second time.
+  const counted = run("host-counter");
+  assert.equal(counted.result.status, 7, "host-after guard owns exit 7");
+  assert.ok(fs.existsSync(path.join(counted.logDir, "host-handled")), "the host-after handler ran");
+  const countFile = path.join(counted.logDir, "flush-count.txt");
+  assert.ok(fs.existsSync(countFile), "the exit flush ran on the signal path");
+  assert.equal(
+    fs.readFileSync(countFile, "utf-8"),
+    "1",
+    "the signal flush + exit hook runs the same exit-flush registration once"
+  );
+  assert.match(
+    fs.readFileSync(path.join(counted.logDir, "agent.log"), "utf-8"),
+    /written-before-sigterm/,
+    "the log still lands once through the signal path"
+  );
+
+  // Host handler does not exit: once the signal dispatch returns, the dedupe marks are released, so
+  // a NEW flush registered afterwards runs on the real exit and the original flush runs again too.
+  const continued = run("host-continue");
+  assert.equal(continued.result.status, 8, "the continued host path exits with its own code");
+  assert.ok(fs.existsSync(path.join(continued.logDir, "host-handled")), "the continuing host handler ran");
+  assert.equal(
+    fs.readFileSync(path.join(continued.logDir, "flush-count.txt"), "utf-8"),
+    "2",
+    "a later real exit re-runs the exit flush after the host-owned signal did not exit"
+  );
+  assert.equal(
+    fs.readFileSync(path.join(continued.logDir, "new-flush"), "utf-8"),
+    "new",
+    "a flush registered after the host-owned signal still runs on real exit"
   );
   console.log("12. a SIGTERM flushes the log seam and defers to a host handler: ok");
 }

@@ -122,7 +122,7 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
   const written = new Set([...(previous ?? [])].filter((key) => currentKeys.has(key)));
   for (const row of rows) {
     const key = mcpRowKey(row, event.sessionId);
-    if (!log.isLevelEnabled(row.level) || written.has(key)) continue;
+    if (log.isLevelEnabled?.(row.level) === false || written.has(key)) continue;
     entry(log, event, row.level, "system", row.message);
     written.add(key);
   }
@@ -130,6 +130,7 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
 }
 
 function logMemoryPrefetch(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("warn") === false) return;
   const status = p(event).status as string | undefined;
   if (status === "error") {
     const text = typeof p(event).error === "string" ? (p(event).error as string) : "unknown";
@@ -139,6 +140,7 @@ function logMemoryPrefetch(log: AgentLog, event: AgentEvent): void {
 }
 
 function logMemoryExtract(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("warn") === false) return;
   const status = p(event).status as string | undefined;
   if (status === "error") {
     const text = typeof p(event).error === "string" ? (p(event).error as string) : "unknown";
@@ -150,6 +152,7 @@ function logMemoryExtract(log: AgentLog, event: AgentEvent): void {
 }
 
 function logMemoryConsolidate(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("warn") === false) return;
   const status = p(event).status as string | undefined;
   if (status === "error") {
     const text = typeof p(event).error === "string" ? (p(event).error as string) : "unknown";
@@ -163,6 +166,12 @@ function logJobChanged(log: AgentLog, event: AgentEvent): void {
   const status = typeof d.status === "string" ? d.status : "unknown";
   const previous = typeof d.previousStatus === "string" ? d.previousStatus : undefined;
   const terminal = status !== "running";
+  // A start is a debug fact (the `run_command` / `task` row already shows it); a terminal transition
+  // is the row the timeline needs, and a restored job's first observation is not a transition at all.
+  // A FAILED terminal state is the one worth `warn`: at the default `info` threshold a background
+  // command that exited non-zero had no row at all once the level was raised to quieten the log.
+  const level = status === "failed" ? "warn" : terminal ? "info" : "debug";
+  if (log.isLevelEnabled?.(level) === false) return;
   const exit = typeof d.exitCode === "number" ? ` (exit ${d.exitCode})` : "";
   const label = typeof d.label === "string" ? ` — ${redactedPreview(d.label, 80)}` : "";
   // Both background kinds report through this one event, so the noun has to travel with it — a task
@@ -171,11 +180,6 @@ function logJobChanged(log: AgentLog, event: AgentEvent): void {
   const noun = backgroundWorkNoun(kind);
   const what = terminal ? `${noun} ${d.jobId ?? "?"} ${status}` : `${noun} ${d.jobId ?? "?"} started`;
   const from = previous && previous !== status ? ` (from ${previous})` : "";
-  // A start is a debug fact (the `run_command` / `task` row already shows it); a terminal transition
-  // is the row the timeline needs, and a restored job's first observation is not a transition at all.
-  // A FAILED terminal state is the one worth `warn`: at the default `info` threshold a background
-  // command that exited non-zero had no row at all once the level was raised to quieten the log.
-  const level = status === "failed" ? "warn" : terminal ? "info" : "debug";
   // A failed background unit is a fault row: carry `entry.error` like every other fault, so a
   // `level >= warn && error` filter (or a reader grepping for stack/error blocks) finds it. The
   // fault is the exit code, not an exception, so the text names it instead of inventing a stack.
@@ -201,10 +205,12 @@ function logJobChanged(log: AgentLog, event: AgentEvent): void {
 }
 
 function logCompactionAutoStart(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("info") === false) return;
   entry(log, event, "info", "compaction", "Auto-compacting context...");
 }
 
 function logCompactionAutoComplete(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("info") === false) return;
   entry(
     log,
     event,
@@ -215,6 +221,7 @@ function logCompactionAutoComplete(log: AgentLog, event: AgentEvent): void {
 }
 
 function logCompactionAutoError(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("error") === false) return;
   const error = (p(event).error as string | undefined) ?? "unknown";
   // The payload carries the message, not the exception: `eventError` keeps the text without
   // inventing a stack at the logger (which would point every reader at this file). Cache-cleanup
@@ -226,10 +233,12 @@ function logCompactionAutoError(log: AgentLog, event: AgentEvent): void {
 // A manual `/compact` is the user's own action, so its lines say so — borrowing the "Auto-" prefix
 // made the timeline unable to answer "did the loop compact, or did I?".
 function logCompactionManualStart(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("info") === false) return;
   entry(log, event, "info", "compaction", "Compacting context (manual)...");
 }
 
 function logCompactionManualComplete(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("info") === false) return;
   entry(
     log,
     event,
@@ -240,6 +249,7 @@ function logCompactionManualComplete(log: AgentLog, event: AgentEvent): void {
 }
 
 function logCompactionManualError(log: AgentLog, event: AgentEvent): void {
+  if (log.isLevelEnabled?.("error") === false) return;
   const error = (p(event).error as string | undefined) ?? "unknown";
   entry(log, event, "error", "compaction", `Manual compact failed: ${error}`, undefined, eventError(error));
 }
@@ -261,6 +271,11 @@ const NOTABLE_STATUSES: ReadonlySet<string> = new Set(["error", "aborted"]);
 function logAgentStatus(log: AgentLog, event: AgentEvent): void {
   const d = p(event);
   const to = typeof d.to === "string" ? d.to : "unknown";
+  // NOTABLE_STATUSES decides both retention AND loudness: "running → error" at `info` vanished at
+  // `AGENT_LOG_LEVEL=warn`, which is exactly the level a reader raises when they are looking for
+  // failures. A fault terminal is a fault row; everything else stays `info`.
+  const level = to === "error" ? "error" : to === "aborted" ? "warn" : "info";
+  if (log.isLevelEnabled?.(level) === false) return;
   const from = typeof d.from === "string" ? d.from : "?";
   const stateEvent = typeof d.event === "string" ? d.event : undefined;
   const wait = typeof d.wait === "string" ? d.wait : undefined;
@@ -281,10 +296,6 @@ function logAgentStatus(log: AgentLog, event: AgentEvent): void {
     }
     // No `event`: a legacy `setStatus` transition is still worth a row.
   }
-  // NOTABLE_STATUSES decides both retention AND loudness: "running → error" at `info` vanished at
-  // `AGENT_LOG_LEVEL=warn`, which is exactly the level a reader raises when they are looking for
-  // failures. A fault terminal is a fault row; everything else stays `info`.
-  const level = to === "error" ? "error" : to === "aborted" ? "warn" : "info";
   entry(
     log,
     event,
@@ -327,8 +338,9 @@ const DIAGNOSTIC_CATEGORY: Record<SessionDiagnosticArea, LogCategory> = {
 
 function logSessionDiagnostic(log: AgentLog, event: AgentEvent): void {
   const d = p(event);
-  const area = typeof d.area === "string" ? (d.area as SessionDiagnosticArea) : "session";
   const level = typeof d.level === "string" && LOG_LEVEL_SET.has(d.level) ? (d.level as LogLevel) : "warn";
+  if (log.isLevelEnabled?.(level) === false) return;
+  const area = typeof d.area === "string" ? (d.area as SessionDiagnosticArea) : "session";
   const category = DIAGNOSTIC_CATEGORY[area] ?? "system";
   const message = `[${area}] ${typeof d.message === "string" ? d.message : "diag"}`;
   // `details` is a shallow scalar map by type, and it still goes through the same summarizer as
@@ -344,6 +356,8 @@ function logSessionDiagnostic(log: AgentLog, event: AgentEvent): void {
 
 function logSessionTitle(log: AgentLog, event: AgentEvent): void {
   const d = p(event);
+  const level = d.ok === true ? "info" : "warn";
+  if (log.isLevelEnabled?.(level) === false) return;
   if (d.ok === true) {
     entry(log, event, "info", "system", `Session title: ${typeof d.name === "string" ? d.name : "(unnamed)"}`);
     return;
@@ -358,6 +372,7 @@ function logSessionTitle(log: AgentLog, event: AgentEvent): void {
 function logExtensionLog(log: AgentLog, event: AgentEvent): void {
   const d = p(event);
   const level = d.level === "debug" || d.level === "warn" || d.level === "error" ? d.level : "info";
+  if (log.isLevelEnabled?.(level) === false) return;
   const message = typeof d.message === "string" ? d.message : "";
   // A lifecycle-hook row has no extension to attribute: the hook name used to be written into
   // `extensionId`, which produced `[extension:session:bootstrap]` and broke per-extension stats.
@@ -386,6 +401,7 @@ function logExtensionLog(log: AgentLog, event: AgentEvent): void {
  */
 function logHookEcho(log: AgentLog, event: AgentEvent): void {
   if (!hookEchoesEnabled()) return;
+  if (log.isLevelEnabled?.("debug") === false) return;
   const d = p(event);
   const middleware = typeof d.middleware === "string" ? d.middleware : "anonymous";
   const hook = typeof d.hook === "string" ? d.hook : "?";

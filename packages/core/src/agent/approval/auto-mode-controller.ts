@@ -1,5 +1,5 @@
 /**
- * Session-scoped switch to skip all `needsApproval` tool prompts (auto / YOLO mode).
+ * Session-scoped switch to skip routine tool approvals (auto mode). Hard safety gates (sensitive paths, delete_file, write_file overwrite, unverified realpath) still ask.
  */
 
 export class AutoModeController {

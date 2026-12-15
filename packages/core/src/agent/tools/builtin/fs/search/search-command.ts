@@ -1,9 +1,34 @@
 import { defaultPath } from "../../../../../env";
-import { FileError } from "../../../../../env/types.js";
+import { ExecutionError, FileError } from "../../../../../env/types.js";
 import { splitDisplayLines } from "../../../../../utils/display-lines.js";
 import { toPosixPathKey } from "../../../../../utils/posix-path.js";
 
 import type { CoreEnv } from "../../../../../env";
+
+/**
+ * One execution-error rule for every search binary (`rg`/`git grep`/`grep`, `fd`/`git`/`find`).
+ *
+ * A killed process is always an error — even when it printed a partial stdout prefix — because
+ * returning that prefix as the answer lets the model mistake an interrupted search for a complete
+ * one. If the run signal aborted, the error code is `aborted`; otherwise it is `timeout`. A
+ * buffer-ceiling truncation is `unknown` consistently across both tools (it is not a timeout and
+ * not a complete result). Returns null for a normal process result.
+ */
+export function searchProcessFailure(
+  binary: string,
+  result: { killed?: boolean; truncated?: boolean },
+  signal?: AbortSignal
+): ExecutionError | null {
+  if (result.killed) {
+    return signal?.aborted
+      ? new ExecutionError("aborted", `"${binary}" was stopped with the run`)
+      : new ExecutionError("timeout", `${binary} was killed before it produced a complete result`);
+  }
+  if (result.truncated) {
+    return new ExecutionError("unknown", `${binary} output was truncated before it produced a complete result`);
+  }
+  return null;
+}
 
 /** Default command timeout in ms */
 export const SEARCH_COMMAND_TIMEOUT = 30_000;
@@ -122,6 +147,44 @@ export async function resolveSearchPath(coreEnv: CoreEnv, inputPath: string | un
   const foldCase = path.getSep() === "\\" ? (p: string) => p.toLowerCase() : (p: string) => p;
   const rootKey = foldCase(toPosixPathKey(path.normalize(coreEnv.rootPath)));
   const resolvedKey = foldCase(toPosixPathKey(resolved));
+
+  // A raw path containing `..` must be resolved by realpath BEFORE lexical normalization: `link/..`
+  // follows the symlink first, so normalizing `link/../x` to `x` hides an escape. No realpath
+  // capability (or a failed/missing target) fails closed for such paths.
+  const hasParentTraversal = /(^|[\\/])\.\.([\\/]|$)/.test(raw);
+  if (hasParentTraversal) {
+    const fsRealpath = coreEnv.fs.realpath;
+    if (!fsRealpath) {
+      throw new FileError(
+        "permission_denied",
+        `Path traversal blocked: "${raw}" cannot be verified (realpath unavailable)`,
+        raw
+      );
+    }
+    const sep = path.getSep();
+    const rawAbsolute = path.isAbsolute(raw)
+      ? raw
+      : coreEnv.rootPath.endsWith("/") || coreEnv.rootPath.endsWith("\\")
+        ? `${coreEnv.rootPath}${raw}`
+        : `${coreEnv.rootPath}${sep}${raw}`;
+    let realRaw: string;
+    let realRootRaw: string;
+    try {
+      realRaw = await fsRealpath(rawAbsolute);
+      realRootRaw = await fsRealpath(path.normalize(coreEnv.rootPath));
+    } catch {
+      throw new FileError("permission_denied", `Path traversal blocked: "${raw}" cannot be resolved`, raw);
+    }
+    if (!path.isAbsolute(realRaw) || !path.isAbsolute(realRootRaw)) {
+      throw new FileError("permission_denied", `Path traversal blocked: "${raw}" cannot be verified`, raw);
+    }
+    const realKey = foldCase(toPosixPathKey(path.normalize(realRaw)));
+    const realRootKey = foldCase(toPosixPathKey(path.normalize(realRootRaw)));
+    const realRootPrefix = realRootKey.endsWith("/") ? realRootKey : `${realRootKey}/`;
+    if (realKey !== realRootKey && !realKey.startsWith(realRootPrefix)) {
+      throw new FileError("permission_denied", `Path traversal blocked: "${raw}" resolves outside workspace root`, raw);
+    }
+  }
 
   if (resolvedKey === rootKey || resolvedKey.startsWith(`${rootKey}/`)) {
     // Normalize only for the spawn/filter path (`packages/core//src` → `packages/core/src`).

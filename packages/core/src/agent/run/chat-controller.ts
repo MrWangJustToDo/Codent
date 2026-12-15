@@ -151,6 +151,7 @@ type RunTurn = "prompt" | "promptless" | "continue";
  * | `approval`          | `ApprovalDecisionCoordinator` (answer, auto/plan, policy) |
  * | `client-tool`       | `addToolResult` (`ask_user` answer)                  |
  * | `compaction-release`| `resumeAfterCompaction` (manual `/compact` finished) |
+ * | `session-recovery`  | `releaseRestoredQueue` (input restored by a failed session switch) |
  * | `queue-drain`       | `releaseQueuedInputIfIdle`, and the pump's own drain after a failed run |
  * | `wake`              | `wakeForBackgroundCompletion` (promptless turn)      |
  * | `chain`             | the pump chaining itself (`keepPumping`)             |
@@ -161,12 +162,17 @@ type RunSource =
   | "approval"
   | "client-tool"
   | "compaction-release"
+  | "session-recovery"
   | "queue-drain"
   | "wake"
   /** The pump chaining itself: the stream ended while tools/model still need work. */
   | "chain";
 
 interface RunIntent {
+  /**
+   * Provenance only (kept so the producer table above stays exhaustive and readable): admission
+   * derives its behavior from {@link turn}, not from this label — no runtime branch reads it.
+   */
   source: RunSource;
   turn: RunTurn;
 }
@@ -776,6 +782,17 @@ export class AgentChatController {
     // Distinct from the ordinary idle drain: this release belongs to a manual `/compact` finishing,
     // which is what makes the admission traceable.
     this.releaseQueuedInputIfIdle("compaction-release");
+  }
+
+  /**
+   * Release input that a FAILED session switch restored to the queue.
+   *
+   * Explicit entry with its own admission source (`session-recovery`), so a recovered queue is not
+   * traced as a compaction release. The session lifecycle calls this after the switch transaction
+   * lock is released.
+   */
+  releaseRestoredQueue(): void {
+    this.releaseQueuedInputIfIdle("session-recovery");
   }
 
   /**

@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- tool-compact projection/marker/cache assertions share one wire fixture; splitting would duplicate setup and make cases order-dependent. */
 /**
  * Validates tool-compact middleware helpers (toModelOutput path only).
  *
@@ -13,6 +14,7 @@ import {
   createToolCompactMiddleware,
   createWriteFileTool,
   defineClientTool,
+  defineServerTool,
   getToolMetadata,
   ToolCompactCache,
   toolCompactCacheKey,
@@ -98,7 +100,7 @@ const newest = compacted.find((m) => m.role === "tool" && m.toolCallId === "call
 assert.ok(newest);
 assert.match(String(newest.content), /gamma/);
 assert.equal(
-  cache.get(toolCompactCacheKey("call-3", 2, messages[2].content)) !== undefined,
+  cache.get(toolCompactCacheKey("call-3", 2, messages[2].content, "read_file")) !== undefined,
   true,
   "the cache key carries position + content, not the bare provider id"
 );
@@ -408,8 +410,8 @@ assert.doesNotMatch(errorText, /Overwrote file: undefined/);
   const raw2 = raw(content2);
   assert.equal(raw1.length, raw2.length, "the fixtures are the same length");
   assert.equal(
-    toolCompactCacheKey("call_0", 1, raw1),
-    toolCompactCacheKey("call_0", 1, raw2),
+    toolCompactCacheKey("call_0", 1, raw1, "read_file"),
+    toolCompactCacheKey("call_0", 1, raw2, "read_file"),
     "and collide on the cheap fingerprint — which is exactly why the entry compares its source"
   );
 
@@ -492,7 +494,7 @@ assert.doesNotMatch(errorText, /Overwrote file: undefined/);
     registry: { get: () => undefined },
     cache: identityCache,
   });
-  const entry = identityCache.get(toolCompactCacheKey("call-custom", 1, payload));
+  const entry = identityCache.get(toolCompactCacheKey("call-custom", 1, payload, "custom_tool"));
   assert.ok(entry, "an identity projection is cached even without a formatter");
   assert.equal(entry.source, payload);
   assert.equal(entry.projected, payload, "projection equals source, so a later hit rewrites nothing");
@@ -581,6 +583,287 @@ assert.doesNotMatch(errorText, /Overwrote file: undefined/);
   const projectedText = JSON.stringify(out.find((m) => m.role === "tool" && m.toolCallId === "call-client")?.content);
   assert.match(projectedText, /answer: yes/, "a client tool's projection reaches the model wire");
   assert.equal(projectedText.includes("durationMs"), false, "…and the host bookkeeping it dropped stays gone");
+}
+
+// ---------------------------------------------------------------------------
+// Provenance marker: metadata.tanstack, content-bound, clone/cold-cache safe,
+// and invalidated when the content changes.
+// ---------------------------------------------------------------------------
+{
+  const markerWire = () => [
+    {
+      role: "assistant",
+      content: null,
+      toolCalls: [
+        {
+          id: "call-mark",
+          type: "function",
+          function: { name: "read_file", arguments: JSON.stringify({ path: "a.ts" }) },
+        },
+      ],
+    },
+    {
+      role: "tool",
+      toolCallId: "call-mark",
+      content: JSON.stringify({
+        type: "text",
+        path: "a.ts",
+        content: "alpha",
+        totalLines: 1,
+        startLine: 1,
+        endLine: 1,
+        truncated: false,
+      }),
+      metadata: { tanstack: { keepMe: true } },
+    },
+  ];
+  let calls = 0;
+  const countingRegistry = {
+    get: (name) => {
+      const fn = getToolMetadata(tools[name])?.toModelOutput;
+      return fn
+        ? async (args) => {
+            calls += 1;
+            return fn(args);
+          }
+        : undefined;
+    },
+  };
+  const first = await applyToolCompact(markerWire(), {
+    config: {},
+    registry: countingRegistry,
+    cache: new ToolCompactCache(),
+  });
+  const marked = first.find((m) => m.role === "tool");
+  assert.ok(marked);
+  assert.match(String(marked.content), /alpha/);
+  assert.equal(marked.metadata?.codentToolCompactProjected, undefined, "no legacy top-level marker");
+  assert.equal(marked.metadata?.tanstack?.keepMe, true, "other metadata.tanstack fields survive");
+  const provenance = marked.metadata?.tanstack?.codentToolCompact;
+  assert.ok(provenance && typeof provenance.contentFingerprint === "string", "provenance is under metadata.tanstack");
+  assert.equal(calls, 1, "first pass called the formatter");
+
+  // Idempotent: the marked output skips parsing/formatter and returns the same array reference.
+  const again = await applyToolCompact(first, {
+    config: {},
+    registry: countingRegistry,
+    cache: new ToolCompactCache(),
+  });
+  assert.equal(again, first, "a valid marker is idempotent even on a cold cache");
+  assert.equal(calls, 1, "a valid marker does not call the formatter again");
+
+  // Clones survive with the marker and a cold cache still recognizes them.
+  const clonedMarked = structuredClone(first);
+  const cold = await applyToolCompact(clonedMarked, {
+    config: {},
+    registry: {
+      get: () => () => {
+        throw new Error("formatter must not run for a valid clone marker");
+      },
+    },
+    cache: new ToolCompactCache(),
+  });
+  assert.equal(String(cold.find((m) => m.role === "tool")?.content), String(marked.content));
+
+  // Content changed while the marker remained: fingerprint mismatch => re-project.
+  const changed = structuredClone(first);
+  const changedTool = changed.find((m) => m.role === "tool");
+  changedTool.content = JSON.stringify({
+    type: "text",
+    path: "a.ts",
+    content: "omega",
+    totalLines: 1,
+    startLine: 1,
+    endLine: 1,
+    truncated: false,
+  });
+  const reprojected = await applyToolCompact(changed, {
+    config: {},
+    registry: countingRegistry,
+    cache: new ToolCompactCache(),
+  });
+  const reprojectedTool = reprojected.find((m) => m.role === "tool");
+  assert.match(String(reprojectedTool.content), /omega/, "changed content is re-projected");
+  assert.equal(calls, 2, "the formatter ran again for the changed content");
+  assert.notEqual(
+    reprojectedTool.metadata?.tanstack?.codentToolCompact?.contentFingerprint,
+    provenance.contentFingerprint,
+    "the marker fingerprint is refreshed"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// A JSON-shaped STRING projection must not be re-parsed as a raw payload when
+// a valid marker is present on clone/cold cache (the exact case the marker exists for).
+// ---------------------------------------------------------------------------
+{
+  const jsonStringTool = defineServerTool({
+    name: "json_string_probe",
+    description: "returns a JSON-looking string projection",
+    execute: async () => ({ value: 42 }),
+    toModelOutput: ({ output }) => JSON.stringify({ projected: output.value }),
+  });
+  let formatterCalls = 0;
+  const registry = {
+    get: (name) =>
+      name === "json_string_probe"
+        ? (args) => {
+            formatterCalls += 1;
+            return getToolMetadata(jsonStringTool).toModelOutput(args);
+          }
+        : undefined,
+  };
+  const wire = [
+    {
+      role: "assistant",
+      content: null,
+      toolCalls: [{ id: "call-json", type: "function", function: { name: "json_string_probe", arguments: "{}" } }],
+    },
+    { role: "tool", toolCallId: "call-json", content: JSON.stringify({ value: 42 }) },
+  ];
+  const out = await applyToolCompact(wire, { config: {}, registry, cache: new ToolCompactCache() });
+  assert.equal(formatterCalls, 1);
+  const projected = out.find((m) => m.role === "tool");
+  assert.equal(String(projected.content), JSON.stringify({ projected: 42 }));
+  assert.ok(projected.metadata?.tanstack?.codentToolCompact, "string projection carries metadata.tanstack marker");
+  const cloned = structuredClone(out);
+  const cold = await applyToolCompact(cloned, { config: {}, registry, cache: new ToolCompactCache() });
+  assert.equal(formatterCalls, 1, "cold cache clone must not re-parse/re-project a marked JSON string");
+  assert.equal(String(cold.find((m) => m.role === "tool")?.content), JSON.stringify({ projected: 42 }));
+}
+
+// ---------------------------------------------------------------------------
+// A malformed/wrong-version marker is cleaned (other metadata preserved);
+// string -> ContentPart[] strips the old marker; toolName is required.
+// ---------------------------------------------------------------------------
+{
+  const assistantCall = (id, name = "custom_probe") => ({
+    role: "assistant",
+    content: null,
+    toolCalls: [{ id, type: "function", function: { name, arguments: "{}" } }],
+  });
+  const withInvalidMarker = (toolMessage) => ({
+    ...toolMessage,
+    metadata: {
+      tanstack: {
+        keepMe: true,
+        codentToolCompact: { version: 999, contentFingerprint: "wrong" },
+      },
+    },
+  });
+  for (const [label, content] of [
+    ["pending", JSON.stringify({ approved: true, pendingExecution: true })],
+    ["denied", JSON.stringify({ approved: false })],
+  ]) {
+    const wire = [
+      assistantCall("call-marker-pending"),
+      withInvalidMarker({ role: "tool", toolCallId: "call-marker-pending", content }),
+    ];
+    const out = await applyToolCompact(wire, {
+      config: {},
+      registry: { get: () => undefined },
+      cache: new ToolCompactCache(),
+    });
+    const tool = out.find((m) => m.role === "tool");
+    assert.equal(tool.metadata?.tanstack?.keepMe, true, `${label}: other metadata.tanstack fields survive`);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(tool.metadata?.tanstack ?? {}, "codentToolCompact"),
+      false,
+      `${label}: an invalid marker is stripped`
+    );
+  }
+
+  // identity branch (no formatter): malformed marker stripped, other fields kept
+  const identityWire = [
+    assistantCall("call-marker-identity"),
+    withInvalidMarker({ role: "tool", toolCallId: "call-marker-identity", content: "plain raw text" }),
+  ];
+  const identityOut = await applyToolCompact(identityWire, {
+    config: {},
+    registry: { get: () => undefined },
+    cache: new ToolCompactCache(),
+  });
+  const identityTool = identityOut.find((m) => m.role === "tool");
+  assert.equal(identityTool.metadata?.tanstack?.keepMe, true);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(identityTool.metadata?.tanstack ?? {}, "codentToolCompact"),
+    false,
+    "identity branch strips a malformed marker"
+  );
+  assert.equal(identityTool.content, "plain raw text");
+
+  // string -> ContentPart[]: the previous string marker must not survive on the array projection
+  const arrayTool = defineServerTool({
+    name: "array_probe",
+    description: "projects to content parts",
+    execute: async () => ({ ok: true }),
+    toModelOutput: () => [{ type: "text", content: "projected array" }],
+  });
+  const arrayWire = [
+    assistantCall("call-array", "array_probe"),
+    {
+      role: "tool",
+      toolCallId: "call-array",
+      content: JSON.stringify({ ok: true }),
+      metadata: {
+        tanstack: {
+          keepMe: true,
+          // valid shape, stale fingerprint: projection runs and changes the content to an array
+          codentToolCompact: { version: 1, contentFingerprint: "stale" },
+        },
+      },
+    },
+  ];
+  const arrayOut = await applyToolCompact(arrayWire, {
+    config: {},
+    registry: { get: (name) => (name === "array_probe" ? getToolMetadata(arrayTool)?.toModelOutput : undefined) },
+    cache: new ToolCompactCache(),
+  });
+  const arrayToolMsg = arrayOut.find((m) => m.role === "tool");
+  assert.ok(Array.isArray(arrayToolMsg.content));
+  assert.equal(arrayToolMsg.metadata?.tanstack?.keepMe, true);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(arrayToolMsg.metadata?.tanstack ?? {}, "codentToolCompact"),
+    false,
+    "a string -> ContentPart[] projection strips the old string marker"
+  );
+
+  assert.throws(
+    () => toolCompactCacheKey("call-id", 0, "content"),
+    /toolName/,
+    "toolCompactCacheKey requires toolName"
+  );
+  assert.throws(() => toolCompactCacheKey("call-id", 0, "content", ""), /toolName/, "an empty toolName is refused");
+  assert.notEqual(
+    toolCompactCacheKey("call-id", 0, "content", "a"),
+    toolCompactCacheKey("call-id", 0, "content", "b"),
+    "the tool name is always part of the key"
+  );
+}
+
+// An anomalous provider response can carry an empty tool name; the wire must not throw inside
+// tool-compact (which would fail `onConfig` and every subsequent model call).
+{
+  const emptyNameWire = [
+    {
+      role: "assistant",
+      content: "",
+      toolCalls: [{ id: "call-empty-name", type: "function", function: { name: "", arguments: "{}" } }],
+    },
+    {
+      role: "tool",
+      toolCallId: "call-empty-name",
+      content: JSON.stringify({ ok: true }),
+    },
+  ];
+  const out = await applyToolCompact(emptyNameWire, {
+    config: {},
+    registry: { get: () => undefined },
+    cache: new ToolCompactCache(),
+  });
+  const toolMsg = out.find((message) => message.role === "tool");
+  assert.ok(toolMsg, "the tool result survives an empty provider tool name");
+  assert.equal(toolMsg.content, JSON.stringify({ ok: true }), "and is passed through without a formatter");
 }
 
 console.log("tool-compact validation passed");

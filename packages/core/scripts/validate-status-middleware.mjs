@@ -79,4 +79,55 @@ assert.equal(status, "error", "the pump's onRunError is what records a failed tu
 assert.equal(events.at(-1)?.type, "agent:stream-error");
 assert.equal(events.at(-1)?.data?.error, "provider exploded");
 
+// ---------------------------------------------------------------------------
+// A late duplicate finish must not overwrite the reason of an already-completed turn
+// ---------------------------------------------------------------------------
+{
+  let status = "running";
+  let finishReason = null;
+  const lateController = new AgentStatusController({
+    getStatus: () => status,
+    setStatus: (next) => {
+      status = next;
+    },
+    getError: () => "",
+    setError: () => {},
+    setPendingApprovalCount: () => {},
+    setFinishReason: (reason) => {
+      finishReason = reason;
+    },
+    emitEvent: () => {},
+  });
+  lateController.onRunFinish("stop");
+  assert.equal(status, "completed", "a normal finish settles the turn");
+  assert.equal(finishReason, "stop", "and records the finish reason");
+  lateController.onRunFinish("length");
+  assert.equal(status, "completed", "a duplicate finish does not settle again");
+  assert.equal(finishReason, "stop", "nor overwrite the completed turn's finish reason");
+  lateController.onRunFinish(null);
+  assert.equal(finishReason, "stop", "a late null finish cannot erase the reason either");
+
+  // Intermediate tool_calls/length finishes still record their reason without settling.
+  let running = "running";
+  let intermediateReason = null;
+  const intermediate = new AgentStatusController({
+    getStatus: () => running,
+    setStatus: (next) => {
+      running = next;
+    },
+    getError: () => "",
+    setError: () => {},
+    setPendingApprovalCount: () => {},
+    setFinishReason: (reason) => {
+      intermediateReason = reason;
+    },
+  });
+  intermediate.onRunFinish("tool_calls");
+  assert.equal(running, "running", "tool_calls does not settle the turn");
+  assert.equal(intermediateReason, "tool_calls");
+  intermediate.onRunFinish("length");
+  assert.equal(running, "running", "length does not settle the turn");
+  assert.equal(intermediateReason, "length");
+}
+
 console.log("status-middleware validation passed");

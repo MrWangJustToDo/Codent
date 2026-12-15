@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- approval-decision transaction/auto-mode assertions share one approval harness; splitting would duplicate the fixture. */
 /**
  * Validates the approval decision transaction:
  * - channel decision time is reused by the approval table;
@@ -11,7 +12,13 @@
 
 import assert from "node:assert/strict";
 
-import { ApprovalDecisionCoordinator, ToolApprovalTable, isSensitiveMutationPath } from "../dist/dev.mjs";
+import {
+  ApprovalDecisionCoordinator,
+  ToolApprovalTable,
+  defaultPath,
+  evaluateMutationApproval,
+  isSensitiveMutationPath,
+} from "../dist/dev.mjs";
 
 import { fakePolicyFacts } from "./helpers/mode-state.mjs";
 
@@ -50,13 +57,24 @@ const messages = [
   },
 ];
 
+const defaultMutationEnv = {
+  rootPath: "/repo",
+  path: defaultPath,
+  fs: {
+    realpath: async (p) => (defaultPath.isAbsolute(p) ? defaultPath.normalize(p) : defaultPath.resolve("/repo", p)),
+  },
+};
+
 function makeCoordinator({
   messages: initial = messages,
   auto = false,
+  planPhase,
+  todosSeeded,
   evaluate,
   diagnostic,
   extensionHook,
   isIncumbentTool,
+  coreEnv,
 } = {}) {
   const decisions = [];
   const upserts = [];
@@ -71,7 +89,12 @@ function makeCoordinator({
       return at;
     },
     upsertApproval: (input) => upserts.push(input),
-    getPolicyFacts: () => fakePolicyFacts({ auto }),
+    getPolicyFacts: () =>
+      fakePolicyFacts({
+        auto,
+        ...(planPhase ? { planPhase } : {}),
+        ...(todosSeeded ? { todosSeeded } : {}),
+      }),
     getApprovalRequirement: () => ({ requiresApproval: true, source: "declared" }),
     isIncumbentTool: isIncumbentTool ?? (() => true),
     reconcile: () => {
@@ -84,7 +107,7 @@ function makeCoordinator({
       pumps += 1;
     },
     isSessionSwitching: () => false,
-    getCoreEnv: () => ({}),
+    getCoreEnv: () => coreEnv ?? defaultMutationEnv,
     ...(evaluate ? { evaluateCommandSafety: evaluate } : {}),
     ...(diagnostic ? { reportDiagnostic: diagnostic } : {}),
     ...(extensionHook ? { runToolBeforeHook: extensionHook } : {}),
@@ -374,30 +397,179 @@ for (const [label, name, input] of [
 }
 
 {
-  // Auto mode still bypasses the path policy entirely.
-  const ctrl = makeCoordinator({
+  // Auto mode DOES consult the mutation policy: routine edits keep the auto fast path, while
+  // sensitive paths, deletes and overwrites stay pending (auto must not swallow them).
+  const routine = makeCoordinator({
     messages: [
       {
         id: "a",
         role: "assistant",
-        parts: [fileCall("call_m", "delete_file", { path: ".env" }, "ap_m")],
+        parts: [fileCall("call_auto_edit", "edit_file", { path: "src/app.ts", edits: [] }, "ap_auto_edit")],
       },
     ],
     auto: true,
   });
-  await ctrl.coordinator.authorizePendingApprovals();
-  assert.equal(ctrl.decisions.length, 1, "auto mode answers even a delete/sensitive mutation");
-  assert.equal(ctrl.upserts[0].status, "approved");
+  await routine.coordinator.authorizePendingApprovals();
+  assert.equal(routine.decisions.length, 1, "auto mode still approves a routine in-workspace edit");
+  assert.equal(routine.upserts[0].status, "approved");
+  assert.equal(routine.upserts[0].source, "auto");
+
+  for (const [label, input, name] of [
+    ["auto delete", { path: "src/app.ts" }, "delete_file"],
+    ["auto sensitive .env", { path: ".env", edits: [] }, "edit_file"],
+    ["auto sensitive hooks", { path: ".agents/hooks.json", content: "{}" }, "write_file"],
+    ["auto overwrite", { path: "src/app.ts", content: "x", overwrite: true }, "write_file"],
+    ["auto malformed edit without path", { edits: [] }, "edit_file"],
+  ]) {
+    for (const mode of [{ auto: true }, { planPhase: "executing", todosSeeded: true }]) {
+      const ctrl = makeCoordinator({
+        messages: [
+          {
+            id: "a",
+            role: "assistant",
+            parts: [fileCall("call_m", name, input, "ap_m")],
+          },
+        ],
+        ...mode,
+      });
+      await ctrl.coordinator.authorizePendingApprovals();
+      assert.equal(ctrl.decisions.length, 0, `${label} (${JSON.stringify(mode)}): stays pending for the user`);
+      assert.equal(ctrl.upserts.length, 0);
+    }
+  }
+}
+
+// Symlink + realpath capability cases for the mutation policy.
+{
+  const symlinkEnv = {
+    rootPath: "/repo",
+    path: defaultPath,
+    fs: {
+      realpath: async (p) => {
+        const normalized = defaultPath.isAbsolute(p) ? defaultPath.normalize(p) : defaultPath.resolve("/repo", p);
+        if (normalized === "/repo/docs/notes.ts") return "/repo/.agents/hooks.json";
+        return normalized;
+      },
+    },
+  };
+  const viaSymlink = await evaluateMutationApproval({
+    toolName: "edit_file",
+    path: "docs/notes.ts",
+    coreEnv: symlinkEnv,
+  });
+  assert.equal(viaSymlink?.action, "ask", "a symlink whose real target is a sensitive config asks");
+  const ctrlSymlink = makeCoordinator({
+    messages: [
+      {
+        id: "a",
+        role: "assistant",
+        parts: [fileCall("call_s", "edit_file", { path: "docs/notes.ts", edits: [] }, "ap_s")],
+      },
+    ],
+    coreEnv: symlinkEnv,
+  });
+  await ctrlSymlink.coordinator.authorizePendingApprovals();
+  assert.equal(ctrlSymlink.decisions.length, 0, "the coordinator keeps the symlink-sensitive edit pending");
+
+  // Missing realpath capability: no longer silently "resolved" as safe — conservative ask.
+  const noCapability = await evaluateMutationApproval({
+    toolName: "edit_file",
+    path: "src/app.ts",
+    coreEnv: { rootPath: "/repo", path: defaultPath, fs: {} },
+  });
+  assert.equal(noCapability?.action, "ask", "a host without realpath cannot verify symlinks and asks");
+  const noCapabilityCtrl = makeCoordinator({
+    messages: [
+      {
+        id: "a",
+        role: "assistant",
+        parts: [fileCall("call_nc", "edit_file", { path: "src/app.ts", edits: [] }, "ap_nc")],
+      },
+    ],
+    coreEnv: { rootPath: "/repo", path: defaultPath, fs: {} },
+  });
+  await noCapabilityCtrl.coordinator.authorizePendingApprovals();
+  assert.equal(noCapabilityCtrl.decisions.length, 0, "missing realpath leaves routine edits pending");
+
+  // Pre-capability remote client degrades realpath to the lexical input (relative stays relative).
+  const degraded = await evaluateMutationApproval({
+    toolName: "write_file",
+    path: "src/new.ts",
+    coreEnv: {
+      rootPath: "/repo",
+      path: defaultPath,
+      fs: { realpath: async (p) => p },
+    },
+  });
+  assert.equal(degraded?.action, "ask", "a degraded lexical-echo realpath is not treated as resolved");
+  const degradedAbsolute = await evaluateMutationApproval({
+    toolName: "write_file",
+    path: "/repo/src/new.ts",
+    coreEnv: {
+      rootPath: "/repo",
+      path: defaultPath,
+      fs: { realpath: async (p) => p },
+    },
+  });
+  assert.equal(
+    degradedAbsolute?.action,
+    "ask",
+    "a degraded lexical-echo realpath is detected for absolute in-root paths too"
+  );
+
+  // A host refusal (containment/permission failure) also fails closed.
+  const refused = await evaluateMutationApproval({
+    toolName: "edit_file",
+    path: "src/app.ts",
+    coreEnv: {
+      rootPath: "/repo",
+      path: defaultPath,
+      fs: {
+        realpath: async () => {
+          const err = new Error("Path traversal blocked");
+          err.code = "permission_denied";
+          throw err;
+        },
+      },
+    },
+  });
+  assert.equal(refused?.action, "ask", "a realpath failure fails closed as ask");
+
+  // Symlink + `..` raw spelling must be resolved by realpath before lexical normalization.
+  const dotDotRealpathCalls = [];
+  const dotDotSymlink = await evaluateMutationApproval({
+    toolName: "write_file",
+    path: "link/../secret.txt",
+    coreEnv: {
+      rootPath: "/repo",
+      path: defaultPath,
+      fs: {
+        realpath: async (p) => {
+          dotDotRealpathCalls.push(p);
+          return p.endsWith("/link/../secret.txt") ? "/repo/.env" : defaultPath.normalize(p);
+        },
+      },
+    },
+  });
+  assert.equal(dotDotSymlink?.action, "ask", "a symlink + .. target resolving to a sensitive path asks");
+  assert.ok(
+    dotDotRealpathCalls.includes("/repo/link/../secret.txt"),
+    "realpath receives the raw .. path before normalization"
+  );
 }
 
 for (const sensitive of [
   "/repo/.env",
+  ".ENV",
   "src/../.env.local",
+  ".Env.local",
   ".env.example",
   ".envrc",
   ".git/hooks/pre-commit",
+  ".GIT/hooks/pre-commit",
   "x/.git/config",
   ".agents/hooks.json",
+  ".AGENTS/hooks.json",
   ".agents/mcp.json",
   ".mcp.json",
   ".codent/hooks.json",

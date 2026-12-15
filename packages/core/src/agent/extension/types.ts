@@ -636,11 +636,20 @@ export interface ExtensionAPI {
    * already landed — land state in `ctx.registerFlush(...)` instead of here if teardown can be
    * asynchronous.
    *
-   * **Must be idempotent, and may run more than once per incarnation.** A disable or `destroyAll`
-   * during `activate` runs it immediately (revoking the lease), and again when the in-flight
-   * `activate` settles: anything that activation acquired *after* the revoke has no other owner,
-   * and the runner deliberately gives you the second call to release it. A teardown that closes a
-   * handle, deletes a temp file or unsubscribes a socket must tolerate the repeat call.
+   * **Must be idempotent, and may run more than once.** A disable or destroy during `activate`
+   * runs it immediately (revoking the lease), and again when the in-flight `activate` settles:
+   * anything that activation acquired *after* the revoke has no other owner, and the runner gives
+   * you the second call to release it. A duplicate-id replacement likewise calls the old
+   * instance's `deactivate` from its late tail. A teardown that closes a handle, deletes a temp
+   * file or unsubscribes a socket must tolerate the repeat call.
+   *
+   * **Same-instance re-enable limitation:** this callback takes no incarnation token, so it is
+   * instance-wide. If the same instance is re-enabled while a revoked `activate` is still in
+   * flight, the runner releases the old incarnation's tracked registrations by identity, but it
+   * does **not** call `deactivate()` while the newer incarnation is live or activating — doing so
+   * could tear down the newer incarnation's resources. It re-invokes `deactivate()` from the old
+   * tail once no newer incarnation is live/activating. Do not rely on a superseded activation
+   * receiving a second `deactivate()` while a newer incarnation owns `instance.api`.
    */
   deactivate?(): Promise<void> | void;
 }
@@ -657,8 +666,17 @@ export interface ExtensionFactory {
 // Extension instance (internal)
 // ============================================================================
 
-/** Tracks everything an extension registered, so disabling can unregister it. */
+/** Tracks everything one incarnation registered, so disabling can unregister it by identity. */
 export interface ExtensionRegistrations {
+  /**
+   * Incarnation-scoped owner id for every host/runner registration surface.
+   *
+   * A duplicate-id replacement or same-instance re-enable creates a NEW incarnation under the
+   * same extension id; using the bare extension id as the owner let an old tail's cleanup delete
+   * the new incarnation's same-named tool/command/transformer. Owner ids are opaque strings
+   * matched by equality only.
+   */
+  ownerId: string;
   /** Tool names registered by this extension. */
   tools: string[];
   /** Command names registered by this extension. */
@@ -672,8 +690,9 @@ export interface ExtensionRegistrations {
   /** Per-registration model-output decorator disposers. */
   toolOutputDecoratorDisposers: Array<() => void>;
   /**
-   * Extension ids holding a message transformer. Cleared on disable/destroy so a
-   * disabled extension stops rewriting the wire.
+   * Incarnation owner ids holding a message transformer. Cleared on disable/destroy so a
+   * disabled extension stops rewriting the wire; keyed by incarnation so an old tail cannot clear
+   * the replacement's transformer.
    */
   messageTransformers: string[];
   /**
@@ -734,11 +753,9 @@ export interface ExtensionInstance {
    * it renders as "not available, here is why", not as a red failure.
    */
   inactiveReason?: string;
-  /** Artifacts this extension registered (used by enable/disable). */
-  registrations: ExtensionRegistrations;
   /**
    * The config handed to `activate`, kept so a re-enable can build a fresh context for the new
-   * incarnation (the context is the registration lease — see `ExtensionRunner.isContextLive`).
+   * incarnation (the context is the registration lease — see `ExtensionLifecycleEngine.isContextLive`).
    */
   config?: ExtensionConfig;
   /**
@@ -757,29 +774,6 @@ export interface ExtensionInstance {
    * calling its `deactivate` at teardown would break the activate/deactivate pairing contract.
    */
   everActivated?: boolean;
-  /**
-   * In-flight teardown for one incarnation.
-   *
-   * Two teardown paths can overlap: a runtime disable of a hung activation runs `teardownIncarnation`
-   * while the activation is still awaited, and the activation's own revocation path runs it again
-   * once it resolves. Teardown is contractually idempotent, not re-entrant — a second concurrent
-   * `deactivate()` can double-close a native handle — so later callers await this promise instead
-   * of starting a second pass over the same incarnation.
-   */
-  teardownInFlight?: { incarnation: ExtensionContext; promise: Promise<void> };
-  /**
-   * In-flight flush for one incarnation. `destroyExtension`, the hung-activation revoke and the
-   * activation failure path can overlap; a flush is not contractually re-entrant, so later callers
-   * join the running pass instead of invoking the extension's flush concurrently.
-   */
-  flushInFlight?: { incarnation: ExtensionContext | undefined; promise: Promise<boolean> };
-  /** Per-incarnation teardown progress so a retry only completes failed phases. */
-  teardownProgress?: {
-    incarnation: ExtensionContext;
-    flushed: boolean;
-    revokedPublished: boolean;
-    deactivated: boolean;
-  };
 }
 
 /** Public, read-only description of a loaded extension (for management commands). */

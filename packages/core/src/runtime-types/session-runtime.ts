@@ -4,7 +4,8 @@
  * The old `SessionLifecycleHost` was a 38-member view of the whole agent: run control, transcript,
  * modes, sidecars and lease all in one object. That made every switch test construct an agent and
  * hid which subsystem a step actually touched. These ports group the same callbacks by owner; the
- * transaction reads like the phase it is in.
+ * transaction reads like the phase it is in. One of the five `runtime-types` port modules allowed
+ * to name `managers/` (type-only, enforced by `validate-layer-boundaries`).
  */
 
 import type { SessionSwitchReason } from "./agent-event-payloads.js";
@@ -52,6 +53,8 @@ export interface SessionTranscriptPort {
   readonly sessionPersistence: SessionPersistence;
   getSessionData(): SessionData | null;
   setSessionData(data: SessionData): void;
+  /** Mirror the adopted session's display name onto the live agent (optional for structural hosts). */
+  setDisplayName?(name: string): void;
   getSessionStore(): SessionStore | null;
   /**
    * Take the cross-process lock for the session this runtime is now on (see `session-lock.ts`).

@@ -15,6 +15,9 @@
 
 import { TreeSitterManager } from "../../../../tree-sitter/parser-manager.js";
 
+import { collectCommandAstEffects, collectConsumedRedirectKeys, collectTreeRedirectEffects } from "./redirection.js";
+
+import type { TreeRedirectEffects } from "./redirection.js";
 import type { ResolvedCoreEnv } from "../../../../../env";
 import type { TreeSitterEnv } from "../../../../tree-sitter/parser-manager.js";
 import type { Node, Tree } from "web-tree-sitter";
@@ -82,6 +85,20 @@ export interface ParsedCommand {
   tokens: string[];
   /** The command's source text (falls back to the enclosing redirected_statement). */
   source: string;
+  /** AST-derived write-redirection verdict (undefined for the grammar-less fallback). */
+  writeRedirection?: boolean;
+  /** AST-derived input-redirection file targets. */
+  readRedirectionTargets?: string[];
+  /** AST-derived background (`&`) verdict. */
+  background?: boolean;
+  /**
+   * Whether a successful `cd` in this command can be trusted to change the working directory for
+   * later commands in source order: it must run unconditionally in the current shell, on the
+   * top-level sequential / `&&` path (not a subshell, pipeline, command substitution, background
+   * job, condition/loop branch, or a conditional `&&` right-hand side that may be skipped).
+   * Undefined for the grammar-less fallback, which stays conservative (never updates cwd).
+   */
+  cwdUpdateSafe?: boolean;
 }
 
 // ============================================================================
@@ -199,6 +216,61 @@ function commandSource(node: Node): string {
   return (parent && parent.type === "redirected_statement" ? parent.text : node.text).trim();
 }
 
+function sameAstNode(a: Node, b: Node): boolean {
+  return a.type === b.type && a.startIndex === b.startIndex && a.endIndex === b.endIndex;
+}
+
+function hasAnonymousChild(node: Node, type: string): boolean {
+  for (let i = 0; i < node.childCount; i += 1) {
+    const child = node.child(i);
+    if (child && !child.isNamed && child.type === type) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether this command runs unconditionally in the current shell on the top-level sequential or
+ * `&&` path. Only such a command may be trusted to update the tracked working directory on a
+ * successful `cd`: a subshell/pipeline/command-substitution/background/if/loop `cd` does not affect
+ * later commands (or may be skipped), and a `cd` under `||` or as a later `&&` operand is
+ * conditional as well. Everything else fails closed to "cwd unknown".
+ */
+function isTopLevelSequentialCommand(node: Node): boolean {
+  let child: Node = node;
+  let parent = node.parent;
+  while (parent) {
+    if (parent.type === "program") {
+      // `cd sub & cat` is a background job, not a sequential statement.
+      if (hasAnonymousChild(parent, "&")) return false;
+      return true;
+    }
+    if (parent.type === "list") {
+      if (hasAnonymousChild(parent, "||") || hasAnonymousChild(parent, "&")) return false;
+      const named: Node[] = [];
+      for (let i = 0; i < parent.childCount; i += 1) {
+        const item = parent.child(i);
+        if (item?.isNamed) named.push(item);
+      }
+      // A `cd` on a conditional RHS (`a && cd sub`) may be skipped; only the first operand of an
+      // all-`&&` list executes unconditionally.
+      if (!named[0] || !sameAstNode(named[0], child)) return false;
+      child = parent;
+      parent = parent.parent;
+      continue;
+    }
+    if (parent.type === "redirected_statement") {
+      const body = parent.childForFieldName("body");
+      if (!body || !sameAstNode(body, child)) return false;
+      child = parent;
+      parent = parent.parent;
+      continue;
+    }
+    // Subshell, pipeline, command/process substitution, if/for/while/case/function/compound, etc.
+    return false;
+  }
+  return false;
+}
+
 /** Parse a shell assignment key (`KEY=...` or `KEY+=...`). */
 const ASSIGNMENT_KEY = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/;
 
@@ -222,18 +294,38 @@ export function extractTreeEnvAssignmentKeys(tree: Tree): string[] {
   return [...keys];
 }
 
+export interface ParsedCommandTree {
+  commands: ParsedCommand[];
+  /** Redirects not attached to any command node (standalone/compound/substitution redirects). */
+  treeRedirectEffects: TreeRedirectEffects;
+}
+
 /**
  * Extract the list of commands from a parsed tree, handling `;`, `&&`, `||`,
  * pipelines, and nested command nodes (subshells, loops). Mirrors opencode's
  * `commands()`/`parts()` traversal.
+ *
+ * Also scans the WHOLE tree for redirect nodes no command node consumed. `> out.txt; echo hi`,
+ * `(> out.txt); echo hi`, condition/loop bodies and `$(>out.txt)` attach the redirect to a
+ * program/subshell/compound/substitution node, so the per-command pass never saw the write.
  */
-export function extractCommands(tree: Tree): ParsedCommand[] {
+export function extractCommandTree(tree: Tree): ParsedCommandTree {
   const out: ParsedCommand[] = [];
+  const consumedRedirects = new Set<string>();
   for (const raw of tree.rootNode.descendantsOfType("command")) {
     if (!raw) continue;
     const parts = commandParts(raw);
     if (parts.length === 0) continue;
-    out.push({ tokens: parts.map((p) => p.text), source: commandSource(raw) });
+    const effects = collectCommandAstEffects(raw);
+    for (const key of collectConsumedRedirectKeys(raw)) consumedRedirects.add(key);
+    out.push({
+      tokens: parts.map((p) => p.text),
+      source: commandSource(raw),
+      writeRedirection: effects.writeRedirection,
+      readRedirectionTargets: effects.readTargets,
+      background: effects.background,
+      cwdUpdateSafe: isTopLevelSequentialCommand(raw),
+    });
   }
-  return out;
+  return { commands: out, treeRedirectEffects: collectTreeRedirectEffects(tree, consumedRedirects) };
 }

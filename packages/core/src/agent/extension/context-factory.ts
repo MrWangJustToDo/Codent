@@ -10,14 +10,15 @@
  *     incarnation's retained callback is refused instead of reviving a disabled extension;
  *   - facts (`sessionId`, `mode`, `signal`, …) are read through `host.getRuntime()` on every access,
  *     never captured, so a handler running after a session switch sees the new session;
- *   - bookkeeping (`registrations.*`) is pushed here, next to the registration that created it.
+ *   - bookkeeping (`registrations.*`, this incarnation's ledger) is recorded here, next to the
+ *     registration that created it; the shared ledger helpers own dedupe and self-retirement.
  */
 
 import { registerExtensionExitFlush } from "../agent-log/lifecycle-guards.js";
 
 import { ExtensionLlmError } from "./extension-llm-error.js";
 import { z } from "./extension-zod.js";
-import { detachRegistration } from "./registration-ledger.js";
+import { detachRegistration, releaseTrackedRegistration, trackRegistration } from "./registration-ledger.js";
 
 import type { DispatchRank } from "../dispatch-order.js";
 import type {
@@ -61,18 +62,19 @@ export interface ContextFactoryHost {
 
   /** Registration lease: false once this incarnation was disabled/destroyed. */
   isLive: (context: ExtensionContext) => boolean;
-  /** Warn once that a post-disable registration was refused. */
-  refuse: (extensionId: string, operation: string) => void;
+  /** Warn once per revoked incarnation that a post-disable registration was refused. */
+  refuse: (context: ExtensionContext, operation: string) => void;
 
   rankOf: (extensionId: string) => DispatchRank;
-  registerTool: (extensionId: string, def: ExtensionToolDefinition, rank: DispatchRank) => void;
+  registerTool: (extensionId: string, ownerId: string, def: ExtensionToolDefinition, rank: DispatchRank) => void;
   registerToolOutputDecorator: (
     extensionId: string,
+    ownerId: string,
     toolName: string,
     decorator: ToModelOutputDecorator,
     options?: { followIncumbent?: boolean }
   ) => (() => void) | undefined;
-  registerCommand: (extensionId: string, cmd: ExtensionCommand, rank: DispatchRank) => void;
+  registerCommand: (extensionId: string, ownerId: string, cmd: ExtensionCommand, rank: DispatchRank) => void;
   registerInterceptor: <T extends InterceptableEvent>(
     extensionId: string,
     eventType: string,
@@ -83,11 +85,16 @@ export interface ContextFactoryHost {
     extensionId: string,
     eventType: string,
     handler: EventInterceptor<T>
-  ) => void;
+  ) => (() => void) | undefined;
   registerContextProvider: (extensionId: string, provider: ExtensionContextProvider, rank: DispatchRank) => () => void;
-  registerMessageTransformer: (extensionId: string, transformer: MessageTransformer, rank: DispatchRank) => void;
+  registerMessageTransformer: (
+    extensionId: string,
+    ownerId: string,
+    transformer: MessageTransformer,
+    rank: DispatchRank
+  ) => void;
   /** Drop one transformer (the disposer a registration returns). `false` = a newer one kept it. */
-  disposeMessageTransformer: (extensionId: string, transformer: MessageTransformer) => boolean;
+  disposeMessageTransformer: (extensionId: string, ownerId: string, transformer: MessageTransformer) => boolean;
 
   /** The bus surface an extension may emit on / query. */
   eventBus: Pick<ExtensionEventBus, "intercept" | "hasInterceptors">;
@@ -106,8 +113,8 @@ export interface ContextFactoryHost {
 /**
  * Build the context for one activation.
  *
- * `registrations` is the instance's (not the incarnation's) bookkeeping: it survives a disable/enable
- * cycle and is cleared in place, so the closures here push into the same arrays the rollback reads.
+ * `registrations` is this incarnation's ledger: a re-enable builds a fresh context + ledger, so the
+ * closures here record into the arrays that incarnation's teardown releases by identity.
  */
 export function createExtensionContext(
   host: ContextFactoryHost,
@@ -116,6 +123,32 @@ export function createExtensionContext(
   registrations?: ExtensionRegistrations
 ): ExtensionContext {
   const runtime = () => host.getRuntime();
+  // Incarnation-scoped owner identity: two incarnations of the same extension id (replacement or
+  // re-enable) must register under distinct owners so an old tail's cleanup cannot remove the new
+  // incarnation's same-named artifacts.
+  const ownerId = registrations?.ownerId ?? api.id;
+
+  // `registerInterceptor` and `events.on` are the same registration (same rank, same ledger entry,
+  // same lease-checked disposer); only the refusal label differs.
+  const registerInterceptorLease = <T extends InterceptableEvent>(
+    eventType: string,
+    handler: EventInterceptor<T>,
+    operation: string
+  ): (() => void) => {
+    if (!host.isLive(context)) {
+      host.refuse(context, operation);
+      return () => {};
+    }
+    const unsub = host.registerInterceptor(api.id, eventType, handler, host.rankOf(api.id));
+    const list = registrations?.unsubInterceptors;
+    trackRegistration(list, unsub);
+    return () => {
+      if (!host.isLive(context)) return;
+      releaseTrackedRegistration(list, unsub, () => {
+        unsub();
+      });
+    };
+  };
 
   const context: ExtensionContext = {
     id: api.id,
@@ -170,7 +203,7 @@ export function createExtensionContext(
 
     registerTool: (def: ExtensionToolDefinition) => {
       if (!host.isLive(context)) {
-        host.refuse(api.id, "registerTool");
+        host.refuse(context, "registerTool");
         return;
       }
       // The rank travels with the registration: the authoritative tool stack (which entry is live)
@@ -182,13 +215,13 @@ export function createExtensionContext(
       // name, leaving a claim that advertises a tool nothing can execute.
       // The ledger names ARTIFACTS to release, not calls: the stack keeps one entry per owner/name,
       // so a second registration of the same name would otherwise be unregistered twice.
-      if (registrations && !registrations.tools.includes(def.name)) registrations.tools.push(def.name);
-      host.registerTool(api.id, def, host.rankOf(api.id));
+      trackRegistration(registrations?.tools, def.name);
+      host.registerTool(api.id, ownerId, def, host.rankOf(api.id));
     },
 
     registerToolOutputDecorator: (toolName, decorator, options) => {
       if (!host.isLive(context)) {
-        host.refuse(api.id, "registerToolOutputDecorator");
+        host.refuse(context, "registerToolOutputDecorator");
         return () => {};
       }
       // A holder rather than a `let`, because the ledger entry exists BEFORE the host call: a throw
@@ -198,33 +231,30 @@ export function createExtensionContext(
       // throws leaves nothing to call; the current host (tool-facet) cannot do that.
       const owned: { dispose?: () => void } = {};
       let active = true;
+      const list = registrations?.toolOutputDecoratorDisposers;
       const dispose = () => {
         if (!active) return;
-        // A registration is a lease, and the ledger IS the token: normal teardown drains it while
-        // the context is already revoked (`contexts.delete` runs first), so `isLive` cannot be the
-        // guard. What must never happen is a RETAINED disposer (a timer, a promise continuation)
-        // unregistering the NEXT incarnation's decorator — the owner id is shared across
-        // incarnations, so that call would succeed. Once the ledger no longer holds this disposer it
-        // has already been released; stop.
-        const index = registrations?.toolOutputDecoratorDisposers.indexOf(dispose) ?? -1;
-        if (registrations && index < 0) return;
+        // The ledger IS the lease token here: teardown drains it after revoking the context, so a
+        // retained disposer from an older incarnation is identified by no longer being in the list.
+        if (registrations && !list?.includes(dispose)) return;
+        // Release FIRST (via the shared helper), then retire the ledger entry. A throwing host
+        // disposer leaves the entry in place so the next teardown call retries it.
+        releaseTrackedRegistration(list, dispose, () => owned.dispose?.());
         active = false;
-        if (index >= 0) registrations!.toolOutputDecoratorDisposers.splice(index, 1);
-        owned.dispose?.();
       };
       // Record the claim BEFORE the host call — the same rule as `registerTool` / `registerCommand`
       // above. The host call can throw AFTER installing the decorator (an owner conflict), and with
       // the push after it the activation rollback iterated an empty ledger and left the decorator
       // installed with `hasLiveArtifacts()` false, so the "already disabled" fast path refused the
       // only cleanup path.
-      registrations?.toolOutputDecoratorDisposers.push(dispose);
-      owned.dispose = host.registerToolOutputDecorator(api.id, toolName, decorator, options);
+      trackRegistration(registrations?.toolOutputDecoratorDisposers, dispose);
+      owned.dispose = host.registerToolOutputDecorator(api.id, ownerId, toolName, decorator, options);
       return dispose;
     },
 
     registerCommand: (cmd: ExtensionCommand) => {
       if (!host.isLive(context)) {
-        host.refuse(api.id, "registerCommand");
+        host.refuse(context, "registerCommand");
         return;
       }
       // Same rule as `registerTool`: record the claim BEFORE the host call. The host's observer
@@ -233,48 +263,34 @@ export function createExtensionContext(
       // still broadcast after the extension is disabled and that nothing can unregister.
       // One claim per name (see `registerTool`): the stack is replace-by-owner, so a duplicate
       // ledger entry would release the same name twice.
-      if (registrations && !registrations.commands.includes(cmd.name)) registrations.commands.push(cmd.name);
-      host.registerCommand(api.id, cmd, host.rankOf(api.id));
+      trackRegistration(registrations?.commands, cmd.name);
+      host.registerCommand(api.id, ownerId, cmd, host.rankOf(api.id));
     },
 
     registerInterceptor: <T extends InterceptableEvent>(
       eventType: string,
       handler: EventInterceptor<T>
-    ): (() => void) => {
-      if (!host.isLive(context)) {
-        host.refuse(api.id, "registerInterceptor");
-        return () => {};
-      }
-      const unsub = host.registerInterceptor(api.id, eventType, handler, host.rankOf(api.id));
-      const list = registrations?.unsubInterceptors;
-      list?.push(unsub);
-      return () => {
-        if (!host.isLive(context)) return;
-        unsub();
-        // A self-retired interceptor is no longer an artifact — same rule as
-        // `createObserverSurface` / `ExtensionUiBridge.subscribe`.
-        detachRegistration(list, unsub);
-      };
-    },
+    ): (() => void) => registerInterceptorLease(eventType, handler, "registerInterceptor"),
 
     registerContextProvider: (provider: ExtensionContextProvider): (() => void) => {
       if (!host.isLive(context)) {
-        host.refuse(api.id, "registerContextProvider");
+        host.refuse(context, "registerContextProvider");
         return () => {};
       }
       const unsub = host.registerContextProvider(api.id, provider, host.rankOf(api.id));
       const list = registrations?.unsubTurnContext;
-      list?.push(unsub);
+      trackRegistration(list, unsub);
       return () => {
         if (!host.isLive(context)) return;
-        unsub();
-        detachRegistration(list, unsub);
+        releaseTrackedRegistration(list, unsub, () => {
+          unsub();
+        });
       };
     },
 
     registerFlush: (flush: (ctx?: ExtensionContext) => Promise<void> | void): (() => void) => {
       if (!host.isLive(context)) {
-        host.refuse(api.id, "registerFlush");
+        host.refuse(context, "registerFlush");
         return () => {};
       }
       if (!registrations) return () => {};
@@ -289,7 +305,7 @@ export function createExtensionContext(
 
     registerExitFlush: (flush: () => void): (() => void) => {
       if (!host.isLive(context)) {
-        host.refuse(api.id, "registerExitFlush");
+        host.refuse(context, "registerExitFlush");
         return () => {};
       }
       if (!registrations) return () => {};
@@ -324,26 +340,20 @@ export function createExtensionContext(
 
     registerMessageTransformer: (transformer: MessageTransformer): (() => void) => {
       if (!host.isLive(context)) {
-        host.refuse(api.id, "registerMessageTransformer");
+        host.refuse(context, "registerMessageTransformer");
         return () => {};
       }
-      host.registerMessageTransformer(api.id, transformer, host.rankOf(api.id));
-      if (registrations && !registrations.messageTransformers.includes(api.id)) {
-        registrations.messageTransformers.push(api.id);
-      }
-      // Identity-checked: a stale disposer from a replaced transformer must not
-      // clear the newer registration (mirrors `registerContextProvider` above).
+      const list = registrations?.messageTransformers;
+      // Record the claim BEFORE the host call (same rule as tools/commands): one entry per
+      // incarnation owner, even when a re-registration replaces the transformer in place.
+      trackRegistration(list, ownerId);
+      host.registerMessageTransformer(api.id, ownerId, transformer, host.rankOf(api.id));
+      // The shared ledger rule owns self-retirement: release FIRST, and a stale disposer (whose
+      // transformer was replaced by a newer one) returns false from the registry so the ledger
+      // entry stays for the live registration.
       return () => {
         if (!host.isLive(context)) return;
-        // Only touch the ledger when the registry actually dropped THIS transformer. A stale
-        // disposer (an older transformer replaced by a newer one) is a no-op in the registry, and
-        // splicing anyway emptied the ledger — the extension's real transformer then survived
-        // disable/destroy and kept cloning every message on every model call.
-        if (!host.disposeMessageTransformer(api.id, transformer)) return;
-        // A disposed transformer must also leave the registration ledger, or `hasLiveArtifacts`
-        // still reports the incarnation as active after its only transformer was removed.
-        const index = registrations?.messageTransformers.indexOf(api.id) ?? -1;
-        if (registrations && index >= 0) registrations.messageTransformers.splice(index, 1);
+        releaseTrackedRegistration(list, ownerId, () => host.disposeMessageTransformer(api.id, ownerId, transformer));
       };
     },
 
@@ -363,32 +373,16 @@ export function createExtensionContext(
       // `ctx.registerInterceptor`, so it must carry the same rank — otherwise an extension
       // ordering itself with `order` would get its declared position through one entry point
       // and the default through the other.
-      on: (type, handler) => {
-        if (!host.isLive(context)) {
-          host.refuse(api.id, "events.on");
-          return () => {};
-        }
-        const unsub = host.registerInterceptor(api.id, type, handler, host.rankOf(api.id));
-        // Same bookkeeping as `registerInterceptor`: without it, an interceptor registered through
-        // this entry point kept firing (and cancelling tools) after the extension was disabled.
-        const list = registrations?.unsubInterceptors;
-        list?.push(unsub);
-        // Lease-checked disposer, matching `ctx.registerInterceptor`: a context retained from a
-        // previous incarnation must not be able to unregister anything.
-        return () => {
-          if (!host.isLive(context)) return;
-          unsub();
-          detachRegistration(list, unsub);
-        };
-      },
+      on: (type, handler) => registerInterceptorLease(type, handler, "events.on"),
       off: (type, handler) => {
         // A retained `ctx` from a previous incarnation must not unregister the handler a NEW
         // incarnation just registered (the wrapper memo is keyed by handler identity).
         if (!host.isLive(context)) {
-          host.refuse(api.id, "events.off");
+          host.refuse(context, "events.off");
           return;
         }
-        host.offInterceptor(api.id, type, handler);
+        const removed = host.offInterceptor(api.id, type, handler);
+        if (removed) detachRegistration(registrations?.unsubInterceptors, removed);
       },
       ...host.observerSurface(api.id, registrations, () => context),
     },

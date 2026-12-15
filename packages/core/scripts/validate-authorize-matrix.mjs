@@ -205,16 +205,54 @@ const cases = [
     expect: { action: "deny", source: "extension" },
   },
   {
-    name: "auto / mutation policy is not consulted when auto already approves",
+    name: "auto / mutation policy allow keeps the auto fast path",
     input: {
       toolName: "edit_file",
       facts: facts({ auto: true }),
       approval: GATED,
-      analyzeMutation: async () => {
-        throw new Error("auto mode must not run the mutation policy");
-      },
+      analyzeMutation: async () => ({ action: "allow", source: "mutation-policy" }),
     },
     expect: { action: "allow", source: "auto" },
+  },
+  {
+    name: "auto / mutation policy ask is a hard ask (sensitive path / delete / overwrite)",
+    input: {
+      toolName: "delete_file",
+      facts: facts({ auto: true }),
+      approval: GATED,
+      analyzeMutation: async () => ({ action: "ask", source: "mutation-policy", reason: "Deleting requires approval" }),
+    },
+    expect: { action: "ask", source: "mutation-policy" },
+  },
+  {
+    name: "auto / malformed mutation path is a hard ask",
+    input: {
+      toolName: "edit_file",
+      facts: facts({ auto: true }),
+      approval: GATED,
+      analyzeMutation: async () => ({ action: "ask", source: "mutation-policy", reason: "missing path" }),
+    },
+    expect: { action: "ask", source: "mutation-policy" },
+  },
+  {
+    name: "plan executing + seeded / mutation policy ask is not bypassed",
+    input: {
+      toolName: "write_file",
+      facts: facts({ planPhase: "executing", todosSeeded: true, planExecutionAutoApprove: true }),
+      approval: GATED,
+      analyzeMutation: async () => ({ action: "ask", source: "mutation-policy", reason: "sensitive path" }),
+    },
+    expect: { action: "ask", source: "mutation-policy" },
+  },
+  {
+    name: "auto / mutation policy deny is terminal",
+    input: {
+      toolName: "edit_file",
+      facts: facts({ auto: true }),
+      approval: GATED,
+      analyzeMutation: async () => ({ action: "deny", source: "mutation-policy", reason: "blocked" }),
+    },
+    expect: { action: "deny", source: "mutation-policy" },
   },
   {
     name: "root / free tool is allowed without a prompt",

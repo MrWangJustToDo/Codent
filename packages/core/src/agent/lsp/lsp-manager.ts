@@ -558,7 +558,7 @@ export class LspManager {
       // session:shutdown (which may never come).
       if (this.shuttingDown) {
         this.inFlightConnections.delete(connection);
-        connection.shutdown().catch(() => {});
+        await connection.shutdown().catch(() => {});
         clearStarting();
         this.callbacks.onServerError?.(
           languageId,
@@ -797,7 +797,18 @@ export class LspManager {
     const config = this.serverConfigs.get(languageId);
     if (!config) throw new Error(`No server configured for ${languageId}`);
 
-    await this.startServer(languageId, config);
+    // Register the restart's handshake start in `startingServers` so `shutdownAll` waits for it and
+    // tears the newly-spawned connection down instead of orphaning the child process.
+    const attemptKey = this.serverKeyOf(languageId);
+    const startPromise = this.startServer(languageId, config);
+    if (attemptKey !== null) this.startingServers.set(attemptKey, startPromise);
+    try {
+      await startPromise;
+    } finally {
+      if (attemptKey !== null && this.startingServers.get(attemptKey) === startPromise) {
+        this.startingServers.delete(attemptKey);
+      }
+    }
   }
 
   /** Set an explicit Lombok jar path (Java jdtls support). */

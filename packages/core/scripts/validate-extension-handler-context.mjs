@@ -41,6 +41,7 @@ const runner = new ExtensionRunner({ eventBus: bus, getRuntime: () => runtime })
 
 let captured;
 let handlerCtx;
+const activationContexts = [];
 await runner.loadExtension({
   id: "probe",
   name: "Probe",
@@ -48,6 +49,7 @@ await runner.loadExtension({
   description: "context probe",
   async activate(ctx) {
     captured = ctx;
+    activationContexts.push(ctx);
     ctx.registerInterceptor("tool:before:probe", async (_event, ctxFromDispatch) => {
       handlerCtx = ctxFromDispatch;
     });
@@ -113,13 +115,22 @@ assert.equal(runner.contextFor("probe"), captured);
 // ── a disable/enable cycle keeps the context wired ─────────────────────────
 // Disabling drops the runner's context entry; re-activation must restore it, or every per-dispatch
 // lookup (tool execute, command, section, observer, interceptor) silently receives `undefined`.
+const firstIncarnationContext = captured;
 assert.equal((await runner.setEnabled("probe", false)).ok, true);
 assert.equal(runner.contextFor("probe"), undefined, "disable releases the live context");
 assert.equal((await runner.setEnabled("probe", true)).ok, true);
-assert.equal(runner.contextFor("probe"), captured, "re-enable restores the same context object");
+const reenabledContext = runner.contextFor("probe");
+assert.ok(reenabledContext, "re-enable restores a live context");
+assert.notEqual(
+  reenabledContext,
+  firstIncarnationContext,
+  "re-enable mints a fresh incarnation context (the old lease is dead)"
+);
+assert.equal(reenabledContext, activationContexts[1], "…and activate received that same new context");
+assert.equal(runner.contextForCommand("probe-cmd"), reenabledContext, "commands resolve the new incarnation's context");
 handlerCtx = undefined;
 await bus.intercept({ type: "tool:before:probe", payload: {} });
-assert.equal(handlerCtx, captured, "and handlers receive it again");
+assert.equal(handlerCtx, reenabledContext, "handlers receive the new incarnation's context");
 
 // ── the conversation copy is isolated ───────────────────────────────────────
 const source = [{ role: "user", content: [{ type: "text", content: "original" }] }];

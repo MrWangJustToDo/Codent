@@ -22,7 +22,9 @@ import { computeToolDisplay } from "../tools/presentation/compute-display.js";
 import { isContextUIMessage } from "../turn-context/turn-context-message.js";
 
 import {
+  attachResultAtOccurrence,
   attachResultToLastCall,
+  countToolCallOccurrences,
   hasDuplicateToolCall,
   patchLastToolCall,
   type PatchableMessage,
@@ -261,6 +263,11 @@ export class AgentUIChannel {
     this.historicalMessageIds = new Set(messages.map((message) => message.id));
   }
 
+  /** Copy-on-write processor patch that does NOT refresh the run-boundary snapshot (`historicalMessageIds`). */
+  patchMessages(messages: TanStackUIMessage[]): void {
+    this.processor.setMessages(messages);
+  }
+
   clearMessages(): void {
     // The session generation advances at the lease commit, not here: the switch owns the boundary,
     // and advancing in both places would make the generation skip a value.
@@ -323,6 +330,19 @@ export class AgentUIChannel {
     const next = attachResultToLastCall(this.getMessages(), toolCallId, output, error);
     if (next) this.processor.setMessages(next);
     else this.processor.addToolResult(toolCallId, output, error);
+  }
+
+  /** Answer a specific occurrence of a reused id without refreshing the run-boundary snapshot. */
+  addToolResultAtOccurrence(toolCallId: string, occurrence: number | undefined, output: unknown, error?: string): void {
+    const messages = this.getMessages();
+    const total = countToolCallOccurrences(messages, toolCallId);
+    if (occurrence === undefined || occurrence < 0 || occurrence >= total || occurrence === total - 1) {
+      this.addToolResult(toolCallId, output, error);
+      return;
+    }
+    const next = attachResultAtOccurrence(messages, toolCallId, occurrence, output, error);
+    if (next) this.patchMessages(next);
+    else this.addToolResult(toolCallId, output, error);
   }
 
   /**

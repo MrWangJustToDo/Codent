@@ -466,16 +466,26 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
       appendFileSync(filePath, lines.join("\n") + "\n");
       consecutiveFailures = 0;
     } catch (error) {
+      // Re-probe on the next attempt: sync writes bypass the async `dirReady`/`fileEnsured` cache,
+      // but the shared flags must not claim a directory/file that just failed.
+      dirReady = false;
+      fileEnsured = false;
       // Put the batch back so `detach()`'s follow-up async flush can land it while the process is
       // still alive (a hard crash has lost it either way). The previous swallow made a failed
       // final write indistinguishable from success and left the buffer empty. Bounded like the
       // async path; reported, never thrown.
       buffer = [...lines, ...buffer];
+      let dropped = 0;
       if (buffer.length > MAX_RETRY_BUFFER_LINES) {
-        buffer = buffer.slice(buffer.length - MAX_RETRY_BUFFER_LINES);
+        dropped = buffer.length - MAX_RETRY_BUFFER_LINES;
+        buffer = buffer.slice(dropped);
       }
-      console.error(`[agent] log sync flush failed: ${errorMessage(error)}`);
-      reportPersistError({ stage: "write-sync", error: errorMessage(error), dropped: 0 });
+      consecutiveFailures += 1;
+      console.error(
+        `[agent] log sync flush failed: ${errorMessage(error)}` +
+          (dropped > 0 ? ` (dropped ${dropped} oldest buffered lines)` : "")
+      );
+      reportPersistError({ stage: "write-sync", error: errorMessage(error), dropped });
     }
   };
 

@@ -64,7 +64,11 @@ export class ModeCoordinator {
     return "normal";
   }
 
-  /** True when auto mode or plan execution should bypass per-tool approvals. */
+  /**
+   * True when auto mode or plan execution should bypass ROUTINE per-tool approvals. Hard safety
+   * gates (sensitive mutation paths, `delete_file`, `write_file overwrite`) still ask via the
+   * authorization pipeline's mutation policy stage.
+   */
   shouldAutoApprove(): boolean {
     const facts = this.getPolicyFacts();
     return facts.auto || facts.planExecutionAutoApprove;
@@ -144,9 +148,11 @@ export class ModeCoordinator {
 
   /** Restore both modes; a restored plan phase wins over the persisted auto flag. */
   restore(plan: PlanModeState | null | undefined, auto: boolean): void {
-    // Silent restore first, plan second: `restore` fires no onChange, while `restoreState` emits
-    // `session:plan` + a state publication that reads the live auto flag. The old order published the
-    // target phase next to the DEPARTURE's auto value for one frame.
+    // Silent restore first, plan second: `restore` fires no onChange, and `restoreState` suppresses
+    // `session:plan` + persistence while hydrating because the todo list still belongs to the
+    // session being left. The post-commit `reapplyTodoBinding` publishes the final `session:plan`
+    // projection once the target's todos are adopted, so no frame pairs the target phase with the
+    // departing auto value.
     //
     // Only a KNOWN non-off phase suppresses auto: the controller normalizes an unknown phase to
     // "off", so treating it as active here would leave auto false for a session that has no plan.

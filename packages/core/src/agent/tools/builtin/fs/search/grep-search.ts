@@ -15,7 +15,13 @@ import { ExecutionError } from "../../../../../env/types.js";
 import { toPosixPath } from "../../../../../utils/posix-path.js";
 import { canExecArgs, execArgs } from "../../shell/exec-args.js";
 
-import { isCommandNotFound, quoteForShell, SEARCH_COMMAND_TIMEOUT, truncateLines } from "./search-command.js";
+import {
+  isCommandNotFound,
+  quoteForShell,
+  SEARCH_COMMAND_TIMEOUT,
+  searchProcessFailure,
+  truncateLines,
+} from "./search-command.js";
 import { isGitWorkTree, type SearchPolicy } from "./search-policy.js";
 
 import type { CoreEnv } from "../../../../../env";
@@ -325,9 +331,10 @@ export async function runGrepSearch(
       signal: options.signal,
     });
     if (!rgResult.missing) {
-      if (rgResult.killed && !rgResult.truncated && rgResult.stdout.length === 0) {
-        throw new ExecutionError("timeout", "rg was killed before it produced a complete result");
-      }
+      // Killed/truncated is always an error, even with a partial stdout prefix: returning the
+      // prefix as a complete answer would hide the interruption.
+      const processError = searchProcessFailure("rg", rgResult, options.signal);
+      if (processError) throw processError;
       const error = failure("rg", rgResult);
       if (error) throw error;
       return truncateLines(rgResult.stdout, lineCap);
@@ -341,9 +348,8 @@ export async function runGrepSearch(
           signal: options.signal,
         });
         if (!gitResult.missing) {
-          if (gitResult.killed && !gitResult.truncated && gitResult.stdout.length === 0) {
-            throw new ExecutionError("timeout", "git grep was killed before it produced a complete result");
-          }
+          const processError = searchProcessFailure("git grep", gitResult, options.signal);
+          if (processError) throw processError;
           // A repository-level failure (128: bad options, unreadable object) is a real error; a
           // clean "no matches" is exit 1, which `failure` already lets through.
           const error = failure("git grep", gitResult);
@@ -358,9 +364,8 @@ export async function runGrepSearch(
       signal: options.signal,
     });
     if (!grepResult.missing) {
-      if (grepResult.killed && !grepResult.truncated && grepResult.stdout.length === 0) {
-        throw new ExecutionError("timeout", "grep was killed before it produced a complete result");
-      }
+      const processError = searchProcessFailure("grep", grepResult, options.signal);
+      if (processError) throw processError;
       const error = failure("grep", grepResult);
       if (error) throw error;
       return truncateLines(grepResult.stdout, lineCap);

@@ -6,6 +6,8 @@
  * shared. That keeps command output from growing a second storage/remount path.
  */
 
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
+
 import { applyAgentStreamAppend, emptyAgentStreamLineBuffer, AGENT_STREAM_SNAPSHOT_LINE_CAP } from "./line-buffer.js";
 import {
   agentStreamKey,
@@ -96,14 +98,57 @@ export class AgentStreamHub {
   /**
    * Command ids that have already settled. A late chunk must not recreate a pruned stream:
    * `appendCommand` would otherwise reset it as active with no later tool-end to close it.
+   * Reopened by the next `agent:tool-start` for the same reused toolCallId (a new call).
    */
   private readonly closedCommandIds = new Set<string>();
   /** Unified event bus for the owning agent (session `summary` / `tool` projection). */
   private eventBus?: AgentEventBus;
+  /** Disposer for the tool-start lifecycle subscription that reopens reused command ids. */
+  private toolStartUnsub?: () => void;
 
   /** @internal Attach the agent's scoped unified event bus. */
   setEventBus(bus: AgentEventBus): void {
+    this.toolStartUnsub?.();
+    if (this.disposed) {
+      this.eventBus = undefined;
+      return;
+    }
     this.eventBus = bus;
+    // Child agents emit on their own scoped buses, which up-flow to the parent node's observers.
+    // Only reopen command streams for THIS hub's agent: a child's reused `call_0` must not delete
+    // the parent's closed tombstone or ended preview.
+    const ownerId = bus.scopeId;
+    this.toolStartUnsub = bus.on("agent:tool-start", (event) => {
+      if (event.agentId !== ownerId) return;
+      const payload = event.payload;
+      if (payload?.tool_name !== BUILTIN_TOOL_NAMES.runCommand) return;
+      const toolCallId = payload.tool_call_id;
+      if (!toolCallId || this.disposed) return;
+      this.reopenCommand(toolCallId);
+    });
+  }
+
+  /**
+   * A new `run_command` call begins with a reused provider tool-call id: drop the previous call's
+   * tombstone and its preview entries so its stream can open fresh. Late chunks of the previous
+   * call are still rejected until this point (the tombstone remains in force while nothing new
+   * starts).
+   *
+   * Both an ended preview and a still-active leftover entry are removed (an old active entry would
+   * otherwise make the new invocation append into the previous call's buffer). The app streaming
+   * store keeps buckets by toolCallId and is cleared by a `tool:clear` frame, so emit one when an
+   * old entry was dropped instead of silently leaving its output on screen.
+   */
+  private reopenCommand(toolCallId: string): void {
+    this.closedCommandIds.delete(toolCallId);
+    let dropped = false;
+    for (const channel of ["stdout", "stderr"] as const) {
+      const key = agentStreamKey("command", toolCallId, channel);
+      if (!this.streams.has(key)) continue;
+      this.streams.delete(key);
+      dropped = true;
+    }
+    if (dropped) this.eventBus?.emit("tool:clear", { kind: "clear", toolCallId });
   }
 
   /**
@@ -118,6 +163,8 @@ export class AgentStreamHub {
    */
   dispose(): void {
     this.disposed = true;
+    this.toolStartUnsub?.();
+    this.toolStartUnsub = undefined;
     this.generation += 1;
     this.streams.clear();
     this.closedCommandIds.clear();
@@ -145,9 +192,14 @@ export class AgentStreamHub {
   }
 
   reset(input: AgentStreamResetInput): AgentStreamSnapshot | null {
+    if (this.disposed) return null;
     const { id, channel } = resolveId(input);
-    // A producer from a cleared session must not recreate its task/compact stream.
+    // A producer from a cleared session must not recreate its task/compact stream NOR release the
+    // current session's tombstone for a reused command id: validate the generation FIRST.
     if (input.generation !== undefined && input.generation !== this.generation) return null;
+    // A command reset opens a new invocation of the (request-scoped, reusable) tool-call id; it
+    // must not stay sealed by the previous invocation's ended tombstone.
+    if (input.source === "command") this.closedCommandIds.delete(id);
     const key = agentStreamKey(input.source, id, input.source === "command" ? channel : undefined);
     const entry: StreamEntry = {
       source: input.source,
@@ -181,7 +233,7 @@ export class AgentStreamHub {
     chunk: string,
     options?: { epoch?: string; maxCompleteLines?: number; generation?: number }
   ): void {
-    if (!chunk) return;
+    if (this.disposed || !chunk) return;
     const entry = this.streams.get(key);
     if (!entry) return;
     // A reset/append from a session that has already been cleared must not resurrect the stream.
@@ -223,6 +275,7 @@ export class AgentStreamHub {
   }
 
   end(key: string, generation?: number): void {
+    if (this.disposed) return;
     const entry = this.streams.get(key);
     if (!entry) return;
     if (generation !== undefined && entry.generation !== generation) return;
@@ -275,7 +328,8 @@ export class AgentStreamHub {
     // with no later tool-end to close it.
     if (this.closedCommandIds.has(toolCallId)) return;
     const key = agentStreamKey("command", toolCallId, channel);
-    if (!this.streams.has(key)) {
+    const existing = this.streams.get(key);
+    if (!existing || existing.status === "ended") {
       this.reset({ source: "command", toolCallId, channel });
       this.pruneCommandEntries(key);
     }
@@ -287,6 +341,7 @@ export class AgentStreamHub {
 
   /** Mark both command channels as settled, so pruning may evict them. */
   endCommand(toolCallId: string): void {
+    if (this.disposed) return;
     this.rememberClosedCommand(toolCallId);
     for (const channel of ["stdout", "stderr"] as const) {
       this.end(agentStreamKey("command", toolCallId, channel));
@@ -296,6 +351,7 @@ export class AgentStreamHub {
 
   /** Settle every command stream after an abandoned run, retaining completed previews. */
   endAllCommands(): void {
+    if (this.disposed) return;
     for (const [key, entry] of this.streams) {
       if (entry.source !== "command") continue;
       if (entry.toolCallId) this.rememberClosedCommand(entry.toolCallId);
@@ -367,6 +423,7 @@ export class AgentStreamHub {
    * this method; `endCommand` / `clearAll` keep the tombstone so a late chunk stays discarded.
    */
   clearCommand(toolCallId: string, options: { emit?: boolean } = {}): void {
+    if (this.disposed) return;
     this.closedCommandIds.delete(toolCallId);
     for (const channel of ["stdout", "stderr"] as const) {
       const key = agentStreamKey("command", toolCallId, channel);
@@ -386,6 +443,7 @@ export class AgentStreamHub {
    * missed a frame still gets the new snapshot from `/summary-streams` / `/tool-buffers` on resync.
    */
   clearAll(): void {
+    if (this.disposed) return;
     this.generation += 1;
     const commandIds = new Set(this.closedCommandIds);
     for (const [key, entry] of this.streams) {

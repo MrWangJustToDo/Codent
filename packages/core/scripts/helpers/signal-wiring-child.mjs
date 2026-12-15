@@ -6,10 +6,14 @@
  * buffered log batch. This process leaves an entry buffered (long flush interval), sends itself the
  * signal, and lets the wiring decide how it ends.
  *
- * Usage: node signal-wiring-child.mjs <rootPath> <logDir> <counter|host>
- *   counter — no host handler: the guard must flush and exit 143 itself.
- *   host    — a handler registered BEFORE the guards writes a marker and exits 7; the guard must
- *             flush the buffer and then step aside (no 143, no double exit).
+ * Usage: node signal-wiring-child.mjs <rootPath> <logDir> <mode>
+ *   counter       — no host handler: the guard must flush and exit 143 itself.
+ *   host          — a handler registered BEFORE the guards writes a marker and exits 7; the guard must
+ *                   flush the buffer and then step aside (no 143, no double exit).
+ *   host-counter  — guard runs first (host handler registered after), its ownsTermination=false flush
+ *                   must not be repeated by the `exit` hook when the host handler calls process.exit(7).
+ *   host-continue — host handler registered after the guard does NOT exit; later it registers a NEW
+ *                   exit flush and exits 8. The old flush stays at count 1 while the new flush runs.
  */
 
 import fs from "node:fs";
@@ -21,11 +25,23 @@ import {
   createLogExtension,
   installAgentLogProcessGuards,
   registerCoreEnv,
+  registerExtensionExitFlush,
 } from "../../dist/dev.mjs";
 
 const [rootPath, logDir, mode] = process.argv.slice(2);
 const toAbs = (p) => (path.isAbsolute(p) ? p : path.join(rootPath, p));
 const marker = path.join(logDir, "host-handled");
+const counterFile = path.join(logDir, "flush-count.txt");
+const newFlushFile = path.join(logDir, "new-flush");
+let flushCount = 0;
+const ensureLogDir = () => fs.mkdirSync(logDir, { recursive: true });
+const registerCounterFlush = () => {
+  registerExtensionExitFlush(() => {
+    flushCount += 1;
+    ensureLogDir();
+    fs.writeFileSync(counterFile, String(flushCount));
+  });
+};
 
 clearCoreEnv();
 registerCoreEnv({
@@ -67,17 +83,43 @@ registerCoreEnv({
   fetch: async () => new Response(),
 });
 
+if (mode === "host-counter" || mode === "host-continue") registerCounterFlush();
+
 if (mode === "host") {
   // Registered BEFORE the guards, so at fire time `listenerCount` is 2 and the guard must only flush.
   process.on("SIGTERM", () => {
     // The sink creates the log dir on its first flush; this handler runs BEFORE that.
-    fs.mkdirSync(logDir, { recursive: true });
+    ensureLogDir();
     fs.writeFileSync(marker, "handled");
     process.exit(7);
   });
 }
 
 installAgentLogProcessGuards();
+
+if (mode === "host-counter") {
+  // Registered AFTER the guards, so the guard's ownsTermination=false path flushes first and then
+  // this handler calls process.exit(7) — the `exit` hook must not flush the same registration again.
+  process.on("SIGTERM", () => {
+    ensureLogDir();
+    fs.writeFileSync(marker, "handled-after-guard");
+    process.exit(7);
+  });
+}
+
+if (mode === "host-continue") {
+  process.on("SIGTERM", () => {
+    ensureLogDir();
+    fs.writeFileSync(marker, "handled-continue");
+    setTimeout(() => {
+      registerExtensionExitFlush(() => {
+        ensureLogDir();
+        fs.writeFileSync(newFlushFile, "new");
+      });
+      process.exit(8);
+    }, 30);
+  });
+}
 
 const ext = createLogExtension({ resolveLog: () => null });
 const log = new AgentLog();

@@ -28,10 +28,15 @@ import { isBusyStatus } from "../../runtime-types/agent-status.js";
 import { errorMessage } from "../../utils/errors.js";
 import { SESSION_END_CANCELLED_MESSAGE } from "../jobs/background-work.js";
 import { settleToolCallsAs } from "../stream/incomplete-tool-calls.js";
-import { findToolCallPart } from "../stream/suppress-replayed-tool-chunks.js";
+import { findLastToolCallPart } from "../stream/message-parts.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { getBuiltinToolPresentation } from "../tools/presentation/builtin.js";
 import { computeToolDisplay } from "../tools/presentation/compute-display.js";
+import {
+  attachResultAtOccurrence,
+  countToolCallOccurrences,
+  findToolCallOccurrence,
+} from "../ui/duplicate-tool-calls.js";
 
 import { subagentRuns, peekSubagentRuns } from "./subagent-runs.js";
 import {
@@ -44,6 +49,7 @@ import {
 } from "./task-output.js";
 
 import type { SubagentRuns } from "./subagent-runs.js";
+import type { PreforkSeatHandle } from "./task-prefork.js";
 import type { SubagentResult } from "./types.js";
 import type { ResolvedCoreEnv } from "../../env";
 import type { ManagedAgent } from "../../runtime-types/hosts.js";
@@ -110,36 +116,62 @@ export interface StartBackgroundTaskInput {
 export function startBackgroundTask(input: StartBackgroundTaskInput): string | undefined {
   const { managed, coreEnv, toolCallId, label } = input;
   const runs = subagentRuns(managed);
-  const run = runs.beginBackground({ toolCallId, label });
+  // Capture which occurrence of this (reused) toolCallId belongs to THIS invocation before any
+  // newer turn can add another part with the same provider id.
+  const startMessages = managed.getUI?.()?.getMessages() ?? [];
+  const partOccurrence = countToolCallOccurrences(startMessages, toolCallId) - 1;
+  const runId = managed.getCurrentRunId?.() ?? null;
+  // A repeated execute for the SAME invocation (same provider id, part occurrence and run) is
+  // idempotent: without this it opened a second ledger row and tried to detach/start a second seat
+  // for a run that already owns one. Provider-id reuse across turns has a different run id (or a
+  // different part occurrence), so genuine invocations still coexist.
+  const existing = runs.findBackgroundInvocation(toolCallId, partOccurrence >= 0 ? partOccurrence : undefined, runId);
+  if (existing) return existing.subagentId;
+  const run = runs.beginBackground({ toolCallId, label, partOccurrence, runId });
   const epoch = run.epoch;
+  const instanceId = run.instanceId;
+  const isCurrentRun = (): boolean =>
+    runs.currentEpoch === epoch && runs.isBackgroundRunCurrent(toolCallId, instanceId, epoch);
 
-  let started: { promise: Promise<SubagentResult>; preforked: boolean };
+  let started: { promise: Promise<SubagentResult>; preforked: boolean; seat: PreforkSeatHandle };
   let settled: Promise<SubagentResult>;
   try {
     started = detachOrStart(runs, input);
     settled = started.promise;
   } catch (error) {
     // Registration refused: settle the row we just opened instead of handing back a handle nobody
-    // holds, then report the failure to the model through the tool call.
+    // holds, then report the failure to the model through the tool call. A settle failure must never
+    // replace the original registration error.
     const message = `The background task could not be started: ${errorMessage(error)}`;
-    settlePart(failedTaskOutput(message), { status: "failed", body: message });
-    runs.prefork.forgetDetached(toolCallId);
+    try {
+      settlePart(failedTaskOutput(message), { status: "failed", body: message });
+    } catch (settleError) {
+      emitBackgroundDiagnostic(managed, "Background task failure could not be recorded", settleError);
+    }
     throw error;
   }
 
   // Both arms are observed: an unobserved rejection here would crash the host process (the pre-fork
-  // coordinator documents the same hazard for its own settle promise).
-  void settled.then(
-    (result) => finalize(result),
-    (error: unknown) => finalize(null, error)
-  );
+  // coordinator documents the same hazard for its own settle promise). `finalize` is itself
+  // contained, and the trailing catch is the belt for anything that somehow escapes it.
+  void settled
+    .then(
+      (result) => finalize(result),
+      (error: unknown) => finalize(null, error)
+    )
+    .catch((failure: unknown) => {
+      emitBackgroundDiagnostic(managed, "Background task finalization failed", failure);
+    });
 
-  return started.preforked ? runs.prefork.spawnedSubagentId(toolCallId) : input.serialSubagentId;
+  const startedId = started.preforked ? started.seat.spawnedSubagentId() : input.serialSubagentId;
+  if (startedId !== undefined) runs.setBackgroundSubagentId(instanceId, startedId);
+  return startedId;
 
   async function finalize(result: SubagentResult | null, error?: unknown): Promise<void> {
     try {
-      // Ownership guard: the conversation this row belongs to is gone.
-      if (runs.currentEpoch !== epoch) return;
+      // Ownership guard: the conversation this row belongs to is gone, or the call id was reused by
+      // a newer invocation (which replaced the ledger row).
+      if (!isCurrentRun()) return;
 
       if (!result) {
         reportFailure(
@@ -149,22 +181,32 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): string | u
       }
 
       const output = await buildTaskOutput(coreEnv, toolCallId, result, { runInBackground: true });
-      // The cache write above is async: a switch may have started while it ran.
-      if (runs.currentEpoch !== epoch) return;
+      // The cache write above is async: a switch or a newer invocation may have started while it ran.
+      if (!isCurrentRun()) return;
 
       settlePart(output, { status: taskStatusForResult(result), body: formatTaskModelText(output) });
     } catch (failure) {
       // Whatever went wrong, the row must not stay `running`: the transcript, the footer and the
       // notification are all derived from this one settle, and a stuck row is a screen that lies.
-      reportFailure(`The background task finished but its result could not be recorded: ${errorMessage(failure)}`);
+      // The failure reporting path is itself contained so finalize can never reject.
+      try {
+        reportFailure(`The background task finished but its result could not be recorded: ${errorMessage(failure)}`);
+      } catch (reportFailureError) {
+        emitBackgroundDiagnostic(managed, "Background task failure could not be recorded", reportFailureError);
+      }
     } finally {
-      runs.prefork.forgetDetached(toolCallId);
+      // Release ONLY this detached seat: a newer call reusing the same toolCallId must keep its own.
+      try {
+        started.seat.forget();
+      } catch (forgetError) {
+        emitBackgroundDiagnostic(managed, "Background task seat cleanup failed", forgetError);
+      }
     }
   }
 
   /** Settle the part and the row as a failure (same two writes the happy path makes). */
   function reportFailure(message: string): void {
-    if (runs.currentEpoch !== epoch) return;
+    if (!isCurrentRun()) return;
     settlePart(failedTaskOutput(message), { status: "failed", body: message });
   }
 
@@ -177,8 +219,35 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): string | u
    * it from here (`reconcileSettledTaskParts`) — outside that window the two writes never disagree.
    */
   function settlePart(output: unknown, row: { status: BackgroundWorkTerminalStatus; body: string }): void {
-    const display = writePart(output);
-    runs.settleBackground(toolCallId, { ...row, output, display }, epoch);
+    if (!isCurrentRun()) return;
+    // The display is a pure function of the settled output, so compute it BEFORE any transcript
+    // write and keep it on the ledger unconditionally. If `addToolResult` or `attachToolDisplay`
+    // throws (or the part write is skipped), the ledger still holds the payload the repair pass
+    // needs to replace a stale `running` display — otherwise the row stays running forever.
+    const channel = managed.getUI?.();
+    let display: ToolDisplayPayload;
+    try {
+      display = computeTaskDisplay(channel ?? {}, output, input.input);
+    } catch {
+      // A broken presentation resolver must not stop the settle; an empty payload still clears the
+      // stale `running` display on the repair pass.
+      display = {};
+    }
+    let writeFailed = false;
+    try {
+      writePart(output, display);
+    } catch (writeError) {
+      // A part-write failure must not strand the ledger row as `running`: the ledger settle below is
+      // unconditional, and the error is reported as a diagnostic instead of replacing the result.
+      writeFailed = true;
+      emitBackgroundDiagnostic(managed, "Background task result could not be written to the transcript", writeError);
+    }
+    try {
+      runs.settleBackground(instanceId, { ...row, output, display }, epoch);
+    } catch (settleError) {
+      emitBackgroundDiagnostic(managed, "Background task ledger settle failed", settleError);
+    }
+    if (writeFailed) return;
     // The settle is an ASYNC event outside the run. When the run that started this task has since
     // been aborted, `wakeForBackgroundCompletion` refuses (deliberately), so no pump and no
     // pump-complete persist follow — the channel write above would live only in memory. The next
@@ -186,7 +255,6 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): string | u
     // Persist here, under the same switch guard `writePart` uses. Only when no run is busy: a live
     // pump owns the next `pump-complete`, and writing its mid-stream transcript here would land a
     // partial assistant message on disk.
-    const channel = managed.getUI?.();
     if (channel && managed.isSessionSwitching?.() !== true && !isBusyStatus(managed.getStatus())) {
       managed.maybeSaveSessionUIMessages?.(channel.getMessages(), "pump-complete");
     }
@@ -204,12 +272,11 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): string | u
    * switch CLEARS the ledger, so the repair pass cannot reach it either; the part is instead settled as
    * interrupted when that session is next restored (`cancelInterruptedBackgroundTasks`).
    */
-  function writePart(output: unknown): ToolDisplayPayload | undefined {
+  function writePart(output: unknown, display: ToolDisplayPayload): void {
     const channel = managed.getUI?.();
-    if (!channel) return undefined;
-    if (managed.isSessionSwitching?.()) return undefined;
-    channel.addToolResult(toolCallId, output);
-    return attachTaskDisplay(channel, toolCallId, output, input.input);
+    if (!channel) return;
+    if (managed.isSessionSwitching?.()) return;
+    writeTaskPart(channel, toolCallId, partOccurrence, output, input.input, display);
   }
 }
 
@@ -223,24 +290,35 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): string | u
 function detachOrStart(
   runs: SubagentRuns,
   input: StartBackgroundTaskInput
-): { promise: Promise<SubagentResult>; preforked: boolean } {
+): { promise: Promise<SubagentResult>; preforked: boolean; seat: PreforkSeatHandle } {
   const { toolCallId } = input;
-  const detached = runs.prefork.detach(toolCallId);
-  if (detached) return { promise: detached, preforked: true };
+  const detached = runs.prefork.detachSeat(toolCallId);
+  if (detached) return { promise: detached.promise, preforked: true, seat: detached };
 
   const controller = new AbortController();
-  runs.prefork.start(
+  const registered = runs.prefork.start(
     toolCallId,
     () => controller.abort("session-ended"),
-    () => input.spawn(controller.signal)
+    (seat) => {
+      // Record the child on THIS seat before spawning so an abort cascade can tell this background
+      // child apart from a foreground invocation that reuses the same provider call id.
+      seat.recordSpawn(input.serialSubagentId);
+      return input.spawn(controller.signal);
+    }
   );
-  const started = runs.prefork.detach(toolCallId);
-  if (!started) {
-    // A duplicate registration that was neither joined nor detached: refuse loudly rather than
-    // reporting a running handle for a run nobody holds.
+  if (!registered) {
+    // A duplicate registration (a live foreground seat for this reused id, or an invocation that
+    // was already accepted) registers nothing. Refuse loudly instead of detaching whatever seat
+    // happens to be there or handing back a handle nobody owns.
     throw new Error(`Background task ${toolCallId} could not be registered`);
   }
-  return { promise: started, preforked: false };
+  const started = runs.prefork.detachSeat(toolCallId);
+  if (!started) {
+    // Registration succeeded but the seat vanished before detach; refuse loudly rather than
+    // reporting a running handle for a run nobody holds.
+    throw new Error(`Background task ${toolCallId} could not be detached`);
+  }
+  return { promise: started.promise, preforked: false, seat: started };
 }
 
 /**
@@ -251,20 +329,80 @@ function detachOrStart(
  * after the settle made a finished task read as in-progress forever (`display.summary` wins over the
  * host's own formatter). Clearing it lets the host fall back to the settled output.
  */
-function attachTaskDisplay(
-  channel: NonNullable<ReturnType<ManagedAgent["getUI"]>>,
-  toolCallId: string,
+function computeTaskDisplay(
+  channel: {
+    resolveToolPresentation?: (name: string) => NonNullable<ReturnType<typeof getBuiltinToolPresentation>> | undefined;
+    canRenderWithBuiltin?: (name: string) => boolean;
+  },
   output: unknown,
   input: unknown
 ): ToolDisplayPayload {
-  const display =
+  return (
     computeToolDisplay(
       BUILTIN_TOOL_NAMES.task,
       output,
       input,
       (name) => channel.resolveToolPresentation?.(name) ?? getBuiltinToolPresentation(name),
       (name) => channel.canRenderWithBuiltin?.(name) ?? true
-    ) ?? {};
+    ) ?? {}
+  );
+}
+
+/** Locate the nth (0-based) tool-call part carrying `toolCallId`; `-1` falls back to the last. */
+function findToolCallExact(
+  messages: readonly UIMessage[],
+  toolCallId: string,
+  occurrence: number | undefined
+): { messageIndex: number; partIndex: number; part: Record<string, unknown> } | undefined {
+  const total = countToolCallOccurrences(messages, toolCallId);
+  if (total === 0) return undefined;
+  const normalized = occurrence !== undefined && occurrence >= 0 && occurrence < total ? occurrence : total - 1;
+  const position = findToolCallOccurrence(messages, toolCallId, normalized);
+  if (!position) return undefined;
+  const part = messages[position.messageIndex]?.parts?.[position.partIndex] as unknown as Record<string, unknown>;
+  return { ...position, part };
+}
+
+interface TaskPartChannel {
+  getMessages(): UIMessage[];
+  addToolResult(id: string, output: unknown): void;
+  attachToolDisplay(id: string, display: ToolDisplayPayload): void;
+  /** Copy-on-write processor patch that does NOT refresh the run-boundary snapshot. */
+  patchMessages?(messages: UIMessage[]): void;
+  resolveToolPresentation?: (name: string) => NonNullable<ReturnType<typeof getBuiltinToolPresentation>> | undefined;
+  canRenderWithBuiltin?: (name: string) => boolean;
+}
+
+/**
+ * Write a settled output to THIS invocation's tool part.
+ *
+ * When the provider reused the toolCallId for a newer invocation, the channel's `addToolResult`
+ * targets the LAST part with that id — writing an older task's result there would clobber the newer
+ * call. In that case we patch the recorded occurrence directly (and its paired tool-result) through
+ * the channel's copy-on-write `patchMessages` (never `setMessages`, which refreshes the run-boundary
+ * snapshot and drops streaming text); a unique id (or the newest occurrence) keeps the normal SDK
+ * writer path.
+ */
+function writeTaskPart(
+  channel: TaskPartChannel,
+  toolCallId: string,
+  occurrence: number | undefined,
+  output: unknown,
+  input: unknown,
+  precomputedDisplay?: ToolDisplayPayload
+): ToolDisplayPayload {
+  const display = precomputedDisplay ?? computeTaskDisplay(channel, output, input);
+  const messages = channel.getMessages();
+  const total = countToolCallOccurrences(messages, toolCallId);
+  const isOlderDuplicate = total > 1 && occurrence !== undefined && occurrence >= 0 && occurrence < total - 1;
+  if (isOlderDuplicate) {
+    if (channel.patchMessages) {
+      const next = attachResultAtOccurrence(messages, toolCallId, occurrence, output, undefined, { display });
+      if (next) channel.patchMessages(next);
+    }
+    return display;
+  }
+  channel.addToolResult(toolCallId, output);
   channel.attachToolDisplay(toolCallId, display);
   return display;
 }
@@ -311,6 +449,7 @@ export interface TaskBackgroundHost {
         getMessages(): UIMessage[];
         addToolResult(id: string, output: unknown): void;
         attachToolDisplay(id: string, display: ToolDisplayPayload): void;
+        patchMessages?(messages: UIMessage[]): void;
       }
     | undefined;
   isSessionSwitching?(): boolean;
@@ -323,15 +462,67 @@ export function reconcileSettledTaskParts(managed: TaskBackgroundHost): void {
   if (!channel) return;
   if (managed.isSessionSwitching?.()) return;
   for (const run of runs.settledBackground()) {
-    const part = findToolCallPart(channel.getMessages(), run.toolCallId);
+    const messages = channel.getMessages();
+    const total = countToolCallOccurrences(messages, run.toolCallId);
+    const exact = findToolCallExact(messages, run.toolCallId, run.partOccurrence);
+    const part =
+      exact !== undefined
+        ? { ...exact.part, output: exact.part.output }
+        : findLastToolCallPart(messages, run.toolCallId);
     if (!part) continue;
-    // Two shapes are ours to replace: the running handle, and the cancel marker a RESTORE wrote for a
-    // session that ended. Widening to the marker is what makes a same-session resume repairable — the
-    // marker is `completed`, so the old guard (`isRunningTaskOutput`) could never match it again and a
-    // finished task stayed "cancelled because the session ended" for the rest of the session.
-    if (!isRunningTaskOutput(part.output) && !isRestoreInterruptedTaskOutput(part.output)) continue;
+    // Two output shapes are ours to replace: the running handle, and the cancel marker a RESTORE
+    // wrote for a session that ended. Widening to the marker is what makes a same-session resume
+    // repairable — the marker is `completed`, so the old guard (`isRunningTaskOutput`) could never
+    // match it again and a finished task stayed "cancelled because the session ended" for the rest
+    // of the session.
+    const outputNeedsRepair = isRunningTaskOutput(part.output) || isRestoreInterruptedTaskOutput(part.output);
+    const desiredDisplay = run.display ?? {};
+    // A settle can also fail HALFWAY: the output write landed but the display update threw (or the
+    // part write threw after computing the display). Then the output is settled while the old
+    // `running` payload still wins over the host formatter. Repair the display whenever it differs
+    // from the settled payload, even if the output itself no longer needs rewriting.
+    const displayNeedsRepair = !displayPayloadEqual((part as { display?: ToolDisplayPayload }).display, desiredDisplay);
+    if (!outputNeedsRepair && !displayNeedsRepair) continue;
+    const isOlderDuplicate =
+      total > 1 &&
+      run.partOccurrence !== undefined &&
+      run.partOccurrence >= 0 &&
+      run.partOccurrence < total - 1 &&
+      exact !== undefined;
+    if (isOlderDuplicate) {
+      if (!channel.patchMessages || !exact) continue;
+      const next = attachResultAtOccurrence(
+        messages,
+        run.toolCallId,
+        run.partOccurrence!,
+        run.output,
+        undefined,
+        // Replace/clear the running display even when the ledger row predates a stored display.
+        { display: desiredDisplay }
+      );
+      if (next) channel.patchMessages(next);
+      continue;
+    }
     channel.addToolResult(run.toolCallId, run.output);
-    if (run.display) channel.attachToolDisplay(run.toolCallId, run.display);
+    // Unconditional: an old `running` display payload wins over the host formatter, so a settled
+    // part must always get the settled payload (or an explicit empty payload that clears it).
+    channel.attachToolDisplay(run.toolCallId, desiredDisplay);
+  }
+}
+
+function displayPayloadEqual(a: ToolDisplayPayload | undefined, b: ToolDisplayPayload): boolean {
+  if (a === undefined) return false;
+  return (
+    (a.text ?? "") === (b.text ?? "") && (a.summary ?? "") === (b.summary ?? "") && (a.label ?? "") === (b.label ?? "")
+  );
+}
+
+/** Contained diagnostic for background-task internals (never masks the caller's outcome). */
+function emitBackgroundDiagnostic(managed: ManagedAgent, message: string, error: unknown): void {
+  try {
+    managed.emitDiagnostic?.("jobs", message, { level: "warn", error: errorMessage(error) });
+  } catch {
+    // A diagnostic sink must never turn a contained failure back into an exception.
   }
 }
 
@@ -351,8 +542,35 @@ export function reconcileSettledTaskParts(managed: TaskBackgroundHost): void {
 export function cancelInterruptedBackgroundTasks(
   messages: UIMessage[],
   reason: string = SESSION_END_CANCELLED_MESSAGE,
-  settled: ReadonlyMap<string, RestoredTaskSettlement> = new Map()
+  settled: ReadonlyMap<string, readonly RestoredTaskSettlement[]> = new Map()
 ): UIMessage[] {
+  // Occurrence of each tool-call part (same counting rule the live settle used), so two invocations
+  // reusing one provider id match their OWN settlement instead of whichever was latest.
+  const occurrenceByPart = new WeakMap<object, number>();
+  const totals = new Map<string, number>();
+  for (const message of messages) {
+    for (const part of message.parts ?? []) {
+      const candidate = part as unknown as { type?: string; id?: string };
+      if (candidate?.type !== "tool-call" || !candidate.id) continue;
+      const occurrence = totals.get(candidate.id) ?? 0;
+      totals.set(candidate.id, occurrence + 1);
+      occurrenceByPart.set(part as object, occurrence);
+    }
+  }
+  const settlementFor = (part: { id: string }): RestoredTaskSettlement | undefined => {
+    const entries = settled.get(part.id);
+    if (!entries || entries.length === 0) return undefined;
+    const occurrence = occurrenceByPart.get(part as object);
+    if (occurrence !== undefined) {
+      const exact = entries.find((entry) => entry.partOccurrence === occurrence);
+      if (exact) return exact;
+    }
+    // A host map without occurrence metadata is only safe when the transcript has one occurrence of
+    // this id; with two parts applying the single result to both would rewrite the wrong invocation.
+    const total = totals.get(part.id) ?? 0;
+    if (total === 1 && entries.length === 1 && entries[0]!.partOccurrence === undefined) return entries[0];
+    return undefined;
+  };
   return settleToolCallsAs(
     messages,
     (part) => part.name === BUILTIN_TOOL_NAMES.task && isRunningTaskOutput(part.output),
@@ -360,11 +578,11 @@ export function cancelInterruptedBackgroundTasks(
     // A row that already settled WINS over the marker: the task finished, we just never got its
     // result onto the part (a sibling batch's write-back can overwrite it). Only a genuinely
     // unfinished task gets the "session ended" text.
-    (part, message) => settled.get(part.id)?.output ?? interruptedTaskOutput(message),
+    (part, message) => settlementFor(part)?.output ?? interruptedTaskOutput(message),
     // The display must be the SETTLED output's payload, not the one attached for the running handle
     // (`display.summary` wins over the host's formatter, so the row would keep saying "running").
     // Passed as a replacement rather than written in `onSettled`: that callback runs BEFORE the new
     // part object is built, so a write there was copied away by the `display: undefined` spread.
-    { displayFor: (part) => settled.get(part.id)?.display }
+    { displayFor: (part) => settlementFor(part)?.display }
   );
 }

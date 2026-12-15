@@ -1,16 +1,11 @@
 import { isSyntheticCancelOutput, syntheticCancelMessage } from "../../../runtime-types/abort.js";
 import { formatExtensionDeniedOutput, isExtensionDeniedOutput } from "../../../runtime-types/tool-denial.js";
-import { isBareToolErrorResult } from "../../../runtime-types/tool-error.js";
+import { isBareToolErrorResult, isPendingToolExecutionResult } from "../../../runtime-types/tool-error.js";
 import { interruptedToolMessage, isInterruptedToolOutput } from "../../../runtime-types/tool-truncation.js";
 import { pairToolResults } from "../tool-call-pairing.js";
 
-import {
-  formatToolErrorForModel,
-  isPendingToolExecutionResult,
-  normalizeModelToolContent,
-  parseToolMessageOutput,
-} from "./parse-tool-message.js";
-import { toolCompactCacheKey, type ToolCompactCache } from "./tool-compact-cache.js";
+import { formatToolErrorForModel, normalizeModelToolContent, parseToolMessageOutput } from "./parse-tool-message.js";
+import { toolCompactCacheKey, type ToolCompactCache, type ToolCompactCacheEntry } from "./tool-compact-cache.js";
 
 import type { ToModelOutputRegistry } from "./types.js";
 import type { CompactionConfig } from "../types.js";
@@ -45,6 +40,116 @@ export interface ApplyToolCompactOptions {
  */
 function isDeniedToolResult(output: unknown): output is { approved: false } {
   return typeof output === "object" && output !== null && (output as Record<string, unknown>).approved === false;
+}
+
+/**
+ * Provenance marker for a tool message whose string content is already the projection's output.
+ *
+ * `isProjectedModelContent` cannot tell a projected string from a raw payload string on its own:
+ * every string is treated as "already projected" by the formatter guard, while `applyToolCompact`
+ * normally parses a raw string content as JSON before calling the formatter. If the formatter's
+ * output is itself valid JSON (an LSP hover body, a JSON-returning formatter, or a quoted text),
+ * feeding that projected message back through `applyToolCompact` on a cache miss would parse and
+ * re-project it as though it were raw output — changing whitespace, losing quoting, or reading
+ * fields off a primitive.
+ *
+ * The marker lives under the TanStack metadata namespace (`metadata.tanstack.codentToolCompact`)
+ * with a content fingerprint. It is wire-only (never written to the channel), survives
+ * structuredClone/received transcripts, and is valid only while the message's current string
+ * content still matches the fingerprint — replacing the content (e.g. a message transformer or a
+ * restored wire) invalidates the marker and forces a fresh projection. A cold cache still
+ * recognizes a valid marker because it carries the fingerprint itself.
+ */
+const TOOL_COMPACT_PROVENANCE_KEY = "codentToolCompact";
+const TOOL_COMPACT_PROVENANCE_VERSION = 1;
+
+interface ToolCompactProvenance {
+  version: number;
+  contentFingerprint: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Full-string fingerprint (two independent FNV-style 32-bit mixes + length). */
+function contentFingerprint(content: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < content.length; i++) {
+    const code = content.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b);
+  }
+  return `${content.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+function hasProjectedProvenanceEntry(message: ModelMessage): boolean {
+  const metadata = (message as { metadata?: unknown }).metadata;
+  if (!isPlainRecord(metadata)) return false;
+  const tanstack = metadata.tanstack;
+  if (!isPlainRecord(tanstack)) return false;
+  return Object.prototype.hasOwnProperty.call(tanstack, TOOL_COMPACT_PROVENANCE_KEY);
+}
+
+function readProjectedProvenance(message: ModelMessage): ToolCompactProvenance | undefined {
+  const metadata = (message as { metadata?: unknown }).metadata;
+  if (!isPlainRecord(metadata)) return undefined;
+  const tanstack = metadata.tanstack;
+  if (!isPlainRecord(tanstack)) return undefined;
+  const value = tanstack[TOOL_COMPACT_PROVENANCE_KEY];
+  if (!isPlainRecord(value)) return undefined;
+  if (value.version !== TOOL_COMPACT_PROVENANCE_VERSION || typeof value.contentFingerprint !== "string") {
+    return undefined;
+  }
+  return { version: value.version, contentFingerprint: value.contentFingerprint };
+}
+
+/** Whether this message's string content is the projection described by a CURRENT marker. */
+function isMarkedProjectedToolMessage(message: ModelMessage): boolean {
+  if (typeof message.content !== "string") return false;
+  const provenance = readProjectedProvenance(message);
+  return provenance !== undefined && provenance.contentFingerprint === contentFingerprint(message.content);
+}
+
+/** Mark a projected string-content message without mutating the input message or its metadata. */
+function markProjectedToolMessage(message: ModelMessage, content: string): ModelMessage {
+  const messageMetadata = (message as { metadata?: unknown }).metadata;
+  const metadata: Record<string, unknown> = isPlainRecord(messageMetadata) ? messageMetadata : {};
+  const tanstack: Record<string, unknown> = isPlainRecord(metadata.tanstack)
+    ? (metadata.tanstack as Record<string, unknown>)
+    : {};
+  return {
+    ...message,
+    metadata: {
+      ...metadata,
+      tanstack: {
+        ...tanstack,
+        [TOOL_COMPACT_PROVENANCE_KEY]: {
+          version: TOOL_COMPACT_PROVENANCE_VERSION,
+          contentFingerprint: contentFingerprint(content),
+        },
+      },
+    },
+  } as ModelMessage;
+}
+
+/** Drop a stale/invalid marker without touching any other metadata. */
+function stripProjectedProvenance(message: ModelMessage): ModelMessage {
+  const metadata = (message as { metadata?: unknown }).metadata;
+  if (!isPlainRecord(metadata)) return message;
+  const tanstack = metadata.tanstack;
+  if (!isPlainRecord(tanstack)) return message;
+  if (!(TOOL_COMPACT_PROVENANCE_KEY in tanstack)) return message;
+  const { [TOOL_COMPACT_PROVENANCE_KEY]: _dropped, ...restTanstack } = tanstack;
+  const nextMetadata: Record<string, unknown> = { ...metadata };
+  if (Object.keys(restTanstack).length > 0) nextMetadata.tanstack = restTanstack;
+  else delete nextMetadata.tanstack;
+  if (Object.keys(nextMetadata).length === 0) {
+    const { metadata: _droppedMetadata, ...rest } = message as unknown as Record<string, unknown>;
+    return rest as unknown as ModelMessage;
+  }
+  return { ...message, metadata: nextMetadata } as ModelMessage;
 }
 
 // ============================================================================
@@ -84,12 +189,55 @@ export async function applyToolCompact(
 
   const setContent = (index: number, content: string | ContentPart[]): void => {
     const base = replaced.get(index) ?? messages[index]!;
-    replaced.set(index, { ...base, content } as ModelMessage);
+    const next = { ...base, content } as ModelMessage;
+    // Only string projections need the provenance marker: ContentPart[] is already recognized by
+    // `isProjectedModelContent` (the parser returns it untouched), while a string can also be a
+    // serialized raw payload. Array results keep their existing wire shape with no extra metadata —
+    // and a marker left from an earlier string form MUST be stripped (a ContentPart[] carrying a
+    // string fingerprint is a false provenance claim).
+    replaced.set(
+      index,
+      typeof content === "string" ? markProjectedToolMessage(next, content) : stripProjectedProvenance(next)
+    );
+  };
+
+  /**
+   * Store a projection under a tool-name-qualified key. The qualified key is what prevents two
+   * different tools reusing the same provider id/index/payload from sharing a projection.
+   */
+  const cacheProjection = (
+    toolCallId: string,
+    toolName: string,
+    messageIndex: number,
+    content: unknown,
+    projected: ToolCompactCacheEntry["projected"]
+  ): void => {
+    const key = toolCompactCacheKey(toolCallId, messageIndex, content, toolName);
+    cache.set(key, { source: content, projected });
   };
 
   for (const target of toolResults) {
     const message = messages[target.messageIndex];
     if (!message || message.role !== "tool") continue;
+    // A message this stage already projected carries its own provenance: skip parsing entirely so
+    // a JSON-shaped string projection cannot be re-parsed as a raw payload on a cold cache. The
+    // marker carries a content fingerprint, so replacing the content invalidates it.
+    if (isMarkedProjectedToolMessage(message)) continue;
+    const hasMarker = hasProjectedProvenanceEntry(message);
+    // A valid-shaped marker whose fingerprint no longer matches is refreshed (a stale projection);
+    // a malformed/wrong-version marker is stripped everywhere it is not overwritten.
+    const validShapeMarker = readProjectedProvenance(message) !== undefined;
+    const clearMarker = (): void => {
+      if (hasMarker) replaced.set(target.messageIndex, stripProjectedProvenance(message));
+    };
+    const refreshOrClearMarker = (): void => {
+      if (!hasMarker) return;
+      if (typeof message.content === "string" && validShapeMarker) {
+        replaced.set(target.messageIndex, markProjectedToolMessage(message, message.content));
+      } else {
+        replaced.set(target.messageIndex, stripProjectedProvenance(message));
+      }
+    };
 
     // Cache first: a hit is the steady state after the first turn, and parsing here
     // would redo work whose only consumer is the probes below. The key is not the bare
@@ -97,21 +245,33 @@ export async function applyToolCompact(
     // alone served a later call the earlier call's projection (see `toolCompactCacheKey`).
     // The key is only a candidate filter — `source` is compared exactly, so a near-miss
     // re-projects instead of answering with stale content.
-    const cacheKey = toolCompactCacheKey(target.toolCallId, target.messageIndex, message.content);
+    // An anomalous provider response can carry an empty tool name. `pairToolResults` already falls
+    // back to "tool", but normalize at the key boundary too so a blank name can never make
+    // `toolCompactCacheKey` throw inside `onConfig` and fail every later model call. The key helper
+    // itself keeps rejecting an EXPLICIT empty string — this caller never passes one.
+    const toolName = target.toolName || "tool";
+    const cacheKey = toolCompactCacheKey(target.toolCallId, target.messageIndex, message.content, toolName);
     const cached = cache.get(cacheKey);
     if (cached && cached.source === message.content) {
       // Only rewrite when the projection actually differs. A projection that returns its
       // input (or the same string) must leave the message shared, so the caller's array
-      // identity survives and `replaced.size` stays zero.
+      // identity survives and `replaced.size` stays zero. A stale marker is refreshed here so
+      // the next call can use the fast provenance path.
       if (cached.projected !== message.content) setContent(target.messageIndex, cached.projected);
+      else refreshOrClearMarker();
       continue;
     }
 
-    const toolName = target.toolName;
     const rawOutput = parseToolMessageOutput(message.content);
-    if (isPendingToolExecutionResult(rawOutput)) continue;
+    if (isPendingToolExecutionResult(rawOutput)) {
+      clearMarker();
+      continue;
+    }
 
-    if (isDeniedToolResult(rawOutput)) continue;
+    if (isDeniedToolResult(rawOutput)) {
+      clearMarker();
+      continue;
+    }
 
     // Only a BARE `{ error }` is the framework's failure shape. A structured tool result may carry
     // a business `error` field beside real data (an MCP `structuredContent` of
@@ -120,7 +280,7 @@ export async function applyToolCompact(
     // the data. Both readers must answer the same question the same way.
     if (isBareToolErrorResult(rawOutput)) {
       const normalized = normalizeModelToolContent(formatToolErrorForModel(rawOutput));
-      cache.set(cacheKey, { source: message.content, projected: normalized });
+      cacheProjection(target.toolCallId, toolName, target.messageIndex, message.content, normalized);
       setContent(target.messageIndex, normalized);
       continue;
     }
@@ -133,7 +293,7 @@ export async function applyToolCompact(
       const normalized = normalizeModelToolContent([
         { type: "text" as const, content: syntheticCancelMessage(rawOutput) },
       ]);
-      cache.set(cacheKey, { source: message.content, projected: normalized });
+      cacheProjection(target.toolCallId, toolName, target.messageIndex, message.content, normalized);
       setContent(target.messageIndex, normalized);
       continue;
     }
@@ -146,7 +306,7 @@ export async function applyToolCompact(
       const normalized = normalizeModelToolContent([
         { type: "text" as const, content: interruptedToolMessage(rawOutput) },
       ]);
-      cache.set(cacheKey, { source: message.content, projected: normalized });
+      cacheProjection(target.toolCallId, toolName, target.messageIndex, message.content, normalized);
       setContent(target.messageIndex, normalized);
       continue;
     }
@@ -160,7 +320,7 @@ export async function applyToolCompact(
       const normalized = normalizeModelToolContent([
         { type: "text" as const, content: formatExtensionDeniedOutput(rawOutput) },
       ]);
-      cache.set(cacheKey, { source: message.content, projected: normalized });
+      cacheProjection(target.toolCallId, toolName, target.messageIndex, message.content, normalized);
       setContent(target.messageIndex, normalized);
       continue;
     }
@@ -178,8 +338,9 @@ export async function applyToolCompact(
         // on every model call and the result discarded (only tools that declare a formatter ever
         // reached a cache write). `projected === source`, so a later hit rewrites nothing.
         if (message.content !== null) {
-          cache.set(cacheKey, { source: message.content, projected: message.content });
+          cacheProjection(target.toolCallId, toolName, target.messageIndex, message.content, message.content);
         }
+        refreshOrClearMarker();
         continue;
       }
       transformed = await toModelOutput({
@@ -195,7 +356,10 @@ export async function applyToolCompact(
     }
 
     const normalized = normalizeModelToolContent(transformed);
-    cache.set(cacheKey, { source: message.content, projected: normalized });
+    cacheProjection(target.toolCallId, toolName, target.messageIndex, message.content, normalized);
+    // The miss path always materializes a replacement when a tool result is processed: callers
+    // treat "there were tool results" as a transformed wire (a string equality coincidence is not
+    // proof the caller's input array may be reused).
     setContent(target.messageIndex, normalized);
   }
 

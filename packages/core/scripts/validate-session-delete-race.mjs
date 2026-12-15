@@ -54,13 +54,26 @@ await store.save(data);
 const gate = deferred();
 const started = deferred();
 const slowStore = {
+  create: (options) => store.create(options),
+  branchFrom: (source, options) => store.branchFrom(source, options),
   save: async (session) => {
     started.resolve();
     await gate.promise;
     return store.save(session);
   },
+  load: (id) => store.load(id),
+  list: () => store.list(),
+  getLatest: () => store.getLatest(),
+  getLatestEmpty: () => store.getLatestEmpty(),
+  reserveSession: (id) => store.reserveSession(id),
+  releaseReservation: (id) => store.releaseReservation(id),
   exists: (id) => store.exists(id),
   isDeleted: (id) => store.isDeleted(id),
+  assertUnlocked: (id) => store.assertUnlocked(id),
+  delete: (id) => store.delete(id),
+  markDeleting: (id) => store.markDeleting(id),
+  unmarkDeleting: (id) => store.unmarkDeleting(id),
+  clearCache: (id) => store.clearCache(id),
   getEnv: () => store.getEnv(),
 };
 

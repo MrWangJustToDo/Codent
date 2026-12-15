@@ -25,6 +25,7 @@
  * Run: pnpm --filter @codent/core run validate:background-task
  */
 
+import { EventType } from "@tanstack/ai/client";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -206,6 +207,17 @@ const completion = (overrides) => ({
   assert.deepEqual(changes[0].finished, ["tc-1"], "with the finished ids the source reported");
   assert.equal(changes[0].jobs.length, 2, "and the merged list, both kinds");
 
+  // A source can report a completion for a row the current session does not see (the leaving
+  // session's job before its reset reaches the source). The facade filters `finished` to visible
+  // rows so that stale id cannot wake the new session.
+  tasks.state.rows = [row({ jobId: "tc-visible", label: "visible" })];
+  changes.length = 0;
+  tasks.state.sink(["tc-old-owner", "tc-visible"]);
+  assert.deepEqual(changes[0].finished, ["tc-visible"], "only currently visible finished ids are published");
+  changes.length = 0;
+  tasks.state.sink(["tc-old-owner"]);
+  assert.deepEqual(changes[0].finished, [], "a hidden old-owner completion wakes nobody");
+
   // Session switch: the empty publication comes FIRST, so nothing a source settles mid-transaction
   // can land in the channel of the session being left.
   changes.length = 0;
@@ -252,10 +264,10 @@ const completion = (overrides) => ({
 
   // A settle is a one-shot transition: the second must not re-fire `finished` (that is what would
   // wake an idle agent for a result it already received).
-  assert.equal(runs.settleBackground("tc-1", { status: "exited", body: "BODY" }), true);
-  assert.deepEqual(changes.at(-1), ["tc-1"], "the terminal transition reports the finished id");
+  assert.equal(runs.settleBackground(opened.instanceId, { status: "exited", body: "BODY" }), true);
+  assert.deepEqual(changes.at(-1), [opened.instanceId], "the terminal transition reports the finished id");
   const changeCount = changes.length;
-  assert.equal(runs.settleBackground("tc-1", { status: "exited", body: "BODY" }), false);
+  assert.equal(runs.settleBackground(opened.instanceId, { status: "exited", body: "BODY" }), false);
   assert.equal(changes.length, changeCount, "a repeated settle neither records nor publishes");
 
   assert.deepEqual(
@@ -263,7 +275,7 @@ const completion = (overrides) => ({
     ["tc-1"],
     "a settled, undelivered row is pending"
   );
-  runs.markBackgroundDelivered(["tc-1"]);
+  runs.markBackgroundDelivered([opened.instanceId]);
   assert.deepEqual(changes.at(-1), [], "delivery is membership-only: no finished ids, no wake");
   assert.deepEqual(runs.pendingBackground(), [], "the delivered flag clears the queue");
   assert.equal(runs.backgroundRows()[0].delivered, true, "and the flag is on the row the footer reads");
@@ -285,13 +297,49 @@ const completion = (overrides) => ({
   assert.deepEqual(changes.at(-1), [], "and publishes the empty list itself");
   assert.deepEqual(runs.backgroundRows(), [], "the rows of the left session are gone");
   const afterReset = changes.length;
-  assert.equal(runs.settleBackground("tc-1", { status: "exited", body: "LATE" }), false);
+  assert.equal(runs.settleBackground(opened.instanceId, { status: "exited", body: "LATE" }), false);
   assert.equal(changes.length, afterReset, "a late settle publishes nothing");
   assert.deepEqual(runs.backgroundRows(), [], "…and cannot resurrect the row into the new session");
 
   // Session attribution (3/3): the pre-switch completion is not owed after the switch either — the
   // queue is cleared, not filtered, because a switch means the conversation is over.
   assert.deepEqual(runs.pendingBackground(), [], "nothing is owed into the new session");
+}
+
+// --- reused provider toolCallId: both invocations coexist and settle independently ---
+{
+  const runs = new SubagentRuns(
+    () => 4,
+    () => "ses-reuse"
+  );
+  const changes = [];
+  runs.setChangeSink((finished) => changes.push(finished));
+  const first = runs.beginBackground({ toolCallId: "call_0", label: "first" });
+  const second = runs.beginBackground({ toolCallId: "call_0", label: "second" });
+  assert.notEqual(first.instanceId, second.instanceId, "each invocation gets a unique token");
+  assert.equal(runs.backgroundRows().filter((run) => run.toolCallId === "call_0").length, 2, "both coexist");
+  assert.equal(runs.beginBackground({ toolCallId: "call_0", label: "third" }).instanceId.length > 0, true);
+
+  assert.equal(runs.settleBackground(first.instanceId, { status: "exited", body: "first done" }), true);
+  assert.equal(changes.at(-1)[0], first.instanceId, "finish notification uses the invocation token");
+  assert.equal(runs.pendingBackground().find((run) => run.instanceId === first.instanceId)?.body, "first done");
+  // The second is still running, so settling the first did not replace or complete it.
+  assert.equal(runs.backgroundRun(second.instanceId)?.status, "running");
+
+  // Mark only the first completion delivered: the second invocation's pending state must survive.
+  runs.markBackgroundDelivered([first.instanceId]);
+  assert.equal(runs.backgroundRun(first.instanceId)?.delivered, true);
+  assert.equal(runs.backgroundRun(second.instanceId)?.delivered, false);
+
+  // A stale/unknown token cannot settle another invocation's row.
+  assert.equal(runs.settleBackground("call_0", { status: "failed", body: "wrong key" }), false);
+  assert.equal(runs.settleBackground(second.instanceId, { status: "exited", body: "second done" }), true);
+  const pendingIds = runs.pendingBackground().map((run) => run.instanceId);
+  assert.deepEqual(
+    pendingIds.filter((id) => id === first.instanceId || id === second.instanceId),
+    [second.instanceId],
+    "only the second, still-undelivered completion is pending (unique token dedupe)"
+  );
 }
 
 // ============================================================================
@@ -358,7 +406,7 @@ const runs = subagentRuns(managed);
 
 {
   const work = managed.getBackgroundWork();
-  runs.beginBackground({ toolCallId: "tc-wake", label: "explore" });
+  const wakeRun = runs.beginBackground({ toolCallId: "tc-wake", label: "explore" });
   await flush();
   assert.equal(wakes, 0, "starting a background task is not a completion");
 
@@ -367,22 +415,23 @@ const runs = subagentRuns(managed);
     true,
     "the running task is on the shared snapshot while it runs"
   );
-  const taskRow = () => work.list().find((entry) => entry.jobId === "tc-wake");
+  const taskRow = () => work.list().find((entry) => entry.jobId === wakeRun.instanceId);
   assert.equal(taskRow().kind, "task", "the row declares its kind");
   assert.equal(taskRow().label, "explore", "and its label");
   assert.equal(taskRow().exitCode, null, "a task has no exit code (explicit null, not omitted)");
   assert.equal(taskRow().pendingPickup, false, "a running task is not pending");
 
-  runs.settleBackground("tc-wake", { status: "exited", body: "Task summary" });
+  runs.settleBackground(wakeRun.instanceId, { status: "exited", body: "Task summary" });
   await flush();
   assert.equal(wakes, 1, "an idle session is woken by a finished background task");
   assert.equal(wakeIntents.at(-1)?.turn, "promptless", "the wake is a promptless turn");
   assert.equal(taskRow().pendingPickup, true, "and reads as pending until it is delivered");
   assert.deepEqual(
     (await work.pending()).map((entry) => entry.id),
-    ["tc-wake"],
+    [wakeRun.instanceId],
     "the wake PEEKS: delivery (and the delivered flag) still belong to the middleware"
   );
+  assert.equal((await work.pending())[0].toolCallId, "tc-wake", "and still names the model's tool call");
 
   // Delivery is not a completion: no second turn.
   await work.markDelivered(await work.pending());
@@ -392,8 +441,8 @@ const runs = subagentRuns(managed);
 
   // A live pump already carries the notification to its next model call.
   chat.pumpDepth = 1;
-  runs.beginBackground({ toolCallId: "tc-during-run", label: "second" });
-  runs.settleBackground("tc-during-run", { status: "exited", body: "Second" });
+  const duringRun = runs.beginBackground({ toolCallId: "tc-during-run", label: "second" });
+  runs.settleBackground(duringRun.instanceId, { status: "exited", body: "Second" });
   await flush();
   assert.equal(wakes, 1, "a completion during a live run starts no second turn");
   await work.markDelivered(await work.pending());
@@ -401,8 +450,8 @@ const runs = subagentRuns(managed);
 
   // A subagent has no user to notify.
   managed.parentId = "parent-agent";
-  runs.beginBackground({ toolCallId: "tc-worker", label: "worker" });
-  runs.settleBackground("tc-worker", { status: "exited", body: "Worker" });
+  const workerRun = runs.beginBackground({ toolCallId: "tc-worker", label: "worker" });
+  runs.settleBackground(workerRun.instanceId, { status: "exited", body: "Worker" });
   await flush();
   assert.equal(wakes, 1, "a subagent's completion never starts a turn");
   await work.markDelivered(await work.pending());
@@ -538,7 +587,16 @@ const runs = subagentRuns(managed);
   victimChat.admitRun = async () => {};
   const victimRuns = subagentRuns(victim);
   const victimWork = victim.getBackgroundWork();
-  const rowOf = (toolCallId) => victimWork.list().find((entry) => entry.jobId === toolCallId);
+  const rowOf = (label) => {
+    const matches = victimWork.list().filter((entry) => entry.kind === "task" && entry.label === label);
+    assert.equal(matches.length, 1, `expected exactly one row labelled ${label}, got ${matches.length}`);
+    return matches[0];
+  };
+  const pendingOf = async (label) => {
+    const matches = (await victimWork.pending()).filter((entry) => entry.kind === "task" && entry.label === label);
+    assert.equal(matches.length, 1, `expected exactly one pending completion labelled ${label}, got ${matches.length}`);
+    return matches[0];
+  };
   /** A settled subagent result with a summary long enough to hit the disk cache. */
   const settled = (output) => ({
     subagentId: "sub_bg",
@@ -566,9 +624,9 @@ const runs = subagentRuns(managed);
     },
   });
   await drain();
-  assert.equal(rowOf("tc-reject")?.status, "failed", "a rejected run ends the row instead of leaving it running");
+  assert.equal(rowOf("explode")?.status, "failed", "a rejected run ends the row instead of leaving it running");
   assert.match(
-    (await victimWork.pending()).find((entry) => entry.id === "tc-reject")?.body ?? "",
+    (await pendingOf("explode"))?.body ?? "",
     /spawn exploded/,
     "and the failure is what the notification will carry"
   );
@@ -620,11 +678,11 @@ const runs = subagentRuns(managed);
   // the row as `failed` told the model a successful delegation had died. It degrades to the uncached
   // text (every other tool does), with a note that there is no path to advertise.
   assert.equal(
-    rowOf("tc-cache-throw")?.status,
+    rowOf("big result")?.status,
     "exited",
     "an unwritable cache ends the row as a completed run, not a failure"
   );
-  const cacheFailedBody = (await victimWork.pending()).find((entry) => entry.id === "tc-cache-throw")?.body ?? "";
+  const cacheFailedBody = (await pendingOf("big result"))?.body ?? "";
   assert.match(cacheFailedBody, /line of the report/, "the report the child produced reaches the notification");
   assert.match(cacheFailedBody, /output cache unavailable/, "…with the reason there is no cached path");
   // …but bounded: this path is only reached because the report exceeded the cache threshold, and with
@@ -651,11 +709,11 @@ const runs = subagentRuns(managed);
   await drain();
   assert.equal(victimRuns.currentEpoch, epochBefore, "fixture: the session itself did not change");
   assert.equal(
-    rowOf("tc-after-restore")?.status,
+    rowOf("survives a restore")?.status,
     "exited",
     "a transcript re-hydration is not a session change: the completion is recorded"
   );
-  assert.equal(rowOf("tc-after-restore")?.pendingPickup, true, "and is owed to the model as usual");
+  assert.equal(rowOf("survives a restore")?.pendingPickup, true, "and is owed to the model as usual");
   await victimWork.markDelivered(await victimWork.pending());
 
   // (d) the switch itself (epoch bump) still drops everything: the row is gone, the seat is gone and
@@ -673,8 +731,10 @@ const runs = subagentRuns(managed);
   });
   /** Every `session:jobs` frame from here on; the first is the retained replay of the current value. */
   const frames = [];
-  manager.of(victim.id).on("session:jobs", (event) => frames.push(event.payload.jobs.map((entry) => entry.jobId)));
-  assert.ok(frames[0].includes("tc-switched-away"), "fixture: the retained snapshot replays the live row");
+  manager
+    .of(victim.id)
+    .on("session:jobs", (event) => frames.push(event.payload.jobs.map((entry) => `${entry.kind}:${entry.label}`)));
+  assert.ok(frames[0].includes("task:left behind"), "fixture: the retained snapshot replays the live row");
 
   // A republished IDENTICAL snapshot is not news. Sources report on restore / evict / clear, so an
   // unchanged list used to reach every subscriber (each remote SSE client, ACP) as a byte-identical
@@ -747,8 +807,8 @@ const runs = subagentRuns(managed);
 // publication to learn it from, and it used to label every task `job`.
 {
   const before = wakes;
-  runs.beginBackground({ toolCallId: "tc-cause", label: "cause" });
-  runs.settleBackground("tc-cause", { status: "exited", body: "done" });
+  const causeRun = runs.beginBackground({ toolCallId: "tc-cause", label: "cause" });
+  runs.settleBackground(causeRun.instanceId, { status: "exited", body: "done" });
   await flush();
   assert.equal(wakes, before + 1, "the task completion woke the session");
   assert.equal(managed.takePendingWakeCause(), "task", "and the wake says which kind pulled it back");
@@ -757,8 +817,8 @@ const runs = subagentRuns(managed);
   // The same question through the pump's exit, with no change publication involved.
   const beforePump = wakes;
   chat.pumpDepth = 1;
-  runs.beginBackground({ toolCallId: "tc-cause-pump", label: "cause pump" });
-  runs.settleBackground("tc-cause-pump", { status: "exited", body: "done" });
+  const causePumpRun = runs.beginBackground({ toolCallId: "tc-cause-pump", label: "cause pump" });
+  runs.settleBackground(causePumpRun.instanceId, { status: "exited", body: "done" });
   await flush();
   assert.equal(wakes, beforePump, "a live pump is not woken — its next model call delivers");
   chat.pumpDepth = 0;
@@ -894,15 +954,26 @@ const runs = subagentRuns(managed);
       toolCallId: "tc_test",
       body: "boom",
     }),
-    completion({ id: "tc-2", toolCallId: "tc-2", label: "explore", status: "killed", body: "stopped" }),
+    completion({
+      id: "tc-2#1",
+      toolCallId: "tc-2",
+      label: "explore",
+      status: "killed",
+      body: "stopped",
+    }),
   ]);
   assert.match(mixed, /Job job_1 finished with status failed \(exit code 1\)\./);
-  assert.match(mixed, /Task tc-2 finished with status killed\./, "a cancel reads as killed, not as a clean finish");
-  assert.match(mixed, /jobs="job_1,tc-2"/, "one announced-id list covers both kinds");
+  assert.match(
+    mixed,
+    /Task tc-2#1 finished with status killed\./,
+    "the heading uses the unique invocation token, and a cancel reads as killed"
+  );
+  assert.match(mixed, /Tool call: tc-2/, "the model still sees the provider tool call id it issued");
+  assert.match(mixed, /jobs="job_1,tc-2#1"/, "one announced-id list covers both kinds and is invocation-unique");
   assert.equal(
     mixed.match(/Tool call:/g)?.length,
-    1,
-    "only the command needs the extra line — a task's id IS its call id"
+    2,
+    "both units name their model-facing call — a task invocation token differs from its reused toolCallId"
   );
 
   // The renderer never cuts a body. 6000 chars is BELOW the tool-cache threshold, so the body has no
@@ -1061,6 +1132,115 @@ const runs = subagentRuns(managed);
 }
 
 // ============================================================================
+// 12c. A part-write failure after a successful settle still leaves a repairable settled display
+// ============================================================================
+{
+  const owner = await manager.createManagedAgent({ name: "background-task-display-repair", model: "test-model" });
+  owner.ensureSessionData();
+  const ownerChat = owner.initChat(manager);
+  assert.equal(typeof ownerChat.admitRun, "function", "the pump stub shadows the real admission");
+  ownerChat.admitRun = async () => {};
+  const channel = owner.getUI();
+  const result = (output) => ({
+    subagentId: "sub_display",
+    output,
+    truncated: false,
+    iterations: 2,
+    maxIterations: 20,
+    durationMs: 10,
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedInputTokens: 1 },
+    reachedLimit: false,
+    incomplete: false,
+    aborted: false,
+  });
+  const seedCall = (toolCallId, prompt) => {
+    ownerChat.setMessages([
+      { id: `u-${toolCallId}`, role: "user", parts: [{ type: "text", content: prompt }] },
+      {
+        id: `a-${toolCallId}`,
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-call",
+            id: toolCallId,
+            name: "task",
+            state: "complete",
+            arguments: JSON.stringify({ prompt, run_in_background: true }),
+            output: runningTaskOutput(),
+            display: { summary: "running" },
+          },
+        ],
+      },
+    ]);
+  };
+  const partOf = (toolCallId) =>
+    channel
+      .getMessages()
+      .flatMap((message) => message.parts)
+      .find((part) => part.type === "tool-call" && part.id === toolCallId);
+
+  // (a) addToolResult itself throws: the ledger must still store the display payload.
+  const originalAdd = channel.addToolResult;
+  const originalAttach = channel.attachToolDisplay;
+  try {
+    const id = "tc-write-throw";
+    seedCall(id, "write failure");
+    channel.addToolResult = () => {
+      throw new Error("transcript write failed");
+    };
+    startBackgroundTask({
+      managed: owner,
+      coreEnv: owner.getCoreEnv(),
+      toolCallId: id,
+      label: "write failure",
+      input: { prompt: "write failure" },
+      spawn: async () => result("settled after write failure"),
+    });
+    await drain();
+    const row = subagentRuns(owner)
+      .settledBackground()
+      .find((entry) => entry.toolCallId === id);
+    assert.ok(row, "the ledger row settled even though the part write threw");
+    assert.ok(row.display !== undefined, "and the ledger kept a display payload despite the write throw");
+    assert.equal(partOf(id)?.output?.status, "running", "the part itself is still on its running handle");
+    channel.addToolResult = originalAdd;
+    reconcileSettledTaskParts(owner);
+    assert.equal(partOf(id)?.output?.status, "completed", "reconcile writes the settled output");
+    assert.notEqual(partOf(id)?.display?.summary, "running", "and replaces the running display");
+
+    // (b) attachToolDisplay throws after addToolResult succeeded: output is settled, display is
+    // still `running`; reconcile must still repair the stale display.
+    const id2 = "tc-display-throw";
+    seedCall(id2, "display failure");
+    channel.attachToolDisplay = () => {
+      throw new Error("display write failed");
+    };
+    startBackgroundTask({
+      managed: owner,
+      coreEnv: owner.getCoreEnv(),
+      toolCallId: id2,
+      label: "display failure",
+      input: { prompt: "display failure" },
+      spawn: async () => result("settled after display failure"),
+    });
+    await drain();
+    assert.equal(partOf(id2)?.output?.status, "completed", "the output write landed");
+    assert.equal(partOf(id2)?.display?.summary, "running", "while the stale running display remains");
+    channel.attachToolDisplay = originalAttach;
+    reconcileSettledTaskParts(owner);
+    assert.notEqual(
+      partOf(id2)?.display?.summary,
+      "running",
+      "reconcile repairs a settled output whose display is still running"
+    );
+  } finally {
+    channel.addToolResult = originalAdd;
+    channel.attachToolDisplay = originalAttach;
+  }
+  manager.destroyAgent(owner.id);
+}
+
+// ============================================================================
 // 12b. A SETTLED background task is not re-recorded as "cancelled by the session end"
 // ============================================================================
 //
@@ -1123,6 +1303,8 @@ const runs = subagentRuns(managed);
   channel.addToolResult(toolCallId, runningTaskOutput());
   const settled = owner.getSettledBackgroundTasks(sessionId);
   assert.equal(settled.size, 1, "the ledger still holds the settled row for this session");
+  assert.equal(settled.get(toolCallId)?.length, 1, "settlements are listed per toolCallId");
+  assert.equal(settled.get(toolCallId)?.[0]?.partOccurrence, 0, "with the part occurrence captured at start");
 
   const partOf = (messages) =>
     messages.flatMap((message) => message.parts).find((part) => part.type === "tool-call" && part.id === toolCallId);
@@ -1158,7 +1340,7 @@ const runs = subagentRuns(managed);
   // payload by default (the shared cancel marker has no display), which is right for every other
   // tool — but this pass writes a REAL output, so the row must not keep describing the running
   // handle it just replaced (`display.summary` wins over the host's own formatter).
-  const settledDisplay = settled.get(toolCallId)?.display;
+  const settledDisplay = settled.get(toolCallId)?.[0]?.display;
   assert.ok(settledDisplay, "the ledger row carries the display rendered for the settled output");
   assert.deepEqual(
     partOf(repaired)?.display,
@@ -1185,6 +1367,308 @@ const runs = subagentRuns(managed);
     "the repair pass replaces the marker with the settled result"
   );
 
+  manager.destroyAgent(owner.id);
+}
+
+// ============================================================================
+// 12c. Same toolCallId twice in a restored transcript: match by partOccurrence
+// ============================================================================
+{
+  const owner = await manager.createManagedAgent({ name: "background-restore-duplicate", model: "test-model" });
+  owner.ensureSessionData();
+  const sessionId = owner.getSessionData()?.id;
+  assert.ok(sessionId);
+  const chat = owner.initChat(manager);
+  chat.admitRun = async () => {};
+  const channel = owner.getUI();
+  const toolCallId = "call_restore_dup";
+  const callMessage = (id, label) => ({
+    id,
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-call",
+        id: toolCallId,
+        name: "task",
+        state: "complete",
+        arguments: JSON.stringify({ prompt: label, run_in_background: true }),
+        output: runningTaskOutput(),
+      },
+    ],
+  });
+  chat.setMessages([
+    { id: "u-dup-1", role: "user", parts: [{ type: "text", content: "first" }] },
+    callMessage("a-dup-1", "first"),
+    { id: "u-dup-2", role: "user", parts: [{ type: "text", content: "second" }] },
+    callMessage("a-dup-2", "second"),
+  ]);
+
+  const runs = subagentRuns(owner);
+  const second = runs.beginBackground({ toolCallId, label: "second", partOccurrence: 1, runId: "r-dup" });
+  const settledOutput = {
+    ...runningTaskOutput("sub_dup_second"),
+    status: "completed",
+    summary: "second settled",
+    runInBackground: true,
+  };
+  runs.settleBackground(
+    second.instanceId,
+    { status: "exited", body: "second settled", output: settledOutput, display: { summary: "second display" } },
+    second.epoch
+  );
+
+  const settled = owner.getSettledBackgroundTasks(sessionId);
+  assert.equal(settled.get(toolCallId)?.length, 1, "only the settled invocation is returned");
+  assert.equal(settled.get(toolCallId)?.[0]?.partOccurrence, 1, "with its occurrence");
+
+  const repaired = cancelInterruptedBackgroundTasks(channel.getMessages(), SESSION_END_CANCELLED_MESSAGE, settled);
+  const calls = repaired
+    .flatMap((message) => message.parts)
+    .filter((part) => part.type === "tool-call" && part.id === toolCallId);
+  assert.equal(calls.length, 2, "both same-id parts remain");
+  assert.equal(calls[0]?.output?.aborted, true, "the unsettled older invocation gets the session-end marker");
+  assert.match(calls[0]?.output?.summary ?? "", /session ended/);
+  assert.equal(calls[1]?.output?.summary, "second settled", "the settled invocation replays its own result");
+  assert.notEqual(calls[1]?.output?.aborted, true);
+  assert.equal(calls[1]?.display?.summary, "second display", "and its own display payload");
+  manager.destroyAgent(owner.id);
+}
+
+// ============================================================================
+// 12d. A background settle during streaming text must not swallow the text
+// ============================================================================
+//
+// The older-duplicate write patch must not go through `AgentUIChannel.setMessages`: that refreshes
+// the run-boundary `historicalMessageIds`, and every remaining TEXT delta of the still-streaming
+// assistant message is then dropped as "stale".
+{
+  const owner = await manager.createManagedAgent({ name: "background-stream-patch", model: "test-model" });
+  const chat = owner.initChat(manager);
+  chat.admitRun = async () => {};
+  const channel = owner.getUI();
+  const toolCallId = "call_stream";
+  const assistantTool = (id, label) => ({
+    id,
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-call",
+        id: toolCallId,
+        name: "task",
+        state: "complete",
+        arguments: JSON.stringify({ prompt: label, run_in_background: true }),
+        output: runningTaskOutput(),
+      },
+    ],
+  });
+  chat.setMessages([
+    { id: "u-s1", role: "user", parts: [{ type: "text", content: "old" }] },
+    assistantTool("a-s-old", "old"),
+  ]);
+
+  let finishSpawn;
+  const spawnDone = new Promise((resolve) => {
+    finishSpawn = resolve;
+  });
+  startBackgroundTask({
+    managed: owner,
+    coreEnv: owner.getCoreEnv(),
+    toolCallId,
+    label: "older invocation",
+    input: { prompt: "old" },
+    serialSubagentId: "sub_stream_old",
+    spawn: () => spawnDone,
+  });
+
+  // A later turn reuses the provider id before the old invocation settles.
+  chat.setMessages([
+    ...chat.getMessages(),
+    { id: "u-s2", role: "user", parts: [{ type: "text", content: "new" }] },
+    assistantTool("a-s-new", "new"),
+  ]);
+
+  let releaseStream;
+  const streamGate = new Promise((resolve) => {
+    releaseStream = resolve;
+  });
+  const run = channel.consumeRun({
+    stream: (async function* () {
+      yield { type: EventType.RUN_STARTED, threadId: "thread-stream", runId: "run-stream", timestamp: Date.now() };
+      yield {
+        type: EventType.TEXT_MESSAGE_START,
+        messageId: "live-assistant",
+        role: "assistant",
+        threadId: "thread-stream",
+        runId: "run-stream",
+      };
+      yield {
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: "live-assistant",
+        delta: "before ",
+        threadId: "thread-stream",
+        runId: "run-stream",
+      };
+      await streamGate;
+      yield {
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: "live-assistant",
+        delta: "after",
+        threadId: "thread-stream",
+        runId: "run-stream",
+      };
+      yield {
+        type: EventType.RUN_FINISHED,
+        threadId: "thread-stream",
+        runId: "run-stream",
+        timestamp: Date.now(),
+        finishReason: "stop",
+      };
+    })(),
+  });
+  await sleep(10);
+  finishSpawn({
+    subagentId: "sub_stream_old",
+    output: "old result",
+    truncated: false,
+    iterations: 1,
+    maxIterations: 20,
+    durationMs: 1,
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedInputTokens: 1 },
+    reachedLimit: false,
+    incomplete: false,
+    aborted: false,
+  });
+  await drain();
+  releaseStream();
+  await run;
+
+  const liveText = channel
+    .getMessages()
+    .find((message) => message.id === "live-assistant")
+    ?.parts?.filter((part) => part.type === "text")
+    .map((part) => part.content ?? "")
+    .join("");
+  assert.equal(liveText, "before after", "the text streamed after the older-duplicate patch is not dropped");
+  const calls = channel
+    .getMessages()
+    .flatMap((message) => message.parts)
+    .filter((part) => part.type === "tool-call" && part.id === toolCallId);
+  assert.equal(calls[0]?.output?.summary, "old result", "the old invocation's own part gets its result");
+  assert.equal(calls[1]?.output?.status, "running", "the newer invocation's part is untouched");
+  manager.destroyAgent(owner.id);
+}
+
+// ============================================================================
+// 12e. Part-write failure still settles the ledger and never rejects unhandled
+// ============================================================================
+{
+  const owner = await manager.createManagedAgent({ name: "background-write-throws", model: "test-model" });
+  const chat = owner.initChat(manager);
+  chat.admitRun = async () => {};
+  const channel = owner.getUI();
+  const toolCallId = "call_write_throws";
+  chat.setMessages([
+    { id: "u-w1", role: "user", parts: [{ type: "text", content: "go" }] },
+    {
+      id: "a-w1",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-call",
+          id: toolCallId,
+          name: "task",
+          state: "complete",
+          arguments: JSON.stringify({ prompt: "go", run_in_background: true }),
+          output: runningTaskOutput(),
+        },
+      ],
+    },
+  ]);
+  const originalAdd = channel.addToolResult;
+  channel.addToolResult = () => {
+    throw new Error("channel write exploded");
+  };
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const work = owner.getBackgroundWork();
+    startBackgroundTask({
+      managed: owner,
+      coreEnv: owner.getCoreEnv(),
+      toolCallId,
+      label: "write throws",
+      input: { prompt: "go" },
+      serialSubagentId: "sub_throw",
+      spawn: async () => ({
+        subagentId: "sub_throw",
+        output: "excellent result",
+        truncated: false,
+        iterations: 1,
+        maxIterations: 20,
+        durationMs: 1,
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedInputTokens: 1 },
+        reachedLimit: false,
+        incomplete: false,
+        aborted: false,
+      }),
+    });
+    await drain();
+    const rows = work.list().filter((entry) => entry.kind === "task" && entry.label === "write throws");
+    assert.equal(rows.length, 1);
+    assert.notEqual(rows[0]?.status, "running", "the ledger row settles even when the part write throws");
+    assert.equal(rows[0]?.status, "exited");
+    const pending = (await work.pending()).filter((entry) => entry.label === "write throws");
+    assert.equal(pending.length, 1, "and the completion is still owed");
+    assert.match(pending[0].body, /excellent result/);
+    await work.markDelivered(pending);
+
+    // A registration failure whose failed-row settle ALSO hits the throwing channel must still
+    // throw the original registration error (never the channel's error).
+    const runs = subagentRuns(owner);
+    const originalDetach = runs.prefork.detachSeat;
+    const originalStart = runs.prefork.start;
+    runs.prefork.detachSeat = () => null;
+    runs.prefork.start = () => false;
+    try {
+      assert.throws(
+        () =>
+          startBackgroundTask({
+            managed: owner,
+            coreEnv: owner.getCoreEnv(),
+            toolCallId: "call_registration_fails",
+            label: "registration fails",
+            input: { prompt: "x" },
+            serialSubagentId: "sub_reg_fail",
+            spawn: async () => ({
+              subagentId: "sub_reg_fail",
+              output: "never",
+              truncated: false,
+              iterations: 0,
+              maxIterations: 20,
+              durationMs: 0,
+              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, billedInputTokens: 0 },
+              reachedLimit: false,
+              incomplete: false,
+              aborted: false,
+            }),
+          }),
+        /could not be registered/,
+        "the original registration error is preserved"
+      );
+      await drain();
+      const failed = work.list().find((entry) => entry.label === "registration fails");
+      assert.equal(failed?.status, "failed", "the row opened before registration failure is settled");
+    } finally {
+      runs.prefork.detachSeat = originalDetach;
+      runs.prefork.start = originalStart;
+    }
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    channel.addToolResult = originalAdd;
+  }
+  await drain();
+  assert.deepEqual(unhandled, [], "no unhandled rejection escapes finalization");
   manager.destroyAgent(owner.id);
 }
 
@@ -1406,8 +1890,12 @@ const runs = subagentRuns(managed);
   parentRuns.prefork.start(
     "tc-cascade",
     () => {},
-    () => new Promise(() => {})
+    (seat) => {
+      seat.recordSpawn(child.id);
+      return new Promise(() => {});
+    }
   );
+  await sleep(0);
   parentRuns.prefork.detach("tc-cascade");
 
   parent.abort("user");
@@ -1418,6 +1906,56 @@ const runs = subagentRuns(managed);
   parent.abort("user");
   assert.equal(child.getStatus(), "aborted", "a foreground child is still stopped by the same call");
 
+  manager.destroyAgent(parent.id);
+}
+
+// --- reused task call id: the cascade protects the background child, aborts the foreground one ---
+{
+  const parent = await manager.createManagedAgent({ name: "bg-reuse-parent", model: "test-model" });
+  const oldChild = await manager.createManagedAgent(
+    { name: "bg-reuse-old", model: "test-model" },
+    parent.id,
+    "sub-old"
+  );
+  const newChild = await manager.createManagedAgent(
+    { name: "bg-reuse-new", model: "test-model" },
+    parent.id,
+    "sub-new"
+  );
+  oldChild.parentTaskId = "call_0";
+  newChild.parentTaskId = "call_0";
+  oldChild.setStatus("running");
+  newChild.setStatus("running");
+  const parentRuns = subagentRuns(parent);
+  parentRuns.prefork.start(
+    "call_0",
+    () => {},
+    (seat) => {
+      seat.recordSpawn(oldChild.id);
+      return new Promise(() => {});
+    },
+    undefined,
+    undefined,
+    "call_0:old"
+  );
+  await sleep(0);
+  parentRuns.prefork.detach("call_0");
+  parentRuns.prefork.start(
+    "call_0",
+    () => {},
+    (seat) => {
+      seat.recordSpawn(newChild.id);
+      return new Promise(() => {});
+    },
+    undefined,
+    undefined,
+    "call_0:new"
+  );
+  await sleep(5);
+
+  parent.abort("user");
+  assert.equal(oldChild.getStatus(), "running", "the old detached background child survives Esc");
+  assert.equal(newChild.getStatus(), "aborted", "the new foreground child reusing the same call id is aborted");
   manager.destroyAgent(parent.id);
 }
 
@@ -1482,6 +2020,218 @@ const runs = subagentRuns(managed);
   assert.deepEqual(started, ["tc-bg-slot", "tc-fg-slot"], "the freed slot admits the foreground task");
   assert.deepEqual(runs.prefork.queuedToolCallIds(), [], "nothing is left waiting");
   assert.equal(runs.prefork.activeCount, 0, "both runs released their slot");
+}
+
+// ============================================================================
+// 15b. Unowned ledger rows are claimed once the session id appears; a repeated
+//      execute of one invocation is idempotent
+// ============================================================================
+{
+  let ownerSessionId;
+  const runs = new SubagentRuns(
+    () => 1,
+    () => ownerSessionId
+  );
+  const unowned = runs.beginBackground({ toolCallId: "tc-unowned", label: "unowned" });
+  assert.equal(unowned.ownerSessionId, undefined, "created before any session id existed");
+  ownerSessionId = "ses-late";
+  assert.equal(runs.backgroundRows().length, 1, "the row is visible once the owner is known");
+  assert.equal(runs.backgroundRows()[0]?.ownerSessionId, "ses-late", "and claimed by that session");
+  ownerSessionId = "ses-other";
+  assert.equal(runs.backgroundRows().length, 0, "a different session cannot see the claimed row");
+  ownerSessionId = "ses-late";
+  assert.equal(runs.backgroundRows().length, 1, "the original owner still sees it");
+}
+{
+  const owner = await manager.createManagedAgent({ name: "background-idempotent-start", model: "test-model" });
+  const chat = owner.initChat(manager);
+  chat.admitRun = async () => {};
+  const toolCallId = "call_idem";
+  chat.setMessages([
+    { id: "u-idem", role: "user", parts: [{ type: "text", content: "go" }] },
+    {
+      id: "a-idem",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-call",
+          id: toolCallId,
+          name: "task",
+          state: "complete",
+          arguments: JSON.stringify({ prompt: "go", run_in_background: true }),
+          output: runningTaskOutput(),
+        },
+      ],
+    },
+  ]);
+  let spawnCalls = 0;
+  let finishSpawn;
+  const done = new Promise((resolve) => {
+    finishSpawn = resolve;
+  });
+  const input = {
+    managed: owner,
+    coreEnv: owner.getCoreEnv(),
+    toolCallId,
+    label: "idempotent",
+    input: { prompt: "go" },
+    serialSubagentId: "sub_idem",
+    spawn: () => {
+      spawnCalls += 1;
+      return done;
+    },
+  };
+  const firstId = startBackgroundTask(input);
+  const secondId = startBackgroundTask(input);
+  assert.equal(firstId, "sub_idem");
+  assert.equal(secondId, "sub_idem", "a repeated execute returns the same running handle");
+  const work = owner.getBackgroundWork();
+  assert.equal(
+    work.list().filter((entry) => entry.kind === "task" && entry.label === "idempotent").length,
+    1,
+    "a repeated execute opens only one ledger row"
+  );
+  await drain();
+  assert.equal(spawnCalls, 1, "and runs the child only once");
+  finishSpawn({
+    subagentId: "sub_idem",
+    output: "done",
+    truncated: false,
+    iterations: 1,
+    maxIterations: 20,
+    durationMs: 1,
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedInputTokens: 1 },
+    reachedLimit: false,
+    incomplete: false,
+    aborted: false,
+  });
+  await drain();
+  await work.markDelivered(await work.pending());
+  manager.destroyAgent(owner.id);
+}
+
+// ============================================================================
+// 16. A reused toolCallId: both background invocations settle their own part + completion
+// ============================================================================
+{
+  const owner = await manager.createManagedAgent({ name: "background-task-reuse", model: "test-model" });
+  const chat = owner.initChat(manager);
+  assert.equal(typeof chat.admitRun, "function", "the pump stub shadows the real admission");
+  chat.admitRun = async () => {};
+  const channel = owner.getUI();
+  const toolCallId = "call_reuse";
+  const assistantMsg = (id, label) => ({
+    id,
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-call",
+        id: toolCallId,
+        name: "task",
+        state: "complete",
+        arguments: JSON.stringify({ prompt: label, run_in_background: true }),
+        output: runningTaskOutput(),
+      },
+    ],
+  });
+  chat.setMessages([
+    { id: "u-r1", role: "user", parts: [{ type: "text", content: "first" }] },
+    assistantMsg("a-r1", "first"),
+  ]);
+
+  const result = (subagentId, output) => ({
+    subagentId,
+    output,
+    truncated: false,
+    iterations: 1,
+    maxIterations: 20,
+    durationMs: 1,
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedInputTokens: 1 },
+    reachedLimit: false,
+    incomplete: false,
+    aborted: false,
+  });
+  let finishFirst;
+  let finishSecond;
+  const firstDone = new Promise((resolve) => (finishFirst = resolve));
+  const secondDone = new Promise((resolve) => (finishSecond = resolve));
+
+  startBackgroundTask({
+    managed: owner,
+    coreEnv: owner.getCoreEnv(),
+    toolCallId,
+    label: "first invocation",
+    input: { prompt: "first invocation" },
+    spawn: () => firstDone,
+  });
+
+  // The provider reuses call_reuse in a later turn while the first run is still in flight.
+  chat.setMessages([
+    ...chat.getMessages(),
+    { id: "u-r2", role: "user", parts: [{ type: "text", content: "second" }] },
+    assistantMsg("a-r2", "second"),
+  ]);
+  startBackgroundTask({
+    managed: owner,
+    coreEnv: owner.getCoreEnv(),
+    toolCallId,
+    label: "second invocation",
+    input: { prompt: "second invocation" },
+    spawn: () => secondDone,
+  });
+
+  const work = owner.getBackgroundWork();
+  const rows = () => work.list().filter((entry) => entry.kind === "task");
+  assert.equal(rows().length, 2, "both invocations coexist as distinct ledger rows");
+  assert.equal(new Set(rows().map((entry) => entry.jobId)).size, 2, "row ids are invocation-unique");
+
+  finishFirst(result("sub_r1", "first result"));
+  await drain();
+  const firstPending = await work.pending();
+  assert.equal(firstPending.length, 1, "the first settled invocation produces a completion");
+  assert.equal(firstPending[0].toolCallId, toolCallId, "the completion names the model-facing call id");
+  assert.notEqual(firstPending[0].id, toolCallId, "while its dedupe id is the invocation token");
+  assert.match(formatNotifications(firstPending), /Tool call: call_reuse/);
+
+  const parts = () =>
+    channel
+      .getMessages()
+      .flatMap((message) => message.parts)
+      .filter((part) => part.type === "tool-call" && part.id === toolCallId);
+  assert.equal(parts()[0]?.output?.summary, "first result", "the older part gets the first result");
+  assert.equal(parts()[1]?.output?.status, "running", "the newer invocation's part is not clobbered");
+
+  await work.markDelivered(firstPending);
+  assert.equal(rows().find((row) => row.jobId === firstPending[0].id)?.pendingPickup, false);
+
+  finishSecond(result("sub_r2", "second result"));
+  await drain();
+  const secondPending = await work.pending();
+  assert.equal(secondPending.length, 1, "the second invocation's completion is NOT swallowed by the first");
+  assert.notEqual(secondPending[0].id, firstPending[0].id, "distinct invocation tokens");
+  assert.equal(parts()[1]?.output?.summary, "second result", "the newer part gets the second result");
+  assert.equal(parts()[0]?.output?.summary, "first result", "the older part keeps its own result");
+  await work.markDelivered(secondPending);
+
+  manager.destroyAgent(owner.id);
+}
+
+// ============================================================================
+// 17. Teardown releases the UI channel and invalidates every epoch (even post-destroy captures)
+// ============================================================================
+{
+  const doomed = await manager.createManagedAgent({ name: "background-task-destroy", model: "test-model" });
+  doomed.initChat(manager);
+  const channel = doomed.getUI();
+  assert.ok(channel, "the agent has a UI channel before destroy");
+  const beforeDestroy = doomed.captureEpoch();
+  assert.equal(beforeDestroy.isCurrent(), true, "fixture: live epoch is current");
+  manager.destroyAgent(doomed.id);
+  assert.equal(doomed.getUI(), undefined, "teardown detaches/clears the UI channel binding");
+  assert.equal(beforeDestroy.isCurrent(), false, "a pre-destroy epoch is stale after destroy");
+  const afterDestroy = doomed.captureEpoch();
+  assert.equal(afterDestroy.isCurrent(), false, "an epoch captured AFTER destroy is never current");
+  assert.equal(doomed.captureEpoch().isCurrent(), false, "…and stays non-current on repeat captures");
 }
 
 // ============================================================================

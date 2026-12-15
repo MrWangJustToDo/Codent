@@ -15,7 +15,7 @@
  */
 
 import { DefaultExtensionUI } from "./default-extension-ui.js";
-import { detachRegistration } from "./registration-ledger.js";
+import { releaseTrackedRegistration, trackRegistration } from "./registration-ledger.js";
 
 import type { PendingExtensionNotice } from "./default-extension-ui.js";
 import type { ExtensionRegistrations, ExtensionRenderPayload, ExtensionUI, ExtensionUiContext } from "./types.js";
@@ -176,16 +176,17 @@ export function createExtensionUiBridge(options: ExtensionUiBridgeOptions): Exte
         };
         const unsub = ui.subscribe(type, contained);
         const list = registrations?.unsubObservers;
-        list?.push(unsub);
+        trackRegistration(list, unsub);
         // Lease-checked like every other disposer the context hands out: a revoked context must not
         // keep acting on the runner (the closure only removes its own subscription, so this is about
         // refusing the action, not about protecting a newer registration).
         return () => {
           if (isLive && !isLive()) return;
-          unsub();
-          // A self-retired subscription is no longer an artifact; same rule as
-          // `createObserverSurface`.
-          detachRegistration(list, unsub);
+          // Same shared ledger rule as `createObserverSurface`: release first, then retire the
+          // entry; a self-retired subscription is no longer an artifact.
+          releaseTrackedRegistration(list, unsub, () => {
+            unsub();
+          });
         };
       },
       render: (surface, key, payload) => {

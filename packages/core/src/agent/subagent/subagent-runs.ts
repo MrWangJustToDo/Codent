@@ -35,6 +35,7 @@ import { TaskRunState } from "./task-run-state.js";
 
 import type { PreforkDiscard, PreforkDiscardCause } from "./task-prefork.js";
 import type { TaskRunPhase, TaskRunTerminalPhase } from "./task-run-state.js";
+import type { Epoch } from "../../runtime-types/epoch.js";
 import type { SessionJobStatus } from "../../runtime-types/session-payloads.js";
 import type { BackgroundWorkChangeSink, BackgroundWorkTerminalStatus } from "../jobs/background-work.js";
 import type { ToolDisplayPayload } from "../tools/presentation/types.js";
@@ -58,10 +59,22 @@ const MAX_SETTLED_BACKGROUND_ROWS = 50;
  */
 export interface BackgroundTaskRun {
   toolCallId: string;
+  /**
+   * Identity of THIS invocation — also the background ledger map key.
+   *
+   * A provider tool-call id is request-scoped and reused (`call_0` across turns), so the ledger,
+   * completion queue, delivery flags and dedupe all key by this unique token while keeping
+   * {@link toolCallId} as the model-facing call binding.
+   */
+  instanceId: string;
   /** Human label (the spawn description, else the prompt's first line). */
   label: string;
   /** The session that started it — snapshotted, like a command job's owner. */
   ownerSessionId?: string;
+  /** Parent run that issued the call (dedupe identity for a repeated execute of one invocation). */
+  runId?: string | null;
+  /** Child subagent id returned to the model in the running handle, once known. */
+  subagentId?: string;
   /** The registry epoch this run belongs to (see the header). */
   epoch: number;
   startedAt: number;
@@ -81,6 +94,13 @@ export interface BackgroundTaskRun {
   display?: ToolDisplayPayload;
   /** Whether the completion has been handed to the message window. */
   delivered: boolean;
+  /**
+   * 0-based occurrence of this invocation's `toolCallId` among tool-call parts at start time.
+   *
+   * Provider ids are reused across turns, so a later invocation can share the same id; this index
+   * lets the write-back and repair target the OLD invocation's part instead of the newest one.
+   */
+  partOccurrence?: number;
 }
 
 /** What a settle records: the shared row fields plus the part payload it wrote. */
@@ -98,12 +118,31 @@ export interface BackgroundTaskSettlement {
   display?: ToolDisplayPayload;
 }
 
+/** What a phase transition may assert to prove it still owns the current task. */
+export interface TaskPhaseOwnership {
+  /** The exact state returned by {@link SubagentRuns.begin} for this child. */
+  state?: TaskRunState;
+  /** The child subagent id that opened the task. */
+  ownerId?: string;
+  /** Captured session epoch; a stale epoch may not advance any task. */
+  epoch?: Epoch;
+}
+
 export class SubagentRuns {
   /** The per-parent seat scheduler (concurrency window + eager runs). */
   readonly prefork: TaskPreforkCoordinator;
   private readonly phases = new Map<string, TaskRunState>();
-  /** Background rows, keyed by the `task` tool call id. */
+  /**
+   * Background rows, keyed by their unique invocation/run id ({@link BackgroundTaskRun.instanceId}).
+   *
+   * Provider tool-call ids are request-scoped and reused (`call_0` across turns), so keying this
+   * map by toolCallId overwrote a still-running background invocation when a new call reused the
+   * id — dropping its settle, notification and part write-back. Several historical rows for one
+   * toolCallId therefore coexist here; every lookup by toolCallId is only a convenience over the
+   * unique instance id.
+   */
   private readonly background = new Map<string, BackgroundTaskRun>();
+  private backgroundSeq = 0;
   /** Bumped by {@link reset}: a settle from an older epoch is ignored. */
   private epoch = 0;
   private changeSink: BackgroundWorkChangeSink | null = null;
@@ -125,11 +164,21 @@ export class SubagentRuns {
     return this.epoch;
   }
 
-  /** Register (or fetch) the state machine for a task call in the `running` phase. */
-  begin(toolCallId: string): TaskRunState {
+  /**
+   * Register (or fetch) the state machine for a task call in the `running` phase.
+   *
+   * A terminal state belongs to the previous invocation of a reused tool-call id; opening a new
+   * task replaces it (with a fresh state, so an old child cannot advance the new one). A live state
+   * for the same owner is idempotent (retries / wake re-entry); a different owner replaces it.
+   */
+  begin(toolCallId: string, ownerId?: string): TaskRunState {
     const existing = this.phases.get(toolCallId);
-    if (existing) return existing;
-    const state = new TaskRunState(toolCallId);
+    if (existing) {
+      const terminal = existing.phase !== "running";
+      const ownerChanged = ownerId !== undefined && existing.ownerId !== ownerId;
+      if (!terminal && !ownerChanged) return existing;
+    }
+    const state = new TaskRunState(toolCallId, ownerId);
     this.phases.set(toolCallId, state);
     return state;
   }
@@ -138,10 +187,28 @@ export class SubagentRuns {
     return this.phases.get(toolCallId);
   }
 
-  /** Move a task to a terminal phase; true only when THIS call performed the transition. */
-  enter(toolCallId: string, phase: TaskRunTerminalPhase): boolean {
+  /**
+   * Move a task to a terminal phase; true only when THIS call performed the transition.
+   *
+   * Ownership: when a state / owner / epoch is supplied the transition is refused for a stale child
+   * (a replaced state after tool-call-id reuse, or a state from a previous session epoch).
+   */
+  enter(toolCallId: string, phase: TaskRunTerminalPhase, ownership?: TaskPhaseOwnership): boolean {
     if (!toolCallId) return false;
-    return this.begin(toolCallId).enterPhase(phase);
+    if (ownership?.epoch && !ownership.epoch.isCurrent()) return false;
+    const existing = this.phases.get(toolCallId);
+    if (ownership?.state) {
+      if (existing !== ownership.state) return false;
+      if (ownership.ownerId !== undefined && existing.ownerId !== ownership.ownerId) return false;
+      return existing.enterPhase(phase);
+    }
+    if (ownership?.ownerId !== undefined && existing?.ownerId !== undefined && existing.ownerId !== ownership.ownerId) {
+      return false;
+    }
+    if (existing) return existing.enterPhase(phase);
+    const state = new TaskRunState(toolCallId, ownership?.ownerId);
+    this.phases.set(toolCallId, state);
+    return state.enterPhase(phase);
   }
 
   /** Current phase (default `running` for an unknown task). */
@@ -150,8 +217,14 @@ export class SubagentRuns {
     return this.phases.get(toolCallId)?.phase ?? "running";
   }
 
-  /** Drop one task's phase (its child was destroyed, so no row reads it any more). */
-  forget(toolCallId: string): void {
+  /**
+   * Drop one task's phase (its child was destroyed, so no row reads it any more).
+   *
+   * When `ownerId` is supplied (the destroying child's id), only THAT invocation's state is
+   * deleted: a newer task reusing the same provider toolCallId keeps its phase.
+   */
+  forget(toolCallId: string, ownerId?: string): void {
+    if (ownerId !== undefined && this.phases.get(toolCallId)?.ownerId !== ownerId) return;
     this.phases.delete(toolCallId);
   }
 
@@ -164,24 +237,91 @@ export class SubagentRuns {
     this.changeSink = sink;
   }
 
-  /** Open a background row for a `task` call being handed to the trunk. Idempotent per call id. */
-  beginBackground(input: { toolCallId: string; label: string }): BackgroundTaskRun {
-    const existing = this.background.get(input.toolCallId);
-    if (existing) return existing;
+  /**
+   * Open a background row for a `task` call being handed to the trunk.
+   *
+   * A reused tool-call id starts a NEW invocation alongside any older row still held (running or
+   * historical): nothing is deleted or overwritten, so an older invocation's late settle still
+   * writes its own row, part and notification. Both carry distinct {@link instanceId} tokens.
+   */
+  beginBackground(input: {
+    toolCallId: string;
+    label: string;
+    partOccurrence?: number;
+    runId?: string | null;
+  }): BackgroundTaskRun {
+    this.claimUnownedBackgroundRows();
     const ownerSessionId = this.getOwnerSessionId();
+    const instanceId = `${input.toolCallId}#${++this.backgroundSeq}`;
     const run: BackgroundTaskRun = {
       toolCallId: input.toolCallId,
+      instanceId,
       label: input.label,
       ...(ownerSessionId ? { ownerSessionId } : {}),
+      ...(input.runId !== undefined ? { runId: input.runId } : {}),
       epoch: this.epoch,
       startedAt: Date.now(),
       endedAt: null,
       status: "running",
       delivered: false,
+      ...(input.partOccurrence !== undefined && input.partOccurrence >= 0
+        ? { partOccurrence: input.partOccurrence }
+        : {}),
     };
-    this.background.set(input.toolCallId, run);
+    this.background.set(instanceId, run);
     this.notify([]);
     return run;
+  }
+
+  /**
+   * Find an existing invocation row for a repeated execute of the SAME background call.
+   *
+   * Identity is (toolCallId, partOccurrence, runId) within the current epoch; a new turn reusing a
+   * provider id has a different run id (or a later part occurrence), so real invocations coexist.
+   */
+  findBackgroundInvocation(
+    toolCallId: string,
+    partOccurrence: number | undefined,
+    runId: string | null
+  ): BackgroundTaskRun | undefined {
+    this.claimUnownedBackgroundRows();
+    const currentOwner = this.getOwnerSessionId();
+    for (const run of this.background.values()) {
+      if (run.epoch !== this.epoch) continue;
+      if (!isVisibleToSession(run.ownerSessionId, currentOwner)) continue;
+      if (run.toolCallId !== toolCallId) continue;
+      if ((run.partOccurrence === undefined ? undefined : run.partOccurrence) !== partOccurrence) continue;
+      if ((run.runId ?? null) !== runId) continue;
+      return run;
+    }
+    return undefined;
+  }
+
+  /** Record the child id named by the running handle (so a duplicate execute returns the same id). */
+  setBackgroundSubagentId(instanceId: string, subagentId: string): void {
+    const run = this.background.get(instanceId);
+    if (!run) return;
+    run.subagentId = subagentId;
+  }
+
+  /** One background row by its unique invocation token. */
+  backgroundRun(instanceId: string): BackgroundTaskRun | undefined {
+    return this.background.get(instanceId);
+  }
+
+  /** The latest invocation token for a background call (undefined when no row exists). */
+  backgroundInstanceId(toolCallId: string): string | undefined {
+    let latest: BackgroundTaskRun | undefined;
+    for (const run of this.background.values()) {
+      if (run.toolCallId === toolCallId) latest = run;
+    }
+    return latest?.instanceId;
+  }
+
+  /** Whether `instanceId` is still the live (running) row for `toolCallId` in the captured epoch. */
+  isBackgroundRunCurrent(toolCallId: string, instanceId: string, epoch: number): boolean {
+    const run = this.background.get(instanceId);
+    return run !== undefined && run.toolCallId === toolCallId && run.epoch === epoch && run.status === "running";
   }
 
   /**
@@ -192,8 +332,8 @@ export class SubagentRuns {
    * epoch is no longer in the map (see the header), so it cannot resurrect a row either — the
    * optional `epoch` makes that a check of the row itself rather than of the caller's memory.
    */
-  settleBackground(toolCallId: string, settlement: BackgroundTaskSettlement, epoch?: number): boolean {
-    const run = this.background.get(toolCallId);
+  settleBackground(instanceId: string, settlement: BackgroundTaskSettlement, epoch?: number): boolean {
+    const run = this.background.get(instanceId);
     if (!run || run.status !== "running") return false;
     if (epoch !== undefined && run.epoch !== epoch) return false;
     run.status = settlement.status;
@@ -202,12 +342,29 @@ export class SubagentRuns {
     run.output = settlement.output;
     if (settlement.display) run.display = settlement.display;
     this.evictDeliveredBackground();
-    this.notify([toolCallId]);
+    this.notify([instanceId]);
     return true;
+  }
+
+  /**
+   * Attach rows created before a session id existed to the first known owner.
+   *
+   * A background task can open its row during bootstrap before `SessionData.id` exists; leaving
+   * `ownerSessionId` undefined made `isVisibleToSession(undefined, id)` permanently false once the
+   * id appeared. Rows are claimed ONCE (strict owner isolation afterwards): a row owned by session A
+   * is never exposed to session B.
+   */
+  private claimUnownedBackgroundRows(): void {
+    const current = this.getOwnerSessionId();
+    if (!current) return;
+    for (const run of this.background.values()) {
+      if (run.ownerSessionId === undefined) run.ownerSessionId = current;
+    }
   }
 
   /** Rows for the shared jobs snapshot, owner-scoped. */
   backgroundRows(): BackgroundTaskRun[] {
+    this.claimUnownedBackgroundRows();
     const current = this.getOwnerSessionId();
     return [...this.background.values()].filter((run) => isVisibleToSession(run.ownerSessionId, current));
   }
@@ -230,18 +387,18 @@ export class SubagentRuns {
   /** Drop the oldest delivered rows once retention is exceeded (insertion order = start order). */
   private evictDeliveredBackground(): void {
     if (this.background.size <= MAX_SETTLED_BACKGROUND_ROWS) return;
-    for (const [toolCallId, run] of this.background) {
+    for (const [instanceId, run] of this.background) {
       if (this.background.size <= MAX_SETTLED_BACKGROUND_ROWS) break;
-      if (run.status !== "running" && run.delivered) this.background.delete(toolCallId);
+      if (run.status !== "running" && run.delivered) this.background.delete(instanceId);
     }
   }
 
-  /** Mark rows delivered (the trunk marks only after the notification was persisted). */
-  markBackgroundDelivered(toolCallIds: readonly string[]): void {
-    if (toolCallIds.length === 0) return;
+  /** Mark rows delivered by invocation token (the trunk marks only after the notification was persisted). */
+  markBackgroundDelivered(instanceIds: readonly string[]): void {
+    if (instanceIds.length === 0) return;
     let changed = false;
-    for (const toolCallId of toolCallIds) {
-      const run = this.background.get(toolCallId);
+    for (const instanceId of instanceIds) {
+      const run = this.background.get(instanceId);
       if (!run || run.delivered) continue;
       run.delivered = true;
       changed = true;
@@ -320,8 +477,8 @@ export function getTaskRunState(parentManaged: SubagentRegistryHost, toolCallId:
   return subagentRuns(parentManaged).state(toolCallId);
 }
 
-export function beginTaskRun(parentManaged: SubagentRegistryHost, toolCallId: string): TaskRunState {
-  const state = subagentRuns(parentManaged).begin(toolCallId);
+export function beginTaskRun(parentManaged: SubagentRegistryHost, toolCallId: string, ownerId?: string): TaskRunState {
+  const state = subagentRuns(parentManaged).begin(toolCallId, ownerId);
   // Assigned once: a re-entry (tool phase retry, background wake) must not move the attribution.
   // Optional: validators and hosts may drive the registry with a structural fake that has no run
   // identity. The row is still useful without attribution; do not fail the call for it.
@@ -344,19 +501,28 @@ export function readTaskRunSpawnId(
 export function enterTaskPhase(
   parentManaged: SubagentRegistryHost,
   toolCallId: string,
-  phase: TaskRunTerminalPhase
+  phase: TaskRunTerminalPhase,
+  ownership?: TaskPhaseOwnership
 ): boolean {
-  return subagentRuns(parentManaged).enter(toolCallId, phase);
+  return subagentRuns(parentManaged).enter(toolCallId, phase, ownership);
 }
 
 /** Move a task to the `summary` phase (the subagent is writing its own report). */
-export function enterTaskSummaryPhase(parentManaged: SubagentRegistryHost, toolCallId: string): boolean {
-  return enterTaskPhase(parentManaged, toolCallId, "summary");
+export function enterTaskSummaryPhase(
+  parentManaged: SubagentRegistryHost,
+  toolCallId: string,
+  ownership?: TaskPhaseOwnership
+): boolean {
+  return enterTaskPhase(parentManaged, toolCallId, "summary", ownership);
 }
 
 /** Move a task to the `limit` phase (budget cutoff; report comes from the fallback). */
-export function enterTaskLimitPhase(parentManaged: SubagentRegistryHost, toolCallId: string): boolean {
-  return enterTaskPhase(parentManaged, toolCallId, "limit");
+export function enterTaskLimitPhase(
+  parentManaged: SubagentRegistryHost,
+  toolCallId: string,
+  ownership?: TaskPhaseOwnership
+): boolean {
+  return enterTaskPhase(parentManaged, toolCallId, "limit", ownership);
 }
 
 export function readTaskRunPhase(parentManaged: SubagentRegistryHost, toolCallId: string | undefined): TaskRunPhase {
@@ -370,10 +536,10 @@ export function readTaskRunPhase(parentManaged: SubagentRegistryHost, toolCallId
  * same registry operation at two scopes; two exported names for it invited a caller to clear twice
  * per switch. Non-creating: an agent that never ran a task must not gain a registry just to clear it.
  */
-export function clearTaskRuns(parentManaged: SubagentRegistryHost, toolCallId?: string): void {
+export function clearTaskRuns(parentManaged: SubagentRegistryHost, toolCallId?: string, ownerId?: string): void {
   const runs = peekSubagentRuns(parentManaged);
   if (!runs) return;
-  if (toolCallId) runs.forget(toolCallId);
+  if (toolCallId) runs.forget(toolCallId, ownerId);
   else runs.reset();
 }
 

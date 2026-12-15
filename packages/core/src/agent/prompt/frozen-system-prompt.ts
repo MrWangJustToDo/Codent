@@ -10,8 +10,6 @@
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from "../../models/cache/prompt-cache.js";
 import { TURN_CONTEXT_KINDS, formatSectionTag } from "../turn-context/turn-context-message.js";
 
-export { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from "../../models/cache/prompt-cache.js";
-
 export interface SystemPromptInput {
   /** Only `systemPrompt` is read; callers may pass the full agent config structurally. */
   config: { systemPrompt?: string };

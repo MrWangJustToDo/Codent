@@ -257,23 +257,33 @@ export class AgentStatusController {
   }
 
   onRunFinish(finishReason?: string | null): void {
-    // Record it BEFORE the status flip: the status change is what emits the state payload that
-    // carries it, and a host reading the final state must see the reason.
-    this.deps.setFinishReason?.(finishReason ?? null);
     const current = this.deps.getStatus();
-    // A parked/terminal turn, or a compaction that owns the run phase, is not a stream finish.
-    if (isTerminalStatus(current) || isParkedStatus(current) || current === "compacting") {
+    // A parked/terminal turn, a compaction that owns the run phase, or an already-settled completion
+    // is not a stream finish. `completed` is not `isTerminalStatus` (that means fault verdicts), so
+    // omitting it made a late finish settle an already-completed turn again.
+    if (isTerminalStatus(current) || isParkedStatus(current) || current === "completed" || current === "compacting") {
       return;
     }
     // A tool_calls finish is a tool phase, not the turn: the pump continues. Settling here made
     // every phase publish `completed` and reset the stream duration between phases.
-    if (finishReason === "tool_calls") return;
+    if (finishReason === "tool_calls") {
+      this.deps.setFinishReason?.(finishReason);
+      return;
+    }
     // `length` is a provisional finish: the recovery layer escalates max_tokens or arms a
     // continuation and restarts the stream. Settling here published a `completed` frame (and
     // consumed the stream duration, so the footer's "Completed in" only covered the truncated
     // prefix) that the next attempt immediately overwrote with `running`. The pump's own
     // finalize settles the turn when the continuation budget is exhausted.
-    if (finishReason === "length") return;
+    if (finishReason === "length") {
+      this.deps.setFinishReason?.(finishReason);
+      return;
+    }
+    // Record it BEFORE the status flip: the status change is what emits the state payload that
+    // carries it, and a host reading the final state must see the reason. Deliberately AFTER the
+    // terminal/parked guards above: a late duplicate finish must not overwrite the reason recorded
+    // for a turn that already completed.
+    this.deps.setFinishReason?.(finishReason ?? null);
     this.dispatch({ type: "settle", result: this.deps.getError() ? "error" : "completed" });
   }
 

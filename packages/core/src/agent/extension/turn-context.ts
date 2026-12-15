@@ -64,8 +64,38 @@ export interface ExtensionTurnContextDeps {
   callbackTimeoutMs?: number;
 }
 
+export type DisabledNoticeProducer = () => string | undefined | Promise<string | undefined>;
+
+export interface PendingSectionNotice {
+  name: string;
+  label: string;
+  produce: DisabledNoticeProducer | undefined;
+  timeoutMs: number | undefined;
+}
+
+/**
+ * Disabled-content accessors/producers captured BEFORE teardown unsubscribes the provider.
+ *
+ * The property reads happen synchronously (guarded, because extensions are arbitrary JS); the
+ * producers themselves run after teardown and are bounded individually.
+ */
+export interface DisabledNoticeSnapshot {
+  customProducer: DisabledNoticeProducer | undefined;
+  providerTimeoutMs: number | undefined;
+  pendingSectionNotices: PendingSectionNotice[];
+  disabledSections: Map<string, ExtensionContextSectionProvider> | undefined;
+}
+
+export interface DisabledNoticeCapture {
+  custom: string | undefined;
+  sectionNotices: Array<[string, string]>;
+}
+
 export class ExtensionTurnContext {
-  private readonly providers = new Map<string, { provider: ExtensionContextProvider; rank: DispatchRank }>();
+  private readonly providers = new Map<
+    string,
+    { provider: ExtensionContextProvider; rank: DispatchRank; token: symbol }
+  >();
   /**
    * Persistent lifecycle notices keyed by extension id.
    *
@@ -86,18 +116,22 @@ export class ExtensionTurnContext {
   // Providers
   // ==========================================================================
 
-  /** Register one extension's provider; the disposer is identity-checked. */
+  /** Register one extension's provider; the disposer is token-checked. */
   register(extensionId: string, provider: ExtensionContextProvider, rank: DispatchRank): () => void {
-    const previous = this.providers.get(extensionId)?.provider;
-    if (previous !== undefined && previous !== provider) {
+    const previous = this.providers.get(extensionId);
+    if (previous !== undefined && previous.provider !== provider) {
       // One provider per extension — a second registration REPLACES the first, unlike commands
       // (warned) and duplicate section names (warned). Composing two providers used to lose one
       // with no diagnostic at all.
       this.deps.log("warn", extensionId, "context provider re-registered — the earlier provider is replaced");
     }
-    this.providers.set(extensionId, { provider, rank });
+    // Token identity, not the provider function: registering the SAME function twice must leave the
+    // first disposer unable to remove the second registration, and must keep the ledger in sync.
+    const token = Symbol(extensionId);
+    this.providers.set(extensionId, { provider, rank, token });
     return () => {
-      if (this.providers.get(extensionId)?.provider === provider) this.providers.delete(extensionId);
+      const current = this.providers.get(extensionId);
+      if (current?.token === token) this.providers.delete(extensionId);
     };
   }
 
@@ -143,19 +177,26 @@ export class ExtensionTurnContext {
 
     const turnContextSections: ExtensionTurnContextSection[] = [];
     const ordered = sortByDispatchRank(Array.from(this.providers, ([id, entry]) => ({ id, ...entry })));
-    for (const { id, provider } of ordered) {
+    for (const { id, provider, token } of ordered) {
       // The provider snapshot was taken before the loop; an `await` above (another provider's
       // content) gives a concurrent disable time to run. Calling the producer with no context made
       // it throw and reported a phantom `agent:extension-error` on every turn until it was removed.
       const ctx = this.deps.getContext(id);
-      if (!ctx) continue;
+      const isCurrentProvider = (): boolean => this.providers.get(id)?.token === token;
+      if (!ctx || !isCurrentProvider()) continue;
       try {
         const value = await this.bound(
           Promise.resolve(provider.content?.(ctx)),
           `extension "${id}" context`,
           provider.timeoutMs
         );
-        if (value?.trim()) turnContextSections.push({ id: this.sectionKind(id), content: value.trim() });
+        // The producer may have awaited; a disable / replacement during that await must not let
+        // its result land under the stale kind. Read the context again rather than trusting the
+        // pre-await snapshot.
+        if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) continue;
+        if (typeof value === "string" && value.trim()) {
+          turnContextSections.push({ id: this.sectionKind(id), content: value.trim() });
+        }
       } catch (err) {
         this.deps.reportFailure(id, "turn-context", errorMessage(err));
       }
@@ -164,6 +205,7 @@ export class ExtensionTurnContext {
       // re-injects another. Normalization is inside the per-provider containment: `sections` is
       // runtime data from arbitrary JS, and a malformed entry used to throw out of `collect()` and
       // drop EVERY extension's sections for the turn (silently, with no `agent:extension-error`).
+      if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) continue;
       let named: Map<string, ExtensionContextSectionProvider>;
       try {
         named = this.normalizeSections(provider, id);
@@ -172,13 +214,17 @@ export class ExtensionTurnContext {
         continue;
       }
       for (const [name, section] of named) {
+        if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) break;
         try {
           const body = await this.bound(
             Promise.resolve(section.content?.(ctx)),
             `extension "${id}" section "${name}"`,
             section.timeoutMs ?? provider.timeoutMs
           );
-          if (body?.trim()) turnContextSections.push({ id: this.sectionKind(id, name), content: body.trim() });
+          if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) break;
+          if (typeof body === "string" && body.trim()) {
+            turnContextSections.push({ id: this.sectionKind(id, name), content: body.trim() });
+          }
         } catch (err) {
           this.deps.reportFailure(id, "turn-context", `section "${name}": ${errorMessage(err)}`);
         }
@@ -207,6 +253,84 @@ export class ExtensionTurnContext {
   // ==========================================================================
 
   /**
+   * Read the provider + named-section disabled-content accessors while they are still registered.
+   * All property reads are guarded: `disabledContent` / `timeoutMs` / `sections` come from arbitrary
+   * JS and a throwing getter must not reject the disable before teardown.
+   */
+  snapshotDisabledNotices(extensionId: string): DisabledNoticeSnapshot {
+    const provider = this.providerOf(extensionId);
+    const ctxForDisable = this.deps.getContext(extensionId);
+    let customProducer: DisabledNoticeProducer | undefined;
+    let providerTimeoutMs: number | undefined;
+    try {
+      const produce = provider?.disabledContent;
+      if (produce) customProducer = () => produce(ctxForDisable);
+      providerTimeoutMs = provider?.timeoutMs;
+    } catch (error) {
+      this.deps.reportFailure(extensionId, "disable-notice", `context provider: ${errorMessage(error)}`);
+    }
+    let disabledSections: Map<string, ExtensionContextSectionProvider> | undefined;
+    try {
+      disabledSections = provider ? this.normalizeSections(provider, extensionId) : undefined;
+    } catch (error) {
+      this.deps.reportFailure(extensionId, "turn-context", `sections: ${errorMessage(error)}`);
+    }
+    // Every normalized section name is kept in the snapshot — even one without `disabledContent` —
+    // so the ENABLE retraction covers a section that produced content before the disable.
+    const pendingSectionNotices: PendingSectionNotice[] = [];
+    for (const section of disabledSections?.values() ?? []) {
+      let produce: DisabledNoticeProducer | undefined;
+      let timeoutMs: number | undefined;
+      try {
+        // A named section only announces a disabled notice when it declares `disabledContent` (an
+        // empty string opts out); unlike the base provider it has no generic fallback.
+        const disabledContent = section.disabledContent;
+        if (disabledContent) produce = () => disabledContent(ctxForDisable);
+        timeoutMs = section.timeoutMs ?? providerTimeoutMs;
+      } catch (error) {
+        this.deps.reportFailure(extensionId, "disable-notice", `section "${section.name}": ${errorMessage(error)}`);
+        continue;
+      }
+      pendingSectionNotices.push({
+        name: section.name,
+        label: `section "${section.name}"`,
+        produce,
+        timeoutMs,
+      });
+    }
+    return { customProducer, providerTimeoutMs, pendingSectionNotices, disabledSections };
+  }
+
+  /** Run the snapshotted notice producers concurrently, bounded per producer. */
+  async captureDisabledNotices(extensionId: string, snapshot: DisabledNoticeSnapshot): Promise<DisabledNoticeCapture> {
+    const [custom, harvested] = await Promise.all([
+      this.captureDisabledNotice(extensionId, "context provider", snapshot.customProducer, snapshot.providerTimeoutMs),
+      Promise.all(
+        snapshot.pendingSectionNotices.map(async (pending) => {
+          const body = await this.captureDisabledNotice(extensionId, pending.label, pending.produce, pending.timeoutMs);
+          // Empty / whitespace-only output opts the named section's notice out.
+          return body && body.trim() ? ([pending.name, body.trim()] as [string, string]) : undefined;
+        })
+      ),
+    ]);
+    const sectionNotices: Array<[string, string]> = [];
+    for (const entry of harvested) if (entry) sectionNotices.push(entry);
+    return { custom, sectionNotices };
+  }
+
+  /** Apply captured notices: the generic notice is the fallback, custom wording replaces it. */
+  applyDisabledNotices(
+    extensionId: string,
+    genericNotice: string,
+    custom: string | undefined,
+    sectionNotices: ReadonlyArray<readonly [string, string]>
+  ): void {
+    const notice = custom === undefined ? genericNotice : custom.trim();
+    if (notice !== genericNotice) this.setDisabledNotice(extensionId, notice);
+    for (const [name, body] of sectionNotices) this.setSectionNotice(extensionId, name, body);
+  }
+
+  /**
    * Capture a disabled notice without letting a failing producer block the disable.
    *
    * A broken extension is the one that most needs disabling, so its own notice producer must not be
@@ -223,19 +347,30 @@ export class ExtensionTurnContext {
     try {
       // Bounded, and awaited AFTER the lease is revoked (see `applyEnabled`): a producer that never
       // settles can therefore only cost this extension's own notice, never the ability to disable
-      // it. `pendingToggles` stays held for the wait, so the bound is what keeps the toggle usable.
+      // it. The lifecycle toggle guard stays held for the wait, so the bound is what keeps it usable.
       //
       // `timeoutMs === 0` means "no wall-clock bound" for per-turn CONTENT (a producer bounded by
       // the run signal). It must NOT carry into the disable path: an unbounded wait there is the
       // un-disableable state described above. Fall back to the callback timeout instead — `bound()`
       // treats `undefined` as the runner default.
-      return (
-        (await this.bound(
-          Promise.resolve(produce()),
-          `extension "${extensionId}" disabled notice`,
-          timeoutMs === 0 ? undefined : timeoutMs
-        )) ?? undefined
+      const value = await this.bound(
+        Promise.resolve(produce()),
+        `extension "${extensionId}" disabled notice`,
+        timeoutMs === 0 ? undefined : timeoutMs
       );
+      // Extensions are arbitrary JS: a number/object/boolean would otherwise reach `.trim()` in the
+      // caller AFTER teardown and reject `setEnabled` with the extension already disabled. Validate
+      // here, where every disable path shares the conversion.
+      if (value === undefined || value === null) return undefined;
+      if (typeof value !== "string") {
+        this.deps.reportFailure(
+          extensionId,
+          "disable-notice",
+          `${source}: expected a string from disabledContent, got ${typeof value}`
+        );
+        return undefined;
+      }
+      return value;
     } catch (err) {
       // One report, not two: `reportFailure` already emits `agent:extension-error`, which the log
       // bridge writes as a row. Logging here as well produced a duplicate line for one failure.

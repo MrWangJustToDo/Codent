@@ -54,18 +54,26 @@ export function truncateToolOutput(
   maxLength: number,
   fromEnd = false
 ): { text: string; truncated: boolean } {
-  if (str.length <= maxLength) {
+  const limit = Number.isFinite(maxLength)
+    ? Math.max(0, Math.floor(maxLength))
+    : maxLength === Number.POSITIVE_INFINITY
+      ? str.length
+      : 0;
+  if (str.length <= limit) {
     return { text: str, truncated: false };
   }
 
   if (fromEnd) {
+    // `slice(-0)` returns the whole string; use an explicit zero branch so a zero budget keeps
+    // nothing (the marker still reports how much was dropped).
+    const kept = limit === 0 ? "" : str.slice(str.length - limit);
     return {
-      text: `[...truncated ${str.length - maxLength} chars from start...]\n${str.slice(-maxLength)}`,
+      text: `[...truncated ${str.length - limit} chars from start...]\n${kept}`,
       truncated: true,
     };
   } else {
     return {
-      text: `${str.slice(0, maxLength)}\n[...truncated ${str.length - maxLength} chars...]`,
+      text: `${str.slice(0, limit)}\n[...truncated ${str.length - limit} chars...]`,
       truncated: true,
     };
   }

@@ -14,12 +14,60 @@ import { sliceAtCodePoint, truncateText } from "../../utils/text-truncation.js";
  *
  * `Key` alone is deliberately absent: it matched `sortKey` / `cacheKey` / `publicKey`, erasing
  * non-secret values (and for a public key, masking only the algorithm prefix). The compounds that
- * do carry a credential are listed explicitly.
+ * do carry a credential are listed explicitly (`Pwd` covers `dbPwd`, matching `pwd` in the
+ * separator table).
  */
 const CAMEL_SECRET_SUFFIX =
-  "Token|Secret|Password|Passwd|apiKey|ApiKey|APIKey|accessKey|AccessKey|secretKey|SecretKey|privateKey|PrivateKey|signingKey|SigningKey";
+  "Token|Secret|Password|Passwd|Pwd|Cookie|apiKey|ApiKey|APIKey|accessKey|AccessKey|secretKey|SecretKey|privateKey|PrivateKey|signingKey|SigningKey";
 
-const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+type StringPatternReplacement = string | ((match: string, ...groups: string[]) => string);
+
+/**
+ * A key/value value: a quoted literal (escaped quotes kept whole so a JSON preview stays valid), or
+ * an unquoted token. Used with {@link redactKeyValue}, which re-emits the opening quote so the
+ * pattern preserves `key: "…"` structure instead of swallowing the delimiter into `[redacted]`.
+ */
+const KEY_VALUE_SOURCE = String.raw`(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s"',;}]+)`;
+
+/** Replace a key/value match while preserving the key, separator and a surrounding quote pair. */
+function redactKeyValue(match: string, prefix: string): string {
+  const value = match.slice(prefix.length);
+  if (value.startsWith('"') || value.startsWith("'")) return `${prefix}${value[0]}[redacted]${value[0]}`;
+  return `${prefix}[redacted]`;
+}
+
+const COOKIE_PREFIX = /^(?:set-)?cookie(["']?)\s*[:=]\s*$/i;
+
+/**
+ * Replace one cookie rule match.
+ *
+ * - A quoted value (JSON `"a\"b"` or a header's first `"…"` pair) keeps its quote pair; a header tail
+ *   after `;` is consumed with the header match, so `Cookie: session="abc"; theme=dark` is lossy but
+ *   cannot leak `theme`.
+ * - A quoted JSON object key (`{"cookie":123,"next":"visible"}`) with an unquoted value stops at the
+ *   JSON value boundary (`,` / `}` / `]`), preserving the following fields and wrapping the replacement
+ *   in quotes so the preview stays valid JSON.
+ * - An unquoted header value (`Cookie: session=abc; theme=dark`) consumes the rest of the line: there
+ *   is no safe delimiter between cookie pairs (and a later quoted pair can contain `;`), so the whole
+ *   header is intentionally redacted (lossy).
+ */
+function redactCookieValue(match: string, prefix: string): string {
+  const keyQuote = COOKIE_PREFIX.exec(prefix)?.[1] ?? "";
+  const value = match.slice(prefix.length);
+  const first = value[0];
+  if (first === '"' || first === "'") return `${prefix}${first}[redacted]${first}`;
+  if (keyQuote) {
+    const boundary = value.search(/[,}\]]/);
+    const head = boundary === -1 ? value : value.slice(0, boundary);
+    const tail = boundary === -1 ? "" : value.slice(boundary);
+    // Keep trailing whitespace outside the replacement quote pair when present before the delimiter.
+    const trailing = /\s*$/.exec(head)?.[0] ?? "";
+    return `${prefix}${keyQuote}[redacted]${keyQuote}${trailing}${tail}`;
+  }
+  return `${prefix}[redacted]`;
+}
+
+const STRING_PATTERNS: ReadonlyArray<[RegExp, StringPatternReplacement]> = [
   // Private keys first: they span lines and would otherwise be partly consumed by later rules.
   [
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
@@ -29,31 +77,63 @@ const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*/g, "[redacted private key]"],
   // Authorization: Bearer xxx / x-api-key: xxx / api_key=xxx. `["']?` after the key covers JSON
   // (`{"api_key":"…"}`), whose quote used to sit between the key and the `:` and defeat the rule.
-  [/(authorization["']?\s*[:=]\s*)["']?(?:bearer\s+)?[^\s"',;}]+/gi, "$1[redacted]"],
-  [/(x-api-key["']?\s*[:=]\s*)["']?[^\s"',;}]+/gi, "$1[redacted]"],
+  // The value is matched (and quoted structure preserved) so JSON previews stay readable.
   [
-    /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|pwd)["']?\s*[:=]\s*)["']?[^\s"',;}]+/gi,
-    "$1[redacted]",
+    new RegExp(`(authorization["']?\\s*[:=]\\s*)(?:[A-Za-z][A-Za-z0-9._~-]*\\s+)?(?:${KEY_VALUE_SOURCE})`, "gi"),
+    redactKeyValue,
+  ],
+  [new RegExp(`(x-api-key["']?\\s*[:=]\\s*)${KEY_VALUE_SOURCE}`, "gi"), redactKeyValue],
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|pwd)["']?\\s*[:=]\\s*)${KEY_VALUE_SOURCE}`,
+      "gi"
+    ),
+    redactKeyValue,
   ],
   // Env-style keys: AWS_SECRET_ACCESS_KEY=…, GITHUB_TOKEN=…, DEPLOY_KEY=… (the generic rule above
   // requires the keyword to be followed immediately by `:`/`=`, which `_` breaks).
   [
-    /(\b[A-Za-z0-9_]*(?:_KEY|_TOKEN|_SECRET|_SECRET_ACCESS_KEY|_PASSWORD|_PASS|_PWD)\s*["']?\s*[:=]\s*)["']?[^\s"',;}]+/gi,
-    "$1[redacted]",
+    new RegExp(
+      `(\\b[A-Za-z0-9_]*(?:_KEY|_TOKEN|_COOKIE|_SECRET|_SECRET_ACCESS_KEY|_PASSWORD|_PASS|_PWD)\\s*["']?\\s*[:=]\\s*)${KEY_VALUE_SOURCE}`,
+      "gi"
+    ),
+    redactKeyValue,
+  ],
+  // Cookie headers. The key-name table already masks a `cookie` FIELD, but a header line or a
+  // `Set-Cookie:` echoed in a provider error is free text and had no rule at all. The replacement
+  // keeps a quoted value's quote pair, stops a quoted JSON key's unquoted value at the JSON field
+  // boundary (`,`/`}`/`]`), and keeps the header unquoted branch lossy for the whole line.
+  // Runs before the camelCase key rule so `Set-Cookie:` is consumed as a header rather than matched
+  // as a `*Cookie` key.
+  [
+    /(\b(?:set-)?cookie["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\n])*"(?:\s*;[^\n]*)?|'(?:\\.|[^'\\\n])*'(?:\s*;[^\n]*)?|[^\n]+)/gi,
+    redactCookieValue,
   ],
   // camelCase keys: `{"sessionToken":"…"}`, `idToken=…`, `clientSecret: …`, `apiKey: …`. The suffix
-  // rules above require an `_` separator, so the OAuth/device-flow spelling reached disk while the
-  // same value under `session_token` was masked.
+  // rules above require an `_`/`-` separator, so the OAuth/device-flow spelling reached disk while
+  // the same value under `session_token` was masked.
   //
   // The prefix is OPTIONAL so a name that IS the suffix (`privateKey`) is reachable at all. The suffix
   // list is explicit rather than `Key`: that also matched `sortKey` / `cacheKey` / `publicKey`.
+  // The leading lookbehind allows `_` and `-` as prefix boundaries (so `_privateKey`, `x-privateKey`,
+  // `__secretKey` and `foo-signingKey` are reachable) while still rejecting an embedded identifier.
   [
-    new RegExp(`(\\b(?:[A-Za-z][A-Za-z0-9_]*)?(?:${CAMEL_SECRET_SUFFIX})\\s*["']?\\s*[:=]\\s*)["']?[^\\s"',;}]+`, "g"),
-    "$1[redacted]",
+    new RegExp(
+      `((?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9_]*)?(?:${CAMEL_SECRET_SUFFIX})["']?\\s*[:=]\\s*)${KEY_VALUE_SOURCE}`,
+      "g"
+    ),
+    redactKeyValue,
   ],
-  // Cookie headers. The key-name table already masks a `cookie` FIELD, but a header line or a
-  // `Set-Cookie:` echoed in a provider error is free text and had no rule at all.
-  [/(\b(?:set-)?cookie\s*[:=]\s*)[^\n"']+/gi, "$1[redacted]"],
+  // Kebab-case compound keys (`x-private-key: …`, `foo-signing-key=…`) mirror the object-key suffix
+  // table's `-` separator support; the generic rule above only names the keywords without a compound.
+  // The separator is INSIDE group 1 so the replacement keeps `x-private-key: [redacted]` intact.
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9]*-)?(?:api-key|access-key|secret-key|private-key|signing-key|access-token|refresh-token|secret-access-key)["']?\\s*[:=]\\s*)${KEY_VALUE_SOURCE}`,
+      "gi"
+    ),
+    redactKeyValue,
+  ],
   // Well-known token shapes even without a key name.
   [
     /\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})\b/g,
@@ -73,7 +153,7 @@ const STRING_PATTERNS: ReadonlyArray<[RegExp, string]> = [
 const SENSITIVE_KEY =
   /^(?:authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|pwd)$/i;
 const SENSITIVE_KEY_SUFFIX =
-  /(?:^|_)(?:api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|secret|secret_access_key|password|passwd|pwd)$/i;
+  /(?:^|[_-])(?:api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|token|cookie|secret|secret[_-]access[_-]key|password|passwd|pwd)$/i;
 /**
  * The same suffixes in camelCase (`sessionToken`, `idToken`, `clientSecret`, `APIKey`).
  *
@@ -84,14 +164,20 @@ const SENSITIVE_KEY_SUFFIX =
  *
  * This only covers names that HAVE a prefix letter (`clientPrivateKey`). A name that is the suffix
  * itself (`privateKey`, `accessKey`) is unreachable here, and `SENSITIVE_KEY_SUFFIX` covers it: its
- * `(?:^|_)` + `[_-]?` shape matches both the bare and the snake_case spelling under `/i`.
+ * `(?:^|[_-])` + `[_-]?` shape matches the bare, snake_case and hyphenated spellings under `/i`.
  */
 const SENSITIVE_KEY_CAMEL = new RegExp(`[A-Za-z](?:${CAMEL_SECRET_SUFFIX})$`);
 
 /** Mask credentials in free text. Idempotent (a redacted value no longer matches). */
 export function redactSecrets(text: string): string {
   let out = text;
-  for (const [pattern, replacement] of STRING_PATTERNS) out = out.replace(pattern, replacement);
+  for (const [pattern, replacement] of STRING_PATTERNS) {
+    if (typeof replacement === "string") {
+      out = out.replace(pattern, replacement);
+    } else {
+      out = out.replace(pattern, (match: string, ...groups: string[]) => replacement(match, ...groups));
+    }
+  }
   return out;
 }
 
@@ -128,8 +214,17 @@ function isSensitiveKey(key: string): boolean {
 const MAX_LOG_DATA_DEPTH = 8;
 const MAX_LOG_DATA_ARRAY = 50;
 const MAX_LOG_DATA_KEYS = 50;
+const MAX_LOG_DATA_KEY_CHARS = 200;
 const MAX_LOG_DATA_STRING = 4_000;
 const MAX_LOG_DATA_CHARS = 64_000;
+/**
+ * Extra key-name scan after the key cap, for the `__omittedKeys` diagnostic.
+ *
+ * Bounded on purpose: the old `Object.entries(value).slice(...)` materialized every key/value pair
+ * (and invoked every getter) before the cap applied. Here the full value walk stops at
+ * {@link MAX_LOG_DATA_KEYS}; only cheap key enumeration continues, up to this many extra keys.
+ */
+const MAX_LOG_DATA_OMITTED_KEY_SCAN = 1_000;
 /**
  * Total values visited, across the whole walk.
  *
@@ -212,38 +307,51 @@ export function redactLogValue(
       for (const key of ["name", "message", "stack"] as const) {
         const field = readField(value, key);
         if (typeof field === "string" && field.length > 0) {
-          out[key] = redactLogValue(field, depth + 1, ancestors, budget);
+          setLogField(out, key, redactLogValue(field, depth + 1, ancestors, budget));
         }
       }
       // `cause` is own but non-enumerable, so the property walk cannot see it — and it is the
       // underlying OS/provider failure that makes the log row diagnostic. Recursed through the same
       // budget/ancestor rules (a self-referential cause is caught by `ancestors`).
       const cause = readField(value, "cause");
-      if (cause !== undefined) out.cause = redactLogValue(cause, depth + 1, ancestors, budget);
-    }
-    let entries: [string, unknown][] = [];
-    try {
-      entries = Object.entries(value as Record<string, unknown>);
-    } catch {
-      // One throwing getter must not lose the row; the fields captured above still describe it.
+      if (cause !== undefined) setLogField(out, "cause", redactLogValue(cause, depth + 1, ancestors, budget));
     }
     const isError = value instanceof Error;
-    for (const [key, item] of entries.slice(0, MAX_LOG_DATA_KEYS)) {
-      // Only an Error's own fields are duplicated by the explicit capture above; a plain object's
-      // `name`/`message`/`stack` are ordinary data and must survive.
-      if (isError && (key === "name" || key === "message" || key === "stack" || key === "cause")) continue;
-      // Functions cannot be serialized and an own `toJSON` FUNCTION would be invoked by the sink's
-      // `JSON.stringify` after redaction. A plain string/number field merely named `toJSON` is data.
-      if (typeof item === "function") continue;
-      if (isSensitiveKey(key)) {
-        out[key] = "[redacted]";
-        continue;
+    // Bounded own-key prefix walk: `for…in` does not read values/getters, and we stop the value walk
+    // after MAX_LOG_DATA_KEYS. The old `Object.entries` materialized and read EVERY property first.
+    let keptKeys = 0;
+    let omittedKeys = 0;
+    try {
+      for (const rawKey in value as Record<string, unknown>) {
+        if (!Object.prototype.propertyIsEnumerable.call(value, rawKey)) continue;
+        if (keptKeys >= MAX_LOG_DATA_KEYS) {
+          omittedKeys += 1;
+          if (omittedKeys >= MAX_LOG_DATA_OMITTED_KEY_SCAN) break;
+          continue;
+        }
+        keptKeys += 1;
+        // Only an Error's own fields are duplicated by the explicit capture above; a plain object's
+        // `name`/`message`/`stack` are ordinary data and must survive.
+        if (isError && (rawKey === "name" || rawKey === "message" || rawKey === "stack" || rawKey === "cause")) {
+          continue;
+        }
+        const item = readField(value, rawKey);
+        // Functions cannot be serialized and an own `toJSON` FUNCTION would be invoked by the sink's
+        // `JSON.stringify` after redaction. A plain string/number field merely named `toJSON` is data.
+        if (typeof item === "function") continue;
+        const key = safeLogKey(rawKey);
+        if (isSensitiveKey(rawKey)) {
+          setLogField(out, key, "[redacted]");
+          continue;
+        }
+        const redacted = redactLogValue(item, depth + 1, ancestors, budget);
+        if (redacted !== undefined) setLogField(out, key, redacted);
       }
-      const redacted = redactLogValue(item, depth + 1, ancestors, budget);
-      if (redacted !== undefined) out[key] = redacted;
+    } catch {
+      // One throwing enumerator/getter must not lose the row; already captured fields survive.
     }
-    if (entries.length > MAX_LOG_DATA_KEYS) {
-      out.__omittedKeys = entries.length - MAX_LOG_DATA_KEYS;
+    if (omittedKeys > 0) {
+      setLogField(out, "__omittedKeys", omittedKeys);
     }
     ancestors.delete(value);
     return out;
@@ -258,4 +366,14 @@ function readField(value: object, key: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/** Own-property write that is safe for names such as `__proto__`. */
+function setLogField(out: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
+}
+
+/** Bound and redact an object key before it reaches the persisted JSONL line. */
+function safeLogKey(key: string): string {
+  return truncateText(redactSecrets(boundForRedaction(key)), MAX_LOG_DATA_KEY_CHARS);
 }

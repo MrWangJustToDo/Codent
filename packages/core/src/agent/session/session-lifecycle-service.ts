@@ -10,12 +10,14 @@
 import { errorMessage } from "../../utils/errors.js";
 import { isCallbackTimeoutError, withCallbackTimeout } from "../extension/callback-timeout.js";
 
+import { SessionCatalog } from "./session-catalog.js";
 import {
   flushLeavingTranscript as flushTranscript,
   reassertLiveInteraction,
   restoreTargetSession,
 } from "./session-flush.js";
 import { isRestoreReadFailure, markRestoreReadFailure } from "./session-restore.js";
+import { withSwitchTimeout } from "./session-timeout.js";
 import {
   attachQueuedInput,
   isLeavingFlushFailed,
@@ -33,13 +35,32 @@ import type { SessionData } from "../persistence/types.js";
 export type SessionLifecycleReason = "session-switch" | "session-new" | "session-resume" | "agent-destroy";
 
 /**
- * Budget for killing the leaving session's background work.
- *
- * The same order as every other teardown step (`TEARDOWN_STEP_TIMEOUT_MS`). The switch cannot wait
- * forever for a kill that never returns: a shared deadline is what keeps `isTransitioning()`
- * bounded, and a residue is reported instead of hanging the agent.
+ * Unified bound for one external IO wait inside a session switch (persist drain, leaving flush,
+ * target read/restore, lock handover, branch prepare/rollback, background/child teardown). Same
+ * order and timeout semantics as every teardown step (`withCallbackTimeout` /
+ * `TEARDOWN_STEP_TIMEOUT_MS`): a hung fs/remote operation must not keep `pendingSwitches` open
+ * forever (`isTransitioning()` stuck true).
  */
-const BACKGROUND_RESET_TIMEOUT_MS = 60_000;
+export const SESSION_SWITCH_TIMEOUT_MS = 60_000;
+
+/**
+ * Final backstop above the per-IO budget. Generous on purpose: a transaction has several bounded
+ * IO waits in sequence, so the backstop only catches something the per-IO wrapper missed while
+ * still guaranteeing `pendingSwitches` cannot stay open forever.
+ */
+const SWITCH_BACKSTOP_MULTIPLIER = 10;
+
+export interface SessionLifecycleOptions {
+  /** Override the per-IO budget (validators use a small value to prove the bound). */
+  switchTimeoutMs?: number;
+  /** Fired when a switch transaction actually begins (not when it is merely queued). */
+  onTransactionStart?: () => void;
+  /** Fired when a switch transaction settles, after its post-commit tail and error recovery. */
+  onTransactionEnd?: () => void;
+}
+
+type CommittedStepMode = "critical" | "lock" | "best-effort";
+type CommittedTransitionStep = readonly [label: string, run: () => void | Promise<void>, mode?: CommittedStepMode];
 
 export class SessionLifecycleService {
   /** Serializes complete session transitions; each switch has multiple awaits and one owner. */
@@ -63,19 +84,66 @@ export class SessionLifecycleService {
   private pendingSwitches = 0;
   /** Verdict of the last `unloadCurrent` flush; see `flushLeavingTranscript`. */
   private lastLeavingFlushLanded = true;
+  /** Set when a failed switch handed parked input back to the departure and it still needs driving. */
+  private restoredQueueNeedsRelease = false;
+  private readonly switchTimeoutMs: number;
+  private readonly onTransactionStart?: () => void;
+  private readonly onTransactionEnd?: () => void;
 
-  constructor(private readonly rt: SessionRuntime) {}
+  constructor(
+    private readonly rt: SessionRuntime,
+    options: SessionLifecycleOptions = {}
+  ) {
+    const configured = options.switchTimeoutMs;
+    this.switchTimeoutMs =
+      configured !== undefined && Number.isFinite(configured) && configured > 0
+        ? configured
+        : SESSION_SWITCH_TIMEOUT_MS;
+    this.onTransactionStart = options.onTransactionStart;
+    this.onTransactionEnd = options.onTransactionEnd;
+  }
+
+  /**
+   * Bound one external IO wait to the switch budget. A timeout rejects with `CallbackTimeoutError`,
+   * which the switch's own catch/recovery path observes like any other load/unload failure.
+   */
+  private boundedIo<T>(label: string, operation: Promise<T>): Promise<T> {
+    return withCallbackTimeout(operation, label, this.switchTimeoutMs);
+  }
+
+  private boundedCall<T>(label: string, operation: () => Promise<T>): Promise<T> {
+    return this.boundedIo(label, Promise.resolve().then(operation));
+  }
+
+  /** Catalog view over the agent's bound store (null for a store-less host). */
+  private transcriptCatalog(): SessionCatalog | null {
+    const store = this.rt.transcript.getSessionStore();
+    return store ? SessionCatalog.fromStore(store) : null;
+  }
 
   private serializeSwitch<T>(operation: () => Promise<T>): Promise<T> {
     if (this.disposed) return Promise.reject(new Error("Agent is being destroyed; session switch refused."));
     this.pendingSwitches += 1;
-    const run = this.switchInFlight.then(operation, operation);
+    // Per-IO waits are bounded inside the transaction so the failure recovery runs with the real
+    // timeout error; this outer race is the last-resort backstop for anything that still hangs,
+    // and makes `pendingSwitches` / `isTransitioning()` settle even then.
+    const runOperation = () => {
+      this.onTransactionStart?.();
+      return withCallbackTimeout(
+        Promise.resolve().then(operation),
+        "session switch",
+        this.switchTimeoutMs * SWITCH_BACKSTOP_MULTIPLIER
+      );
+    };
+    const run = this.switchInFlight.then(runOperation, runOperation);
     this.switchInFlight = run.then(
       () => {
         this.pendingSwitches -= 1;
+        this.onTransactionEnd?.();
       },
       () => {
         this.pendingSwitches -= 1;
+        this.onTransactionEnd?.();
       }
     );
     return run;
@@ -89,7 +157,14 @@ export class SessionLifecycleService {
    * reattach producers after the sink was flushed and the claim was released.
    */
   async settle(): Promise<void> {
-    this.disposed = true;
+    if (!this.disposed) {
+      this.disposed = true;
+      // Invalidate epochs captured for this session even when its generation is still the initial
+      // 0: the destroyed agent must not accept late callbacks (auto-title, restore corrections,
+      // background work). Must happen while the UI channel is still attached (the coordinator
+      // calls settle before releasing it).
+      this.rt.transcript.advanceSessionGeneration?.();
+    }
     await this.switchInFlight;
   }
 
@@ -201,7 +276,9 @@ export class SessionLifecycleService {
       this.rt.run.run.resetTurnLifecycle();
       this.rt.sidecars.getCompaction().resetReactiveCompactRetries();
       this.rt.run.clearErrorAndRetry();
-      if (full) this.rt.run.clearPendingApprovals();
+      // Derived from the transcript; reset for both scopes so a failed reconcile can never carry
+      // the departure's badge count into the target session. Resume recomputes it from messages.
+      this.rt.run.clearPendingApprovals();
       this.rt.sidecars.memory.resetState();
       if (full) {
         this.rt.sidecars.usage.reset();
@@ -264,6 +341,23 @@ export class SessionLifecycleService {
         // that stays active, so there is nothing to end. `reset()` would kill them (the command
         // source destroys processes, the task source aborts detached seats).
         if (options.sameSession) return Promise.resolve();
+        const reportFailure = (error: unknown): void => {
+          // Reported, never rethrown: `reset()` stores this promise without awaiting it (it is a
+          // public building block), so a rejection here was an unhandled rejection that could
+          // take the host down. The switch still completes; the residue is named in the timeline.
+          // The reporter itself is contained too — a throwing sink must not become the rejection
+          // this catch exists to prevent (same rule as `settleCommittedTransition`).
+          try {
+            const timedOut = isCallbackTimeoutError(error);
+            this.rt.sidecars.warn?.(
+              timedOut ? "Background work reset timed out" : "Background work reset did not complete",
+              { error: errorMessage(error) },
+              options.leavingSessionId ? { sessionId: options.leavingSessionId } : undefined
+            );
+          } catch {
+            // Unreportable, but the switch still stands.
+          }
+        };
         try {
           // BOUNDED, like the destroy path's identical step (`LifecycleCoordinator` wraps
           // `destroyBackgroundWork` in `settleStep`). An unbounded await here let one kill that
@@ -273,26 +367,14 @@ export class SessionLifecycleService {
           return withCallbackTimeout(
             Promise.resolve(this.rt.sidecars.resetBackgroundWork(reason)),
             "background work reset",
-            BACKGROUND_RESET_TIMEOUT_MS
-          ).catch((error: unknown) => {
-            // Reported, never rethrown: `reset()` stores this promise without awaiting it (it is a
-            // public building block), so a rejection here was an unhandled rejection that could
-            // take the host down. The switch still completes; the residue is named in the timeline.
-            // The reporter itself is contained too — a throwing sink must not become the rejection
-            // this catch exists to prevent (same rule as `settleCommittedTransition`).
-            try {
-              const timedOut = isCallbackTimeoutError(error);
-              this.rt.sidecars.warn?.(
-                timedOut ? "Background work reset timed out" : "Background work reset did not complete",
-                { error: errorMessage(error) },
-                options.leavingSessionId ? { sessionId: options.leavingSessionId } : undefined
-              );
-            } catch {
-              // Unreportable, but the switch still stands.
-            }
-          });
+            this.switchTimeoutMs
+          ).catch(reportFailure);
         } catch (error) {
-          return Promise.reject(error);
+          // A synchronous throw from `resetBackgroundWork` must not become a bare rejected promise
+          // stored on `pendingBackgroundReset` (unhandled unless someone awaits it). Report it and
+          // keep the reset slot resolved so `settleTransientReset` never rejects.
+          reportFailure(error);
+          return Promise.resolve();
         }
       })();
     }
@@ -309,7 +391,7 @@ export class SessionLifecycleService {
    */
   private async settleTransientReset(leavingSessionId?: string): Promise<void> {
     await this.pendingBackgroundReset;
-    await withCallbackTimeout(this.pendingChildTeardowns, "subagent teardown", BACKGROUND_RESET_TIMEOUT_MS).catch(
+    await withCallbackTimeout(this.pendingChildTeardowns, "subagent teardown", this.switchTimeoutMs).catch(
       (error: unknown) => {
         try {
           const timedOut = isCallbackTimeoutError(error);
@@ -326,22 +408,52 @@ export class SessionLifecycleService {
   }
 
   /**
-   * Run the post-commit steps of a switch, each best-effort and all of them attempted.
+   * Run the post-commit steps of a switch, all attempted, with critical steps protected.
    *
    * Past `lease.commit()` the switch HAS happened, so throwing would tell the host the session was
-   * not adopted while the transcript is already on it. One failing step (a memory reset, an
-   * extension UI slot clear) used to skip every later one — including the interaction-state
-   * re-apply, so a session parked on an approval came back as `idle` with no pending wait to resume
-   * from, and the next request queued behind a pump that never ran. A failure is reported, not
-   * swallowed.
+   * not adopted while the transcript is already on it. What a CRITICAL step (the old transcript
+   * clear / transient reset) cannot do is fail silently: leaving the new `SessionData` paired with
+   * the previous transcript or transient state would let the next save write the old conversation
+   * into the new session's log. A critical failure therefore pauses writes (`blockWrites`, cleared
+   * by the next adoption or an explicit `unblockPersist`) AND emits `session:save-error`; truly
+   * best-effort steps (cache drop, state refresh, event publication) only warn.
+   *
+   * A LOCK handover failure is different: the transcript/reset state is coherent, only the
+   * cross-process sidecar could not be acquired. It must NOT latch `blockWrites` for the rest of the
+   * session. It is reported as a lost lock: writes are refused only while the lock is genuinely
+   * lost, and the next write attempt retries acquisition (the same recovery as a heartbeat takeover).
+   *
+   * Every step still runs so a failure never skips a later one, and each wait is bounded by the
+   * switch budget.
    */
-  private async settleCommittedTransition(
-    steps: ReadonlyArray<readonly [label: string, run: () => void | Promise<void>]>
-  ): Promise<void> {
-    for (const [label, run] of steps) {
+  private async settleCommittedTransition(steps: ReadonlyArray<CommittedTransitionStep>): Promise<void> {
+    for (const [label, run, mode = "best-effort"] of steps) {
       try {
-        await run();
+        // Run synchronously first: a sync critical step (clearTranscript / resetTransientState) must
+        // take effect BEFORE the next await yields the event loop, or a queued persist could observe
+        // the new SessionData paired with the old transcript/state. Async steps get the same bound.
+        const result = run();
+        if (result && typeof (result as PromiseLike<void>).then === "function") {
+          await withCallbackTimeout(result as Promise<void>, `${label} after session switch`, this.switchTimeoutMs);
+        }
       } catch (error) {
+        if (mode === "critical") {
+          try {
+            this.rt.transcript.sessionPersistence.blockWrites?.(
+              `${label} failed after the session switch committed; session writes are paused until the next session adoption`,
+              error
+            );
+          } catch {
+            // The report below still runs; persistence is already as protected as it can be.
+          }
+        } else if (mode === "lock") {
+          try {
+            const sessionId = this.rt.transcript.getSessionData()?.id;
+            this.rt.transcript.sessionPersistence.reportLockFailure?.(sessionId, error);
+          } catch {
+            // The warn below still records the failure; lock writes stay as protected as possible.
+          }
+        }
         // Reported, never propagated: a throwing reporter must not make the caller treat a
         // committed switch as failed (the `/new` catch would then run the tail a second time).
         try {
@@ -379,13 +491,22 @@ export class SessionLifecycleService {
     current: SessionData | null,
     queued?: QueuedMessagesSnapshot
   ): Promise<void> {
-    const store = this.rt.transcript.getSessionStore();
+    const catalog = this.transcriptCatalog();
     await this.settleCommittedTransition([
+      // The local critical steps run FIRST, synchronously: clearing the old transcript and
+      // resetting transient state before any awaited handover closes the window where the new
+      // SessionData could be paired with the previous conversation. Async lock handover follows.
+      ["session new transcript clear", () => this.rt.transcript.getChatController()?.clearTranscript(), "critical"],
+      [
+        "session new reset",
+        () => this.resetTransientState(reason, "full", { leavingSessionId: current?.id }),
+        "critical",
+      ],
       // The new session is this runtime's now: lock it so another process cannot resume the id while
-      // this one writes it (`/new` never passes through the restore read).
-      ["session lock handover", () => this.rt.transcript.lockSession?.(next.id) ?? undefined],
-      ["session new transcript clear", () => this.rt.transcript.getChatController()?.clearTranscript()],
-      ["session new reset", () => this.resetTransientState(reason, "full", { leavingSessionId: current?.id })],
+      // this one writes it (`/new` never passes through the restore read). A failure is a LOCK
+      // failure, not a transcript/state inconsistency: handled as lost-lock (retry/refuse) rather
+      // than latching writes off for the rest of the session.
+      ["session lock handover", () => this.rt.transcript.lockSession?.(next.id) ?? undefined, "lock"],
       // The reset kills background jobs/tasks asynchronously; the switch is not complete until
       // they are gone (an immediate re-resume must not race a late record deletion).
       ["session new background reset", () => this.settleTransientReset(current?.id)],
@@ -395,7 +516,7 @@ export class SessionLifecycleService {
           // Drop the departure's transcript fingerprints (a second copy of the transcript) unless
           // its final write did not land — then they are the only evidence it still differs.
           if (current?.id && current.id !== next.id && this.lastLeavingFlushLanded) {
-            (store as (typeof store & { clearCache?: (id: string) => void }) | null)?.clearCache?.(current.id);
+            catalog?.clearCache(current.id);
           }
         },
       ],
@@ -413,7 +534,11 @@ export class SessionLifecycleService {
    * latest transcript is drained (the caller can resume it) before the new id is adopted.
    */
   async newSession(reason: "session-new" = "session-new"): Promise<SessionData> {
-    return this.serializeSwitch(() => this.runTransition(() => this.newSessionInner(reason)));
+    try {
+      return await this.serializeSwitch(() => this.runTransition(() => this.newSessionInner(reason)));
+    } finally {
+      this.releaseRestoredQueueIfNeeded();
+    }
   }
 
   /**
@@ -426,6 +551,34 @@ export class SessionLifecycleService {
    */
   isTransitioning(): boolean {
     return this.pendingSwitches > 0;
+  }
+
+  /**
+   * Drive input restored by a failed switch once the transaction lock is released.
+   *
+   * `restoreQueuedMessages` only puts the snapshot back into the queues; nothing would drain it
+   * until the user typed again. `releaseRestoredQueue` is the explicit chat-controller entry for
+   * this recovery (admitted under its own `session-recovery` source, not disguised as a manual
+   * compaction release). Called from the transaction's finally — `dropIfSwitching` in the release
+   * path consults `isTransitioning`, which is still true inside the catch.
+   */
+  private releaseRestoredQueueIfNeeded(): void {
+    if (!this.restoredQueueNeedsRelease) return;
+    if (this.disposed) {
+      this.restoredQueueNeedsRelease = false;
+      return;
+    }
+    // Another admitted switch still owns the transition; it will re-run this in its own finally
+    // (or drop the queue as a committed switch).
+    if (this.pendingSwitches > 0) return;
+    this.restoredQueueNeedsRelease = false;
+    try {
+      this.rt.transcript.getChatController()?.releaseRestoredQueue?.();
+    } catch (error) {
+      this.warnSidecar("Failed to release queued input restored after a failed session switch", {
+        error: errorMessage(error),
+      });
+    }
   }
 
   /** Publish one final L1 frame after a complete unload/load transaction. */
@@ -449,8 +602,8 @@ export class SessionLifecycleService {
     // `stop` captures the queue synchronously, before its abort can clear it.
     const queued = this.stop(reason);
     try {
-      await this.rt.transcript.awaitPersistIdle();
-      this.lastLeavingFlushLanded = await this.flushLeavingTranscript();
+      await this.boundedIo("session persist drain", this.rt.transcript.awaitPersistIdle());
+      this.lastLeavingFlushLanded = await this.boundedIo("session leaving flush", this.flushLeavingTranscript());
     } catch (error) {
       // A throwing host/fake must not cost the user their queued input (`stop()` cleared it), and
       // the marker tells recovery not to reload the last successful (now stale) disk copy.
@@ -483,14 +636,14 @@ export class SessionLifecycleService {
   }
 
   private async newSessionInner(reason: "session-new"): Promise<SessionData> {
-    const store = this.rt.transcript.getSessionStore();
-    if (!store) throw new Error("Session store not available");
+    const catalog = this.transcriptCatalog();
+    if (!catalog) throw new Error("Session store not available");
 
     const current = this.rt.transcript.getSessionData();
     // Same rule as `resume`: the unload half clears the queue, and a `/new` that never adopts its
     // target leaves the user on the same conversation.
     let queued: QueuedMessagesSnapshot | undefined;
-    const next = store.create({
+    const next = catalog.create({
       modelStyle: current?.modelStyle ?? "openai",
       model: current?.model ?? "unknown",
     });
@@ -507,6 +660,9 @@ export class SessionLifecycleService {
       // target's empty state, and the state batch suppresses the intermediate frames that
       // used to carry the old session id.
       this.rt.transcript.setSessionData(next);
+      // `/new` gives the session a fresh name ("New Session"); mirror it so live snapshots do not
+      // keep showing the leaving conversation's title.
+      this.rt.transcript.setDisplayName?.(next.name);
       // Commit the claim at the adoption point: the departure claim is released here, exactly once.
       // `setSessionData` can throw AFTER swapping the data (the log-sink bind), so the catch below
       // asks the data for the truth instead of relying on a boolean written after the call.
@@ -542,7 +698,10 @@ export class SessionLifecycleService {
         // A CRITICAL unload failure throws before `unloadCurrent` can return the snapshot, so it
         // travels on the error.
         const restored = queued ?? queuedInputOf(error);
-        if (restored) this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
+        if (restored) {
+          this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
+          this.restoredQueueNeedsRelease = true;
+        }
       }
       throw error;
     }
@@ -573,6 +732,7 @@ export class SessionLifecycleService {
       // is true. This runs on failure too: a switch that threw after dropping the facade must not
       // leave the leaving session without `session:jobs`/notifications until the next switch.
       this.rt.sidecars.resumeBackgroundWork?.();
+      this.releaseRestoredQueueIfNeeded();
     }
   }
 
@@ -585,14 +745,51 @@ export class SessionLifecycleService {
    * mid-read, and the branch then wrote the OLD metadata with the NEW messages. The commit half
    * calls `resumeInner` directly — going through `resume()` here would queue behind this very
    * transaction and deadlock.
+   *
+   * The prepare timeout sets `isStale` synchronously (visible to the prepare callback's
+   * checkpoints) and tracks the late promise: a prepare that completes after the timeout still
+   * deletes the branch file it wrote, so a timed-out branch cannot survive as a phantom row in
+   * `/resume` or race a subsequent switch.
    */
   async branchTransaction(
     reason: SessionSwitchReason,
-    prepare: () => Promise<{ ok: true; sessionId: string } | { ok: false; error: string }>
+    prepare: (context: {
+      isStale: () => boolean;
+    }) => Promise<{ ok: true; sessionId: string } | { ok: false; error: string }>
   ): Promise<{ ok: true; session: SessionData } | { ok: false; error: string }> {
     const result = await this.serializeSwitch(() =>
       this.runTransition(async () => {
-        const prepared = await prepare();
+        let stale = false;
+        const preparePromise = Promise.resolve().then(() => prepare({ isStale: () => stale }));
+        let prepared: { ok: true; sessionId: string } | { ok: false; error: string };
+        try {
+          prepared = await withSwitchTimeout(preparePromise, "session branch prepare", this.switchTimeoutMs, {
+            onTimeout: () => {
+              stale = true;
+            },
+          });
+        } catch (error) {
+          stale = true;
+          // The prepare may still finish after the timeout and write its branch file. Track that
+          // late resolution and delete the branch so nothing the user never received becomes a
+          // phantom session (or collides with a later switch). Never await the hung prepare here —
+          // the timeout exists to release the transaction lock.
+          const cleanupCatalog = this.transcriptCatalog();
+          if (cleanupCatalog) {
+            void preparePromise.then(
+              async (late) => {
+                if (!late.ok) return;
+                try {
+                  await cleanupCatalog.delete(late.sessionId);
+                } catch {
+                  // Best-effort: the original timeout is the failure the caller sees.
+                }
+              },
+              () => undefined
+            );
+          }
+          throw error;
+        }
         if (!prepared.ok) return prepared;
         try {
           const session = await this.resumeInner(prepared.sessionId, reason);
@@ -603,7 +800,9 @@ export class SessionLifecycleService {
           // Skip the delete when the target was adopted (a post-commit failure keeps the switch).
           if (this.rt.transcript.getSessionData()?.id !== prepared.sessionId) {
             try {
-              await this.rt.transcript.getSessionStore()?.delete?.(prepared.sessionId);
+              await this.boundedCall("session branch rollback", async () => {
+                return (await this.transcriptCatalog()?.delete(prepared.sessionId)) ?? false;
+              });
             } catch {
               // Best-effort: the original failure is what the caller must see.
             }
@@ -617,6 +816,7 @@ export class SessionLifecycleService {
       // commit half can throw between the reset and the commit, and a missing facade leaves the
       // session without `session:jobs` or background completions until the next switch.
       this.rt.sidecars.resumeBackgroundWork?.();
+      this.releaseRestoredQueueIfNeeded();
     });
     return result;
   }
@@ -626,22 +826,21 @@ export class SessionLifecycleService {
     // unknown id used to abort the run that was still on screen and leave the user with a dead turn
     // plus a "not found" error. Existence is the cheap preflight; a present-but-corrupt log still
     // fails after unload, where `recoverLeavingSession` reopens the departure.
-    const store = this.rt.transcript.getSessionStore();
-    if (store) {
-      if (!(await store.exists(sessionId))) {
+    const catalog = this.transcriptCatalog();
+    if (catalog) {
+      const exists = await this.boundedIo("session resume exists probe", catalog.exists(sessionId));
+      if (!exists) {
         // Tag it as a READ failure: nothing was unloaded or adopted, so the caller must not try to
         // "recover" by reloading the leaving transcript from disk.
         throw markRestoreReadFailure(new Error(`Session not found: ${sessionId}`));
       }
       // The cross-process lock is decidable BEFORE the unload — it is a disk sidecar, not switch
       // state — so a target another process owns must not cost the user the run on screen. The read
-      // still acquires the lock; this is only the preflight. Optional call: structural hosts (a
-      // validator's fake store) may only implement the methods they exercise.
-      await store.assertUnlocked?.(sessionId);
-    } else if (this.rt.transcript.sessionPersistence.isAvailable?.() === false) {
+      // still acquires the lock; this is only the preflight.
+      await this.boundedIo("session resume lock probe", Promise.resolve(catalog.assertUnlocked(sessionId)));
+    } else if (this.rt.transcript.sessionPersistence.isAvailable() === false) {
       // Real persistence with no store (a subagent): fail before the unload half stops the live
-      // run. A structural double has no `isAvailable` and only implements `restore`, so it stays
-      // supported.
+      // run.
       throw markRestoreReadFailure(new Error("Session store not available"));
     }
     if (!this.rt.lease.claim(sessionId)) {
@@ -656,39 +855,15 @@ export class SessionLifecycleService {
     // The unload half clears the queue. If the load never commits the user is still on this
     // conversation, so its queued input must come back (a failed `/resume` is a no-op).
     let queued: QueuedMessagesSnapshot | undefined;
-
-    try {
-      // Drain what was already queued, then unload: `stop()` can synchronously queue a
-      // `pump-complete` write through `interruptCurrentRun`, and both writes must settle before the
-      // restore replaces the active session.
-      await this.rt.transcript.awaitPersistIdle();
-      queued = await this.unloadCurrent("session-resume");
-
-      // Restore-time logs belong to the target. A load that never commits re-points the sink at the
-      // still-active leaving session in the catch below.
-      let session: SessionData;
-      const keepLive = leavingId === sessionId && this.lastLeavingFlushLanded === false && leaving !== undefined;
-      if (keepLive) {
-        // Keep the live data: disk is the last SUCCESSFUL save, so reading it would drop the tail.
-        session = leaving!;
-        // Adoption is also the only `PersistGate.clear()`: a failed earlier resume may have left
-        // writes blocked. (`commit()` is idempotent for the active id, so bump explicitly below.)
-        this.rt.transcript.setSessionData(session);
-        // `commit()` is idempotent for the active id, so the same-id bump (`onAdopt`) never runs.
-        this.rt.transcript.advanceSessionGeneration?.();
-      } else {
-        session = await restoreTargetSession(this.rt.transcript, sessionId, this.rt.lease);
-      }
-
+    let targetAdopted = false;
+    let resumeFinished = false;
+    const finishCommittedResume = async (session: SessionData, keepLive: boolean): Promise<void> => {
       // COMMITTED: the restore adopted the target last; a real switch advances in `commit()`.
       this.rt.lease.commit();
-
-      const steps: Array<[string, () => void | Promise<void>]> = [
-        // Cross-process lock follows the active session. Same step for `/new` and `/resume`; on the
-        // restore path it is idempotent (the read already acquired this id).
-        ["session lock handover", () => this.rt.transcript.lockSession?.(sessionId) ?? undefined],
-        // Clear the leaving run's volatile state. The `resume` scope keeps mode/approvals/usage/todos —
-        // the restore just adopted those.
+      const steps: Array<CommittedTransitionStep> = [
+        // Clear the leaving run's volatile state first (synchronously): the restore already adopted
+        // the target transcript/state, so this must not wait behind an external lock handover.
+        // The `resume` scope keeps mode/approvals/usage/todos — the restore just adopted those.
         [
           "session resume reset",
           () =>
@@ -698,7 +873,12 @@ export class SessionLifecycleService {
               sameSession: leavingId === sessionId,
               leavingSessionId: leavingId,
             }),
+          "critical",
         ],
+        // Cross-process lock follows the active session. Same step for `/new` and `/resume`; on the
+        // restore path it is idempotent (the read already acquired this id). Failure is a lock
+        // failure (lost-lock/report/retry), not a transcript-inconsistency block.
+        ["session lock handover", () => this.rt.transcript.lockSession?.(sessionId) ?? undefined, "lock"],
         ["session resume background reset", () => this.settleTransientReset(leavingId)],
         // The reset makes the status idle; re-apply the restored interaction state so a session that
         // was waiting on approval/ask_user does not come back as idle.
@@ -724,9 +904,7 @@ export class SessionLifecycleService {
             // Drop the departure's fingerprints (a later `/resume` re-primes them) unless its final
             // write did not land — then they are the only evidence the tail still differs.
             if (this.lastLeavingFlushLanded) {
-              (this.rt.transcript.getSessionStore() as { clearCache?: (id: string) => void } | undefined)?.clearCache?.(
-                leavingId
-              );
+              this.transcriptCatalog()?.clearCache(leavingId);
             }
           },
         ]);
@@ -735,13 +913,66 @@ export class SessionLifecycleService {
       await this.settleCommittedTransition(steps);
       // Committed: the queue the unload half cleared belongs to a run that replacement ended.
       this.reportDroppedQueuedInput(queued, leavingId);
+      resumeFinished = true;
+    };
+
+    try {
+      // Drain what was already queued, then unload: `stop()` can synchronously queue a
+      // `pump-complete` write through `interruptCurrentRun`, and both writes must settle before the
+      // restore replaces the active session. A drain timeout means a write may still be in flight:
+      // keep the live transcript (like the leaving-flush failure path) instead of reloading a stale
+      // disk copy.
+      try {
+        await this.boundedIo("session persist drain", this.rt.transcript.awaitPersistIdle());
+      } catch (error) {
+        if (isCallbackTimeoutError(error)) throw markLeavingFlushFailed(error);
+        throw error;
+      }
+      queued = await this.unloadCurrent("session-resume");
+
+      // Restore-time logs belong to the target. A load that never commits re-points the sink at the
+      // still-active leaving session in the catch below.
+      let session: SessionData;
+      const keepLive = leavingId === sessionId && this.lastLeavingFlushLanded === false && leaving !== undefined;
+      if (keepLive) {
+        // Keep the live data: disk is the last SUCCESSFUL save, so reading it would drop the tail.
+        session = leaving!;
+        // Adoption is also the only `PersistGate.clear()`: a failed earlier resume may have left
+        // writes blocked. (`commit()` is idempotent for the active id, so bump explicitly below.)
+        this.rt.transcript.setSessionData(session);
+        // `commit()` is idempotent for the active id, so the same-id bump (`onAdopt`) never runs.
+        this.rt.transcript.advanceSessionGeneration?.();
+        targetAdopted = true;
+      } else {
+        session = await restoreTargetSession(this.rt.transcript, sessionId, this.rt.lease, {
+          timeoutMs: this.switchTimeoutMs,
+          onAdopted: () => {
+            targetAdopted = true;
+          },
+        });
+        // `restoreManagedSession` reports adoption through `onAdopted`; keep the return path
+        // assignment explicit for hosts whose restore returns without invoking the callback.
+        targetAdopted = true;
+      }
+
+      await finishCommittedResume(session, keepLive);
       return session;
     } catch (error) {
+      if (targetAdopted && !resumeFinished && this.rt.transcript.getSessionData()?.id === sessionId) {
+        // Adoption already happened (the commit point) and only a late post-adoption step failed.
+        // Finish the commit/post-commit instead of treating it as a failed switch, which would
+        // leave the lease stuck in `restoring` and skip the reset/lock handover.
+        const adopted = this.rt.transcript.getSessionData()!;
+        try {
+          await finishCommittedResume(adopted, leavingId === sessionId);
+        } catch {
+          // `settleCommittedTransition` contains failures; never mask the committed state.
+        }
+        return adopted;
+      }
       // No commit ⇒ the leaving session is still the active one. Give the target claim back,
       // re-point the log sink at the departure (the recovery's own `session:restore` row belongs to
       // it), then RE-OPEN it through the same load path the switch uses.
-      //
-      // A post-commit failure keeps the switch (the state is already coherent); it simply surfaces.
       //
       // A bootstrap stand-in must be dropped too: it refuses every write by design, so leaving it
       // behind after a failed load would turn one failed resume into a silently unsaved session.
@@ -763,6 +994,7 @@ export class SessionLifecycleService {
       const restored = queued ?? queuedInputOf(error);
       if (restored && (!stillOnTarget || sameId)) {
         this.rt.transcript.getChatController()?.restoreQueuedMessages(restored);
+        this.restoredQueueNeedsRelease = true;
       } else if (restored) {
         // The switch committed to a DIFFERENT id and then failed. The queue cannot follow the user
         // (it belonged to the departure), but it must not vanish in silence either: it was accepted
@@ -812,7 +1044,16 @@ export class SessionLifecycleService {
       return;
     }
     try {
-      await this.rt.transcript.sessionPersistence.restore(leavingId, { repairRuntime: false, silent: true });
+      // Same wrapped load as a successful switch: pause writes through the restore and suppress
+      // model/mode change rows, so recovering a post-read failure cannot write the target's
+      // settings into the departure's record or emit them as live mode changes. Bounded like the
+      // switch load: recovery runs inside the transaction and must not keep it (or
+      // `isTransitioning()`) open forever.
+      await restoreTargetSession(this.rt.transcript, leavingId, this.rt.lease, {
+        repairRuntime: false,
+        silent: true,
+        timeoutMs: this.switchTimeoutMs,
+      });
     } catch (error) {
       // The reload is what re-points model / effort / mode / approvals at the departure after a
       // post-read failure applied the target's. When it fails too, the live host is a MIX — the
@@ -826,13 +1067,21 @@ export class SessionLifecycleService {
       // failed before it was ever written (or a bootstrap stand-in) has nothing to protect, and
       // blocking it would strand a session that still needs its first save.
       let hasRecord = true;
+      const catalog = this.transcriptCatalog();
       try {
-        hasRecord = (await this.rt.transcript.getSessionStore()?.exists(leavingId)) ?? false;
+        hasRecord = catalog
+          ? ((await this.boundedIo("session recovery probe", catalog.exists(leavingId))) ?? false)
+          : false;
       } catch {
-        // Unknown (a host without a readable store): be conservative.
+        // Unknown (a host without a readable store, or a probe that timed out): be conservative.
         hasRecord = true;
       }
-      if (hasRecord) this.rt.transcript.sessionPersistence.blockWrites?.();
+      if (hasRecord) {
+        this.rt.transcript.sessionPersistence.blockWrites?.(
+          "failed to re-open the previous session after a failed resume; session writes are paused until the next session adoption",
+          error
+        );
+      }
       // Best-effort report: the host still gets the original failure, and the report is itself
       // contained so a broken logger cannot replace the actionable error.
       try {

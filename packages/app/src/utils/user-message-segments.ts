@@ -29,6 +29,26 @@ const LEADING_SKILL_BLOCK_RE = /^\s*<skill\s+name="([^"]*)"\s*>([\s\S]*?)<\/skil
 /** Injected `/memory <name>` payload — leading, same anchoring rationale. */
 const LEADING_MEMORY_BLOCK_RE = /^\s*<memory\s+name="([^"]*)"(?:\s+type="([^"]*)")?\s*>([\s\S]*?)<\/memory>/;
 
+/**
+ * Decode the XML entities `formatMemoryBlock` writes into `<memory>` attributes.
+ *
+ * `gt` is kept in the table for blocks persisted before body/attribute `>` escaping was removed; the
+ * current renderer leaves `>` literal. The parser above needs `&quot;` left encoded so a quote in a
+ * name cannot end the attribute; the chip label should still show the original character instead of
+ * the entity spelling.
+ */
+const XML_ENTITY_DECODE: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
+function decodeXmlEntities(value: string): string {
+  return value.replace(/&(amp|lt|gt|quot|apos);/g, (_match, entity: string) => XML_ENTITY_DECODE[entity]!);
+}
+
 /** Body line count, ignoring the padding newlines the injection templates add. */
 function blockLineCount(body: string): number {
   const trimmed = body.replace(/^\n+|\n+$/g, "");
@@ -51,7 +71,7 @@ function matchLeadingBlock(text: string): LeadingBlock | undefined {
 
   const memory = LEADING_MEMORY_BLOCK_RE.exec(text);
   if (memory) {
-    const name = memory[1]!.trim();
+    const name = decodeXmlEntities(memory[1]!).trim();
     if (name) {
       // Omit `memoryType` when absent so `deepEqual`-based tests see a minimal segment.
       const segment: Extract<UserMessageSegment, { type: "memory" }> = {
@@ -59,7 +79,7 @@ function matchLeadingBlock(text: string): LeadingBlock | undefined {
         name,
         lineCount: blockLineCount(memory[3]!),
       };
-      if (memory[2]) segment.memoryType = memory[2];
+      if (memory[2]) segment.memoryType = decodeXmlEntities(memory[2]);
       return { segment, end: memory[0].length };
     }
   }

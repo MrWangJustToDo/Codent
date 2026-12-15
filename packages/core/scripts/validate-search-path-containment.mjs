@@ -269,6 +269,42 @@ for (const escape of ESCAPES) {
 }
 
 // ============================================================================
+// A raw `..` path must be realpath-checked before lexical normalization; missing capability fails closed
+// ============================================================================
+
+{
+  const records = [];
+  const base = makeEnv(records);
+  const symlinkDotDotEnv = {
+    ...base,
+    fs: {
+      ...base.fs,
+      realpath: async (p) => {
+        const text = String(p);
+        if (text.includes("link/../")) return "/etc/passwd";
+        return text.startsWith("/") ? text : `/repo/${text}`;
+      },
+    },
+  };
+  await expectRejected(
+    "glob rejects symlink + .. escape after raw realpath",
+    () => run(createGlobTool(), { pattern: "**/*.ts", path: "link/../src" }, symlinkDotDotEnv),
+    records
+  );
+}
+
+{
+  const records = [];
+  const base = makeEnv(records);
+  const noRealpathWithDotDot = { ...base, fs: { ...base.fs } };
+  await expectRejected(
+    "glob rejects .. path when realpath capability is missing",
+    () => run(createGlobTool(), { pattern: "**/*.ts", path: "src/../lib" }, noRealpathWithDotDot),
+    records
+  );
+}
+
+// ============================================================================
 // Legacy shell path (no execFile) still anchors cwd to the workspace root
 // ============================================================================
 

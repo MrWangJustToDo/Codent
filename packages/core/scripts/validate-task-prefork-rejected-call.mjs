@@ -93,7 +93,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const settle = (middleware, toolName, toolCallId) =>
     middleware.onAfterToolCall({}, { toolName, toolCallId, ok: true, duration: 0, result: {} });
 
-  const seed = (managed, toolCallId) => {
+  const seed = async (managed, toolCallId) => {
     let cancelled = 0;
     const coordinator = getTaskPreforkCoordinator(managed);
     coordinator.start(
@@ -101,9 +101,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       () => {
         cancelled += 1;
       },
-      () => new Promise(() => {})
+      (seat) => {
+        seat.recordSpawn("sub-unjoined");
+        return new Promise(() => {});
+      }
     );
-    coordinator.recordSpawn(toolCallId, "sub-unjoined");
+    await sleep(0);
     return { coordinator, cancelled: () => cancelled };
   };
 
@@ -111,7 +114,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   {
     const managed = fakeParent();
     const reported = [];
-    const { coordinator, cancelled } = seed(managed, "call-refused");
+    const { coordinator, cancelled } = await seed(managed, "call-refused");
     await settle(middlewareFor(managed, reported), "task", "call-refused");
     assert.equal(coordinator.size, 0, "the refused call's run is dropped at the tool phase");
     assert.equal(cancelled(), 1, "…and cancelled, so it stops paying for a call nobody will join");
@@ -126,7 +129,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   {
     const managed = fakeParent();
     const reported = [];
-    const { coordinator, cancelled } = seed(managed, "call-other");
+    const { coordinator, cancelled } = await seed(managed, "call-other");
     await settle(middlewareFor(managed, reported), "read_file", "call-other");
     assert.equal(coordinator.size, 1, "a non-task tool leaves the run registered");
     assert.equal(cancelled(), 0);

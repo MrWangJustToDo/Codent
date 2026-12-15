@@ -209,11 +209,21 @@ for (const [name, make, output, expectedEmpty] of [
 
 {
   // A kill with NO abort is the tool's own deadline. It must not be reported as a cancel — the
-  // marker means "the user stopped this", and a timeout must not borrow it.
+  // marker means "the user stopped this", and a timeout must not borrow it — and a partial stdout
+  // prefix is never returned as a successful result.
   clearCoreEnv();
   registerCoreEnv(envWithExecFile(async () => ({ stdout: "src/a.ts:1:x\n", stderr: "", code: null, killed: true })));
-  const output = await createGrepTool().execute({ pattern: "x", path: "src" }, { toolCallId: "t-timeout" });
-  check("a killed child that was NOT aborted is not a cancel", output.cancelled !== true, JSON.stringify(output));
+  let thrown;
+  try {
+    await createGrepTool().execute({ pattern: "x", path: "src" }, { toolCallId: "t-timeout" });
+  } catch (err) {
+    thrown = err;
+  }
+  check(
+    "a killed child that was NOT aborted is a timeout error, not a cancel",
+    thrown?.name === "ExecutionError" && thrown?.code === "timeout",
+    `thrown=${thrown ? `${thrown.name}:${thrown.code}:${thrown.message}` : "none"}`
+  );
 }
 
 {

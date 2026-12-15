@@ -42,6 +42,9 @@ export interface PersistedCommandJob {
   /** Head-lossy previews for the completion notification (full output stays in the log). */
   stdoutTail: string;
   stderrTail: string;
+  /** Bounded-memory trim flags: older unread output was dropped from the retained tail. */
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
   /** Whether the completion notification has already been delivered. */
   notified: boolean;
 }
@@ -101,6 +104,8 @@ export async function readCommandJobRecords(
             typeof parsed.logPath === "string" && parsed.logPath === jobLogPath(recordId) ? parsed.logPath : null,
           stdoutTail: typeof parsed.stdoutTail === "string" ? parsed.stdoutTail : "",
           stderrTail: typeof parsed.stderrTail === "string" ? parsed.stderrTail : "",
+          stdoutTruncated: parsed.stdoutTruncated === true,
+          stderrTruncated: parsed.stderrTruncated === true,
           notified: parsed.notified === true,
         });
       } catch {

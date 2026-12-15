@@ -452,11 +452,22 @@ export class RunCoordinator {
     // the abandoned run; the bus resolves runId from here, so it must be empty again.
     this.currentRunId = null;
     this.abort();
+    // A session reset / switch invalidates the old pump's token too and forgets it: leaving a
+    // valid token (or a stale invalid one as the "current" token) let a late continuation pass its
+    // currency check or made a post-reset epoch outside a run look run-stale.
+    this.invalidateCurrentRun();
+    this.currentRunToken = null;
     this.lastAbortReason = undefined;
     this.pendingAbortControllers = [];
     this.cancelAbortController();
     this.currentAbortController = null;
     this.maxOutputTokensOverride = undefined;
+    // Run/pump marks belong to the abandoned run; none may leak into the next session's turn.
+    this.clearPrepareAsContinuation();
+    this.clearPrepareAsNewTurn();
+    this.clearPreparePromptRowsEmitted();
+    this.clearAttemptRecovering();
+    this.turnLifecycleFinalized = false;
     // A new session inherits no wire decision: a strip widened for the previous model/conversation
     // must not suppress media in the first turn of the next one (the "first action is answering a
     // restored approval" path is a chained pump, so the pump's own turn clear is skipped there).

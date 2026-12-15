@@ -256,4 +256,105 @@ assert.equal(stuck.shouldAutoApproveTools(), false);
   assert.equal(legacy.isAutoClearEnabled(), false, "a seeded plan keeps auto-clear off");
 }
 
+// A restored OFF session whose persisted todo list says `planBound: true`: restoreState clears the
+// stale binding, then adoption's restoreTodos writes it back from disk. Post-commit
+// reapplyTodoBinding must release it again and publish the corrected `session:plan`.
+{
+  const offTodos = new TodoManager();
+  offTodos.update([{ content: "Unrelated task", status: "pending", priority: "medium" }], "My list");
+  const offController = new PlanModeController({ getTodoManager: () => offTodos });
+  const offBus = createAgentEventBus();
+  offTodos.setEventBus(offBus);
+  offController.setEventBus(offBus);
+
+  const published = [];
+  offBus.on("session:plan", (event) => published.push(event.payload));
+
+  offController.restoreState(null);
+  assert.equal(offController.getPhase(), "off");
+  // Adoption restores the target list and its independently persisted stale binding.
+  offTodos.restoreTodos(offTodos.getItems(), { planBound: true });
+  assert.equal(offTodos.isPlanBound(), true, "adoption reintroduced the persisted stale binding");
+
+  published.length = 0; // drop the listener's initial retained replay
+  offController.reapplyTodoBinding();
+  assert.equal(offController.getPhase(), "off");
+  assert.equal(offTodos.isPlanBound(), false, "off phase releases the stale plan binding after adoption");
+  assert.equal(offTodos.isAutoClearEnabled(), true, "off phase restores normal todo auto-clear");
+  assert.equal(offTodos.getSource(), "agent", "an off session's list is never plan-owned");
+  assert.equal(offController.getState().todosSeeded, false, "published state reports todosSeeded:false for off");
+  assert.equal(published.length, 1, "reapplyTodoBinding publishes one post-adoption session:plan projection");
+  assert.ok(
+    published[0].phase === "off" && published[0].todosSeeded === false && published[0].planMarkdown === null,
+    "the published projection reflects the adopted off phase"
+  );
+
+  // Clearing again on a second adoption stays idempotent (no re-binding from an earlier phase).
+  offTodos.restoreTodos(offTodos.getItems(), { planBound: true });
+  offController.reapplyTodoBinding();
+  assert.equal(offTodos.isPlanBound(), false, "a second post-adoption repair still releases the binding");
+}
+
+// reapplyTodoBinding must publish exactly ONE final session:plan projection per call:
+// - executing → retro (maybeEnterRetro already publishes its own notifyChange)
+// - active unseeded (no transition)
+{
+  const planState = (todosSeeded) => ({
+    phase: "executing",
+    planMarkdown: "## Plan\n1. Step",
+    steps: [{ step: 1, text: "Step" }],
+    enabledAt: 1,
+    todosSeeded,
+    preservedExistingTodos: false,
+    planFilePath: null,
+  });
+
+  const retroTodos = new TodoManager();
+  retroTodos.update([{ content: "Step", status: "completed", priority: "medium" }], PLAN_TODO_TITLE);
+  const retroController = new PlanModeController({ getTodoManager: () => retroTodos });
+  const retroBus = createAgentEventBus();
+  retroTodos.setEventBus(retroBus);
+  retroController.setEventBus(retroBus);
+  retroController.restoreState(planState(true));
+  assert.equal(retroController.getPhase(), "executing", "restore leaves the completion transition to post-adoption");
+  const retroPublished = [];
+  retroBus.on("session:plan", (event) => retroPublished.push(event.payload));
+  retroPublished.length = 0;
+  retroController.reapplyTodoBinding();
+  assert.equal(retroController.getPhase(), "retro");
+  assert.equal(retroPublished.length, 1, "executing → retro publishes one session:plan (not two)");
+  assert.equal(retroPublished[0].phase, "retro");
+  assert.equal(retroPublished[0].todosSeeded, true);
+
+  const emptyTodos = new TodoManager();
+  const emptyController = new PlanModeController({ getTodoManager: () => emptyTodos });
+  const emptyBus = createAgentEventBus();
+  emptyTodos.setEventBus(emptyBus);
+  emptyController.setEventBus(emptyBus);
+  emptyController.restoreState(planState(true));
+  const emptyPublished = [];
+  emptyBus.on("session:plan", (event) => emptyPublished.push(event.payload));
+  emptyPublished.length = 0;
+  emptyController.reapplyTodoBinding();
+  assert.equal(emptyController.getPhase(), "executing");
+  assert.equal(emptyPublished.length, 1, "active unseeded reapply publishes one session:plan");
+  assert.equal(emptyPublished[0].phase, "executing");
+  assert.equal(emptyPublished[0].todosSeeded, false);
+
+  const activeTodos = new TodoManager();
+  activeTodos.update([{ content: "Step", status: "pending", priority: "medium" }], PLAN_TODO_TITLE);
+  const activeController = new PlanModeController({ getTodoManager: () => activeTodos });
+  const activeBus = createAgentEventBus();
+  activeTodos.setEventBus(activeBus);
+  activeController.setEventBus(activeBus);
+  activeController.restoreState(planState(true));
+  const activePublished = [];
+  activeBus.on("session:plan", (event) => activePublished.push(event.payload));
+  activePublished.length = 0;
+  activeController.reapplyTodoBinding();
+  assert.equal(activeController.getPhase(), "executing");
+  assert.equal(activePublished.length, 1, "active seeded reapply publishes one session:plan");
+  assert.equal(activePublished[0].todosSeeded, true);
+}
+
 console.log("validate:plan-session OK");

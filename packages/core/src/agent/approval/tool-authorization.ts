@@ -111,12 +111,12 @@ export class ToolAuthorizationService {
       const isCommand =
         toolCall.name === BUILTIN_TOOL_NAMES.runCommand && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
       // Workspace-mutation policy is keyed on the seeded built-ins too: a shadowing extension tool
-      // with the same name must keep its own declarative gate. The policy is synchronous and pure
-      // (CoreEnv owns the actual workspace containment), so it does not delay the authorization pass.
+      // with the same name must keep its own declarative gate. It resolves symlinks through
+      // CoreEnv (the real target decides sensitivity), so it is awaited below with the rest of the
+      // authorization pipeline.
       const isMutation =
         isWorkspaceMutationToolName(toolCall.name) && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
       const mutationInput = isMutation ? parseMutationApprovalInput(toolCall.name, hookArgs) : undefined;
-      const mutationDecision = mutationInput ? evaluateMutationApproval(mutationInput) : undefined;
       // An answered call is not re-decided, but a DENY may still replace it: the analyzer can
       // resolve after the user answered (it awaits CoreEnv while the request is on screen), and
       // execution cannot happen in that window.
@@ -132,6 +132,10 @@ export class ToolAuthorizationService {
         isCommand && input?.command
           ? await this.evaluateCommand({ ...input, command: input.command }, facts)
           : undefined;
+      if (this.deps.isSessionSwitching()) return false;
+      const mutationDecision = mutationInput
+        ? await evaluateMutationApproval({ ...mutationInput, coreEnv: this.deps.getCoreEnv() })
+        : undefined;
       if (this.deps.isSessionSwitching()) return false;
       const hardPolicy =
         analyzed?.action === "deny"

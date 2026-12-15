@@ -40,25 +40,30 @@ export class BusExtensionEventBus implements ExtensionEventBus {
     // live disposer.
     const existing = this.disposers.get(type)?.get(key);
     if (existing) return existing;
-    const unsub = this.bus.onIntercept(type, handler, rank);
-    const byHandler = this.disposers.get(type) ?? new Map();
-    byHandler.set(key, unsub);
-    this.disposers.set(type, byHandler);
-    return () => {
+    const rawUnsub = this.bus.onIntercept(type, handler, rank);
+    let active = true;
+    const dispose = () => {
+      if (!active) return;
+      active = false;
       const current = this.disposers.get(type);
-      if (current?.get(key) === unsub) current.delete(key);
+      if (current?.get(key) === dispose) current.delete(key);
       if (current?.size === 0) this.disposers.delete(type);
-      unsub();
+      rawUnsub();
     };
+    const byHandler = this.disposers.get(type) ?? new Map();
+    byHandler.set(key, dispose);
+    this.disposers.set(type, byHandler);
+    return dispose;
   }
 
-  off<T extends InterceptableEvent>(type: string, handler: EventInterceptor<T>): void {
+  off<T extends InterceptableEvent>(type: string, handler: EventInterceptor<T>): (() => void) | undefined {
     const key = handler as EventInterceptor<InterceptableEvent>;
-    const unsub = this.disposers.get(type)?.get(key);
-    if (unsub) {
-      this.disposers.get(type)!.delete(key);
-      if (this.disposers.get(type)!.size === 0) this.disposers.delete(type);
-      unsub();
-    }
+    const dispose = this.disposers.get(type)?.get(key);
+    if (!dispose) return undefined;
+    // The stored disposer owns the map cleanup + the underlying bus unsub. Calling it here keeps a
+    // second `off` idempotent, and the caller can remove this exact disposer from its registration
+    // ledger (returning the raw `onIntercept` disposer used to leave a stale map entry behind).
+    dispose();
+    return dispose;
   }
 }

@@ -1,10 +1,6 @@
 import { isContentPartArray } from "@tanstack/ai";
 
-import {
-  extractToolErrorMessage,
-  isPendingToolExecutionResult,
-  isToolErrorResult,
-} from "../../../runtime-types/tool-error.js";
+import { extractToolErrorMessage } from "../../../runtime-types/tool-error.js";
 import { serializeToolMessageContent } from "../message-utils.js";
 
 import type { ContentPart, ModelMessage } from "@tanstack/ai";
@@ -46,15 +42,6 @@ export function parseToolMessageOutput(content: ModelMessage["content"]): unknow
     return serialized;
   }
 }
-
-/**
- * TanStack `output-error` tool results — see `runtime-types/tool-error.ts`.
- *
- * Re-exported here because the compaction projection is the original consumer; the predicate is
- * defined once, in the low layer, so the UI path (`formatToolOutput` / `getInlineSummary`) uses
- * the same reading.
- */
-export { extractToolErrorMessage, isPendingToolExecutionResult, isToolErrorResult };
 
 /** LLM-facing shape for failed tool results (preserves failure semantics). */
 export function formatToolErrorForModel(output: unknown): string | ContentPart[] {

@@ -15,7 +15,7 @@
 
 import { SessionPersistence } from "./session-persistence.js";
 
-import type { SessionHost } from "../../runtime-types/session-host.js";
+import type { SessionHost, SessionPersistAllowance } from "../../runtime-types/session-host.js";
 import type { SessionSaveReason } from "../persistence/session-sync-tracker.js";
 import type { SessionData } from "../persistence/types.js";
 import type { UIMessage } from "@tanstack/ai";
@@ -58,8 +58,8 @@ export class SessionFacet {
     this.persistence.resetTracker(uiMessages);
   }
 
-  persistSession(): void {
-    this.persistence.persistState();
+  persistSession(options?: { allowDuringSwitch?: SessionPersistAllowance }): void {
+    this.persistence.persistState(options);
   }
 
   persistSessionNow(): Promise<boolean> {

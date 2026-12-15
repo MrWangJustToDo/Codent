@@ -345,7 +345,12 @@ export { truncateToUtf8Bytes, utf8ByteLength, type TruncateToUtf8BytesOptions } 
 export { OMISSION_MARKER, truncateText, type TruncateTextOptions } from "./utils/text-truncation.js";
 export { isBase64Source, isDataUrl, parseDataUrl, stripDataUrlPrefix, type ParsedDataUrl } from "./utils/data-url.js";
 export { slugifyName, type SlugifyOptions } from "./utils/slug.js";
-export { headDisplayLines, splitDisplayLines, type SplitDisplayLinesOptions } from "./utils/display-lines.js";
+export {
+  normalizeOutputNewlines,
+  headDisplayLines,
+  splitDisplayLines,
+  type SplitDisplayLinesOptions,
+} from "./utils/display-lines.js";
 
 // ============================================================================
 // UI utilities
@@ -358,7 +363,7 @@ export { getBuiltinToolPresentation } from "./agent/tools/presentation/builtin.j
 export { keepsCompactRow } from "./agent/tools/presentation/row-rules.js";
 export { computeToolDisplay } from "./agent/tools/presentation/compute-display.js";
 export { formatDuration } from "./agent/tools/presentation/format/duration.js";
-export { normalizeOutputNewlines, splitStreamingLines } from "./agent/tools/presentation/format/lines.js";
+export { splitStreamingLines } from "./agent/tools/presentation/format/lines.js";
 export {
   buildLineWindow,
   hiddenLinesIndicator,
@@ -392,12 +397,12 @@ export {
   type ToolActivityBucket,
   type ToolActivityCounts,
 } from "./agent/tools/presentation/activity-summary.js";
+export { isToolCallPart } from "./agent/stream/message-parts.js";
 export {
   getUiToolState,
   isCancelledToolCall,
   isImagePart,
   isPendingToolApproval,
-  isToolCallPart,
   isToolExecuting,
   type UiToolState,
 } from "./agent/tools/presentation/state.js";

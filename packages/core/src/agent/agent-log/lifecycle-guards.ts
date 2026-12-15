@@ -50,6 +50,12 @@ export function flushActiveAgentLogsSync(): void {
   }
 }
 
+interface ExtensionExitFlushEntry {
+  flush: () => void;
+  /** Monotonic registration version: a re-registration is a new flush, not the old one. */
+  version: number;
+}
+
 /**
  * Synchronous exit flushes registered by extensions (`ctx.registerExitFlush`).
  *
@@ -61,9 +67,21 @@ export function flushActiveAgentLogsSync(): void {
  * the built-in log extension at agent construction (i.e. FIRST), so a single insertion-ordered set
  * ran it before every user flush and silently dropped what they wrote. Finalizers always run last.
  */
-const extensionExitFlushes = new Map<string, () => void>();
-const extensionExitFinalizers = new Map<string, () => void>();
+const extensionExitFlushes = new Map<string, ExtensionExitFlushEntry>();
+const extensionExitFinalizers = new Map<string, ExtensionExitFlushEntry>();
 let anonymousExitFlushSeq = 0;
+let nextExitFlushVersion = 0;
+/**
+ * Versions already run by a termination path (fatal / signal / exit).
+ *
+ * The publicly exported `flushExtensionExitFlushesSync()` stays non-deduplicated (an explicit host
+ * call is not a termination), while process-level guards run this `deduplicated` variant: a
+ * host-owned signal handler that flushes and then calls `process.exit()` must not run the same
+ * extension flush a second time through the `exit` hook. New registrations carry a NEW version, so
+ * a host that handles the signal without exiting still gets later flushes (and a real exit/crash)
+ * executed.
+ */
+const executedExitFlushVersions = new Set<number>();
 
 /**
  * Register an extension's synchronous exit flush. Returns the disposer (idempotent).
@@ -79,11 +97,16 @@ export function registerExtensionExitFlush(
 ): () => void {
   const target = options?.last ? extensionExitFinalizers : extensionExitFlushes;
   const key = options?.ownerId ?? `anonymous-${++anonymousExitFlushSeq}`;
-  target.set(key, flush);
-  const registered = target.get(key);
+  const entry: ExtensionExitFlushEntry = { flush, version: ++nextExitFlushVersion };
+  const previous = target.get(key);
+  target.set(key, entry);
+  if (previous) executedExitFlushVersions.delete(previous.version);
   return () => {
     // Identity-checked: a disposer retained across a re-register must not remove the newer flush.
-    if (target.get(key) === registered) target.delete(key);
+    if (target.get(key) === entry) {
+      target.delete(key);
+      executedExitFlushVersions.delete(entry.version);
+    }
   };
 }
 
@@ -95,20 +118,45 @@ export function registerExtensionExitFlush(
  * so the state those flushes just wrote is what lands on disk.
  */
 export function flushExtensionExitFlushesSync(): void {
-  for (const flush of [...extensionExitFlushes.values()]) {
+  runExitFlushes(false);
+}
+
+/**
+ * Guard-only variant: each registration version runs at most once across termination paths.
+ * Returns the versions executed in this pass so a host-owned signal can release its dedupe marks
+ * on the next tick when the host does not actually exit (a later real exit/crash then runs them).
+ * A newly registered ordinary flush still runs the finalizers (the log sink) so entries it just
+ * logged land, even though the finalizer's earlier version already ran on the host-owned signal.
+ */
+function runExitFlushes(dedupe: boolean): number[] {
+  const executed: number[] = [];
+  let ordinaryRan = false;
+  for (const entry of [...extensionExitFlushes.values()]) {
+    if (dedupe && executedExitFlushVersions.has(entry.version)) continue;
+    ordinaryRan = true;
     try {
-      flush();
+      entry.flush();
     } catch {
       // Non-fatal: a failing extension flush must not block the exit path.
     }
+    if (dedupe) {
+      executedExitFlushVersions.add(entry.version);
+      executed.push(entry.version);
+    }
   }
-  for (const flush of [...extensionExitFinalizers.values()]) {
+  for (const entry of [...extensionExitFinalizers.values()]) {
+    if (dedupe && !ordinaryRan && executedExitFlushVersions.has(entry.version)) continue;
     try {
-      flush();
+      entry.flush();
     } catch {
       // Non-fatal: a failing sink flush must not block the exit path.
     }
+    if (dedupe) {
+      executedExitFlushVersions.add(entry.version);
+      executed.push(entry.version);
+    }
   }
+  return executed;
 }
 
 /** Minimal structural view of the host `process` — avoids depending on Node types. */
@@ -153,13 +201,15 @@ export function installAgentLogProcessGuards(): void {
   let handlingFatal = false;
   // A signal handler flushes and then `process.exit()` re-enters through `exit`; a fatal error does
   // the same. Extension exit flushes are arbitrary host code with no "at most once" contract, so a
-  // non-idempotent one (save/rename state) would run twice. Guard the TERMINATION paths only — a
-  // host's own explicit `flushExtensionExitFlushesSync()` call is not this flag's business.
+  // non-idempotent one (save/rename state) would run twice. The version set in `runExitFlushes(true)`
+  // is the dedupe for both the ownsTermination signal path and a host-owned signal followed by exit;
+  // `terminationFlushed` still closes the fatal/signal-owner path against its own proc.exit().
+  // A host's own explicit `flushExtensionExitFlushesSync()` call is not this flag's business.
   let terminationFlushed = false;
   const flushOnceForTermination = (): void => {
     if (terminationFlushed) return;
     terminationFlushed = true;
-    flushExtensionExitFlushesSync();
+    runExitFlushes(true);
   };
 
   const handleFatal = (kind: string, reason: unknown): void => {
@@ -189,19 +239,36 @@ export function installAgentLogProcessGuards(): void {
   };
 
   const handleSignal = (signal: string, code: number): void => {
+    // `listenerCount` includes this handler, so === 1 means nobody else owns the shutdown.
+    // Decide ownership BEFORE consuming the one-time termination flush: a host that handles the
+    // signal itself may choose not to exit, and a later real exit/crash must still run the
+    // extension exit flushes. A host-owned signal still flushes for this signal, but through the
+    // deduplicated termination runner (NOT the owner flag) so the termination guard stays armed for
+    // later registrations and no already-run registration runs twice if the host exits.
+    const total = proc.listenerCount?.(signal);
+    const ownsTermination = total === 1;
     try {
-      flushOnceForTermination();
+      if (ownsTermination) {
+        flushOnceForTermination();
+      } else {
+        const executed = runExitFlushes(true);
+        // A host listener may call process.exit() synchronously right after this handler; the
+        // `exit` hook must see the executed versions and skip them. If the host returns to the event
+        // loop instead (chooses not to exit), release the marks on the next microtask so a later
+        // real exit/crash still runs the extension exit flushes.
+        if (executed.length > 0) {
+          void Promise.resolve().then(() => {
+            for (const version of executed) executedExitFlushVersions.delete(version);
+          });
+        }
+      }
       flushActiveAgentLogsSync();
     } catch {
       // Non-fatal: a failing flush must not change how the signal is handled.
     }
-    // `listenerCount` includes this handler, so >1 means someone else owns the shutdown (their
-    // cleanup, their exit code) — we already flushed and must not pre-empt them.
-    const total = proc.listenerCount?.(signal);
     // Unknown count: assume a host owns the signal and only flush. Reproducing the default exit here
     // would be guessing on a runtime we cannot inspect.
-    if (total === undefined) return;
-    if (total > 1) return;
+    if (!ownsTermination) return;
     // No other listener: reproduce the default termination (128 + signal number).
     proc.exit(code);
   };

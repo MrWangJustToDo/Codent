@@ -89,6 +89,13 @@ test("parseUserMessageSegments collapses a <memory> block and keeps its type", (
   assert.equal(formatMemoryChipLabel("README"), "[Memory: README]");
 });
 
+test("parseUserMessageSegments decodes XML entities in <memory> attributes", () => {
+  const text = `<memory name="a&quot;b&amp;c&lt;d&gt;&apos;e" type="pro&quot;ject">\nbody\n</memory>`;
+  const segments = parseUserMessageSegments(text);
+
+  assert.deepEqual(segments, [{ type: "memory", name: `a"b&c<d>'e`, memoryType: `pro"ject`, lineCount: 1 }]);
+});
+
 test("parseUserMessageSegments leaves mid-sentence block quotes as plain text", () => {
   const text = `这个 <skill name="foo">\nbody\n</skill> 是什么意思？`;
   const segments = parseUserMessageSegments(text);

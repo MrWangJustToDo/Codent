@@ -7,6 +7,8 @@
 
 import { errorMessage } from "../../utils/errors.js";
 
+import { withSwitchTimeout } from "./session-timeout.js";
+
 import type { SessionTranscriptPort } from "../../runtime-types/session-runtime.js";
 import type { SessionData } from "../persistence/types.js";
 import type { UIMessage } from "@tanstack/ai";
@@ -50,20 +52,88 @@ export async function flushLeavingTranscript(
  * `beginRestore` enters the claimed target's read/restore phase; `pauseWrites` stops the target's
  * model/effort setters from writing into the departure; `endSessionRestore` must run even when the
  * read throws (a failed load is recovered by re-opening the departure).
+ *
+ * The timeout covers only the PRE-ADOPTION phase: once the restore reports adoption through
+ * `onAdopted`, the transaction is committed and must finish normally so the caller can commit the
+ * lease and run the post-commit steps. A timeout after adoption would otherwise leave the lease in
+ * `restoring` forever because the caller's catch treats "already on target" as committed and skips
+ * commit/post-commit.
  */
 export async function restoreTargetSession(
   transcript: SessionTranscriptPort,
   sessionId: string,
-  lease: { beginRestore(): void }
+  lease: { beginRestore(): void; abortClaim?(): void },
+  options?: {
+    repairRuntime?: boolean;
+    silent?: boolean;
+    /** Bounded wait for the read/apply. On timeout the restore is marked stale synchronously before
+     * the caller's failure recovery runs, so a late completion cannot mutate or adopt the host. */
+    timeoutMs?: number;
+    isStale?: () => boolean;
+    /** Fired synchronously inside restoreManagedSession right after the target is adopted. */
+    onAdopted?: () => void;
+  }
 ): Promise<SessionData> {
-  lease.beginRestore();
-  transcript.beginSessionRestore?.();
-  transcript.sessionPersistence.pauseWrites?.();
+  let beganSessionRestore = false;
+  let pausedWrites = false;
+  let beganRestore = false;
   try {
-    return await transcript.sessionPersistence.restore(sessionId);
+    // Mark each step attempted BEFORE invoking it: these hooks may mutate depth/pause/lease and
+    // then throw, so the catch must still issue the paired release for every attempted step.
+    beganSessionRestore = true;
+    transcript.beginSessionRestore?.();
+    pausedWrites = true;
+    transcript.sessionPersistence.pauseWrites?.();
+    beganRestore = true;
+    lease.beginRestore();
   } catch (error) {
-    // No adoption ⇒ the commit never released the pause; release it before recovery.
-    transcript.sessionPersistence.resumeWrites?.();
+    // Pair every setup step that was attempted. A partial setup used to leak the restore depth and
+    // leave the claimed target in `restoring` when the caller's recovery skipped same-id cleanup.
+    if (pausedWrites) transcript.sessionPersistence.resumeWrites?.();
+    if (beganSessionRestore) transcript.endSessionRestore?.();
+    if (beganRestore) lease.abortClaim?.();
+    throw error;
+  }
+
+  let timedOut = false;
+  let adopted = false;
+  const isStale = () => timedOut || options?.isStale?.() === true;
+  const restoreOptions = {
+    ...(options?.repairRuntime !== undefined ? { repairRuntime: options.repairRuntime } : {}),
+    ...(options?.silent !== undefined ? { silent: options.silent } : {}),
+    isStale,
+    onAdopted: () => {
+      adopted = true;
+      options?.onAdopted?.();
+    },
+  };
+  try {
+    const restorePromise = transcript.sessionPersistence.restore(sessionId, restoreOptions);
+    if (options?.timeoutMs === undefined) return await restorePromise;
+    return await withSwitchTimeout(restorePromise, "session restore", options.timeoutMs, {
+      onTimeout: () => {
+        timedOut = true;
+      },
+      shouldTimeout: () => !adopted,
+    });
+  } catch (error) {
+    // No adoption ⇒ the commit never released the pause; release it before recovery. An adopted
+    // target already released its own level in `adoptRestoredSession`. Also abandon the uncommitted
+    // claim here so a restore failure cannot leave the lease in `restoring` (idempotent with the
+    // caller's own abortClaim).
+    if (!adopted) {
+      transcript.sessionPersistence.resumeWrites?.();
+      lease.abortClaim?.();
+      // A timed-out restore may have already completed its READ (holding the target's cross-process
+      // lock) and be stuck in a later step. Release that unadopted target lock now rather than
+      // waiting for the suspended restore promise to unwind; attempt-scoped so a recovery lock is
+      // never touched.
+      try {
+        await transcript.sessionPersistence.abandonUnadoptedRestoreTarget?.(sessionId);
+      } catch {
+        // Best-effort: the lock TTL bounds a residue.
+      }
+    }
     throw error;
   } finally {
     transcript.endSessionRestore?.();
