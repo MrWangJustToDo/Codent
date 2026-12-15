@@ -660,7 +660,7 @@ assert.equal(taskOutputSchema.shape.cancelled, undefined, "task declares ONE mar
   // The stub the pre-fork coordinator settles a never-started run with must obey the same
   // invariant: the consumer reads `incomplete` without consulting `aborted`.
   const preforkSrc = readFileSync(join(SRC, "agent/subagent/task-prefork.ts"), "utf8");
-  const stub = /function cancelledStubResult\(\): SubagentResult \{([\s\S]*?)\n\}/.exec(preforkSrc);
+  const stub = /function cancelledStubResult\([^)]*\): SubagentResult \{([\s\S]*?)\n\}/.exec(preforkSrc);
   assert.ok(stub, "the pre-fork cancel stub still exists");
   assert.ok(/aborted: true/.test(stub[1]), "the stub is a cancel");
   assert.ok(
