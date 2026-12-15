@@ -46,6 +46,8 @@ export function namedEffortValues(data: ModelsDevModel): ReasoningEffort[] {
 }
 
 function resolveStyleFromModelsDevVendor(vendorId: string): ModelStyle {
+  // A models.dev vendor maps to a VENDOR family only: metadata can say "this is an OpenAI model",
+  // never "drive it over Responses", so `responses` is never produced here.
   return vendorId === "anthropic" ? "anthropic" : "openai";
 }
 

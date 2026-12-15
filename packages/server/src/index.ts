@@ -219,20 +219,23 @@ export { app, api };
  *
  * The provider-native proxy lives at the server ROOT (`/v1/...`), which nothing advertises: it is
  * absent from `/health`, and an operator who started the process only sees CoreEnv/workspace lines.
- * The two styles also need DIFFERENT base URLs — an OpenAI SDK appends `/chat/completions` to the
- * base it is given and so needs the `/v1`, while an Anthropic SDK appends `/v1/messages` itself and
- * would double it — so the line prints the exact value instead of a generic "LLM ready".
+ * The styles also need DIFFERENT base URLs — an OpenAI SDK appends `/chat/completions` (or
+ * `/responses`) to the base it is given and so needs the `/v1`, while an Anthropic SDK appends
+ * `/v1/messages` itself and would double it — so the line prints the exact value instead of a
+ * generic "LLM ready".
  */
 function logProviderSurface(port: number): void {
   const connection = readServerModelEnv();
   const style = parseModelStyle(connection.style);
   const addresses = [...new Set([`http://localhost:${port}`, `http://${getLocalIP()}:${port}`])];
-  // OpenAI-compatible clients take base=/v1; the Messages API is versioned by the client, not the base.
+  // Both OpenAI wire formats take base=/v1; the Messages API is versioned by the client, not the base.
   const bases = style === "anthropic" ? addresses : addresses.map((address) => `${address}/v1`);
   const surface =
     style === "anthropic"
       ? "Anthropic Messages (/v1/messages)"
-      : "OpenAI-compatible (/v1/chat/completions, /v1/models)";
+      : style === "responses"
+        ? "OpenAI Responses (/v1/responses, /v1/models)"
+        : "OpenAI-compatible (/v1/chat/completions, /v1/models)";
   // A missing key is not fatal at startup but every proxied request 500s — say so here, with the
   // first line an operator reads, instead of leaving it to the first request to explain.
   const missingKey = connection.apiKey ? "" : "  [warn] API_KEY is not set — proxied requests will fail";

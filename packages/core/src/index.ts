@@ -274,7 +274,7 @@ export { selectModel } from "./models/config/model-selection.js";
  * Every `ModelCapability` as a runtime value — the single source of truth that
  * `ModelCapability` is derived from. Enumerate this instead of keeping a second list.
  */
-export { MODEL_CAPABILITIES } from "./models/types.js";
+export { MODEL_CAPABILITIES, MODEL_STYLES } from "./models/types.js";
 
 /** Capability → transformer-context flag name; exhaustively keyed by `ModelCapability`. */
 export { MODEL_CAPABILITY_FLAGS } from "./agent/extension/types.js";

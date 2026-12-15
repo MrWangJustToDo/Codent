@@ -15,6 +15,7 @@
 
 import { z } from "zod";
 
+import { MODEL_STYLES } from "../../models/types.js";
 import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
 
 import type { ModelStyle, ReasoningEffort } from "../../models/types.js";
@@ -106,7 +107,7 @@ export const sessionMetaSchema = z.object({
   id: z.string(),
   name: z.string(),
   version: z.number().int().positive(),
-  modelStyle: z.enum(["openai", "anthropic"]),
+  modelStyle: z.enum(MODEL_STYLES),
   model: z.string(),
   createdAt: z.number(),
   updatedAt: z.number(),

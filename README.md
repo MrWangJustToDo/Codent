@@ -149,6 +149,7 @@ curl http://localhost:3100/v1/messages -H "x-api-key: any" -H "anthropic-version
 | Surface | Path | Notes |
 |---|---|---|
 | OpenAI-compatible | `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`, … | `baseURL = http://host:3100/v1` in any OpenAI SDK |
+| OpenAI Responses | `/v1/responses` | same OpenAI surface; the client speaks it when its style is `responses` |
 | Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` | served only when the server runs `MODEL_STYLE=anthropic` |
 
 `/v1/models` is answered **by the server, not forwarded**, and lists exactly the ids a request may use (`MODEL` + the server's `models.json`). Forwarding the upstream catalog was the behaviour, and it advertised ids every other request refuses with `model_not_allowed` — a client that lists first and asks second was told "this exists" and then rejected.
@@ -332,7 +333,8 @@ pnpm build
 Create `.env` in the root:
 
 ```bash
-# Provider: openai | anthropic (or any OpenAI-compatible gateway)
+# Provider: openai | anthropic | responses (or any OpenAI-compatible gateway)
+#   responses = OpenAI's Responses API (/v1/responses) instead of Chat Completions
 MODEL_STYLE=openai
 BASE_URL=https://api.deepseek.com
 API_KEY=sk-your-key-here

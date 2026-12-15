@@ -11,13 +11,14 @@
 
 import type { ModelProvider } from "./model-provider.js";
 import type { ModelsConfig } from "../models/config/models-config.js";
+import type { ModelStyle } from "../models/types.js";
 
 /** Placeholder apiKey for remote provider adapters (the server injects the real key). */
 export const REMOTE_PROVIDER_API_KEY = "remote-provider";
 
 export interface ProviderInfoResponse {
   mode: "remote";
-  style: "openai" | "anthropic";
+  style: ModelStyle;
   model: string;
   basePath: string;
   /** The server's sanitized models.json — selectable ids live in the entries plus the active pick. */

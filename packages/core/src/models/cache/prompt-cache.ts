@@ -198,6 +198,8 @@ export function resolvePromptCacheKey(sessionId: string | undefined, agentId: st
 }
 
 export function shouldApplyOpenAIPromptCacheKey(style: ModelStyle | undefined): boolean {
+  // Both OpenAI wire formats read `prompt_cache_key`; Anthropic has no equivalent field and uses
+  // cache breakpoints on the content instead (below).
   return style !== "anthropic";
 }
 

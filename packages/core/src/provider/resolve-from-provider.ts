@@ -15,6 +15,7 @@ import {
   type ResolvedModelConfig,
 } from "../models/config/model-connection.js";
 import { selectModel, type ModelSelection } from "../models/config/model-selection.js";
+import { MODEL_STYLES } from "../models/types.js";
 
 import { getModelProvider } from "./model-provider-registry.js";
 import { type ModelProvider, type ModelProviderMode } from "./model-provider.js";
@@ -22,8 +23,9 @@ import { type ModelProvider, type ModelProviderMode } from "./model-provider.js"
 import type { ModelStyle } from "../models/types.js";
 
 function asStyle(value: string | undefined): ModelStyle | undefined {
-  if (value === "openai" || value === "anthropic") return value;
-  return undefined;
+  // `find` over the one list, so a style added there is accepted here without a second table or a
+  // cast that would keep compiling after the union changed.
+  return MODEL_STYLES.find((style) => style === value);
 }
 
 export interface ResolvedModelConfigFromProvider extends ResolvedModelConfig {

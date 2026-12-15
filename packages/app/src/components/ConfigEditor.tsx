@@ -1,4 +1,4 @@
-import { errorMessage } from "@codent/core";
+import { DEFAULT_BASE_URLS, errorMessage, MODEL_STYLES } from "@codent/core";
 import { Box, Text } from "ink";
 import { useState } from "react";
 
@@ -12,7 +12,7 @@ import { FullBox } from "./FullBox.js";
 import { Spinner } from "./Spinner.js";
 import { TextInput } from "./TextInput.js";
 
-import type { ModelsConfig, ModelsConfigEntry } from "@codent/core";
+import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 
 // ============================================================================
 // ConfigEditor — model configuration editor
@@ -43,9 +43,16 @@ import type { ModelsConfig, ModelsConfigEntry } from "@codent/core";
 // (`mergeModelsConfig`), so a multi-entry config is authored outside the app.
 // ============================================================================
 
-type StyleChoice = "openai" | "anthropic";
+type StyleChoice = ModelStyle;
 
-export const STYLE_OPTIONS: readonly StyleChoice[] = ["openai", "anthropic"];
+/**
+ * The styles the wizard offers, in display order.
+ *
+ * Read from core's `MODEL_STYLES` rather than restated: the wizard's job is to emit a `style` the
+ * schema accepts, and a private copy is how a style the adapters support becomes unselectable
+ * here (or a style the schema drops stays on the menu and fails on save).
+ */
+export const STYLE_OPTIONS: readonly StyleChoice[] = MODEL_STYLES;
 
 type Step = "style" | "baseURL" | "apiKey" | "models" | "confirm";
 
@@ -83,7 +90,7 @@ interface Draft {
 
 const DEFAULT_DRAFT: Draft = {
   style: "openai",
-  baseURL: "https://api.openai.com/v1",
+  baseURL: DEFAULT_BASE_URLS.openai,
   apiKey: "",
   modelsCsv: "",
 };
@@ -104,8 +111,19 @@ function draftFromEntry(entry: ModelsConfigEntry | undefined): Draft {
   };
 }
 
+/**
+ * How a style is named on screen. The stored value stays visible next to the description: the list
+ * is a list of `models.json` values, and `responses` is the one whose name does not say which API
+ * family it belongs to.
+ */
+const STYLE_LABELS: Record<StyleChoice, string> = {
+  openai: "openai",
+  anthropic: "anthropic",
+  responses: "responses (OpenAI Responses API)",
+};
+
 function styleLabel(style: StyleChoice): string {
-  return style === "openai" ? "openai" : "anthropic";
+  return STYLE_LABELS[style];
 }
 
 function parseDraft(draft: Draft, parse: ConfigEditorProps["parseModelsConfig"]): ModelsConfig | null {
@@ -227,9 +245,18 @@ export const ConfigEditor = ({
           return;
         }
         if (key.return) {
-          setDraft((d) => ({ ...d, style: STYLE_OPTIONS[styleIndex] }));
+          const nextStyle = STYLE_OPTIONS[styleIndex] ?? draft.style;
+          // Follow the newly chosen style's default baseURL, but only while the field still holds
+          // the previous style's default (or nothing): a URL the user typed is never rewritten.
+          // Without this, picking `anthropic` or `responses` after `openai` presented
+          // `https://api.openai.com/v1` as that style's URL.
+          const nextBaseURL =
+            draft.baseURL.trim() === "" || draft.baseURL === DEFAULT_BASE_URLS[draft.style]
+              ? DEFAULT_BASE_URLS[nextStyle]
+              : draft.baseURL;
+          setDraft((d) => ({ ...d, style: nextStyle, baseURL: nextBaseURL }));
           setStep("baseURL");
-          setText(draft.baseURL);
+          setText(nextBaseURL);
           setError("");
         }
         return;
@@ -280,7 +307,7 @@ export const ConfigEditor = ({
       : step === "baseURL"
         ? compactChrome
           ? "Base URL"
-          : `Base URL for the ${styleLabel(draft.style)} API`
+          : `Base URL for the ${draft.style} API`
         : step === "apiKey"
           ? compactChrome
             ? "API key (optional)"

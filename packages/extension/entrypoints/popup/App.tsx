@@ -1,4 +1,4 @@
-import { DEFAULT_BASE_URLS, DEFAULT_LOCAL_OPENAI_BASE_URL } from "@codent/core";
+import { DEFAULT_BASE_URLS, DEFAULT_LOCAL_OPENAI_BASE_URL, MODEL_STYLES } from "@codent/core";
 import { useCallback, useEffect, useState } from "react";
 
 import { checkServerHealth, useServerConfig } from "@/hooks/useServerConfig";
@@ -6,10 +6,17 @@ import { checkServerHealth, useServerConfig } from "@/hooks/useServerConfig";
 import type { ModelStyle } from "@codent/core";
 import type { ChangeEvent } from "react";
 
-const STYLES = [
-  { value: "openai", label: "OpenAI" },
-  { value: "anthropic", label: "Anthropic" },
-] as const;
+/**
+ * Labels keyed by style — exhaustive, so a style added to core's `MODEL_STYLES` fails to compile
+ * here until it is named instead of silently disappearing from the select.
+ */
+const STYLE_LABELS: Record<ModelStyle, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  responses: "OpenAI Responses",
+};
+
+const STYLES = MODEL_STYLES.map((value) => ({ value, label: STYLE_LABELS[value] }));
 
 function App() {
   const url = useServerConfig((s) => s.url);
@@ -131,7 +138,7 @@ function App() {
             <input
               value={baseURL}
               onChange={(e: ChangeEvent<HTMLInputElement>) => actions.setBaseURL(e.target.value)}
-              placeholder={style === "openai" ? DEFAULT_LOCAL_OPENAI_BASE_URL : DEFAULT_BASE_URLS.anthropic}
+              placeholder={style === "openai" ? DEFAULT_LOCAL_OPENAI_BASE_URL : DEFAULT_BASE_URLS[style]}
               className="flex-1 rounded-lg border border-[#333] bg-[#222] px-2.5 py-1.5 text-sm text-[#d4d4d4] placeholder-[#555] transition-all outline-none focus:border-blue-500/50 focus:bg-[#252525] focus:shadow-[0_0_0_1px_rgba(59,130,246,0.15)]"
             />
           </div>

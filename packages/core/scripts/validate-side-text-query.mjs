@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 
 import {
+  createTextAdapter,
   extractJsonDocument,
   renderSchemaContract,
   runSideTextQuery,
@@ -577,6 +578,76 @@ const PERSON_RAW = '{"name":"Ada","age":36}';
   assert.equal("max_tokens" in uncapped.seen[0].modelOptions, false, "an uncapped query stays uncapped");
 
   console.log("✓ the output cap is floored above the thinking budget");
+}
+
+// Exercise the real Responses adapter and SDK: checking the port's `off` option alone
+// misses TanStack clamping it to `minimal` while building the HTTP body.
+{
+  const realFetch = globalThis.fetch;
+  const requests = [];
+  let rejectSchema = false;
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.equal(String(url), "https://example.invalid/v1/responses");
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      if (rejectSchema && body.text?.format) {
+        return Response.json({ error: { message: "unsupported schema" } }, { status: 400 });
+      }
+      const events = [
+        { type: "response.output_text.delta", delta: PERSON_RAW },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_test",
+            model: body.model,
+            status: "completed",
+            output: [],
+            usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          },
+        },
+      ];
+      return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const config = createTextAdapter({
+      style: "responses",
+      model: "gpt-4o-mini",
+      baseURL: "https://example.invalid/v1",
+      apiKey: "test",
+    });
+    const options = { systemPrompt: "Identify the person", userPrompt: "Ada", maxOutputTokens: 30 };
+    const plain = await runSideTextQuery(config, options);
+    assert.equal(plain.text, PERSON_RAW);
+    assert.equal(plain.usage.totalTokens, 15);
+    assert.equal(requests[0].instructions, options.systemPrompt);
+    assert.equal(requests[0].input[0].content[0].text, options.userPrompt);
+
+    const structured = await runSideTextQuery(config, { ...options, schema: personSchema });
+    assert.deepEqual(structured.data, JSON.parse(PERSON_RAW));
+    assert.equal(structured.usage.totalTokens, 15);
+    assert.equal(requests.length, 2, "native structured output needs no retry");
+    assert.equal(requests[1].text.format.type, "json_schema");
+    assert.equal(requests[1].text.format.strict, true);
+
+    rejectSchema = true;
+    const fallback = await runSideTextQuery(config, { ...options, schema: personSchema });
+    assert.deepEqual(fallback.data, structured.data);
+    assert.equal(requests.length, 4, "a rejected schema gets one text retry");
+    assert.equal(requests[2].text.format.type, "json_schema");
+    assert.equal(requests[3].text, undefined);
+    for (const body of requests) {
+      assert.equal(body.stream, true);
+      assert.equal(body.max_output_tokens, SIDE_QUERY_MIN_OUTPUT_TOKENS);
+      assert.equal("max_completion_tokens" in body, false);
+      assert.equal("reasoning" in body, false, "off must not request effort or a summary");
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  console.log("✓ Responses text, structured output and fallback omit reasoning on the wire");
 }
 
 console.log("side-text-query validation passed");

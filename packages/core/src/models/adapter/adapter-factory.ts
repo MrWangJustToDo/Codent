@@ -3,6 +3,7 @@ import { createAnthropicChat } from "@tanstack/ai-anthropic";
 import { createChatCompletions } from "./chat-completions-text-adapter.js";
 import { createReasoningChatCompletions } from "./reasoning-chat-completions-adapter.js";
 import { shouldEchoReasoningContent } from "./reasoning-echo.js";
+import { createResponses } from "./responses-text-adapter.js";
 
 import type { ModelInfo, ModelPricing, ModelStyle } from "../types.js";
 import type { AnyTextAdapter } from "@tanstack/ai";
@@ -65,10 +66,14 @@ export interface ModelAdapterConfig {
 // ============================================================================
 
 /**
- * Create a TanStack text adapter for OpenAI-compatible or Anthropic APIs.
+ * Create a TanStack text adapter from a {@link ModelStyle}.
  *
- * OpenAI-compatible providers (DeepSeek, Ollama, OpenRouter, gateways) use the
- * Chat Completions API (`/chat/completions`), not OpenAI's newer Responses API.
+ * - `openai` — Chat Completions (`/chat/completions`). OpenAI-compatible providers (DeepSeek,
+ *   Ollama, OpenRouter, gateways) speak this, which is why it is the default.
+ * - `anthropic` — Messages (`/v1/messages`).
+ * - `responses` — OpenAI's Responses API (`/responses`). Same OpenAI client and `/v1` base as
+ *   `openai`, different wire format — see `responses-text-adapter.ts`. Opt-in, because most
+ *   OpenAI-compatible gateways implement `/chat/completions` only.
  */
 export function createTextAdapter(config: ModelAdapterConfig): TextAdapterConfig {
   const { style, model, baseURL, apiKey } = config;
@@ -107,6 +112,22 @@ export function createTextAdapter(config: ModelAdapterConfig): TextAdapterConfig
 
   const key = apiKey || "not-needed";
   const openaiConfig = { baseURL: trimmedBaseURL, maxRetries: 0 };
+
+  if (style === "responses") {
+    return {
+      adapter: createResponses(model, key, {
+        ...openaiConfig,
+        dangerouslyAllowBrowser: true,
+      }) as AnyTextAdapter,
+      model,
+      modelStyle: "responses",
+      // Side queries can request `off`. The adapter omits `reasoning` in that case,
+      // leaving the provider default rather than forcing a specific effort.
+      reasoning: true,
+      pricing: config.modelInfo?.pricing,
+      structuredOutput,
+    };
+  }
 
   if (shouldEchoReasoningContent(config.modelInfo)) {
     return {

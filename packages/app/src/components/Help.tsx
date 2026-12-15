@@ -80,7 +80,7 @@ export const Help = () => {
             <Box width={24}>
               <Text color={COLORS.success}>--style</Text>
             </Box>
-            <Text>API style: openai | anthropic (default: openai)</Text>
+            <Text>API style: openai | responses | anthropic (default: openai)</Text>
           </Box>
           <Box>
             <Box width={24}>

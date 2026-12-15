@@ -18,6 +18,9 @@ export type { ModelStyle } from "../types.js";
 export const DEFAULT_BASE_URLS: Record<ModelStyle, string> = {
   openai: "https://api.openai.com/v1",
   anthropic: "https://api.anthropic.com",
+  // The Responses API is versioned exactly like Chat Completions: the SDK appends `/responses` to
+  // the base, so the base keeps the `/v1`.
+  responses: "https://api.openai.com/v1",
 };
 
 /** Default OpenAI-compatible URL for local endpoints (e.g. Ollama). */
@@ -47,10 +50,18 @@ export interface ResolvedModelConfig {
 // Parsing
 // ============================================================================
 
+/**
+ * Parse a style string from a flag / `MODEL_STYLE`.
+ *
+ * Aliases exist because the API is called the "Responses API" while a config author is more likely
+ * to write `openai-responses` (or `response`) than the bare noun. All of them resolve to one value
+ * so the adapter selection, the token-cap spelling and the models.json schema cannot disagree.
+ */
 export function parseModelStyle(raw: string | undefined, fallback: ModelStyle = "openai"): ModelStyle {
   const value = raw?.trim().toLowerCase();
   if (value === "anthropic") return "anthropic";
   if (value === "openai") return "openai";
+  if (value === "responses" || value === "response" || value === "openai-responses") return "responses";
   return fallback;
 }
 

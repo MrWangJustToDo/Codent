@@ -9,6 +9,9 @@
  *   "generic / migration leftover (no adapter reads it)", and the adapter notes
  *   the root `temperature`/`topP`/`maxTokens` fields are "intentionally NOT
  *   read".
+ * - the Responses adapter spreads the same `modelOptions` into its own body,
+ *   where the bound is spelled `max_output_tokens` — a `max_completion_tokens`
+ *   there is not a smaller cap, it is an unknown field (OpenAI answers 400).
  * - the Anthropic adapter copies a curated key set and reads `max_tokens`
  *   through its own default path.
  *
@@ -33,5 +36,9 @@ export function maxTokensOption(
   // A non-positive cap is not a cap: OpenAI/Anthropic reject `max_tokens: 0`, and sending it turns a
   // metadata gap into an unusable model. Treat it like "not requested".
   if (maxOutputTokens == null || !(maxOutputTokens > 0)) return {};
-  return modelStyle === "anthropic" ? { max_tokens: maxOutputTokens } : { max_completion_tokens: maxOutputTokens };
+  if (modelStyle === "anthropic") return { max_tokens: maxOutputTokens };
+  // Two OpenAI wire formats, two spellings: `/responses` caps `max_output_tokens`,
+  // `/chat/completions` caps `max_completion_tokens`.
+  if (modelStyle === "responses") return { max_output_tokens: maxOutputTokens };
+  return { max_completion_tokens: maxOutputTokens };
 }

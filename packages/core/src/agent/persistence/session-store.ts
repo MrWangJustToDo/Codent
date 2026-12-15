@@ -15,6 +15,7 @@
  */
 
 import { getEnv, type ResolvedCoreEnv } from "../../env";
+import { parseModelStyle } from "../../models/config/model-connection.js";
 import { generateId } from "../../utils/generate-id.js";
 import { isToolCallPart } from "../stream/message-parts.js";
 
@@ -169,7 +170,8 @@ export class SessionStore {
       id,
       name: options.name || "New Session",
       version: SESSION_VERSION,
-      modelStyle: options.modelStyle === "anthropic" ? "anthropic" : "openai",
+      // Normalize with the shared parser so every supported style is persisted in a new session.
+      modelStyle: parseModelStyle(options.modelStyle),
       model: options.model,
       uiMessages: [],
       usage: { ...EMPTY_USAGE },

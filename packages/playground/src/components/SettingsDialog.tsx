@@ -1,3 +1,4 @@
+import { MODEL_STYLES } from "@codent/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { usePlaygroundConfig } from "../hooks/use-playground-config.js";
@@ -10,10 +11,17 @@ import { IconDownload, IconSettings } from "../ui/icons.js";
 import type { PlaygroundConfig } from "../hooks/use-playground-config.js";
 import type { ModelStyle } from "@codent/core";
 
-const STYLE_OPTIONS: { value: ModelStyle; label: string }[] = [
-  { value: "openai", label: "OpenAI-compatible" },
-  { value: "anthropic", label: "Anthropic" },
-];
+/**
+ * Labels keyed by style — exhaustive, so a style added to core's `MODEL_STYLES` fails to compile
+ * here until it is named (instead of silently disappearing from the select).
+ */
+const STYLE_LABELS: Record<ModelStyle, string> = {
+  openai: "OpenAI-compatible",
+  anthropic: "Anthropic",
+  responses: "OpenAI Responses",
+};
+
+const STYLE_OPTIONS = MODEL_STYLES.map((value) => ({ value, label: STYLE_LABELS[value] }));
 
 type Draft = Pick<PlaygroundConfig, "model" | "style" | "baseURL" | "apiKey" | "providerServerUrl" | "fetchProxyUrl">;
 
@@ -137,7 +145,7 @@ export const SettingsDialog = ({ open }: { open: boolean }) => {
             />
           </Field>
 
-          <Field label="Base URL" hint="Chat Completions or Messages endpoint root.">
+          <Field label="Base URL" hint="API endpoint root for the selected style.">
             <Input
               value={draft.baseURL}
               disabled={proxyMode}

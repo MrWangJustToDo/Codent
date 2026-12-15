@@ -4,8 +4,8 @@ declare global {
 
   namespace NodeJS {
     interface ProcessEnv {
-      MODEL_STYLE: "openai" | "anthropic";
-      STYLE: "openai" | "anthropic";
+      MODEL_STYLE: "openai" | "anthropic" | "responses";
+      STYLE: "openai" | "anthropic" | "responses";
       MODEL: string;
       BASE_URL: string;
       MODEL_BASE_URL: string;

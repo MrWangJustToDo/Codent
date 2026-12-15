@@ -33,6 +33,7 @@ import {
 } from "../../provider/remote-model-provider.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
+import { MODEL_STYLES } from "../types.js";
 
 import { selectModel } from "./model-selection.js";
 
@@ -50,7 +51,7 @@ export const MODELS_CONFIG_FILE = "models.json";
 // Zod schema
 // ============================================================================
 
-const modelStyleSchema = z.enum(["openai", "anthropic"]);
+const modelStyleSchema = z.enum(MODEL_STYLES);
 
 const globalSchema = z.object({
   toolConfig: z

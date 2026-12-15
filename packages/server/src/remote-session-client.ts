@@ -28,6 +28,7 @@ import type {
   AgentSessionSubscriber,
   AgentStreamEvent,
   AgentStreamSnapshot,
+  ModelStyle,
   ToolPresentation,
 } from "@codent/core";
 
@@ -137,7 +138,7 @@ export async function createRemoteSession(
   baseUrl: string,
   body: {
     model: string;
-    style?: "openai" | "anthropic";
+    style?: ModelStyle;
     baseURL?: string;
     apiKey?: string;
     name?: string;

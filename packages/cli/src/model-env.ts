@@ -2,7 +2,7 @@
 // Model Metadata from Environment Variables
 // ============================================================================
 
-import { MODEL_CAPABILITIES } from "@codent/core";
+import { MODEL_CAPABILITIES, MODEL_STYLES, parseModelStyle } from "@codent/core";
 import { z } from "zod";
 
 import type {
@@ -57,12 +57,7 @@ export const ModelEnvConfigSchema = z.object({
    * Trimmed + lowercased before the enum, like the shared connection parser: `MODEL_STYLE=Anthropic`
    * used to throw here while the ACP entry silently resolved it to `openai`.
    */
-  style: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .pipe(z.enum(["openai", "anthropic"]))
-    .optional(),
+  style: z.string().trim().toLowerCase().pipe(z.enum(MODEL_STYLES)).optional(),
   /** Model string sent to the API (defaults to MODEL env value). */
   apiModel: z.string().optional(),
   /** Max input context window in tokens. */
@@ -189,7 +184,7 @@ export function parseModelEnvConfig(env: Record<string, string | undefined>): Mo
 
   const raw = {
     ...(env.MODEL_NAME ? { name: env.MODEL_NAME } : {}),
-    ...(env.MODEL_STYLE ? { style: env.MODEL_STYLE as ModelStyle } : {}),
+    ...(env.MODEL_STYLE ? { style: parseModelStyle(env.MODEL_STYLE) } : {}),
     ...(env.MODEL_API_NAME ? { apiModel: env.MODEL_API_NAME } : {}),
     ...(parseNumber(env.MODEL_CONTEXT_WINDOW) !== undefined
       ? { contextWindow: parseNumber(env.MODEL_CONTEXT_WINDOW) }

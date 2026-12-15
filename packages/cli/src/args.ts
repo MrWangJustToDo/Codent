@@ -195,7 +195,7 @@ export function parseCliArgs(argv: string[]): ParsedCliConfig {
   });
 
   const modelInfo = connection.model
-    ? parseModelInfoFromEnv(process.env, connection.model, connection.style === "anthropic" ? "anthropic" : "openai")
+    ? parseModelInfoFromEnv(process.env, connection.model, connection.style)
     : undefined;
 
   // ONE env→toolConfig mapping, shared with the ACP bootstrap (`websearchToolConfigFromEnv`): a

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { REASONING_EFFORT_VALUES } from "../models/types.js";
+import { MODEL_STYLES, REASONING_EFFORT_VALUES } from "../models/types.js";
 import { DEFAULT_AGENT_MAX_ITERATIONS, MAX_AGENT_ITERATIONS } from "../runtime-types/agent-limits.js";
 
 // ============================================================================
@@ -13,7 +13,7 @@ export const AgentConfigSchema = z.object({
   // because the constructor spreads the raw config first; `updateConfig(Partial<AgentConfig>)`
   // can only touch what is declared here.
   model: z.string().min(1).describe("Model name to use"),
-  modelStyle: z.enum(["openai", "anthropic"]).optional().describe("API style (OpenAI-compatible or Anthropic)"),
+  modelStyle: z.enum(MODEL_STYLES).optional().describe("API style (OpenAI-compatible, Anthropic, or OpenAI Responses)"),
   modelBaseURL: z.string().optional().describe("Base URL for the model API"),
   modelApiKey: z.string().optional().describe("API key for the model endpoint"),
   /**

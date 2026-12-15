@@ -173,10 +173,17 @@ assert.equal(parseCliArgs(["--remote-env", "http://flag"]).remoteEnv, "http://fl
 process.env.BRAVE_API_KEY = "env-brave";
 assert.equal(parseCliArgs([]).toolConfig?.websearch?.braveApiKey, "env-brave", "env websearch keys reach toolConfig");
 
-// The env→connection mapping is core's one helper now; its style parse is case-insensitive (the
-// ACP bootstrap used to have an exact-match copy, so `Anthropic` meant `openai` there only).
-process.env.MODEL_STYLE = "Anthropic";
-assert.equal(parseCliArgs([]).style, "anthropic", "MODEL_STYLE is parsed case-insensitively");
+// The env→connection mapping is core's one helper now; its style parse is case-insensitive and
+// accepts the Responses aliases (the ACP bootstrap used to have an exact-match copy, so
+// `Anthropic` meant `openai` there only).
+for (const [raw, expected] of [
+  ["Anthropic", "anthropic"],
+  ["response", "responses"],
+  ["openai-responses", "responses"],
+]) {
+  process.env.MODEL_STYLE = raw;
+  assert.equal(parseCliArgs([]).style, expected, `MODEL_STYLE=${raw} is normalized`);
+}
 assert.equal(parseCliArgs(["--style", "openai"]).style, "openai", "an explicit --style still wins");
 delete process.env.MODEL_STYLE;
 

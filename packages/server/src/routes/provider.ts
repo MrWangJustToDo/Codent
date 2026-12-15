@@ -12,6 +12,7 @@ import {
   type ModelConnection,
   type ModelsConfig,
   type ModelsConfigEntry,
+  type ModelStyle,
 } from "@codent/core";
 import { Hono } from "hono";
 
@@ -145,6 +146,19 @@ export function anthropicProxyBasePath(upstreamBaseURL: string): string {
   const trimmed = upstreamBaseURL.replace(/\/+$/, "");
   if (trimmed.endsWith("/v1")) return "/api/provider/anthropic/v1";
   return "/api/provider/anthropic";
+}
+
+/**
+ * Which upstream PROTOCOL a style speaks.
+ *
+ * `responses` shares the OpenAI surface: same `/v1` base, same `Authorization: Bearer`, and the
+ * proxy maps `/api/provider/openai/*` onto the upstream by path, so `/responses` needs no route of
+ * its own. Collapsing it here is what keeps a Responses-mode server from answering its own clients
+ * with `style_mismatch` — the old `connection.style !== family` test compared the style against a
+ * two-value family and refused every request.
+ */
+function familyForStyle(style: ModelStyle): "openai" | "anthropic" {
+  return style === "anthropic" ? "anthropic" : "openai";
 }
 
 /**
@@ -307,7 +321,7 @@ async function proxyStream(
 ): Promise<Response> {
   const connection = readServerModelEnv();
   const pathname = new URL(c.req.url).pathname;
-  if (connection.style !== family) {
+  if (familyForStyle(connection.style) !== family) {
     return openaiErrorResponse(
       400,
       `Server MODEL_STYLE is "${connection.style}", but ${pathname} speaks the ${family} API`,
@@ -417,7 +431,7 @@ export type SanitizedProviderConfig = Omit<ModelsConfig, "models" | "global"> & 
 
 export interface ProviderInfoResponse {
   mode: "remote";
-  style: "openai" | "anthropic";
+  style: ModelStyle;
   model: string;
   /** Absolute-path adapter baseURL on this server (no host). */
   basePath: string;
@@ -442,6 +456,8 @@ export const providerRoutes = new Hono()
   .get("/info", async (c) => {
     const connection = readServerModelEnv();
     const style = parseModelStyle(connection.style);
+    // `responses` is an OpenAI-family wire format, so it advertises the same proxy base — a
+    // Responses client appends `/responses` to it, and the proxy forwards by path.
     const basePath =
       style === "anthropic" ? anthropicProxyBasePath(connection.baseURL) : openaiProxyBasePath(connection.baseURL);
     const serverConfig = await loadServerModelsConfig();

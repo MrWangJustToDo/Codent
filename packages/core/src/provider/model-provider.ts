@@ -8,6 +8,8 @@
 
 import { resolveModelConnection, type ResolveModelConfigInput } from "../models/config/model-connection.js";
 
+import type { ModelStyle } from "../models/types.js";
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -23,7 +25,7 @@ export type ModelProviderMode = "direct" | "remote";
  */
 export interface ModelProviderConnection {
   mode: ModelProviderMode;
-  style: "openai" | "anthropic";
+  style: ModelStyle;
   model: string;
   baseURL: string;
   apiKey: string;

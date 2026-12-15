@@ -29,6 +29,7 @@ import type {
   McpServerConfig,
   ModelInfo,
   ModelsConfigEntry,
+  ModelStyle,
 } from "@codent/core";
 
 /**
@@ -202,6 +203,21 @@ async function loadCore() {
 }
 
 /**
+ * Every style, keyed by `ModelStyle`.
+ *
+ * A `Record<ModelStyle, true>` rather than an array literal, because that is the shape TypeScript
+ * refuses to accept once core adds a style: a bare list would keep compiling and silently start
+ * treating the new style as "not a style" on this plane, while `coding` it as a record is a
+ * compile error until it is listed. It is a local table (not core's `MODEL_STYLES`) only because
+ * this file keeps its core RUNTIME imports dynamic — see the header comment.
+ */
+const MODEL_STYLE_GUARD: Record<ModelStyle, true> = { openai: true, anthropic: true, responses: true };
+
+function isModelStyle(value: unknown): value is ModelStyle {
+  return typeof value === "string" && Object.hasOwn(MODEL_STYLE_GUARD, value);
+}
+
+/**
  * Resolve a model against the **server's** own connection.
  *
  * `--remote-session` clients never send upstream credentials — the server picks the connection from
@@ -213,7 +229,7 @@ async function loadCore() {
  * server's provider. That is a 401 at best and the client's own key in plaintext at worst, and it is
  * the exact inverse of what `model.set` documented.
  */
-async function resolveServerModelConnection(model: string, style?: "openai" | "anthropic") {
+async function resolveServerModelConnection(model: string, style?: ModelStyle) {
   const { resolveModelConfig, resolveModelConnection } = await loadCore();
   const config = await loadServerModelsConfig();
   const entry = (config?.models ?? []).find(
@@ -258,7 +274,7 @@ async function resolveServerModelSetCommand(
   }
   if (command.modelBaseURL || command.modelApiKey) return { command };
 
-  const style = command.modelStyle === "openai" || command.modelStyle === "anthropic" ? command.modelStyle : undefined;
+  const style = isModelStyle(command.modelStyle) ? command.modelStyle : undefined;
   const resolution = await resolveServerModelConnection(command.model, style);
   if ("error" in resolution) return { error: resolution.error };
   const { connection, modelInfo } = resolution;
@@ -355,7 +371,7 @@ export const agentSessionRoutes = new Hono()
     const config = await loadServerModelsConfig();
     const envConnection = readServerModelEnv();
     const sourceEntries = config?.models ?? [];
-    const entries: Array<{ style: "openai" | "anthropic"; models: string[] }> = [];
+    const entries: Array<{ style: ModelStyle; models: string[] }> = [];
     // Remember which ORIGINAL entry each filtered row came from: `config.active.entryIndex` indexes
     // `config.models`, and returning a filtered list while echoing that index made the client point
     // at the wrong row (or past the end) whenever a non-direct entry preceded the active one.
@@ -426,7 +442,7 @@ export const agentSessionRoutes = new Hono()
     //      the first request and overrode the server's own provider;
     //   3. the server's `.env` provider when the client named no model at all.
     const explicitModel = body.model?.trim();
-    const clientStyle = body.style as "openai" | "anthropic" | undefined;
+    const clientStyle = isModelStyle(body.style) ? body.style : undefined;
     const clientBaseURL = body.baseURL?.trim();
     // The default for the client's style, read from core's one env→connection mapping rather than a
     // copied URL table, so a new provider default cannot silently become "user-supplied".

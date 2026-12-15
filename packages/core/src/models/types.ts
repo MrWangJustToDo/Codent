@@ -5,9 +5,34 @@ import type { ReasoningLevel } from "@tanstack/ai";
 // ============================================================================
 
 /**
- * API protocol style — determines which TanStack text adapter to use.
+ * Every API protocol style, as a runtime value.
+ *
+ * The single source of truth for the style list: `ModelStyle` is derived from it, so the union and
+ * this array cannot drift apart. Hosts that enumerate styles (the config wizard, the playground and
+ * extension settings, env schemas) read this instead of keeping a private copy — a copied list is
+ * how a new style stays selectable in one host and unparseable in another.
+ *
+ * Order is display order, `openai` first because it is the default.
  */
-export type ModelStyle = "openai" | "anthropic";
+export const MODEL_STYLES = ["openai", "anthropic", "responses"] as const;
+
+/**
+ * API protocol style — determines which TanStack text adapter to use.
+ *
+ * - `openai` — OpenAI-compatible **Chat Completions** (`/chat/completions`): OpenAI itself,
+ *   DeepSeek, Ollama, OpenRouter, most gateways.
+ * - `anthropic` — Anthropic **Messages** (`/v1/messages`).
+ * - `responses` — OpenAI **Responses** (`/responses`). Same vendor and the same `/v1` base as
+ *   `openai`, but a different wire format: server-side conversation items instead of a message
+ *   array, `instructions` instead of a system message, `max_output_tokens` instead of
+ *   `max_completion_tokens`. Not every OpenAI-compatible endpoint implements it, which is why it
+ *   is an explicit opt-in style rather than something chosen for the user.
+ *
+ * A style is the WIRE format, not the vendor. models.dev metadata carries only a vendor family,
+ * so `parsedModelInfo.style` is never this third value — `responses` enters through an explicit
+ * connection style (flag / `MODEL_STYLE` / `models.json` / config wizard).
+ */
+export type ModelStyle = (typeof MODEL_STYLES)[number];
 
 /**
  * Internal model identifier used as registry key.
@@ -168,7 +193,15 @@ export interface ModelInfo {
   id: ModelId;
   /** Human-readable display name */
   name: string;
-  /** API style this model uses (openai-compatible vs anthropic) */
+  /**
+   * API style for this model.
+   *
+   * models.dev parsing only ever produces the two VENDOR families (`openai` / `anthropic`).
+   * `responses` can appear here only because a host merged its own connection style in (e.g. the
+   * CLI's `.env` metadata override) — and that is the intended propagation: the style a user chose
+   * is the style `modelInfo` reports, which is the last-resort fallback `resolveTextAdapterForManaged`
+   * reads when a config arrives without `modelStyle`.
+   */
   style: ModelStyle;
   /** Actual model string sent to the API (may differ from id) */
   apiModel: string;
