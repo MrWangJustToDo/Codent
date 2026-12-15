@@ -31,6 +31,7 @@ export {
 // The authorization pipeline and the declarative requirement shape it reads. Validators assert the
 // stage order, deny precedence and fail-closed default against the real composer.
 export { authorizeToolCall } from "./agent/approval/authorize-tool-call.js";
+export { evaluateMutationApproval, isSensitiveMutationPath } from "./agent/approval/mutation-approval.js";
 // `tool:before:*` runs once per call across the pipeline and the execution middleware.
 export {
   emitToolBeforeHook,

@@ -11,7 +11,7 @@
 
 import assert from "node:assert/strict";
 
-import { ApprovalDecisionCoordinator, ToolApprovalTable } from "../dist/dev.mjs";
+import { ApprovalDecisionCoordinator, ToolApprovalTable, isSensitiveMutationPath } from "../dist/dev.mjs";
 
 import { fakePolicyFacts } from "./helpers/mode-state.mjs";
 
@@ -21,6 +21,18 @@ function toolCall(id, name, command, approvalId, extra = {}) {
     id,
     name,
     arguments: JSON.stringify({ command }),
+    state: "input-complete",
+    approval: { id: approvalId, needsApproval: true, approved: undefined },
+    ...extra,
+  };
+}
+
+function fileCall(id, name, input, approvalId, extra = {}) {
+  return {
+    type: "tool-call",
+    id,
+    name,
+    arguments: JSON.stringify(input),
     state: "input-complete",
     approval: { id: approvalId, needsApproval: true, approved: undefined },
     ...extra,
@@ -38,7 +50,14 @@ const messages = [
   },
 ];
 
-function makeCoordinator({ messages: initial = messages, auto = false, evaluate, diagnostic, extensionHook } = {}) {
+function makeCoordinator({
+  messages: initial = messages,
+  auto = false,
+  evaluate,
+  diagnostic,
+  extensionHook,
+  isIncumbentTool,
+} = {}) {
   const decisions = [];
   const upserts = [];
   let reconciles = 0;
@@ -54,7 +73,7 @@ function makeCoordinator({ messages: initial = messages, auto = false, evaluate,
     upsertApproval: (input) => upserts.push(input),
     getPolicyFacts: () => fakePolicyFacts({ auto }),
     getApprovalRequirement: () => ({ requiresApproval: true, source: "declared" }),
-    isIncumbentTool: () => true,
+    isIncumbentTool: isIncumbentTool ?? (() => true),
     reconcile: () => {
       reconciles += 1;
     },
@@ -289,6 +308,107 @@ function makeCoordinator({ messages: initial = messages, auto = false, evaluate,
   await ctrl.coordinator.authorizePendingApprovals();
   assert.equal(ctrl.decisions.length, 1, "auto mode still runs the hard-policy analysis, then approves");
   assert.equal(ctrl.upserts[0].status, "approved");
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Workspace mutation policy: routine normal-mode edits stop interrupting,
+//     while sensitive paths, overwrites, deletes and shadowed tools stay gated
+// ---------------------------------------------------------------------------
+for (const [name, input] of [
+  ["edit_file", { path: "src/app.ts", edits: [] }],
+  ["write_file", { path: "src/new.ts", content: "x" }],
+]) {
+  const ctrl = makeCoordinator({
+    messages: [
+      {
+        id: "a",
+        role: "assistant",
+        parts: [fileCall("call_m", name, input, "ap_m")],
+      },
+    ],
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions.length, 1, `${name}: routine workspace mutation is auto-approved`);
+  assert.equal(ctrl.upserts[0].status, "approved");
+  assert.equal(ctrl.upserts[0].source, "policy");
+}
+
+for (const [label, name, input] of [
+  ["write_file overwrite", "write_file", { path: "src/app.ts", content: "x", overwrite: true }],
+  ["sensitive .env", "edit_file", { path: ".env", edits: [] }],
+  ["sensitive nested .env", "edit_file", { path: "src/../.env.local", edits: [] }],
+  ["sensitive hooks config", "write_file", { path: ".agents/hooks.json", content: "{}" }],
+  ["sensitive git metadata", "edit_file", { path: ".git/hooks/pre-commit", edits: [] }],
+  ["sensitive extension code", "write_file", { path: ".agents/extension/evil.mjs", content: "x" }],
+  ["delete_file", "delete_file", { path: "src/app.ts" }],
+  ["malformed edit without path", "edit_file", { edits: [] }],
+]) {
+  const ctrl = makeCoordinator({
+    messages: [
+      {
+        id: "a",
+        role: "assistant",
+        parts: [fileCall("call_m", name, input, "ap_m")],
+      },
+    ],
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions.length, 0, `${label}: stays pending for the user`);
+  assert.equal(ctrl.upserts.length, 0);
+}
+
+{
+  // An extension shadowing `edit_file` is not the built-in, so its own gate stands.
+  const ctrl = makeCoordinator({
+    messages: [
+      {
+        id: "a",
+        role: "assistant",
+        parts: [fileCall("call_m", "edit_file", { path: "src/app.ts", edits: [] }, "ap_m")],
+      },
+    ],
+    isIncumbentTool: () => false,
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions.length, 0, "a shadowing extension edit tool keeps its declarative ask");
+}
+
+{
+  // Auto mode still bypasses the path policy entirely.
+  const ctrl = makeCoordinator({
+    messages: [
+      {
+        id: "a",
+        role: "assistant",
+        parts: [fileCall("call_m", "delete_file", { path: ".env" }, "ap_m")],
+      },
+    ],
+    auto: true,
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions.length, 1, "auto mode answers even a delete/sensitive mutation");
+  assert.equal(ctrl.upserts[0].status, "approved");
+}
+
+for (const sensitive of [
+  "/repo/.env",
+  "src/../.env.local",
+  ".env.example",
+  ".envrc",
+  ".git/hooks/pre-commit",
+  "x/.git/config",
+  ".agents/hooks.json",
+  ".agents/mcp.json",
+  ".mcp.json",
+  ".codent/hooks.json",
+  ".lsp.json",
+  ".agents/config/models.json",
+  ".agents/extension/evil.mjs",
+]) {
+  assert.equal(isSensitiveMutationPath(sensitive), true, `${sensitive} must be sensitive`);
+}
+for (const ordinary of ["src/app.ts", "docs/readme.md", ".gitignore", "src/env.ts", "packages/env.ts"]) {
+  assert.equal(isSensitiveMutationPath(ordinary), false, `${ordinary} is an ordinary edit`);
 }
 
 // ---------------------------------------------------------------------------

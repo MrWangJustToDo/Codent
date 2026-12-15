@@ -17,6 +17,11 @@ import { envOverrideApprovalReason } from "../tools/builtin/shell/safety/env-ove
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 
 import { authorizeToolCall } from "./authorize-tool-call.js";
+import {
+  evaluateMutationApproval,
+  isWorkspaceMutationToolName,
+  parseMutationApprovalInput,
+} from "./mutation-approval.js";
 
 import type { ApprovalRequirement } from "./approval-requirement.js";
 import type { ResolvedCoreEnv } from "../../env";
@@ -105,6 +110,13 @@ export class ToolAuthorizationService {
       // "this is the built-in command" (the documented fallback), not "skip command safety".
       const isCommand =
         toolCall.name === BUILTIN_TOOL_NAMES.runCommand && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
+      // Workspace-mutation policy is keyed on the seeded built-ins too: a shadowing extension tool
+      // with the same name must keep its own declarative gate. The policy is synchronous and pure
+      // (CoreEnv owns the actual workspace containment), so it does not delay the authorization pass.
+      const isMutation =
+        isWorkspaceMutationToolName(toolCall.name) && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
+      const mutationInput = isMutation ? parseMutationApprovalInput(toolCall.name, hookArgs) : undefined;
+      const mutationDecision = mutationInput ? evaluateMutationApproval(mutationInput) : undefined;
       // An answered call is not re-decided, but a DENY may still replace it: the analyzer can
       // resolve after the user answered (it awaits CoreEnv while the request is on screen), and
       // execution cannot happen in that window.
@@ -177,6 +189,7 @@ export class ToolAuthorizationService {
               }),
             }
           : {}),
+        ...(mutationDecision ? { analyzeMutation: async () => mutationDecision } : {}),
       });
       if (this.deps.isSessionSwitching()) return false;
 

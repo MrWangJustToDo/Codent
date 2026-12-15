@@ -2,7 +2,7 @@
  * The one authorization pipeline for a tool call.
  *
  * Order is fixed: availability → hard policy → auto modes → declarative requirement → command
- * analysis → extension hooks → persisted decision. Each stage sees the same `AgentPolicyFacts`
+ * analysis → input-aware mutation policy → extension hooks → persisted decision. Each stage sees the same `AgentPolicyFacts`
  * snapshot and returns `allow`, `ask` or `deny` with the stage that produced it, so a call cannot be
  * allowed by one gate and denied by another with no shared record.
  *
@@ -16,7 +16,14 @@ import type { AgentPolicyFacts } from "../mode/policy-facts.js";
 export type ToolAuthorizationAction = "allow" | "ask" | "deny";
 
 export type ToolAuthorizationSource =
-  "availability" | "policy" | "auto" | "declarative" | "command-analysis" | "extension" | "persisted";
+  | "availability"
+  | "policy"
+  | "auto"
+  | "declarative"
+  | "command-analysis"
+  | "mutation-policy"
+  | "extension"
+  | "persisted";
 
 export interface ToolAuthorizationDecision {
   readonly action: ToolAuthorizationAction;
@@ -41,6 +48,8 @@ export interface AuthorizeToolCallInput {
   hardPolicy?: ToolAuthorizationDecision;
   /** Command-safety analysis for `run_command` (the existing analyzer, unchanged). */
   analyzeCommand?: () => Promise<ToolAuthorizationDecision | undefined>;
+  /** Input-aware policy for a gated non-command tool (e.g. workspace mutation path rules). */
+  analyzeMutation?: () => Promise<ToolAuthorizationDecision | undefined>;
   /** Extension `tool:before:*` stage; a `deny` is the `skip` verdict. */
   extensionHooks?: () => Promise<ToolAuthorizationDecision | undefined>;
 }
@@ -93,6 +102,14 @@ export async function authorizeToolCall(input: AuthorizeToolCallInput): Promise<
   // replaces the declarative ask and stays open to a later extension deny.
   if (!autoApprove && input.analyzeCommand) {
     const analyzed = await input.analyzeCommand();
+    if (analyzed?.action === "deny") return analyzed;
+    if (analyzed) candidate = analyzed;
+  }
+
+  // 6b. Non-command input policy (for example workspace mutation path rules). Same contract as
+  // command analysis: a deny is terminal, while allow/ask replace the declarative candidate.
+  if (!autoApprove && input.analyzeMutation) {
+    const analyzed = await input.analyzeMutation();
     if (analyzed?.action === "deny") return analyzed;
     if (analyzed) candidate = analyzed;
   }

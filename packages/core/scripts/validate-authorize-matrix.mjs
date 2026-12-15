@@ -174,6 +174,49 @@ const cases = [
     expect: { action: "ask", source: "command-analysis" },
   },
   {
+    name: "normal / mutation policy allows an ordinary workspace edit",
+    input: {
+      toolName: "edit_file",
+      facts: facts(),
+      approval: GATED,
+      analyzeMutation: async () => ({ action: "allow", source: "mutation-policy" }),
+    },
+    expect: { action: "allow", source: "mutation-policy" },
+  },
+  {
+    name: "normal / mutation policy asks for a sensitive path",
+    input: {
+      toolName: "write_file",
+      facts: facts(),
+      approval: GATED,
+      analyzeMutation: async () => ({ action: "ask", source: "mutation-policy", reason: "sensitive path" }),
+    },
+    expect: { action: "ask", source: "mutation-policy" },
+  },
+  {
+    name: "normal / extension deny still beats a mutation-policy allow",
+    input: {
+      toolName: "edit_file",
+      facts: facts(),
+      approval: GATED,
+      analyzeMutation: async () => ({ action: "allow", source: "mutation-policy" }),
+      extensionHooks: async () => ({ action: "deny", source: "extension", reason: "blocked" }),
+    },
+    expect: { action: "deny", source: "extension" },
+  },
+  {
+    name: "auto / mutation policy is not consulted when auto already approves",
+    input: {
+      toolName: "edit_file",
+      facts: facts({ auto: true }),
+      approval: GATED,
+      analyzeMutation: async () => {
+        throw new Error("auto mode must not run the mutation policy");
+      },
+    },
+    expect: { action: "allow", source: "auto" },
+  },
+  {
     name: "root / free tool is allowed without a prompt",
     input: { toolName: "read_file", facts: facts(), approval: FREE },
     expect: { action: "allow", source: "declarative" },
