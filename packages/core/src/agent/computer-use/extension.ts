@@ -179,10 +179,9 @@ export function createComputerUseExtension(
           `Each call returns a fresh screenshot of the result when the screen can be captured. ` +
           `Look before you act (${COMPUTER_SCREENSHOT_TOOL}), and prefer keyboard shortcuts over ` +
           `clicking coordinates when you can. ` +
-          `Use \`modifiers\` for a modified gesture (Ctrl+click, Shift+click, Ctrl+scroll) and ` +
-          `\`actions\` to batch a sure sequence into ONE call — a batch is one approval and one ` +
-          `screenshot. A call-level \`modifiers\` applies to every entry that can hold one; put it ` +
-          `on the entry when only that entry needs it. ` +
+          `Always use an actions array, even for one step: {"actions":[{"action":"click","x":10,"y":20}]}. ` +
+          `Set modifiers on each modified gesture (Ctrl+click, Shift+click, Ctrl+scroll). ` +
+          `Batch a sure sequence for one approval and one screenshot at the end. ` +
           `If a drag does not register, retry it with \`steps\` so the pointer travels. ` +
           `Typing is injected, not verified: the screenshot that comes back shows whether it landed. ` +
           `If an action fails, later computer actions from the same model turn are not executed; ` +

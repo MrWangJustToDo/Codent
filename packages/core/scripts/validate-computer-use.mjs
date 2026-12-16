@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- one conformance suite for the computer-use contract (two-tool split, screenshot projection/zoom, action schema + dispatch, batch inheritance/preflight, screenshot budget). The sections share the fake driver and extension harness; splitting them would duplicate that fixture and make the cases order-dependent. */
+/* eslint-disable max-lines -- one conformance suite for the computer-use contract (two-tool split, screenshot projection/zoom, action schema + dispatch, batch preflight, screenshot budget). The sections share the fake driver and extension harness; splitting them would duplicate that fixture and make the cases order-dependent. */
 /**
  * Computer use: the extension is provider-agnostic (tool call + vision) and its boundary is
  * `CoreEnv.computer`, so the whole contract is testable with a fake driver — no display, no native
@@ -151,9 +151,13 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
 
   // The action schema is the model-facing contract; a dropped action is a capability loss.
   for (const action of COMPUTER_ACTIONS) {
-    assert.equal(write.inputSchema.safeParse({ action }).success, true, `the schema accepts "${action}"`);
+    assert.equal(
+      write.inputSchema.safeParse({ actions: [{ action }] }).success,
+      true,
+      `the schema accepts "${action}"`
+    );
   }
-  assert.equal(write.inputSchema.safeParse({ action: "teleport" }).success, false);
+  assert.equal(write.inputSchema.safeParse({ actions: [{ action: "teleport" }] }).success, false);
 }
 
 // ============================================================================
@@ -194,7 +198,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   // screenshot marker, which would make the history cap count it).
   const { computer: blindAction } = fakeComputer({ screenshot: async () => null });
   const blindWrite = activate(blindAction, { settleMs: 0 }).tools.get(COMPUTER_ACTION_TOOL);
-  const blindOutput = await blindWrite.execute({ action: "click", x: 1, y: 1 }, OPTS);
+  const blindOutput = await blindWrite.execute({ actions: [{ action: "click", x: 1, y: 1 }] }, OPTS);
   assert.equal(blindOutput.base64, undefined, "no image bytes");
   const blindParts = blindWrite.toModelOutput({ output: blindOutput });
   assert.equal(
@@ -295,17 +299,20 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   const { tools } = activate(computer, { settleMs: 0 });
   const write = tools.get(COMPUTER_ACTION_TOOL);
 
-  const clicked = await write.execute({ action: "click", x: 10, y: 20 }, OPTS);
+  const clicked = await write.execute({ actions: [{ action: "click", x: 10, y: 20 }] }, OPTS);
   assert.deepEqual(calls[0], ["click", 10, 20, "left", 1]);
   assert.equal(clicked.summary, "click 10,20 left — screen 1280x800 · pointer 10,20");
   assert.ok(clicked.base64, "every action returns a fresh screenshot");
 
-  await write.execute({ action: "double_click", x: 5, y: 6, button: "right" }, OPTS);
+  await write.execute({ actions: [{ action: "double_click", x: 5, y: 6, button: "right" }] }, OPTS);
   assert.deepEqual(calls.at(-2), ["click", 5, 6, "right", 2]);
 
   // Modifiers turn three calls (down / action / up) into one — and they are released after it.
   calls.length = 0;
-  const modified = await write.execute({ action: "click", x: 7, y: 8, modifiers: ["Control", "Shift"] }, OPTS);
+  const modified = await write.execute(
+    { actions: [{ action: "click", x: 7, y: 8, modifiers: ["Control", "Shift"] }] },
+    OPTS
+  );
   assert.deepEqual(calls.slice(0, 4), [
     ["keyDown", "Control"],
     ["keyDown", "Shift"],
@@ -331,7 +338,10 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
     });
     const failingTools = activate(failing, { settleMs: 0 }).tools;
     await assert.rejects(
-      () => failingTools.get(COMPUTER_ACTION_TOOL).execute({ action: "move", x: 1, y: 1, modifiers: ["Alt"] }, OPTS),
+      () =>
+        failingTools
+          .get(COMPUTER_ACTION_TOOL)
+          .execute({ actions: [{ action: "move", x: 1, y: 1, modifiers: ["Alt"] }] }, OPTS),
       /move failed/
     );
     assert.deepEqual(failingCalls, [
@@ -341,7 +351,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   }
 
   calls.length = 0;
-  await write.execute({ action: "drag", x: 1, y: 2, to_x: 30, to_y: 40 }, OPTS);
+  await write.execute({ actions: [{ action: "drag", x: 1, y: 2, to_x: 30, to_y: 40 }] }, OPTS);
   assert.deepEqual(calls.slice(0, 4), [
     ["move", 1, 2],
     ["mouseDown", "left"],
@@ -351,7 +361,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
 
   // `steps` interpolates, so a drop target actually sees movement (native DnD ignores a jump).
   calls.length = 0;
-  await write.execute({ action: "drag", x: 0, y: 0, to_x: 30, to_y: 0, steps: 3 }, OPTS);
+  await write.execute({ actions: [{ action: "drag", x: 0, y: 0, to_x: 30, to_y: 0, steps: 3 }] }, OPTS);
   assert.deepEqual(
     calls.filter(([name]) => name === "move").map(([, x, y]) => [x, y]),
     [
@@ -379,7 +389,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
     const dragTools = activate(dragging, { settleMs: 0 }).tools;
     await dragTools
       .get(COMPUTER_ACTION_TOOL)
-      .execute({ action: "drag", x: 0, y: 0, to_x: 30, to_y: 0, steps: 3 }, OPTS);
+      .execute({ actions: [{ action: "drag", x: 0, y: 0, to_x: 30, to_y: 0, steps: 3 }] }, OPTS);
     assert.deepEqual(
       dragCalls.filter(([name]) => name === "dragMove"),
       [
@@ -421,22 +431,22 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   }
 
   calls.length = 0;
-  await write.execute({ action: "type", text: "hello" }, OPTS);
+  await write.execute({ actions: [{ action: "type", text: "hello" }] }, OPTS);
   assert.deepEqual(calls[0], ["type", "hello"]);
 
   calls.length = 0;
-  await write.execute({ action: "key", keys: ["Control", "c"] }, OPTS);
+  await write.execute({ actions: [{ action: "key", keys: ["Control", "c"] }] }, OPTS);
   assert.deepEqual(calls[0], ["press", ["Control", "c"]]);
 
   calls.length = 0;
-  await write.execute({ action: "scroll", x: 100, y: 100, delta_y: 200 }, OPTS);
+  await write.execute({ actions: [{ action: "scroll", x: 100, y: 100, delta_y: 200 }] }, OPTS);
   assert.deepEqual(calls[0], ["scroll", 100, 100, 0, 200]);
 
   // mouse_down presses WHERE THE POINTER IS. It used to accept a point ("move there first"), but a
   // strict tool schema (OpenAI) forces every property into `required` — the model could only send
   // x:0,y:0 and every press jumped to the screen origin. A hand-built drag moves first.
   calls.length = 0;
-  await write.execute({ action: "mouse_down", x: 4, y: 5 }, OPTS);
+  await write.execute({ actions: [{ action: "mouse_down", x: 4, y: 5 }] }, OPTS);
   assert.deepEqual(
     calls.filter(([name]) => name !== "screenshot"),
     [["mouseDown", "left"]],
@@ -444,25 +454,31 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   );
 
   // Validation is the model's error message, so it has to name the missing argument.
-  await assert.rejects(() => write.execute({ action: "click" }, OPTS), /needs x and y/);
+  await assert.rejects(() => write.execute({ actions: [{ action: "click" }] }, OPTS), /needs x and y/);
 
   // A scroll with no delta is a no-op that still costs an approval and a screenshot, and its
   // summary reads as success — refuse it instead of returning "scroll 0,0 at x,y".
-  await assert.rejects(() => write.execute({ action: "scroll", x: 1, y: 1 }, OPTS), /non-zero delta_x or delta_y/);
   await assert.rejects(
-    () => write.execute({ action: "scroll", x: 1, y: 1, delta_x: 0, delta_y: 0 }, OPTS),
+    () => write.execute({ actions: [{ action: "scroll", x: 1, y: 1 }] }, OPTS),
     /non-zero delta_x or delta_y/
   );
-  assert.equal(write.inputSchema.safeParse({ action: "scroll", x: 1, y: 1, delta_y: 200 }).success, true);
-  await assert.rejects(() => write.execute({ action: "drag", x: 1, y: 2 }, OPTS), /needs to_x and to_y/);
-  await assert.rejects(() => write.execute({ action: "type", text: "" }, OPTS), /needs text/);
-  await assert.rejects(() => write.execute({ action: "key" }, OPTS), /needs keys/);
-  await assert.rejects(() => write.execute({}, OPTS), /needs `action`/);
+  await assert.rejects(
+    () => write.execute({ actions: [{ action: "scroll", x: 1, y: 1, delta_x: 0, delta_y: 0 }] }, OPTS),
+    /non-zero delta_x or delta_y/
+  );
+  assert.equal(
+    write.inputSchema.safeParse({ actions: [{ action: "scroll", x: 1, y: 1, delta_y: 200 }] }).success,
+    true
+  );
+  await assert.rejects(() => write.execute({ actions: [{ action: "drag", x: 1, y: 2 }] }, OPTS), /needs to_x and to_y/);
+  await assert.rejects(() => write.execute({ actions: [{ action: "type", text: "" }] }, OPTS), /needs text/);
+  await assert.rejects(() => write.execute({ actions: [{ action: "key" }] }, OPTS), /needs `keys`/);
+  await assert.rejects(() => write.execute({}, OPTS), /actions/);
 
   // A cancelled run must not sit out a wait.
   const aborted = AbortSignal.abort(new Error("cancelled by the user"));
   await assert.rejects(
-    () => write.execute({ action: "wait", ms: 5_000 }, { ...OPTS, abortSignal: aborted }),
+    () => write.execute({ actions: [{ action: "wait", ms: 5_000 }] }, { ...OPTS, abortSignal: aborted }),
     /cancelled/
   );
 }
@@ -502,38 +518,15 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   );
   assert.equal(output.summary, 'type "search" → press Enter → wait 1ms — screen 1280x800 · pointer 10,20');
 
-  // A call-level `modifiers` on a BATCH applies to every entry that can hold one. It used to be
-  // inherited by every entry (one `type` then failed the batch — 10 of 13 errors in a measured
-  // session), and refusing the shape turned the natural `{modifiers, actions}` call into an error the
-  // model repeated.
-  calls.length = 0;
-  const shifted = await write.execute(
-    {
-      modifiers: ["Shift"],
-      actions: [
-        { action: "click", x: 1, y: 1 },
-        { action: "click", x: 2, y: 2 },
-      ],
-    },
-    OPTS
-  );
-  assert.deepEqual(
-    calls.filter(([name]) => name === "keyDown").map(([, key]) => key),
-    ["Shift", "Shift"],
-    "every click holds the call-level modifier"
-  );
-  assert.match(shifted.summary, /Shift\+click 1,1 left → Shift\+click 2,2 left/);
-
   // `type`/`wait` cannot hold a modifier: they run plain and the summary says what was ignored — the
   // batch as a whole still runs.
   calls.length = 0;
   const mixed = await write.execute(
     {
-      modifiers: ["Control"],
       actions: [
-        { action: "type", text: "hi" },
-        { action: "click", x: 3, y: 4 },
-        { action: "wait", ms: 1 },
+        { action: "type", text: "hi", modifiers: ["Control"] },
+        { action: "click", x: 3, y: 4, modifiers: ["Control"] },
+        { action: "wait", ms: 1, modifiers: ["Control"] },
       ],
     },
     OPTS
@@ -554,46 +547,6 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   assert.match(mixed.summary, /#3 wait ran without Control \(wait cannot hold modifiers\)/);
   assert.match(mixed.summary, /Control\+click 3,4 left/, "the click that DID hold Control says so");
 
-  // An entry's own modifiers win over the call-level ones.
-  calls.length = 0;
-  await write.execute({ modifiers: ["Shift"], actions: [{ action: "click", x: 1, y: 1, modifiers: ["Alt"] }] }, OPTS);
-  assert.deepEqual(
-    calls.filter(([name]) => name === "keyDown").map(([, key]) => key),
-    ["Alt"],
-    "the entry's own modifiers win"
-  );
-
-  // A batch `type`/`wait` entry cannot hold a modifier: its own value is dropped (with a note)
-  // instead of failing the sequence. The SINGLE-action path still refuses it.
-  calls.length = 0;
-  const entryModifiers = await write.execute(
-    {
-      actions: [
-        { action: "type", text: "hi", modifiers: ["Shift"] },
-        { action: "click", x: 1, y: 1 },
-      ],
-    },
-    OPTS
-  );
-  assert.deepEqual(
-    calls.filter(([name]) => name !== "screenshot"),
-    [
-      ["type", "hi"],
-      ["click", 1, 1, "left", 1],
-    ]
-  );
-  assert.match(entryModifiers.summary, /#1 type ran without Shift \(type cannot hold modifiers\)/);
-
-  const waitModifiers = await write.execute({ actions: [{ action: "wait", ms: 1, modifiers: ["Shift"] }] }, OPTS);
-  assert.match(waitModifiers.summary, /#1 wait ran without Shift \(wait cannot hold modifiers\)/);
-
-  // The note fires without a call-level modifier, and names both sources when they differ.
-  const unionModifiers = await write.execute(
-    { modifiers: ["Control"], actions: [{ action: "type", text: "x", modifiers: ["Shift"] }] },
-    OPTS
-  );
-  assert.match(unionModifiers.summary, /#1 type ran without Control\+Shift \(type cannot hold modifiers\)/);
-
   // An entry that carries its own modifiers still works (the pointer gesture holds them).
   calls.length = 0;
   await write.execute(
@@ -613,7 +566,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   // A `key` chord sends its modifiers WITH the key (the driver turns them into the event's flags) —
   // holding them as separate events typed a literal "a" on macOS.
   calls.length = 0;
-  await write.execute({ action: "key", keys: ["a"], modifiers: ["Control"] }, OPTS);
+  await write.execute({ actions: [{ action: "key", keys: ["a"], modifiers: ["Control"] }] }, OPTS);
   assert.deepEqual(
     calls.filter(([name]) => name !== "screenshot"),
     [["press", ["Control", "a"]]]
@@ -639,25 +592,18 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   const clean = await write.execute({ actions: [{ action: "click", x: 2, y: 3, button: "right" }] }, OPTS);
   assert.equal(clean.summary.includes("does not use"), false, clean.summary);
 
-  // The call shape a model uses MOST is one action, and the note was batch-only — so the measured
-  // `{"action":"click","keys":["Meta","f"]}` above was still silent when sent on its own. Same
-  // note, no step number (there is only one step to name), and still no invented keypress.
-  calls.length = 0;
-  const singleUnused = await write.execute({ action: "click", x: 3, y: 4, keys: ["Meta", "f"] }, OPTS);
-  assert.match(singleUnused.summary, /click does not use keys \(use "key" for keystrokes\)/);
-  assert.equal(singleUnused.summary.includes("#1"), false, "a single action carries no step number");
-  assert.deepEqual(
-    calls.filter(([name]) => name === "press"),
-    []
-  );
-
-  const singlePoint = await write.execute({ action: "type", text: "hi", x: 5, y: 6 }, OPTS);
-  assert.match(singlePoint.summary, /type does not use x\/y/);
-
-  const singleClean = await write.execute({ action: "click", x: 2, y: 3, button: "right" }, OPTS);
-  assert.equal(singleClean.summary.includes("does not use"), false, singleClean.summary);
-
-  // The schema refuses an empty batch, and accepts a one-entry one.
+  const click = { action: "click", x: 1, y: 1 };
+  assert.deepEqual(Object.keys(write.inputSchema.shape), ["actions"]);
+  for (const invalid of [
+    {},
+    click,
+    { action: "click", actions: [click] },
+    { modifiers: ["Shift"], actions: [click] },
+    { actions: [{}] },
+    { actions: Array(13).fill(click) },
+  ]) {
+    assert.equal(write.inputSchema.safeParse(invalid).success, false);
+  }
   assert.equal(write.inputSchema.safeParse({ actions: [] }).success, false);
   assert.equal(write.inputSchema.safeParse({ actions: [{ action: "click", x: 1, y: 1 }] }).success, true);
 }
@@ -669,7 +615,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   const write = tools.get(COMPUTER_ACTION_TOOL);
 
   calls.length = 0;
-  await write.execute({ action: "triple_click", x: 5, y: 6 }, OPTS);
+  await write.execute({ actions: [{ action: "triple_click", x: 5, y: 6 }] }, OPTS);
   assert.deepEqual(
     calls.filter(([name]) => name !== "screenshot"),
     [["click", 5, 6, "left", 3]]
@@ -677,7 +623,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
 
   // `repeat` is one call, N presses of the same chord.
   calls.length = 0;
-  const repeated = await write.execute({ action: "key", keys: ["a"], repeat: 3 }, OPTS);
+  const repeated = await write.execute({ actions: [{ action: "key", keys: ["a"], repeat: 3 }] }, OPTS);
   assert.deepEqual(
     calls.filter(([name]) => name !== "screenshot"),
     [
@@ -693,7 +639,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   // of the contract: N presses must take at least (N-1) gaps.
   {
     const started = Date.now();
-    await write.execute({ action: "key", keys: ["Escape"], repeat: 5 }, OPTS);
+    await write.execute({ actions: [{ action: "key", keys: ["Escape"], repeat: 5 }] }, OPTS);
     assert.ok(
       Date.now() - started >= 4 * 12,
       "repeated presses are spaced out, not posted in one burst (which the window server coalesces)"
@@ -702,7 +648,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
 
   // `hold_key` holds for `ms` and always releases — including when the run is cancelled mid-hold.
   calls.length = 0;
-  const held = await write.execute({ action: "hold_key", keys: ["Shift"], ms: 1 }, OPTS);
+  const held = await write.execute({ actions: [{ action: "hold_key", keys: ["Shift"], ms: 1 }] }, OPTS);
   assert.deepEqual(
     calls.filter(([name]) => name !== "screenshot"),
     [
@@ -715,7 +661,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   calls.length = 0;
   const controller = new AbortController();
   const pending = write.execute(
-    { action: "hold_key", keys: ["Shift"], ms: 50 },
+    { actions: [{ action: "hold_key", keys: ["Shift"], ms: 50 }] },
     { ...OPTS, abortSignal: controller.signal }
   );
   // Let the queued call reach keyDown before cancelling: cancelling before admission must press nothing.
@@ -734,7 +680,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
 
   // A hold is a physical key; an uppercase character is Shift+letter, not one key.
   await assert.rejects(
-    () => write.execute({ action: "hold_key", keys: ["A"], ms: 1 }, OPTS),
+    () => write.execute({ actions: [{ action: "hold_key", keys: ["A"], ms: 1 }] }, OPTS),
     /holds physical keys, and "A" is Shift\+a/
   );
 
@@ -764,21 +710,21 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   const write = tools.get(COMPUTER_ACTION_TOOL);
 
   await assert.rejects(
-    () => write.execute({ action: "click", x: 1280, y: 10 }, OPTS),
+    () => write.execute({ actions: [{ action: "click", x: 1280, y: 10 }] }, OPTS),
     /"click" point 1280,10 is outside the 1280x800 screen; use x 0-1279, y 0-799/
   );
   await assert.rejects(
-    () => write.execute({ action: "drag", x: 1, y: 1, to_x: 1, to_y: 800 }, OPTS),
+    () => write.execute({ actions: [{ action: "drag", x: 1, y: 1, to_x: 1, to_y: 800 }] }, OPTS),
     /"drag" point 1,800 is outside the 1280x800 screen/
   );
   await assert.rejects(
-    () => write.execute({ action: "scroll", x: -1, y: 1, delta_y: 10 }, OPTS),
+    () => write.execute({ actions: [{ action: "scroll", x: -1, y: 1, delta_y: 10 }] }, OPTS),
     /"scroll" point -1,1 is outside the 1280x800 screen/
   );
 
   // The last valid pixel is width-1 / height-1.
   calls.length = 0;
-  await write.execute({ action: "click", x: 1279, y: 799 }, OPTS);
+  await write.execute({ actions: [{ action: "click", x: 1279, y: 799 }] }, OPTS);
   assert.deepEqual(
     calls.filter(([name]) => name === "click"),
     [["click", 1279, 799, "left", 1]]
@@ -888,14 +834,10 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
 }
 
 // ============================================================================
-// Action schema: held keys, batch inheritance, step-indexed failures
+// Action schema: held keys and step-indexed failures
 // ============================================================================
-//
-// Every case here is a measured failure from a real session: a `click` with
-// `modifiers: ["Backspace"]` (which cleared the field), a batch whose `text` sat on the CALL and
-// produced `"type" needs text`, and a four-action batch whose error named no step.
 {
-  const { computer, calls } = fakeComputer();
+  const { computer } = fakeComputer();
   const { tools } = activate(computer, { settleMs: 0 });
   const write = tools.get(COMPUTER_ACTION_TOOL);
 
@@ -903,57 +845,15 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   // rewrites the action (Backspace+click cleared a search box).
   for (const modifier of ["Control", "Shift", "Alt", "Meta"]) {
     assert.equal(
-      write.inputSchema.safeParse({ action: "click", x: 1, y: 1, modifiers: [modifier] }).success,
+      write.inputSchema.safeParse({ actions: [{ action: "click", x: 1, y: 1, modifiers: [modifier] }] }).success,
       true,
       `${modifier} is a held modifier`
     );
   }
   assert.equal(
-    write.inputSchema.safeParse({ action: "click", x: 1, y: 1, modifiers: ["Backspace"] }).success,
+    write.inputSchema.safeParse({ actions: [{ action: "click", x: 1, y: 1, modifiers: ["Backspace"] }] }).success,
     false,
     "a non-modifier cannot be held for a gesture"
-  );
-
-  // The payload fields travel from the call into the entries that omit them — `text` on the CALL
-  // used to produce `"type" needs text` while the text was right there.
-  calls.length = 0;
-  const inherited = await write.execute(
-    {
-      text: "hi",
-      keys: ["Enter"],
-      button: "right",
-      actions: [{ action: "type" }, { action: "click", x: 3, y: 4 }, { action: "key" }],
-    },
-    OPTS
-  );
-  assert.deepEqual(
-    calls.filter(([name]) => name !== "screenshot"),
-    [
-      ["type", "hi"],
-      ["click", 3, 4, "right", 1],
-      ["press", ["Enter"]],
-    ],
-    "text / keys / button are inherited; coordinates are not"
-  );
-  assert.match(inherited.summary, /type "hi" → click 3,4 right → press Enter/);
-
-  // Coordinates are NEVER inherited: an entry that names no point is refused, not silently sent to
-  // the call's point (which would click somewhere the model did not ask for).
-  await assert.rejects(
-    () => write.execute({ x: 9, y: 9, actions: [{ action: "click" }] }, OPTS),
-    /needs x and y/,
-    "an entry without a point is refused, not pointed at the call's coordinates"
-  );
-
-  // A held modifier on `type` changes the GESTURE (Cmd+V → Cmd+Shift+V), not the text. A SINGLE
-  // action keeps the refusal; the same shape inside a batch is dropped with a note.
-  await assert.rejects(
-    () => write.execute({ action: "type", text: "x", modifiers: ["Shift"] }, OPTS),
-    /cannot take modifiers/
-  );
-  await assert.rejects(
-    () => write.execute({ action: "wait", ms: 1, modifiers: ["Shift"] }, OPTS),
-    /"wait" cannot take modifiers/
   );
 
   // An abort that arrives from ANOTHER signal keeps its identity: the step context must not wrap it
@@ -994,10 +894,10 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   }
 
   // A press never claims a position it did not use.
-  const pressed = (await write.execute({ action: "mouse_down", x: 5, y: 6 }, OPTS)).summary;
+  const pressed = (await write.execute({ actions: [{ action: "mouse_down", x: 5, y: 6 }] }, OPTS)).summary;
   assert.ok(pressed.startsWith("mouse down left"), pressed);
   assert.equal(pressed.includes("at 5,6"), false, "the ignored coordinates are not reported as used");
-  assert.match((await write.execute({ action: "mouse_up" }, OPTS)).summary, /mouse up left/);
+  assert.match((await write.execute({ actions: [{ action: "mouse_up" }] }, OPTS)).summary, /mouse up left/);
 }
 
 // ============================================================================

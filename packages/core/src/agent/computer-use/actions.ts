@@ -92,13 +92,7 @@ const DRAG_STEP_MS = 12;
  */
 const REPEAT_KEY_GAP_MS = 12;
 
-/**
- * One action. Shared by the top-level call and each element of a batch.
- *
- * `action` is optional at the top level only (a batch call carries `actions` instead); inside a
- * batch it is required, which the two schemas below express without a recursive shape.
- */
-const actionShape = {
+export const computerActionEntrySchema = z.object({
   action: z.enum(COMPUTER_ACTIONS).describe("The action to perform."),
   x: z
     .number()
@@ -158,9 +152,8 @@ const actionShape = {
     .describe(
       'Modifier keys for THIS action: ["Control"] to Ctrl+click, ["Shift"] to extend a selection, ' +
         '["Control"] with scroll to zoom. Only Control / Shift / Alt / Meta — for any other key use ' +
-        "`key`. On `key` they are attached to the keystroke. In a batch a `type`/`wait` entry " +
-        "ignores both the call's and its own value (reported in the result); for other actions an " +
-        "entry's own value wins. On macOS Control+click IS the secondary click."
+        "`key`. On `key` they are attached to the keystroke. `type` and `wait` ignore modifiers " +
+        "and report it in the result. On macOS Control+click IS the secondary click."
     ),
   steps: z
     .number()
@@ -172,27 +165,15 @@ const actionShape = {
       "How many intermediate moves a drag makes (default 1 = a jump). Raise it when a drag does not " +
         "register — native drag-and-drop and canvas apps need the pointer to travel."
     ),
-};
+});
 
-export const computerActionEntrySchema = z.object(actionShape);
-
-export const computerActionSchema = z.object({
-  ...actionShape,
-  action: z.enum(COMPUTER_ACTIONS).optional().describe("The action to perform. Omit when using `actions`."),
+export const computerActionSchema = z.strictObject({
   actions: z
     .array(computerActionEntrySchema)
     .min(1)
     .max(MAX_BATCH_ACTIONS)
-    .optional()
     .describe(
-      "Perform several actions in one call, in order. Cheaper than one call per action: it is one " +
-        "approval and ONE screenshot at the end, so use it for sequences you are already sure about. " +
-        "Set only the fields the action uses — the rest are ignored (a strict provider may require " +
-        "them to be present anyway). A call-level `text` / `keys` / `button` applies to EVERY entry " +
-        "that reads it, so set them per entry when two entries need different values. A call-level " +
-        "`modifiers` applies to every entry that can hold one; in a batch a `type`/`wait` entry " +
-        "ignores its own value too (the result says so), while an entry's own value wins for the " +
-        "other actions. Coordinates are never shared: each entry names its own target."
+      "One or more actions in order. Put all arguments on the entry that uses them; nothing is shared between entries."
     ),
 });
 
@@ -219,7 +200,7 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function requirePoint(input: ComputerActionInput | ComputerActionEntry, action: ComputerAction) {
+function requirePoint(input: ComputerActionEntry, action: ComputerAction) {
   if (typeof input.x !== "number" || typeof input.y !== "number") {
     throw new Error(
       `"${action}" needs x and y, in the screen space the tool description names — not in the pixels ` +
@@ -270,7 +251,7 @@ function assertHoldableKey(key: string): void {
   }
 }
 
-function requireDragTarget(input: ComputerActionInput | ComputerActionEntry) {
+function requireDragTarget(input: ComputerActionEntry) {
   if (typeof input.to_x !== "number" || typeof input.to_y !== "number") {
     throw new Error('"drag" needs to_x and to_y: the point the dragged thing is dropped at.');
   }
@@ -326,12 +307,11 @@ async function drag(
 /** One action, with no modifier handling — the caller wraps that. */
 async function dispatchAction(
   computer: CoreEnvComputer,
-  input: ComputerActionInput | ComputerActionEntry,
+  input: ComputerActionEntry,
   held: HeldInput,
   signal?: AbortSignal
 ): Promise<string> {
   const action = input.action;
-  if (!action) throw new Error('"computer" needs `action` (one action) or `actions` (a batch).');
 
   const button = (input.button ?? "left") as CoreEnvMouseButton;
 
@@ -470,34 +450,22 @@ async function dispatchAction(
 /** Run one action with its modifiers held down for the whole gesture. */
 async function runWithModifiers(
   computer: CoreEnvComputer,
-  input: ComputerActionInput | ComputerActionEntry,
+  input: ComputerActionEntry,
   held: HeldInput,
   signal?: AbortSignal
 ): Promise<string> {
   const modifiers = input.modifiers ?? [];
   if (modifiers.length === 0) return dispatchAction(computer, input, held, signal);
 
-  // `type` injects the text as a whole (on macOS through the pasteboard), so a held key does not
-  // modify the characters — it modifies the GESTURE: Cmd+V becomes Cmd+Shift+V, a different command
-  // in most apps. Refuse it instead of silently changing what was asked for.
-  if (input.action === "type") {
-    // A SINGLE action keeps this refusal: a held key changes the gesture (Cmd+V -> Cmd+Shift+V).
-    // Batch entries never reach here with modifiers — `normalizeBatchEntry` drops them.
-    throw new Error(
-      '"type" cannot take modifiers: the text is injected as a whole, and a held key turns the ' +
-        'paste into a different shortcut. Use "key" for a modified keystroke.'
-    );
-  }
+  // Modifying the paste gesture would change the shortcut, not the text. The summary
+  // names ignored modifiers so the model can see exactly which steps used them.
+  if (input.action === "type" || input.action === "wait") return dispatchAction(computer, input, held, signal);
 
   // A chord's modifiers are the EVENT's flags, not a held state (see `CoreEnvComputer.keyDown`):
   // merge them into the key list so the backend sends `Cmd+a` as one event instead of a literal "a".
   if (input.action === "key") {
     const keys = input.keys ?? [];
     return dispatchAction(computer, { ...input, keys: [...modifiers, ...keys] }, held, signal);
-  }
-
-  if (input.action === "wait") {
-    throw new Error('"wait" cannot take modifiers.');
   }
 
   // Pressed one at a time and tracked AS they land: a `keyDown` that throws (abort is the common
@@ -555,112 +523,95 @@ async function runActions(
   // below are synchronous and would otherwise turn a cancel into a "would fail" error, which the run
   // classifier records as a failure (`signal.aborted` is what makes a tool row neutral).
   signal?.throwIfAborted();
-  const batch = input.actions;
-  if (input.action && batch?.length) {
-    throw new Error("Use either `action` or `actions`, not both. Omit `action` for a batch.");
-  }
-  if (batch && batch.length > 0) {
-    // A call-level `modifiers` belongs to the gesture the model is describing, so it applies to every
-    // entry that can hold one. It used to be inherited by EVERY entry, which failed the batch as soon
-    // as one `type` entry refused it (10 of 13 errors in a measured session); refusing the shape
-    // outright then turned the natural `{modifiers, actions}` call into a hard error the model
-    // repeated. `type`/`wait` cannot hold modifiers, so they run plain and the summary says so.
-    const callModifiers = input.modifiers ?? [];
+  // Direct extension callers can bypass the model-facing schema. Reject malformed calls
+  // before touching the device, including mixed legacy and array arguments.
+  const { actions: batch } = computerActionSchema.parse(input);
 
-    // The tool has one static timeout, so a batch of maximum-length waits would be cut off from the
-    // middle (leaving whatever it pressed). Refuse it up front with a message the model can act on.
-    const waits = batch.reduce(
-      (total, entry) => total + (entry.action === "wait" || entry.action === "hold_key" ? (entry.ms ?? 1000) : 0),
-      0
+  // The tool has one static timeout, so a batch of maximum-length waits would be cut off from the
+  // middle (leaving whatever it pressed). Refuse it up front with a message the model can act on.
+  const waits = batch.reduce(
+    (total, entry) => total + (entry.action === "wait" || entry.action === "hold_key" ? (entry.ms ?? 1000) : 0),
+    0
+  );
+  if (waits > MAX_BATCH_WAIT_MS) {
+    throw new Error(
+      `This batch waits ${waits}ms, more than the ${MAX_BATCH_WAIT_MS}ms a single call is allowed. ` +
+        `Split it into several calls.`
     );
-    if (waits > MAX_BATCH_WAIT_MS) {
+  }
+
+  // Keys are checked BEFORE the first step runs. A backend validates a key name at the point of
+  // the call, which inside a batch is after earlier steps have already moved the pointer and typed
+  // — a measured batch typed, waited, and only then failed on `Return`, so the model retried the
+  // whole sequence. Only the host knows its backend's key table, hence the optional `validatePress`
+  // (a host without it keeps the step-local failure). `keys` also carries the entry's modifiers,
+  // which are part of the same chord.
+  for (let index = 0; index < batch.length; index += 1) {
+    const entry = batch[index]!;
+    if (entry.action !== "key" && entry.action !== "hold_key") continue;
+    const keys = [...(entry.modifiers ?? []), ...(entry.keys ?? [])];
+    if (keys.length === 0) {
       throw new Error(
-        `This batch waits ${waits}ms, more than the ${MAX_BATCH_WAIT_MS}ms a single call is allowed. ` +
-          `Split it into several calls.`
+        `Action #${index + 1} of ${batch.length} (${entry.action}) needs \`keys\`, e.g. ["Control", "c"].`
       );
     }
-
-    // Keys are checked BEFORE the first step runs. A backend validates a key name at the point of
-    // the call, which inside a batch is after earlier steps have already moved the pointer and typed
-    // — a measured batch typed, waited, and only then failed on `Return`, so the model retried the
-    // whole sequence. Only the host knows its backend's key table, hence the optional `validatePress`
-    // (a host without it keeps the step-local failure). `keys` also carries the entry's modifiers,
-    // which are part of the same chord.
-    for (let index = 0; index < batch.length; index += 1) {
-      const entry = normalizeBatchEntry(batch[index]!, input);
-      if (entry.action !== "key" && entry.action !== "hold_key") continue;
-      const keys = [...(entry.modifiers ?? []), ...(entry.keys ?? [])];
-      if (keys.length === 0) {
-        throw new Error(
-          `Action #${index + 1} of ${batch.length} (${entry.action}) needs \`keys\`, e.g. ["Control", "c"].`
-        );
-      }
-      try {
-        if (entry.action === "hold_key") {
-          // A hold takes a LIST of physical keys, not a chord: `["Control", "A"]` holds both, so
-          // each name is validated on its own (and an uppercase character is refused).
-          for (const key of keys) {
-            assertHoldableKey(key);
-            if (computer.validatePress) await computer.validatePress([key]);
-          }
-        } else if (computer.validatePress) {
-          // Awaited: the contract allows an async implementation, and a rejection that core did not
-          // wait for would be an unhandled rejection while the preflight silently "passed".
-          await computer.validatePress(keys);
+    try {
+      if (entry.action === "hold_key") {
+        // A hold takes a LIST of physical keys, not a chord: `["Control", "A"]` holds both, so
+        // each name is validated on its own (and an uppercase character is refused).
+        for (const key of keys) {
+          assertHoldableKey(key);
+          if (computer.validatePress) await computer.validatePress([key]);
         }
-      } catch (error) {
-        throw new Error(`Action #${index + 1} of ${batch.length} (${entry.action}) would fail: ${errorMessage(error)}`);
+      } else if (computer.validatePress) {
+        // Awaited: the contract allows an async implementation, and a rejection that core did not
+        // wait for would be an unhandled rejection while the preflight silently "passed".
+        await computer.validatePress(keys);
       }
+    } catch (error) {
+      throw new Error(`Action #${index + 1} of ${batch.length} (${entry.action}) would fail: ${errorMessage(error)}`);
     }
-
-    const summaries: string[] = [];
-    for (let index = 0; index < batch.length; index += 1) {
-      const entry = normalizeBatchEntry(batch[index]!, input);
-      try {
-        summaries.push(await runWithModifiers(computer, entry, held, signal));
-      } catch (error) {
-        // An abort is the caller's verdict, not a step failure: keep the original error so the run
-        // classifier still sees it (wrapping would add text to a cancel). `isAbortError` covers an
-        // abort that arrived on ANOTHER signal — the caller's own is not aborted in that case.
-        if (signal?.aborted || isAbortError(error)) throw error;
-        // Name the step. A batch is one call, so "the call failed" left the model guessing WHICH of
-        // its four actions broke — and it usually retried the whole sequence.
-        const action = entry.action ?? "action";
-        const done = summaries.length > 0 ? ` after: ${summaries.join(" → ")}` : "";
-        throw new Error(`Action #${index + 1} of ${batch.length} (${action}) failed${done}: ${errorMessage(error)}`);
-      }
-    }
-    // One note per step, scoped to that step, naming what it did not use.
-    //
-    // It used to read "Shift ignored on 1 entry that cannot hold modifiers", which a reader takes as
-    // "the modifier was dropped from this call" — while the click beside the `wait` had really been a
-    // Shift+click (the `Shift+click` prefix says so). A model reading only the note believes nothing
-    // was modified and retries the gesture. It also said nothing about a `keys`/`text` payload on an
-    // action that does not read it: a measured call put `keys: ["Meta","f"]` on a `click`, pressed no
-    // key at all, and was told only "click 152,44 left".
-    const notes: string[] = [];
-    for (let index = 0; index < batch.length; index += 1) {
-      const entry = batch[index]!;
-      const action = entry.action;
-      // `type` and `wait` cannot hold a key: `normalizeBatchEntry` drops the value before it runs, so
-      // name it here or it disappears without a trace.
-      if (action === "type" || action === "wait") {
-        const dropped = [...new Set([...callModifiers, ...(entry.modifiers ?? [])])];
-        if (dropped.length > 0) {
-          notes.push(`#${index + 1} ${action} ran without ${dropped.join("+")} (${action} cannot hold modifiers)`);
-        }
-      }
-      // Every payload field it CARRIED but the action never reads — see `payloadNotes`.
-      notes.push(...payloadNotes(entry, `#${index + 1} `));
-    }
-    return summaries.join(" → ") + (notes.length > 0 ? ` (${notes.join("; ")})` : "");
   }
-  const summary = await runWithModifiers(computer, input, held, signal);
-  // The same note on the call shape a model uses MOST: one action. The note was batch-only, so a
-  // single `{"action":"click","keys":["Meta","f"]}` — the measured call that motivated it — was
-  // still told only "click 152,44 left". No step prefix: there is only one step to name.
-  const notes = payloadNotes(input, "");
-  return notes.length > 0 ? `${summary} (${notes.join("; ")})` : summary;
+
+  const summaries: string[] = [];
+  for (let index = 0; index < batch.length; index += 1) {
+    const entry = batch[index]!;
+    try {
+      summaries.push(await runWithModifiers(computer, entry, held, signal));
+    } catch (error) {
+      // An abort is the caller's verdict, not a step failure: keep the original error so the run
+      // classifier still sees it (wrapping would add text to a cancel). `isAbortError` covers an
+      // abort that arrived on ANOTHER signal — the caller's own is not aborted in that case.
+      if (signal?.aborted || isAbortError(error)) throw error;
+      // Name the step. A batch is one call, so "the call failed" left the model guessing WHICH of
+      // its four actions broke — and it usually retried the whole sequence.
+      const action = entry.action;
+      const done = summaries.length > 0 ? ` after: ${summaries.join(" → ")}` : "";
+      throw new Error(`Action #${index + 1} of ${batch.length} (${action}) failed${done}: ${errorMessage(error)}`);
+    }
+  }
+  // One note per step, scoped to that step, naming what it did not use.
+  //
+  // It used to read "Shift ignored on 1 entry that cannot hold modifiers", which a reader takes as
+  // "the modifier was dropped from this call" — while the click beside the `wait` had really been a
+  // Shift+click (the `Shift+click` prefix says so). A model reading only the note believes nothing
+  // was modified and retries the gesture. It also said nothing about a `keys`/`text` payload on an
+  // action that does not read it: a measured call put `keys: ["Meta","f"]` on a `click`, pressed no
+  // key at all, and was told only "click 152,44 left".
+  const notes: string[] = [];
+  for (let index = 0; index < batch.length; index += 1) {
+    const entry = batch[index]!;
+    const action = entry.action;
+    if (action === "type" || action === "wait") {
+      const dropped = entry.modifiers ?? [];
+      if (dropped.length > 0) {
+        notes.push(`#${index + 1} ${action} ran without ${dropped.join("+")} (${action} cannot hold modifiers)`);
+      }
+    }
+    // Every payload field it CARRIED but the action never reads — see `payloadNotes`.
+    notes.push(...payloadNotes(entry, `#${index + 1} `));
+  }
+  return summaries.join(" → ") + (notes.length > 0 ? ` (${notes.join("; ")})` : "");
 }
 
 /**
@@ -696,22 +647,16 @@ const UNUSED_FIELD_HINTS: Record<string, string | undefined> = {
  * The note a call owes its reader about a payload field it CARRIED but the action never reads.
  *
  * Generic on purpose: a table of known mistakes only covers the pairs someone thought of, and the
- * ones nobody thought of are exactly the ones that look like success. Shared by both call shapes — a
- * batch prefixes the step (`#3 `), a single action has only one step to name. `modifiers` is not a
+ * ones nobody thought of are exactly the ones that look like success. `modifiers` is not a
  * payload field here: {@link runWithModifiers} consumes it for every action that can hold one, and a
  * `type`/`wait` entry gets the dedicated "ran without" note instead.
  */
-function payloadNotes(entry: ComputerActionInput | ComputerActionEntry, label: string): string[] {
+function payloadNotes(entry: ComputerActionEntry, label: string): string[] {
   const action = entry.action;
-  // The call shape that reaches here always carries an `action` (the schema makes it required in a
-  // batch and the only alternative arm of the union is `actions`), so this is a type guard, not a
-  // branch a reader has to reason about.
-  if (!action) return [];
   const own = entry as unknown as Record<string, unknown>;
   const dead = Object.keys(own).filter(
     (field) =>
       field !== "action" &&
-      field !== "actions" &&
       field !== "modifiers" &&
       own[field] !== undefined &&
       !ACTION_PAYLOAD_FIELDS[action].includes(field)
@@ -719,49 +664,4 @@ function payloadNotes(entry: ComputerActionInput | ComputerActionEntry, label: s
   if (dead.length === 0) return [];
   const hint = dead.map((field) => UNUSED_FIELD_HINTS[field]).find((entryHint) => entryHint);
   return [`${label}${action} does not use ${dead.join("/")}${hint ? ` (${hint})` : ""}`];
-}
-
-/**
- * A batch entry inherits the payload fields it omitted.
- *
- * `text` / `keys` / `button` are inherited, and an inherited value applies to EVERY entry that reads
- * it (two `type` entries with one call-level `text` type it twice). A call-level `modifiers` applies
- * to every entry that can HOLD one: `type` and `wait` cannot, so they run plain and the call's
- * summary names what was ignored, instead of failing the batch (a measured session lost 10 of 13
- * calls to a call-level modifier meeting a `type` entry). Inside a batch an entry's own `modifiers`
- * wins for the actions that can hold one; a `type`/`wait` entry's own value is dropped too (see
- * `normalizeBatchEntry`), while a SINGLE `type`/`wait` still refuses it. Coordinates are never
- * inherited — each entry points at its own place, and pointing a second entry at the first one's
- * target is never what was meant.
- */
-function withInheritedDefaults(entry: ComputerActionEntry, outer: ComputerActionInput): ComputerActionEntry {
-  const merged: ComputerActionEntry = { ...entry };
-  if (merged.button === undefined && outer.button !== undefined) merged.button = outer.button;
-  if (merged.text === undefined && outer.text !== undefined) merged.text = outer.text;
-  if (merged.keys === undefined && outer.keys !== undefined) merged.keys = outer.keys;
-  if (
-    merged.modifiers === undefined &&
-    outer.modifiers !== undefined &&
-    merged.action !== "type" &&
-    merged.action !== "wait"
-  ) {
-    merged.modifiers = outer.modifiers;
-  }
-  return merged;
-}
-
-/**
- * One batch entry as it will actually run.
- *
- * `withInheritedDefaults` fills the payload fields; a `type`/`wait` entry also drops its own
- * `modifiers`. Those actions cannot hold a key, and failing the whole sequence over a field the
- * action does not use contradicted the schema's "the rest are ignored" (a measured session had 24
- * such entries, all inside batches). The SINGLE-action path does not go through this: there a held
- * key changes the gesture (Cmd+V -> Cmd+Shift+V) and there is no sequence to salvage, so it keeps
- * refusing.
- */
-function normalizeBatchEntry(entry: ComputerActionEntry, outer: ComputerActionInput): ComputerActionEntry {
-  const merged = withInheritedDefaults(entry, outer);
-  if (merged.action === "type" || merged.action === "wait") delete merged.modifiers;
-  return merged;
 }
