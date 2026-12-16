@@ -17,7 +17,7 @@
 
 import { isContentPartArray } from "@tanstack/ai";
 
-import { parseStringifiedContentParts } from "../../utils/stringified-content-parts.js";
+import { resolveContentParts } from "../../utils/stringified-content-parts.js";
 
 import type { ContentPart, ModelMessage } from "@tanstack/ai";
 
@@ -53,20 +53,17 @@ function isLiftableMediaPart(part: ContentPart): part is Extract<ContentPart, { 
  * results arrive in whichever form the channel kept: revive here too, so base64 never reaches the wire
  * as plain text.
  *
- * Parsing is the shared `parseStringifiedContentParts`; the check that follows is deliberately the
+ * Parsing is the shared `resolveContentParts`; the check that follows is deliberately the
  * **strict** one (`isContentPartArray`), unlike the strip path's loose recogniser
  * (`agent/media/repair-stringified-multimodal.ts`). Everything this function returns is handed to a
  * provider, so a part the provider would reject must stay text rather than be lifted — those bytes
  * then reach the model exactly as they did before this function existed. That asymmetry is the reason
- * the shared helper stops at parsing and leaves the shape check to its callers.
+ * the shared resolver leaves the shape check to its callers.
  */
 function asToolContentParts(content: ModelMessage["content"]): ContentPart[] | null {
-  if (isContentPartArray(content)) return content;
-  if (typeof content !== "string") return null;
-
-  const parsed = parseStringifiedContentParts(content);
-  if (!parsed || !isContentPartArray(parsed)) return null;
-  return parsed;
+  const resolved = resolveContentParts(content);
+  if (!resolved || !isContentPartArray(resolved.parts)) return null;
+  return resolved.parts;
 }
 
 function splitToolContentParts(parts: ContentPart[]): { text: string; media: ContentPart[] } {

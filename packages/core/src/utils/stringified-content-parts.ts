@@ -8,9 +8,9 @@
  * sequence: `agent/media/repair-stringified-multimodal.ts`, the MCP result coerce, and the Chat
  * Completions lift. This module owns the mechanical half.
  *
- * It deliberately stops at **parsing**. The shape check stays with each caller, because the
- * strictness each one needs differs and a shared answer would be wrong in one direction or the
- * other:
+ * It deliberately separates **container resolution** from shape policy. `resolveContentParts` is the
+ * one array/string entry point; the shape check stays with each caller because the strictness each one
+ * needs differs and a shared answer would be wrong in one direction or the other:
  *
  * - A **rewrite** of the text (strip one part, move its bytes into the media store) can work on
  *   *loose* parts — it only needs to find media, and a part it cannot classify is left alone. That
@@ -18,7 +18,7 @@
  * - A **wire lift** hands the array to a provider, so it validates against TanStack's
  *   `isContentPartArray` instead: a part the provider would reject must not be lifted. An array that
  *   fails that stricter check stays text — the pre-existing behaviour for JSON this runtime does not
- *   recognise — which is why {@link parseStringifiedContentParts} does not decide for the caller.
+ *   recognise.
  */
 
 import { isRecord } from "./is-record.js";
@@ -33,23 +33,52 @@ export interface ParsedContentPart {
   metadata?: unknown;
 }
 
+/** Parse a JSON value for host projections, preserving ordinary objects as objects. */
+export function parseJsonValue(content: string): unknown | null {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** A ContentPart container plus whether its persisted representation was JSON text. */
+export interface ResolvedContentParts {
+  parts: unknown[];
+  stringified: boolean;
+}
+
 /**
- * Parse `JSON.stringify(ContentPart[])` text into its array, or `null` when the text is not that.
+ * Parse `JSON.stringify(ContentPart[])` text into its array, or `null` when the text is not an array.
  *
- * `Array.isArray` is the only requirement: `[]`, a text-only array, and an array whose elements are
- * not parts all come back as-is, because which of those counts is the caller's question (see the
- * module header). The `"[{"` prefix test rejects the overwhelmingly common case — tool output that
- * is prose, not JSON — before paying for `JSON.parse`.
+ * This is intentionally parse-only. Callers decide whether the array is a strict provider-facing
+ * `ContentPart[]` or the looser shape used by persistence/media repair.
  */
 export function parseStringifiedContentParts(content: string): unknown[] | null {
   const trimmed = content.trim();
-  if (!trimmed.startsWith("[{")) return null;
+  if (!trimmed.startsWith("[")) return null;
   try {
     const parsed: unknown = JSON.parse(trimmed);
     return Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolve both live and legacy ContentPart containers through one entry point.
+ *
+ * Live TanStack messages already carry an array; older wire/session paths carry the same array as JSON
+ * text. `stringified` lets persistence preserve that outer shape while ACP and provider adapters can
+ * consume the normalized `parts` without each re-implementing the array/string branch.
+ */
+export function resolveContentParts(value: unknown): ResolvedContentParts | null {
+  if (Array.isArray(value)) return { parts: value, stringified: false };
+  if (typeof value !== "string") return null;
+  const parts = parseStringifiedContentParts(value);
+  return parts ? { parts, stringified: true } : null;
 }
 
 /**

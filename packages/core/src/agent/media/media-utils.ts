@@ -41,10 +41,11 @@
 
 import { isBase64Source, parseDataUrl } from "../../utils/data-url.js";
 import { isRecord as isPlainRecord } from "../../utils/is-record.js";
+import { resolveContentParts } from "../../utils/stringified-content-parts.js";
 
 import { MediaStore } from "./media-store.js";
 import {
-  parseStringifiedMultimodalContent,
+  isStringifiedMultimodalContentParts,
   repairStringifiedMultimodalUIMessages,
 } from "./repair-stringified-multimodal.js";
 import {
@@ -124,10 +125,10 @@ interface NestedContent {
  * gets that value replaced by a ref in the **persisted** copy only; hydrate restores it on load.
  */
 function nestedContentOf(content: unknown): NestedContent | null {
-  if (Array.isArray(content)) return { parts: content as NestedMediaPart[], stringify: false };
-  if (typeof content !== "string") return null;
-  const parts = parseStringifiedMultimodalContent(content) as NestedMediaPart[] | null;
-  return parts ? { parts, stringify: true } : null;
+  const resolved = resolveContentParts(content);
+  if (!resolved) return null;
+  if (resolved.stringified && !isStringifiedMultimodalContentParts(resolved.parts)) return null;
+  return { parts: resolved.parts as NestedMediaPart[], stringify: resolved.stringified };
 }
 
 /**

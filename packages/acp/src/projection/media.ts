@@ -17,9 +17,7 @@
  * rather than one per writer.
  */
 
-import { extractBase64Content } from "@codent/core";
-
-import { tryParseJson } from "./tools.js";
+import { extractBase64Content, parseJsonValue, resolveContentParts } from "@codent/core";
 
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 
@@ -91,6 +89,7 @@ export function imagesOfResult(output: unknown, content: unknown): ContentBlock[
     if (wrapped !== undefined && wrapped !== value) visit(wrapped);
   };
   visit(output);
-  visit(typeof content === "string" ? tryParseJson(content) : content);
+  const resolvedContent = resolveContentParts(content);
+  visit(resolvedContent?.parts ?? (typeof content === "string" ? parseJsonValue(content) : undefined));
   return found;
 }

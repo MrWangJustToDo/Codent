@@ -7,7 +7,13 @@
  * coupled to ACP, and we never fabricate a diff we cannot reconstruct.
  */
 
-import { BUILTIN_TOOL_NAMES, formatToolInput, getBuiltinToolPresentation } from "@codent/core";
+import {
+  BUILTIN_TOOL_NAMES,
+  formatToolInput,
+  getBuiltinToolPresentation,
+  parseJsonValue,
+  resolveContentParts,
+} from "@codent/core";
 
 import { textBlock } from "../wire/content.js";
 import { toWirePath } from "../wire/paths.js";
@@ -290,30 +296,13 @@ export function toolCallInfo(
 }
 
 /**
- * Parse a JSON string into a value, or undefined when it is not JSON.
- *
- * The counterpart to `JSON.stringify` on the persistence path: a tool result's `content` is a
- * `ContentPart[]` while the run is live and a JSON STRING of that array once the session has been saved
- * (see `hydrateToolResultContent` in core). Both doors have to be walked, and a tool result is not
- * always JSON — a plain log line must survive as text rather than "parse" into nothing.
- */
-export function tryParseJson(value: string): unknown {
-  const trimmed = value.trim();
-  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
-  try {
-    return JSON.parse(trimmed) as unknown;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * The part types that mean "content a human reads", i.e. the ones whose text is worth showing.
  *
  * A `ContentPart[]` carries one entry per kind of content, and the media ones carry BYTES — a screenshot
  * part holds a full base64 payload. Stringifying the whole array into the row is how a `read_file` of an
  * image ended up as a wall of base64 next to a blank preview: the text extractor had no way to know
- * which entries described the tool's work and which were the payload.
+ * which entries described the tool's work and which were the payload. `resolveContentParts` is the shared
+ * container resolver used before this text policy is applied.
  */
 const TEXT_PART_TYPES = new Set(["text", "reasoning", "thinking"]);
 /** Extract the readable text from one model-facing content part, or "" when it holds none. */
@@ -351,15 +340,13 @@ function textOfResultObject(value: unknown): string | undefined {
  */
 export function toolResultText(content: unknown, hasMedia = false): string {
   if (hasMedia) {
-    if (Array.isArray(content)) return content.map(textPartOf).filter(Boolean).join("\n");
-    if (typeof content === "string") {
-      const parsed = tryParseJson(content);
-      return Array.isArray(parsed) ? parsed.map(textPartOf).filter(Boolean).join("\n") : "";
-    }
-    return textOfResultObject(content) ?? "";
+    const resolved = resolveContentParts(content);
+    if (resolved) return resolved.parts.map(textPartOf).filter(Boolean).join("\n");
+    return textOfResultObject(typeof content === "string" ? parseJsonValue(content) : content) ?? "";
   }
+  const resolved = resolveContentParts(content);
+  if (resolved) return resolved.parts.map(textPartOf).filter(Boolean).join("\n");
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map(textPartOf).filter(Boolean).join("\n");
   if (content && typeof content === "object") {
     try {
       return JSON.stringify(content);

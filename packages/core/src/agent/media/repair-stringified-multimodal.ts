@@ -18,7 +18,7 @@
  * legacy session stores are migrated.
  */
 
-import { parseStringifiedContentParts, isContentPartLike } from "../../utils/stringified-content-parts.js";
+import { isContentPartLike, resolveContentParts } from "../../utils/stringified-content-parts.js";
 
 import { isBinaryMediaPartType } from "./types.js";
 
@@ -33,20 +33,22 @@ export function isStringifiedMultimodalContentParts(value: unknown): value is Lo
   if (!Array.isArray(value) || value.length === 0) return false;
   // Same per-part rule as the shared recogniser (`utils/stringified-content-parts.ts`), plus the
   // media requirement this path adds: an array without binary parts is not worth rewriting here.
-  if (!value.every(isContentPartLike)) return false;
+  if (!value.every((part) => isContentPartLike(part))) return false;
   return value.some((part) => isBinaryMediaPartType(part.type));
 }
 
 /**
  * Parse a text blob that is JSON.stringify(ContentPart[]) from an interrupt snapshot.
  *
- * The mechanical parse is the shared `parseStringifiedContentParts` (also used by the MCP coerce and
+ * The mechanical parse is the shared `resolveContentParts` (also used by the MCP coerce and
  * the Chat Completions lift, which apply their own — stricter — shape check); this wrapper adds the
  * loose "contains media" requirement above.
  */
 export function parseStringifiedMultimodalContent(content: string): LoosePart[] | null {
-  const parsed = parseStringifiedContentParts(content);
-  return isStringifiedMultimodalContentParts(parsed) ? parsed : null;
+  const resolved = resolveContentParts(content);
+  return resolved?.stringified && isStringifiedMultimodalContentParts(resolved.parts)
+    ? (resolved.parts as LoosePart[])
+    : null;
 }
 
 /** Convert TanStack text parts (`content`) to AG-UI user content (`text`). */

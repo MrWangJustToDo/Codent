@@ -20,6 +20,7 @@ import {
   repairStringifiedMultimodalUIMessages,
   clearCoreEnv,
   registerCoreEnv,
+  resolveContentParts,
 } from "../dist/dev.mjs";
 
 // ============================================================================
@@ -131,9 +132,23 @@ function cleanupMockEnv() {
   inMemoryFs.clear();
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
+async function testContentPartContainerResolution() {
+  const parts = [{ type: "image", source: { type: "data", value: TINY_PNG_BASE64, mimeType: "image/png" } }];
+  assert.deepEqual(resolveContentParts(parts), { parts, stringified: false }, "live arrays keep their container shape");
+  assert.deepEqual(
+    resolveContentParts(JSON.stringify(parts)),
+    { parts, stringified: true },
+    "legacy JSON arrays revive"
+  );
+  assert.deepEqual(resolveContentParts("[]"), { parts: [], stringified: true }, "empty legacy arrays are still arrays");
+  assert.equal(resolveContentParts("plain tool output"), null, "ordinary prose is not a parts container");
+  assert.equal(
+    resolveContentParts(JSON.stringify({ type: "image", base64: "x" })),
+    null,
+    "record results stay records"
+  );
+  console.log("  ✓ one resolver handles live and legacy ContentPart containers");
+}
 
 async function testRoundTrip() {
   const store = new MediaStore(getEnv());
@@ -403,6 +418,7 @@ async function main() {
 
   console.log("MediaStore validation...\n");
 
+  await testContentPartContainerResolution();
   await testRoundTrip();
   await testExtractBase64();
   await testDehydrateHydrateRoundTrip();

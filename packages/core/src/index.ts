@@ -180,6 +180,7 @@ export { CONTEXT_OPEN_PREFIX, isContextUIMessage } from "./agent/turn-context";
  * data URL is one of the shared single-definition helpers, so it is exported rather than re-spelled.
  */
 export { buildDataUrl, extractBase64Content } from "./agent/media/media-store.js";
+export { parseJsonValue, resolveContentParts, type ResolvedContentParts } from "./utils/stringified-content-parts.js";
 /**
  * `isCompactionSummaryUIMessage` answers the same question for the OTHER synthetic row: the
  * `[CONVERSATION SUMMARY]` message a compaction appends. It is model context, not conversation —

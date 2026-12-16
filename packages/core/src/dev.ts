@@ -143,6 +143,7 @@ export { isBuiltinExtension, markBuiltinExtension } from "./agent/extension/buil
 export { completeExtensionQuery } from "./managers/extension-completion.js";
 export { ExtensionLlmError } from "./agent/extension/extension-llm-error.js";
 export { copyModelMessages } from "./utils/model-messages.js";
+export { parseJsonValue, resolveContentParts } from "./utils/stringified-content-parts.js";
 // Crash-safe whole-file write: the symlink/rename policy is asserted directly, because a bad
 // fallback silently replaces a link instead of writing through it.
 export { writeFileAtomic } from "./utils/atomic-write.js";

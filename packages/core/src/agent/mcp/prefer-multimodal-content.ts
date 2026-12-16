@@ -18,7 +18,7 @@ import { isContentPartArray } from "@tanstack/ai";
 import { isMCPInputRequiredError } from "@tanstack/ai-mcp";
 
 import { toError } from "../../utils/errors.js";
-import { parseStringifiedContentParts } from "../../utils/stringified-content-parts.js";
+import { resolveContentParts } from "../../utils/stringified-content-parts.js";
 import { mediaPartTypeForMime } from "../media/types.js";
 
 import type { MultimodalPartType } from "../../utils/multimodal-part-types.js";
@@ -231,19 +231,14 @@ export function mcpContentToTanstack(content: McpContentBlock[] | undefined): st
  * `StreamProcessor` parses `TOOL_CALL_RESULT.content` back into a `ContentPart[]` (only the wire
  * chunk is stringified), so a current session hands the array straight over. Sessions written by an
  * older runtime, and any path that re-serialized the result, carry the JSON text of that array
- * instead — same payload, base64 inline either way. The text form is parsed by the shared
- * `parseStringifiedContentParts` and then strict-checked with `isContentPartArray`, because these
+ * instead — same payload, base64 inline either way. The text form is resolved by the shared
+ * `resolveContentParts` and then strict-checked with `isContentPartArray`, because these
  * parts go to the wire.
  */
 function coerceMultimodalParts(value: unknown): ContentPart[] | null {
-  if (isContentPartArray(value)) return value;
-
-  if (typeof value === "string") {
-    const parsed = parseStringifiedContentParts(value);
-    if (parsed && isContentPartArray(parsed)) return parsed;
-  }
-
-  return null;
+  const resolved = resolveContentParts(value);
+  if (!resolved || !isContentPartArray(resolved.parts)) return null;
+  return resolved.parts;
 }
 
 /**
