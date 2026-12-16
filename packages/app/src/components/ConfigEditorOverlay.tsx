@@ -1,4 +1,5 @@
 import { AGENT_DATA_DIR, parseModelsConfig } from "@codent/core";
+import { useState } from "react";
 
 import { useCoreEnv } from "../context/core-env-context.js";
 import { useCommandOutput } from "../hooks/use-command-output.js";
@@ -27,30 +28,30 @@ export const ConfigEditorOverlay = () => {
   // The workspace being edited is the host's env, not whatever was registered last process-wide.
   const env = useCoreEnv();
 
-  // The wizard's draft is seeded once, at mount, and the overlay is unmounted on
-  // close (Agent returns early), so the seeded entry can be read directly.
-  const entry = useConfigEditor((s) => {
-    void s.view;
-    return selectEditedEntry().entry;
-  });
+  const mode = useConfigEditor((s) => s.mode);
+  // Capture the edit target once, not again when save runs. Append has no target or seed.
+  const [target] = useState(() => (mode === "append" ? undefined : selectEditedEntry()));
+  const command = mode === "append" ? "/settings config append" : "/settings config";
 
   const handleDone = (config: ModelsConfig): void => {
     close();
-    const { entryIndex } = selectEditedEntry();
-    void applyModelsConfigEdit(config, { entryIndex, env }).then((result) => {
+    void applyModelsConfigEdit(config, { mode, entryIndex: target?.entryIndex, env }).then((result) => {
       if (!result.ok) {
-        showOutput("/settings config", `Config not saved: ${result.error}`);
+        showOutput(command, `Config not saved: ${result.error}`);
         return;
       }
+      const entryIndex = result.entryIndex;
       showOutput(
-        "/settings config",
+        command,
         [
-          `Saved ${AGENT_DATA_DIR}/config/models.json (entry ${entryIndex}: ${describeEditedEntry(result.loaded, entryIndex)})`,
+          `${mode === "append" ? "Appended to" : "Saved"} ${AGENT_DATA_DIR}/config/models.json (entry ${entryIndex}: ${describeEditedEntry(result.loaded, entryIndex)})`,
           result.reloadError
-            ? `Not live yet — reloading failed: ${result.reloadError}\nRestart to apply it.`
-            : result.model
-              ? `Live model: ${result.model} — run /models to re-pick if the new list dropped it.`
-              : "No model id in the entry — add one to select a model.",
+            ? `Saved on disk — reloading failed: ${result.reloadError}\nRestart to reload the catalog.`
+            : mode === "append"
+              ? "Existing entries and active selection kept — run /models to select the new configuration."
+              : result.model
+                ? `Live model: ${result.model} — run /models to re-pick if the new list dropped it.`
+                : "No model id in the entry — add one to select a model.",
         ].join("\n")
       );
     });
@@ -58,8 +59,8 @@ export const ConfigEditorOverlay = () => {
 
   return (
     <ConfigEditor
-      mode="edit"
-      initialEntry={entry}
+      mode={mode}
+      initialEntry={target?.entry}
       onCancel={close}
       onDone={handleDone}
       parseModelsConfig={parseModelsConfig}

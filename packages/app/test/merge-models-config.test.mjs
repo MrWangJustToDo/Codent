@@ -145,4 +145,41 @@ const draft = (over = {}) => ({
   assert.equal(cleared.models[0].apiKey, undefined, "a cleared wizard field is deleted, not kept");
 }
 
+// Explicit append adds a whole independent connection and preserves all previous state.
+{
+  const existing = {
+    $schema: "https://example.com/models.schema.json",
+    global: { futureSetting: true },
+    models: [direct({ headers: { "X-Custom": "keep" } }), { type: "remote-provider", url: "https://remote" }],
+    active: { entryIndex: 1, model: "remote-model", futureFlag: true },
+  };
+  const before = JSON.stringify(existing);
+  const added = draft({ style: "responses", models: ["new-a", "new-b"] });
+  const merged = mergeModelsConfig(existing, added, { mode: "append", entryIndex: 0 });
+  assert.equal(merged.models.length, 3);
+  assert.deepEqual(merged.models[2], added.models[0], "full connection appended, not only model ids");
+  assert.equal(merged.models[0], existing.models[0]);
+  assert.equal(merged.models[1], existing.models[1]);
+  assert.equal(merged.global, existing.global);
+  assert.equal(merged.active, existing.active, "even unknown active fields remain intact");
+  assert.equal(merged.$schema, existing.$schema);
+  assert.equal(JSON.stringify(existing), before, "input not mutated");
+  const again = mergeModelsConfig(merged, added, { mode: "append" });
+  assert.equal(
+    again.models.length,
+    4,
+    "append uses the latest file length and permits independent duplicate connections"
+  );
+  assert.deepEqual(again.active, existing.active);
+}
+for (const existing of [null, { models: [] }, { models: [direct({})] }]) {
+  const merged = mergeModelsConfig(existing, draft(), { mode: "append" });
+  assert.equal(merged.models.length, (existing?.models.length ?? 0) + 1);
+  assert.equal(Object.hasOwn(merged, "active"), false, "implicit entry-0 selection stays implicit");
+}
+{
+  const existing = { models: [direct({})] };
+  assert.equal(mergeModelsConfig(existing, { models: [] }, { mode: "append" }), existing, "empty append is a no-op");
+}
+
 console.log("merge-models-config: ok");

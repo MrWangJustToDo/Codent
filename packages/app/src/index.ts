@@ -158,7 +158,11 @@ export {
 } from "./utils/shared-highlighter.js";
 export { configureEnv } from "reactivity-store";
 
-export { mergeModelsConfig, type MergeModelsConfigOptions } from "./utils/merge-models-config.js";
+export {
+  mergeModelsConfig,
+  type MergeModelsConfigOptions,
+  type ModelsConfigEditMode,
+} from "./utils/merge-models-config.js";
 export {
   applyModelsConfigEdit,
   type ApplyModelsConfigEditOptions,

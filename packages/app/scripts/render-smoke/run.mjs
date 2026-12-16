@@ -40,6 +40,7 @@ import { Readable } from "node:stream";
 
 import { awaitStableMarker } from "./await-stable-marker.mjs";
 import { checks as budgetChecks } from "./budget-fixtures.mjs";
+import { runConfigAppendSmoke } from "./config-append.mjs";
 import { ConfigEditor } from "./dist/components/ConfigEditor.mjs";
 import { ExitSummary } from "./dist/components/ExitSummary.mjs";
 import { MessageList, selectVisibleRows, MAX_STATIC_LINES } from "./dist/components/MessageList.mjs";
@@ -2646,6 +2647,7 @@ console.error = realConsoleError;
   disabledInstance.unmount();
 }
 
+await runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runWorkspaceNavigationSmoke({ FakeStdout, fakeStdin, settle, frameLines, record });
 
 const pass = results.every((r) => r.pass);

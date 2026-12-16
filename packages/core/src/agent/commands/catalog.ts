@@ -125,8 +125,8 @@ export const BUILTIN_COMMAND_CATALOG: readonly BuiltinCommandInfo[] = [
     name: "settings",
     aliases: ["appearance"],
     description:
-      "Toggle UI appearance — color theme, transcript density, diff renderer, thinking line — and edit the model config",
-    usage: "/settings [theme|display|diff|thinking|config]",
+      "Toggle UI appearance — color theme, transcript density, diff renderer, thinking line — and edit or append model configs",
+    usage: "/settings [theme|display|diff|thinking|config [append]]",
     scope: "ui",
   },
   {

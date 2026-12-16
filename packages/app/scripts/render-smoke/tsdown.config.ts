@@ -65,6 +65,9 @@ export default defineConfig({
     // to assert that a screen's keystroke reaches only that screen's handlers.
     // Mounted to pin that the first-run wizard's keys only work inside a scope.
     `${src}/components/ConfigEditor.tsx`,
+    `${src}/components/ConfigEditorOverlay.tsx`,
+    `${src}/hooks/use-config-editor.ts`,
+    `${src}/hooks/use-command-output.ts`,
     `${src}/hooks/input/index.ts`,
     `${src}/context/input-scope-context.ts`,
     `${src}/hooks/use-config.ts`,

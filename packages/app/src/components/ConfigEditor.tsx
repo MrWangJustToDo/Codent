@@ -12,6 +12,7 @@ import { FullBox } from "./FullBox.js";
 import { Spinner } from "./Spinner.js";
 import { TextInput } from "./TextInput.js";
 
+import type { ModelsConfigEditMode } from "../utils/merge-models-config.js";
 import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 
 // ============================================================================
@@ -24,13 +25,15 @@ import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 // parseModelsConfig / saveModelsConfig. After completion the config is written
 // and the rest of startup reads it back through the same unified pipeline.
 //
-// Two modes, one form:
+// Three modes, one form:
 // - `firstRun` (default, host bootstrap): nothing exists yet, so the written
 //   config IS the file, and `Step N/M` plus the "First-Run" copy set that up.
 // - `edit` (`/settings config` mid-session): the host seeds the draft from the
 //   current `models.json` and treats the form's output as the edited entry's
 //   connection (see `utils/merge-models-config.ts`), so the save keeps the rest
 //   of the file. The chrome drops the first-run framing.
+// - `append` (`/settings config append`): a blank connection appended to the existing
+//   file without replacing entries or changing the active selection.
 //
 // TODO(models-config): this wizard is the file's only UI, and it can only reach `models[i]`
 // (`style` / `baseURL` / `apiKey` / `models`). It has NO field for `global.toolConfig` (websearch
@@ -39,8 +42,7 @@ import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 //
 // It also only ever emits a `direct` entry, so the schema's other member — `remote-provider`
 // (`RemoteProviderConfigEntry`: a server URL that holds the keys) — has no UI at all and must be
-// hand-written. Same for adding a SECOND entry: the edit path replaces the active one
-// (`mergeModelsConfig`), so a multi-entry config is authored outside the app.
+// hand-written. Additional direct entries can be added through append mode.
 // ============================================================================
 
 type StyleChoice = ModelStyle;
@@ -71,15 +73,15 @@ export interface ConfigEditorProps {
   parseModelsConfig: (raw: string) => ModelsConfig;
   /**
    * `firstRun` (default) writes the whole file; `edit` is a re-edit of an
-   * existing config and says so in the chrome. The merge itself happens in the
-   * caller's `saveModelsConfig`, which receives only the draft.
+   * existing config; `append` starts a fresh connection. The merge itself happens in the
+   * caller's save path, which receives only the draft.
    */
   mode?: ConfigEditorMode;
   /** Seed the form from the entry being edited (defaults to a blank draft). */
   initialEntry?: ModelsConfigEntry;
 }
 
-export type ConfigEditorMode = "firstRun" | "edit";
+export type ConfigEditorMode = "firstRun" | ModelsConfigEditMode;
 
 interface Draft {
   style: StyleChoice;
@@ -175,12 +177,11 @@ export const ConfigEditor = ({
   mode = "firstRun",
   initialEntry,
 }: ConfigEditorProps) => {
-  const editing = mode === "edit";
+  const editing = mode !== "firstRun";
+  const appending = mode === "append";
   const [step, setStep] = useState<Step>("style");
-  const [draft, setDraft] = useState<Draft>(() => draftFromEntry(initialEntry));
-  const [styleIndex, setStyleIndex] = useState(() =>
-    Math.max(0, STYLE_OPTIONS.indexOf(draftFromEntry(initialEntry).style))
-  );
+  const [draft, setDraft] = useState<Draft>(() => draftFromEntry(appending ? undefined : initialEntry));
+  const [styleIndex, setStyleIndex] = useState(() => Math.max(0, STYLE_OPTIONS.indexOf(draft.style)));
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -293,13 +294,17 @@ export const ConfigEditor = ({
 
   const stepNo = STEP_ORDER.indexOf(step) + 1;
 
-  const pageTitle = editing
+  const pageTitle = appending
     ? compactChrome
-      ? "Model Config"
-      : "Model Configuration"
-    : compactChrome
-      ? "First-Run Setup"
-      : "First-Run Model Configuration";
+      ? "Append Model Config"
+      : "Append Model Configuration"
+    : editing
+      ? compactChrome
+        ? "Model Config"
+        : "Model Configuration"
+      : compactChrome
+        ? "First-Run Setup"
+        : "First-Run Model Configuration";
 
   const stepTitle =
     step === "style"
@@ -436,13 +441,16 @@ export const ConfigEditor = ({
               <SummaryRow label="baseURL" value={draft.baseURL.trim() || "(none)"} />
               <SummaryRow label="apiKey" value={draft.apiKey.trim() ? "••••" : "(none)"} />
               <SummaryRow label="models" value={modelList} />
+              {appending && (
+                <Text color={COLORS.muted}>Append a new entry; existing entries and active selection are kept.</Text>
+              )}
             </Box>
 
             <Box flexDirection="column" marginTop={1}>
               <Text color={BG.border}>{"─".repeat(innerWidth)}</Text>
               <Box marginTop={1}>
                 <Text color={COLORS.primary}>
-                  {KeyLabel.enter} {editing ? "to save" : "to save & start"}
+                  {KeyLabel.enter} {appending ? "to append" : editing ? "to save" : "to save & start"}
                 </Text>
                 <Text dimColor>
                   {compactChrome ? ` · e edit · ${KeyLabel.esc} cancel` : ` · e to edit · ${KeyLabel.esc} to cancel`}

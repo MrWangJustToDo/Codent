@@ -20,7 +20,8 @@
  *   connection, not the whole object;
  * - every other entry, the whole `global` block, top-level unknown keys
  *   (`$schema`) and `global`'s own unknown keys are preserved verbatim;
- * - `active.entryIndex` follows the merged entry, so saving re-opens the same
+ * - append mode adds a fresh entry at the end and preserves the document's active selection;
+ * - edit mode makes `active.entryIndex` follow the merged entry, so saving re-opens the same
  *   connection rather than jumping to entry 0, and the previous model is kept
  *   when the new entry still offers it.
  *
@@ -35,7 +36,11 @@
 
 import type { ModelsConfig, ModelsConfigEntry, RawModelsConfig } from "@codent/core";
 
+export type ModelsConfigEditMode = "edit" | "append";
+
 export interface MergeModelsConfigOptions {
+  /** Append a complete new connection instead of replacing an existing entry. Defaults to edit. */
+  mode?: ModelsConfigEditMode;
   /**
    * Index of the entry the wizard was seeded from. Defaults to the document's own
    * `active.entryIndex`, which is what a `/settings config` re-edit means — the
@@ -64,8 +69,8 @@ function mergeEntry(existingEntry: unknown, draftEntry: ModelsConfigEntry): unkn
 }
 
 /**
- * Replace the connection of one entry with the wizard's draft, preserving the
- * rest of the document. Returns a new object; the input is not mutated.
+ * Merge one connection draft into the document, replacing an entry or explicitly appending.
+ * Returns a new object; the input is not mutated.
  */
 export function mergeModelsConfig(
   existing: RawModelsConfig | ModelsConfig | null,
@@ -82,6 +87,11 @@ export function mergeModelsConfig(
   // Keep the raw entries as `unknown`, not `ModelsConfigEntry[]` — a typed copy
   // would re-apply the declared shape on the way out and drop unknown keys.
   const rawEntries: unknown[] = existing ? [...(existing.models as unknown[])] : [];
+  if (options.mode === "append") {
+    // Do not materialize or replace `active`: an absent selection still means entry 0,
+    // and a hand-written active object may itself contain fields this wizard does not own.
+    return { ...(existing ?? {}), models: [...rawEntries, draftEntry] as ModelsConfigEntry[] };
+  }
   const requested = options.entryIndex ?? existing?.active?.entryIndex ?? 0;
   const replacesExisting = requested >= 0 && requested < rawEntries.length;
   const index = replacesExisting ? requested : rawEntries.length;

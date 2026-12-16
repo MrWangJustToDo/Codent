@@ -1,5 +1,7 @@
 import { createState } from "reactivity-store";
 
+import type { ModelsConfigEditMode } from "../utils/merge-models-config.js";
+
 // ============================================================================
 // Config editor overlay
 //
@@ -20,18 +22,22 @@ export type ConfigEditorView = "closed" | "open";
 export const useConfigEditor = createState(
   () => ({
     view: "closed" as ConfigEditorView,
+    mode: "edit" as ModelsConfigEditMode,
   }),
   {
     withActions: (state) => ({
-      open: () => {
+      open: (mode: ModelsConfigEditMode = "edit") => {
+        state.mode = mode;
         state.view = "open";
       },
       close: () => {
         state.view = "closed";
+        state.mode = "edit";
       },
       toggle: () => {
         // Inlined rather than delegating to `close()`: the actions are not part of `state`.
         state.view = state.view === "open" ? "closed" : "open";
+        state.mode = "edit";
       },
     }),
     withNamespace: "useConfigEditor",

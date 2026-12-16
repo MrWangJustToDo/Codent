@@ -11,7 +11,7 @@
  *    schema does not declare;
  * 2. re-read the **written file** through `loadModels({ kind: "file" })` — not the
  *    in-memory draft — so the live provider is exactly what the next start reads;
- * 3. register the matching provider;
+ * 3. register the matching provider for an edit (append leaves the current provider alone);
  * 4. update the config store's entry list (`modelsConfig`). The connection fields
  *    (`config.model` / `style` / `baseURL` / `apiKey`) are deliberately NOT written:
  *    the running session keeps its own connection, and re-picking the model is
@@ -43,9 +43,9 @@ import { useConfig } from "../hooks/use-config.js";
 
 import { mergeModelsConfig } from "./merge-models-config.js";
 
-export interface ApplyModelsConfigEditOptions {
-  /** Entry the wizard was seeded from (defaults to the file's active entry). */
-  entryIndex?: number;
+import type { MergeModelsConfigOptions } from "./merge-models-config.js";
+
+export interface ApplyModelsConfigEditOptions extends MergeModelsConfigOptions {
   /**
    * The owning app runtime's env. The wizard runs inside the host process, so this is the
    * workspace whose `.agents/config/models.json` the user is editing; omitted = ambient (the
@@ -58,6 +58,8 @@ export type ApplyModelsConfigEditResult =
   | {
       ok: true;
       config: RawModelsConfig;
+      /** Index actually written, determined against the latest disk document (especially for append). */
+      entryIndex: number;
       /** Reloaded pipeline state, or `null` when the reload failed (see `reloadError`). */
       loaded: LoadedModelsState | null;
       model?: string;
@@ -90,11 +92,11 @@ export async function applyModelsConfigEdit(
     //   entry the user already had.
     const existing = await readModelsConfigFile(undefined, options.env);
     const merged = mergeModelsConfig(existing, draft, options);
+    const entryIndex = options.mode === "append" ? (existing?.models.length ?? 0) : (merged.active?.entryIndex ?? 0);
 
-    // Rewrite the legacy `global.toolConfig.websearchProvider` key to `provider` on save.
-    // `mergeModelsConfig` carries `global` across by reference to preserve unknown keys, so
-    // without this the legacy spelling survives every save even though the read path maps it.
-    const normalizedGlobal = normalizeRawGlobalToolConfig(merged.global);
+    // Rewrite the legacy `global.toolConfig.websearchProvider` key to `provider` on an edit.
+    // Append owns only the new entry: even legacy spellings in existing global settings stay put.
+    const normalizedGlobal = options.mode === "append" ? merged.global : normalizeRawGlobalToolConfig(merged.global);
     const toWrite =
       normalizedGlobal === merged.global ? merged : { ...merged, global: normalizedGlobal as ModelsConfig["global"] };
 
@@ -105,16 +107,26 @@ export async function applyModelsConfigEdit(
     // already durable, so a reload failure must NOT be reported as a failed edit
     // and must not be rolled back: it degrades to "restart to apply".
     try {
-      const loaded = await loadModels({ kind: "file", env: options.env });
+      let loaded = await loadModels({ kind: "file", env: options.env });
       if (loaded) {
-        await registerModelProviderForEntry(loaded);
+        if (options.mode === "append") {
+          // `/models` can have a live selection different from the file's startup default.
+          // Adding a catalog row must not re-register a provider or reset that live selection.
+          const current = toRaw(useConfig.getReadonlyState().modelsConfig);
+          if (current && loaded.entries[current.active.entryIndex]) {
+            loaded = { ...loaded, active: { ...current.active } };
+          }
+        } else {
+          await registerModelProviderForEntry(loaded);
+        }
         useConfig.getActions().setModelsConfig(loaded);
       }
-      return { ok: true, config: merged, loaded, model: loaded?.active.model };
+      return { ok: true, config: merged, entryIndex, loaded, model: loaded?.active.model };
     } catch (reloadFailure) {
       return {
         ok: true,
         config: merged,
+        entryIndex,
         loaded: null,
         reloadError: errorMessage(reloadFailure),
       };

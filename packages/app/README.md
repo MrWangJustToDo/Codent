@@ -74,6 +74,19 @@ if (typeof process === "undefined" || !process.stdout?.isTTY) return;
 
 `enableWheelAsArrows()` is the worked example: an unguarded `process.stdout.isTTY` threw a `ReferenceError` out of the workspace panel's mount effect, so the web app never rendered. `test/alternate-screen.test.mjs` pins both shapes by standing in a `process` (absent / no stdout / TTY / non-TTY) around the real helper — Node's own `process` always exists, so a copy of the condition would prove nothing.
 
+## Model configuration editor
+
+- `/settings config` edits the active connection entry.
+- `/settings config append` opens a blank form for a complete new direct connection: API style,
+  base URL, optional API key, and model IDs. The settings menu also offers `config append`.
+
+Append adds one entry to the latest `.agents/config/models.json` document. Existing entries,
+`global`, unknown fields, and the file's active selection are preserved. The in-memory catalog
+is reloaded without switching the running session or provider; use `/models` to select the new
+connection. Cancel does not write. If the file is saved but reload fails, the result says so and
+asks for a restart. Remote-provider and remote-session hosts keep their existing server-owned
+configuration restrictions.
+
 ## Themes
 
 Two palettes — `theme/colors-gemini.ts` (default) and `theme/colors-claude.ts` — export the same `COLORS` / `BG` / `GRADIENT` symbols. `/settings theme` (or `useTheme`'s `setTheme` / `toggle`) calls `applyColorPalette`, which `Object.assign`s the values **onto** the shared objects exported by `theme/colors.ts`, then rebuilds the markdown theme. Call sites keep importing `{ COLORS, BG }` from `theme/colors.js`, never a palette file directly.

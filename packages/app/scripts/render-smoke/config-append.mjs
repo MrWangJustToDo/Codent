@@ -1,0 +1,133 @@
+/** Drive append through the real overlay, form inputs, merge, disk write and catalog reload. */
+import { loadModels } from "@codent/core";
+import { createElement } from "@my-react/react";
+
+import { ConfigEditorOverlay } from "./dist/components/ConfigEditorOverlay.mjs";
+import { CoreEnvProvider } from "./dist/context/core-env-context.mjs";
+import { InputScopeProvider } from "./dist/context/input-scope-context.mjs";
+import { useCommandOutput } from "./dist/hooks/use-command-output.mjs";
+import { useConfigEditor } from "./dist/hooks/use-config-editor.mjs";
+import { useConfig } from "./dist/hooks/use-config.mjs";
+
+export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render }) {
+  const rootPath = "/config-append-smoke";
+  const configPath = `${rootPath}/.agents/config/models.json`;
+  const original = {
+    $schema: "https://example.com/models.schema.json",
+    global: { futureSetting: "preserved" },
+    models: [
+      { type: "direct", style: "responses", baseURL: "https://old/v1", apiKey: "old-key", models: ["old-model"] },
+    ],
+    active: { entryIndex: 0, model: "old-model" },
+  };
+  let disk = JSON.stringify(original);
+  let writes = 0;
+  const env = {
+    rootPath,
+    fs: {
+      exists: async () => true,
+      readFile: async (path) => {
+        if (path !== configPath) throw new Error(`Unexpected read: ${path}`);
+        return disk;
+      },
+      writeFile: async (path, content) => {
+        if (path !== configPath) throw new Error(`Unexpected write: ${path}`);
+        disk = content;
+        writes += 1;
+      },
+    },
+  };
+  const previous = useConfig.getReadonlyState().modelsConfig;
+  const loaded = await loadModels({ kind: "file", env });
+  useConfig.getActions().setModelsConfig(loaded);
+  const actions = useConfigEditor.getActions();
+  actions.open("append");
+  const Screen = () => {
+    const open = useConfigEditor((s) => s.view === "open");
+    return createElement(
+      CoreEnvProvider,
+      { value: env },
+      createElement(
+        InputScopeProvider,
+        { value: "main" },
+        open ? createElement(ConfigEditorOverlay) : createElement("ink-text", {}, "Editor closed")
+      )
+    );
+  };
+  const stdout = new FakeStdout();
+  const stdin = fakeStdin();
+  const instance = render(createElement(Screen), { stdout, stdin, exitOnCtrlC: false, patchConsole: false });
+  const frame = () => frameLines(stdout).join("\n");
+  const send = async (key) => {
+    stdin.push(key);
+    await settle(100);
+  };
+  try {
+    await settle(200);
+    record(
+      "append editor opens a blank connection instead of seeding the active one",
+      /Append Model/.test(frame()) && /❯\s*openai/.test(frame()),
+      {}
+    );
+    await send("\r");
+    await send("\u0001"); // Ctrl+A
+    await send("\u000b"); // Ctrl+K
+    await send("https://new.example/v1");
+    await send("\r");
+    await send("new-key");
+    await send("\r");
+    await send("new-a, new-b");
+    await send("\r");
+    const confirmation = frame();
+    record(
+      "append confirmation describes preservation and masks the new key",
+      /to append/.test(confirmation) &&
+        /active selection are kept/.test(confirmation) &&
+        !confirmation.includes("new-key"),
+      {}
+    );
+    await send("\r");
+    await settle(200);
+    const written = JSON.parse(disk);
+    const newEntry = written.models[1];
+    record(
+      "append form writes one complete independent configuration",
+      writes === 1 &&
+        written.models.length === 2 &&
+        newEntry?.style === "openai" &&
+        newEntry?.baseURL === "https://new.example/v1" &&
+        newEntry?.apiKey === "new-key" &&
+        JSON.stringify(newEntry.models) === JSON.stringify(["new-a", "new-b"]),
+      { writes, count: written.models.length }
+    );
+    record(
+      "append form preserves the old document and active entry",
+      JSON.stringify(written.models[0]) === JSON.stringify(original.models[0]) &&
+        JSON.stringify(written.active) === JSON.stringify(original.active) &&
+        written.$schema === original.$schema &&
+        written.global.futureSetting === "preserved",
+      {}
+    );
+    const output = useCommandOutput.getReadonlyState();
+    record(
+      "append reloads the catalog without selecting the new connection",
+      useConfig.getReadonlyState().modelsConfig.entries.length === 2 &&
+        useConfig.getReadonlyState().modelsConfig.active.model === "old-model" &&
+        output.title === "/settings config append" &&
+        output.lines.some((line) => /run \/models to select/.test(line)),
+      { title: output.title }
+    );
+
+    actions.open("append");
+    await settle(150);
+    await send("\u001b");
+    record("cancelling append never writes", writes === 1 && useConfigEditor.getReadonlyState().view === "closed", {
+      writes,
+    });
+  } finally {
+    instance.unmount();
+    actions.close();
+    useCommandOutput.getActions().dismiss();
+    useConfig.getActions().setModelsConfig(previous);
+  }
+}

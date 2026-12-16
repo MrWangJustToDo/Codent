@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 
-import { getAllCommands, getCommand } from "../dist/index.mjs";
+import { getAllCommands, getCommand, useConfig, useConfigEditor } from "../dist/index.mjs";
 
 const settings = getCommand("settings");
 assert.ok(settings, "/settings must be registered");
@@ -29,7 +29,11 @@ assert.equal(
 // ---------------------------------------------------------------------------
 const options = settings.getOptions();
 const rows = options.filter((o) => !o.separator).map((o) => o.label);
-assert.deepEqual(rows, ["theme", "display", "diff", "thinking", "config"], "one row per setting");
+assert.deepEqual(
+  rows,
+  ["theme", "display", "diff", "thinking", "config", "config append"],
+  "settings and config actions"
+);
 assert.equal(options.filter((o) => o.separator).length, 1, "settings grouped above the config entry");
 
 // ---------------------------------------------------------------------------
@@ -68,5 +72,24 @@ assert.match(settings.execute("thinking on").message, /^Thinking line: on$/);
 const opened = settings.execute("config");
 assert.equal(opened.ok, true, "config opens the editor");
 assert.equal(settings.execute("CONFIG").ok, true, "args are case-insensitive");
+assert.equal(useConfigEditor.getReadonlyState().mode, "edit");
+useConfigEditor.getActions().close();
+assert.equal(settings.execute("CONFIG APPEND").ok, true);
+assert.equal(useConfigEditor.getReadonlyState().view, "open");
+assert.equal(useConfigEditor.getReadonlyState().mode, "append");
+useConfigEditor.getActions().close();
+assert.equal(useConfigEditor.getReadonlyState().mode, "edit", "append mode does not leak into later opens");
+assert.equal(settings.execute("config append extra").ok, false);
+assert.equal(settings.execute("config bogus").ok, false);
+assert.equal(useConfigEditor.getReadonlyState().view, "closed", "invalid args never open the form");
+for (const plane of ["remoteSession", "remoteProvider"]) {
+  useConfig.getActions().setConfig(plane, "http://localhost:3100");
+  assert.equal(settings.execute("config append").ok, false, `${plane} remains server-owned`);
+  assert.equal(useConfigEditor.getReadonlyState().view, "closed");
+  useConfig.getActions().setConfig(plane, undefined);
+}
+assert.equal(settings.execute("config").ok, true);
+assert.equal(useConfigEditor.getReadonlyState().mode, "edit");
+useConfigEditor.getActions().close();
 
 console.log("settings-command: ok");
