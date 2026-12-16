@@ -22,7 +22,7 @@ For monorepo-wide context see [AGENTS.md](../../AGENTS.md). For public exports s
 | Memory (prefetch / extract / consolidate) | **Done**         | Post-run extraction; in-flight extracts coalesce to latest (`queued`)                                                   |
 | Tool approval                             | **Done in core** | `status` middleware + `needsApproval` on tools; app handles UI/keyboard only                                            |
 | Extensions                                | **Done**         | `ExtensionRunner` + `extensions-middleware` + per-turn `before_agent_start` / turn-context providers                    |
-| Plan mode                                 | **Done**         | `PlanModeController` + tool filter + `/mode plan`; session `planMode` restore; executing auto-approve gated on `todosSeeded` |
+| Plan mode                                 | **Done**         | `PlanModeController` + phase-scoped tool availability + approval-prompt bypass; session `planMode` restore |
 
 **Known gaps**
 

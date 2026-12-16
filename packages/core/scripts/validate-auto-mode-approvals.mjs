@@ -148,13 +148,13 @@ assert.equal(session.getSnapshot().mode, "auto", "toggle from normal enters auto
 assert.equal(approvalOf().approved, true, "toggle answers the pending approval like an explicit switch");
 
 // ============================================================================
-// 4. A plan switch that disables auto leaves approvals alone
+// 4. A plan switch keeps phase availability but bypasses approval prompts for available tools
 // ============================================================================
 
 chat.setMessages(pendingMessages());
 managed.statusController.reconcileWithPolicy(chat.getMessages(), "during-run");
 await session.dispatch({ type: "mode.set", mode: "plan" });
-assert.equal(approvalOf().approved, undefined, "plan mode does not auto-approve");
+assert.equal(approvalOf().approved, true, "plan mode auto-approves a pending call that remains available");
 assert.equal(session.getSnapshot().mode, "plan");
 
 // ============================================================================

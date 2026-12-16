@@ -125,17 +125,19 @@ export class ToolAuthorizationService {
       // missing requirement now (extension disabled, tool swapped) must still ask, not become
       // free. Name alone is not an identity — the approval was granted for the old tool.
       const requirement = this.deps.getApprovalRequirement?.(toolCall.name);
-      // The analyzer runs ONCE, before auto: a destructive verdict is a hard policy, so auto mode
-      // cannot skip it. (The old order skipped analysis entirely in auto.) Results are reused by
-      // the later analysis stage.
+      // Auto and plan mode bypass approval prompts, so skip prompt-only command/mutation analysis here.
+      // Besides matching the mode contract, this keeps an analyzer or realpath failure from leaving
+      // an auto-approved call parked before its approval decision can be persisted.
+      const autoApprove = facts.auto || facts.planAutoApprove;
       const analyzed =
-        isCommand && input?.command
+        !autoApprove && isCommand && input?.command
           ? await this.evaluateCommand({ ...input, command: input.command }, facts)
           : undefined;
       if (this.deps.isSessionSwitching()) return false;
-      const mutationDecision = mutationInput
-        ? await evaluateMutationApproval({ ...mutationInput, coreEnv: this.deps.getCoreEnv() })
-        : undefined;
+      const mutationDecision =
+        !autoApprove && mutationInput
+          ? await evaluateMutationApproval({ ...mutationInput, coreEnv: this.deps.getCoreEnv() })
+          : undefined;
       if (this.deps.isSessionSwitching()) return false;
       const hardPolicy =
         analyzed?.action === "deny"
@@ -150,9 +152,8 @@ export class ToolAuthorizationService {
                 source: "policy" as const,
                 ...(analyzed.reason ? { reason: analyzed.reason } : {}),
               }
-            : // Only a malformed/partial `run_command` with an env map but NO analyzable command reaches
-              // here (the normal path already turned env overrides into `hard: true` above). Keep it a
-              // hard ask rather than letting auto mode approve an override it could not inspect.
+            : // In normal mode, an env override without an analyzable command must be inspected by the
+              // user rather than treated as safe.
               !analyzed && isCommand && input?.env && Object.keys(input.env).length > 0
               ? {
                   action: "ask" as const,

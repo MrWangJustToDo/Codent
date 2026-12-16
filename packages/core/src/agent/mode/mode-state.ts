@@ -3,12 +3,10 @@
  *
  * The controllers remain the owners (they hold the mutable state and emit its transitions); this
  * module is a live, side-effect-free projection over them so consumers stop inspecting the
- * controllers directly. `todosSeeded` is deliberately part of the snapshot: plan-execution auto
- * approval is `phase ∈ {executing, retro} && todosSeeded`, and reading the controller's combined
- * `shouldAutoApproveTools()` hides which half is missing.
+ * controllers directly. The snapshot carries plan facts for persistence and tool availability; approval
+ * mode is independent: normal uses built-in policy, while explicit auto and every plan phase auto-approve.
  */
 
-import { planExecutionAutoApproves } from "../plan/plan-mode-controller.js";
 import { PLAN_AUTHORING_TOOL_NAMES, PLAN_COMPLETION_TOOL_NAMES } from "../plan/plan-tools.js";
 
 import type { AutoModeController } from "../approval/auto-mode-controller.js";
@@ -38,9 +36,7 @@ export interface ModeState {
   /**
    * Whether the current mode bypasses the approval prompt for `toolName`.
    *
-   * This answers the mode-policy half only: availability, command safety, extension hooks and the
-   * persisted decision remain separate stages. A tool the mode withholds is never auto-approved
-   * (availability decides deny, not approval), so it reads as "ask" here.
+   * Availability is checked separately; a tool the mode withholds is denied rather than auto-approved.
    */
   approvalPolicy(toolName: string): ModeApproval;
   toolAvailability(): ModeToolAvailability;
@@ -76,11 +72,9 @@ export class ModeStateReader implements ModeState {
     const availability = this.availabilityFor(snapshot.planPhase);
     // A withheld tool is denied by availability; it must not borrow auto approval.
     if (availability.hiddenTools.has(toolName)) return "ask";
-    if (snapshot.auto) return "auto";
-    // Plan execution and its forced retro are one approved plan; the seeded todo list is the
-    // second, independent condition (a phase stuck without it must not bypass approval).
-    // Derived from the single rule, not a second copy of it.
-    return planExecutionAutoApproves(snapshot.planPhase, snapshot.todosSeeded) ? "auto" : "ask";
+    if (snapshot.auto || snapshot.planPhase !== "off") return "auto";
+    // Normal mode follows the tool declaration and built-in command/mutation policies.
+    return "ask";
   }
 
   toolAvailability(): ModeToolAvailability {

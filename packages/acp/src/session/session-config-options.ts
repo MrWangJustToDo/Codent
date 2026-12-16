@@ -50,7 +50,7 @@ export const MODE_META: Record<AgentMode, { name: string; description: string }>
   normal: { name: "Normal", description: "Ask before risky actions" },
   auto: {
     name: "Auto",
-    description: "Skip routine approvals (sensitive paths, delete, overwrite still ask)",
+    description: "Automatically approve all tool approval prompts",
   },
   plan: { name: "Plan", description: "Explore read-only, then build a plan" },
 };

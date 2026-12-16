@@ -255,8 +255,8 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "plan.execute": {
         const result = managed.beginPlanExecution({ sendSteer: command.sendSteer });
-        // Entering plan execution turns the same auto-approve policy on (`todosSeeded`), so a run
-        // parked on an approval must be released by the same rule — not only by a mode switch.
+        // Entering plan execution happens within the active plan phase, which bypasses approval
+        // prompts for tools still available there; release any parked call through the same policy.
         if (result.ok) await settleApprovalsIfAutoApproved(managed, chat);
         return result.ok
           ? { ok: true, data: result }
@@ -508,9 +508,8 @@ export async function dispatchLocalAgentSessionCommand(
 }
 
 /**
- * Anything that switches the session's auto-approve policy ON answers the approvals the run is
- * currently parked on. Two commands can do it: a mode change (`mode.set` / `mode.toggle` → auto) and
- * entering plan execution (`todosSeeded` turns the plan's own auto-approve on).
+ * Anything that switches the session's approval-prompt bypass ON answers the approvals the run is
+ * currently parked on. Auto mode and every active plan phase bypass prompts for tools still available.
  *
  * The rule lives here — the ONE path every host shares — rather than in a host command. The TUI's
  * `/mode` used to approve pending approvals itself, which is why ACP and remote sessions (same
@@ -523,15 +522,12 @@ async function settleApprovalsIfAutoApproved(
   chat: ReturnType<ManagedAgent["getChatController"]>
 ): Promise<void> {
   if (!chat || !managed.shouldAutoApprovePendingTools()) return;
-  // Await the DECISIONS, not the pump: `authorizeAndResume` records answers through
-  // `authorizeToolCall` (which may await the command analyzer) and then enqueues the pump without
-  // awaiting it. A caller that resolves before the decisions are durable made a remote client see
-  // "auto enabled" with the old approval still pending.
+  // Await the DECISIONS, not the pump: authorization records answers and enqueues without awaiting
+  // the rest of the turn, so remote clients see that the parked approval was actually resolved.
   //
   // A failure here is reported, not swallowed: the mode change SUCCEEDS (so the command still returns
-  // ok — failing it would tell the host auto is off, which is false), but the run stays parked on a
-  // question nobody answered. That was previously indistinguishable from "there was nothing to
-  // answer": auto on, approval still pending, pump not resumed, and no event or log row at all.
+  // ok — failing it would tell the host auto/plan approval bypass is off, which is false), but a failed
+  // persistence or extension callback can still leave the run parked.
   try {
     await chat.authorizeAndResume();
   } catch (error) {

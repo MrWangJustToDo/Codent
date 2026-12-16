@@ -1,5 +1,5 @@
 /**
- * Session-scoped switch to skip routine tool approvals (auto mode). Hard safety gates (sensitive paths, delete_file, write_file overwrite, unverified realpath) still ask.
+ * Session-scoped switch that automatically approves tool approval prompts (auto mode).
  */
 
 export class AutoModeController {

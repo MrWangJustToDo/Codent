@@ -578,7 +578,7 @@ export class ManagedAgent {
   readonly runFinalizer: RunFinalizer;
   /** Plan mode (read-only planning → execute). Root agents only; subagents leave phase off. */
   readonly planMode: PlanModeController;
-  /** Auto mode — skip routine tool approvals; hard mutation gates still ask. Cleared on reset / `/new`. */
+  /** Auto mode — automatically approve tool approval prompts. Cleared on reset / `/new`. */
   readonly autoMode: AutoModeController;
   /** Plan/auto mutual exclusion + mode persistence/restore. */
   readonly mode: ModeCoordinator;

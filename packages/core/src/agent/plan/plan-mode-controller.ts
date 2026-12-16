@@ -15,18 +15,9 @@ export type PlanModePhase = "off" | "planning" | "ready" | "executing" | "retro"
 /** Todo set title used when plan steps are seeded into {@link TodoManager}. */
 export const PLAN_TODO_TITLE = "Plan";
 
-/**
- * The ONLY plan-execution auto-approval rule.
- *
- * `phase ∈ {executing, retro}` AND a seeded todo list — both halves are required: a phase stuck
- * without the seeded list must not bypass approval, and a review (`ready`) phase must never inherit
- * an earlier execution's approval. Every reader derives from here (the authorization snapshot, the
- * `ModeState` projection, this controller's own accessor), because three independent copies of the
- * condition meant a change had to be found in all three or the tool set and the approval verdict
- * disagreed.
- */
-export function planExecutionAutoApproves(phase: PlanModePhase, todosSeeded: boolean): boolean {
-  return (phase === "executing" || phase === "retro") && todosSeeded;
+/** Every active plan phase uses auto approval for tools that phase makes available. */
+export function planModeAutoApproves(phase: PlanModePhase): boolean {
+  return phase !== "off";
 }
 
 export interface PlanModeState {
@@ -191,21 +182,11 @@ export class PlanModeController {
   }
 
   /**
-   * Auto-approve pending `needsApproval` tools while the approved plan is being built,
-   * and during the forced retrospective that closes it.
-   *
-   * Both phases are the same run of the same approved plan, and retro is where the plan's
-   * Verification checklist has to be executed (`buildPlanModeRetroPrompt` asks for a command,
-   * validate script, or observed behaviour as evidence per item) — leaving it un-approved
-   * prompted on exactly the commands the lifecycle requires, while the identical commands ran
-   * unprompted one phase earlier.
-   *
-   * `todosSeeded` stays required in both: a phase stuck without the seeded list must not bypass
-   * approval (see `validate:plan-session`). This flag only bypasses ROUTINE approvals; the
-   * authorization pipeline's mutation hard gate (sensitive paths, delete, overwrite) still asks.
+   * Approval prompts are bypassed throughout plan mode, like auto mode; phase availability is a
+   * separate gate that withholds mutation tools while planning/ready.
    */
   shouldAutoApproveTools(): boolean {
-    return planExecutionAutoApproves(this.phase, this.planSeedVisible());
+    return planModeAutoApproves(this.phase);
   }
 
   /**

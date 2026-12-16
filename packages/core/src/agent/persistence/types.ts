@@ -240,7 +240,7 @@ export interface SessionData {
    * Omitted or null when plan mode is off. Older sessions omit this field.
    */
   planMode?: PlanModeState | null;
-  /** When true, skip routine tool approvals (auto mode); hard safety gates still ask. Older sessions omit this. */
+  /** When true, skip tool approval prompts (auto mode); older sessions omit this. */
   autoMode?: boolean;
   /**
    * Source session id when this session was created by `/clone` or `/fork`.

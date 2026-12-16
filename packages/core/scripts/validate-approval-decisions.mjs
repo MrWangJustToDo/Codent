@@ -397,8 +397,8 @@ for (const [label, name, input] of [
 }
 
 {
-  // Auto mode DOES consult the mutation policy: routine edits keep the auto fast path, while
-  // sensitive paths, deletes and overwrites stay pending (auto must not swallow them).
+  // Auto and plan modes bypass every approval prompt. The approval pass also skips command/mutation
+  // analyzers, so unavailable realpath or command-parser capabilities cannot strand an auto call.
   const routine = makeCoordinator({
     messages: [
       {
@@ -433,8 +433,9 @@ for (const [label, name, input] of [
         ...mode,
       });
       await ctrl.coordinator.authorizePendingApprovals();
-      assert.equal(ctrl.decisions.length, 0, `${label} (${JSON.stringify(mode)}): stays pending for the user`);
-      assert.equal(ctrl.upserts.length, 0);
+      assert.equal(ctrl.decisions.length, 1, `${label} (${JSON.stringify(mode)}): auto-approves the pending prompt`);
+      assert.equal(ctrl.upserts[0].status, "approved");
+      assert.equal(ctrl.upserts[0].source, "auto");
     }
   }
 }
@@ -486,10 +487,11 @@ for (const [label, name, input] of [
         parts: [fileCall("call_nc", "edit_file", { path: "src/app.ts", edits: [] }, "ap_nc")],
       },
     ],
+    auto: true,
     coreEnv: { rootPath: "/repo", path: defaultPath, fs: {} },
   });
   await noCapabilityCtrl.coordinator.authorizePendingApprovals();
-  assert.equal(noCapabilityCtrl.decisions.length, 0, "missing realpath leaves routine edits pending");
+  assert.equal(noCapabilityCtrl.decisions.length, 1, "auto approval bypasses path-verification prompts");
 
   // Pre-capability remote client degrades realpath to the lexical input (relative stays relative).
   const degraded = await evaluateMutationApproval({

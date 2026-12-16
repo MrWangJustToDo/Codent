@@ -70,7 +70,7 @@ registerBuiltinCommand("mode", {
         {
           label: "auto",
           value: "auto",
-          description: "Enable auto mode — skip routine approvals (sensitive/delete/overwrite still ask)",
+          description: "Enable auto mode — approve all tool approval prompts automatically",
         },
         {
           label: "plan",
@@ -150,7 +150,7 @@ registerBuiltinCommand("mode", {
       if (applied === "auto") {
         return {
           ok: true,
-          message: "Auto mode on — routine approvals skipped (sensitive paths, delete, overwrite still ask)",
+          message: "Auto mode on — tool approval prompts are automatically approved",
         };
       }
       if (applied === "plan") {
@@ -179,7 +179,7 @@ registerBuiltinCommand("mode", {
         if (applied === "auto") {
           return {
             ok: true,
-            message: "Auto mode on — routine approvals skipped (sensitive paths, delete, overwrite still ask)",
+            message: "Auto mode on — tool approval prompts are automatically approved",
           };
         }
         if (applied === "plan") {

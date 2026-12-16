@@ -30,8 +30,7 @@ export function fakePolicyFacts({ profile = "root", isSubagent = false, unavaila
     planPhase: snapshot.planPhase,
     auto: snapshot.auto,
     todosSeeded: snapshot.todosSeeded,
-    planExecutionAutoApprove:
-      (snapshot.planPhase === "executing" || snapshot.planPhase === "retro") && snapshot.todosSeeded,
+    planAutoApprove: snapshot.planPhase !== "off",
     toolAvailability: availability,
     profile,
     isSubagent,

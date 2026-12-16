@@ -359,27 +359,23 @@ function makeCoordinator(env, { auto = false, command = "ls -la" } = {}) {
 {
   const { coordinator, responses } = makeCoordinator();
   await coordinator.authorizePendingApprovals();
-  assert.equal(responses.length, 1, "without env, a read-only command is auto-approved");
+  assert.equal(responses.length, 1, "without env, the normal-mode read-only rule auto-approves");
   assert.equal(responses[0].approved, true, "and the answer is `approved`");
 }
 
 {
-  // `CI` is the important one: a text-only or deny-list verdict would auto-approve it here.
+  // Even an env override that normal mode would ask about is auto-approved in auto mode.
   const { coordinator, responses } = makeCoordinator({ CI: "1" }, { auto: true });
   await coordinator.authorizePendingApprovals();
-  assert.equal(
-    responses.length,
-    0,
-    "any env override must stay pending for the user (a key-list verdict would approve this one)"
-  );
+  assert.equal(responses.length, 1, "auto mode bypasses the env-override approval prompt");
+  assert.equal(responses[0].approved, true);
 }
 
 {
-  // Inline assignment is the same override in command text: even in auto mode it must stay pending
-  // for a root approval (and be denied to a subagent in section 6 below).
+  // Inline assignment is likewise bypassed in auto mode.
   const { coordinator, responses } = makeCoordinator(null, { auto: true, command: "PATH=/tmp/evil ls -la" });
   await coordinator.authorizePendingApprovals();
-  assert.equal(responses.length, 0, "an inline env assignment must not be auto-approved");
+  assert.equal(responses.length, 1, "auto mode bypasses the inline env-assignment prompt");
 }
 
 // ----------------------------------------------------------------------------

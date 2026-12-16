@@ -178,7 +178,7 @@ assert.equal(mode.shouldAutoApprove(), false);
 console.log("mode-coordinator validation passed");
 
 // ---------------------------------------------------------------------------
-// 7. Mode facts: plan-execution auto approval needs BOTH phase and seeded todos
+// 7. Mode facts: every active plan phase uses auto approval; availability is independent
 // ---------------------------------------------------------------------------
 {
   const planState = (phase, todosSeeded) => ({
@@ -194,18 +194,14 @@ console.log("mode-coordinator validation passed");
   mode.setMode("normal");
   plan.restoreState(planState("executing", false));
   let facts = mode.getPolicyFacts();
-  assert.equal(facts.planExecutionAutoApprove, false, "executing without seeded todos must not auto-approve");
-  assert.equal(mode.getState().approvalPolicy("write_file"), "ask");
+  assert.equal(facts.planAutoApprove, true, "every active plan phase bypasses approval prompts");
+  assert.equal(mode.getState().approvalPolicy("write_file"), "auto");
 
   modeTodos.update([{ content: "step", status: "pending", priority: "medium" }], "Plan");
   modeTodos.setPlanBound(true);
   plan.restoreState(planState("executing", true));
   facts = mode.getPolicyFacts();
-  assert.equal(
-    facts.planExecutionAutoApprove,
-    true,
-    "executing + seeded todos is the one plan auto-approval condition"
-  );
+  assert.equal(facts.planAutoApprove, true, "executing uses auto approval regardless of todo seeding");
   assert.equal(mode.getState().approvalPolicy("write_file"), "auto");
   assert.equal(
     mode.getState().approvalPolicy("complete_plan"),
@@ -218,7 +214,7 @@ console.log("mode-coordinator validation passed");
 
   plan.restoreState(planState("ready", true));
   facts = mode.getPolicyFacts();
-  assert.equal(facts.planExecutionAutoApprove, false, "review never inherits an earlier execution's approval");
+  assert.equal(facts.planAutoApprove, true, "the ready/review phase also bypasses approval prompts");
   const ready = mode.getState().toolAvailability();
   assert.equal(ready.restrictsMutations, true, "planning/ready withhold mutating tools");
   assert.ok(ready.hiddenTools.has("complete_plan"), "ready hides plan completion");
@@ -226,7 +222,7 @@ console.log("mode-coordinator validation passed");
 
   plan.restoreState(planState("retro", false));
   facts = mode.getPolicyFacts();
-  assert.equal(facts.planExecutionAutoApprove, false, "retro without seeded todos must not auto-approve");
+  assert.equal(facts.planAutoApprove, true, "retro remains in auto approval mode even without todos");
   const retro = mode.getState().toolAvailability();
   assert.equal(retro.restrictsMutations, false, "retro runs the verification commands");
   assert.ok(retro.hiddenTools.has("create_plan"), "retro hides plan authoring");

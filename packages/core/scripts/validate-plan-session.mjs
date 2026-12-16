@@ -19,7 +19,7 @@ controller.setEventBus(bus);
 assert.equal(controller.shouldAutoApproveTools(), false);
 
 controller.enable();
-assert.equal(controller.shouldAutoApproveTools(), false);
+assert.equal(controller.shouldAutoApproveTools(), true);
 
 await controller.applyStructuredPlan({
   goal: "Session restore demo",
@@ -27,7 +27,7 @@ await controller.applyStructuredPlan({
   keyFiles: ["src/index.ts"],
 });
 assert.equal(controller.getPhase(), "ready");
-assert.equal(controller.shouldAutoApproveTools(), false);
+assert.equal(controller.shouldAutoApproveTools(), true);
 
 const began = controller.beginExecution();
 assert.equal(began.ok, true);
@@ -76,8 +76,7 @@ assert.equal(restored.getPhase(), "retro");
 // the identical commands ran unprompted in `executing` and then prompted again in `retro`.
 assert.equal(restored.shouldAutoApproveTools(), true);
 
-// Retro WITHOUT seeded todos must not auto-approve — the seeded guard is what stops a phase
-// alone from bypassing approval, and it applies to retro exactly as it does to executing.
+// Retro WITHOUT seeded todos still bypasses approval prompts; tool availability remains phase-scoped.
 const retroUnseeded = new PlanModeController({ getTodoManager: () => new TodoManager() });
 retroUnseeded.restoreState({
   phase: "retro",
@@ -89,7 +88,7 @@ retroUnseeded.restoreState({
   planFilePath: null,
 });
 assert.equal(retroUnseeded.getPhase(), "retro");
-assert.equal(retroUnseeded.shouldAutoApproveTools(), false);
+assert.equal(retroUnseeded.shouldAutoApproveTools(), true);
 
 // Off snapshot clears phase without wiping unrelated todos.
 const otherTodos = new TodoManager();
@@ -164,7 +163,8 @@ await tool.execute({ todos: [{ content: "s", status: "pending", priority: "mediu
 assert.equal(toolTodos.isPlanBound(), true, "the tool must not release a seed-path binding either");
 assert.equal(toolTodos.getSource(), "plan", "ownership survives an ordinary tool update");
 
-// Stuck executing without seeded todos must not auto-approve.
+// Stuck executing without seeded todos still bypasses approval prompts; the phase's tool filter
+// independently determines which tools are available.
 const stuck = new PlanModeController({
   getTodoManager: () => new TodoManager(),
 });
@@ -178,7 +178,7 @@ stuck.restoreState({
   planFilePath: null,
 });
 assert.equal(stuck.getPhase(), "executing");
-assert.equal(stuck.shouldAutoApproveTools(), false);
+assert.equal(stuck.shouldAutoApproveTools(), true);
 
 // Every phase transition is session state: quitting right after `/mode done` used to restore
 // `retro` + `todosSeeded` (auto-approving tools the user had left). A restore must NOT write.
@@ -215,8 +215,8 @@ assert.equal(stuck.shouldAutoApproveTools(), false);
   assert.equal(persists, beforeRestore, "hydrating from disk must not write its own partial state");
 }
 
-// A persisted `todosSeeded:true` is a CLAIM; the live list is the evidence. The approval exemption
-// must not outlive the list it was granted for.
+// A persisted `todosSeeded:true` is a CLAIM; the live list is the evidence. The derived state
+// controls plan-owned todo lifecycle and must not outlive the list it was granted for.
 {
   const planState = (todosSeeded) => ({
     phase: "executing",
@@ -232,7 +232,7 @@ assert.equal(stuck.shouldAutoApproveTools(), false);
   const emptyController = new PlanModeController({ getTodoManager: () => empty });
   emptyController.restoreState(planState(true));
   assert.equal(emptyController.getState().todosSeeded, false, "a claim with no live list is not seeded");
-  assert.equal(emptyController.shouldAutoApproveTools(), false, "…and must not auto-approve");
+  assert.equal(emptyController.shouldAutoApproveTools(), true, "an active plan phase bypasses approval prompts");
 
   const unrelated = new TodoManager();
   unrelated.update([{ content: "Something else", status: "pending", priority: "medium" }], "My list");
@@ -242,7 +242,7 @@ assert.equal(stuck.shouldAutoApproveTools(), false);
   unrelated.restoreTodos(unrelated.getItems(), { planBound: false });
   unrelatedController.reapplyTodoBinding();
   assert.equal(unrelated.getSource(), "agent", "an unrelated list is not bound by the claim");
-  assert.equal(unrelatedController.shouldAutoApproveTools(), false);
+  assert.equal(unrelatedController.shouldAutoApproveTools(), true);
   assert.equal(unrelated.isAutoClearEnabled(), true, "no evidence re-opens auto-clear");
 
   const legacy = new TodoManager();

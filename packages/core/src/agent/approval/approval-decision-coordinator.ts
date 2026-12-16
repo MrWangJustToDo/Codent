@@ -150,9 +150,8 @@ export class ApprovalDecisionCoordinator {
    * Authorize every pending approval (auto / plan-execution / command policy) and resume the pump
    * exactly once.
    *
-   * This is NOT "approve all": the decision still goes through `authorizeToolCall`, so a hard
-   * policy ask (an env override, an external path) stays pending for the user even though auto
-   * mode is on. The previous unconditional approve-all let a mode switch bypass that gate.
+   * Auto/plan modes turn pending approval requests into automatic approvals; explicit policy denials
+   * still win. This is not a blanket override of a denied or unavailable tool.
    */
   async authorizeAndResume(): Promise<void> {
     const handled = await this.authorization.authorizePendingApprovals();

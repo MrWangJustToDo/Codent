@@ -64,14 +64,10 @@ export class ModeCoordinator {
     return "normal";
   }
 
-  /**
-   * True when auto mode or plan execution should bypass ROUTINE per-tool approvals. Hard safety
-   * gates (sensitive mutation paths, `delete_file`, `write_file overwrite`) still ask via the
-   * authorization pipeline's mutation policy stage.
-   */
+  /** True when auto mode or any active plan phase bypasses approval prompts for available tools. */
   shouldAutoApprove(): boolean {
     const facts = this.getPolicyFacts();
-    return facts.auto || facts.planExecutionAutoApprove;
+    return facts.auto || facts.planAutoApprove;
   }
 
   setAuto(enabled: boolean): void {

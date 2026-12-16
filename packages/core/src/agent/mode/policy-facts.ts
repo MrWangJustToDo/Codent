@@ -6,7 +6,7 @@
  * from ad-hoc flags. Keeping it pure data lets a decision be replayed and asserted.
  */
 
-import { planExecutionAutoApproves } from "../plan/plan-mode-controller.js";
+import { planModeAutoApproves } from "../plan/plan-mode-controller.js";
 
 import type { ModeState, ModeToolAvailability } from "./mode-state.js";
 import type { ModelCapability } from "../../models/types.js";
@@ -37,16 +37,8 @@ export interface AgentPolicyFactsInput {
 export interface AgentPolicyFacts {
   readonly planPhase: PlanModePhase;
   readonly auto: boolean;
-  /** Plan steps were written to the todo list (`PLAN_TODO_TITLE`). */
-  readonly todosSeeded: boolean;
-  /**
-   * The only plan-execution auto-approval condition: `executing`/`retro` AND a seeded todo list.
-   *
-   * Computed from the two raw facts, never read back from `shouldAutoApproveTools()`, so a phase
-   * stuck without the seeded list stays "ask" and a review (`ready`) phase never inherits an
-   * earlier execution's approval.
-   */
-  readonly planExecutionAutoApprove: boolean;
+  /** Every active plan phase bypasses approval prompts for tools available in that phase. */
+  readonly planAutoApprove: boolean;
   readonly toolAvailability: ModeToolAvailability;
   readonly profile: AgentProfile;
   readonly isSubagent: boolean;
@@ -65,10 +57,7 @@ export function resolveAgentPolicyFacts(mode: ModeState, input: AgentPolicyFacts
   return {
     planPhase: snapshot.planPhase,
     auto: snapshot.auto,
-    todosSeeded: snapshot.todosSeeded,
-    // One definition (`planExecutionAutoApproves`), so the snapshot and the tool-set/approval
-    // readers below cannot disagree about when plan execution is pre-approved.
-    planExecutionAutoApprove: planExecutionAutoApproves(snapshot.planPhase, snapshot.todosSeeded),
+    planAutoApprove: planModeAutoApproves(snapshot.planPhase),
     toolAvailability: availability,
     profile: input.profile ?? "root",
     isSubagent: input.isSubagent ?? false,

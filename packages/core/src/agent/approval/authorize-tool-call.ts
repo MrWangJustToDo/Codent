@@ -63,9 +63,8 @@ const ALLOW_FREE: ToolAuthorizationDecision = {
 /**
  * Run the authorization stages and return the first decisive verdict.
  *
- * A persisted answer is consulted in two places deliberately: a recorded denial is terminal before
- * auto mode (a user's no is not auto-approved), while a recorded approval is returned at the end so
- * command analysis and extension hooks can still deny the call.
+ * A persisted denial is terminal. Auto/plan automatically approve pending approval requests, but explicit
+ * denials from availability or extension policy still take precedence.
  */
 export async function authorizeToolCall(input: AuthorizeToolCallInput): Promise<ToolAuthorizationDecision> {
   const { facts, toolName } = input;
@@ -75,21 +74,21 @@ export async function authorizeToolCall(input: AuthorizeToolCallInput): Promise<
     return { action: "deny", source: "availability", reason: `"${toolName}" is not available in this mode or profile` };
   }
 
-  // 2. Hard policy: auto mode never bypasses a deny OR an ask (an env override, for example).
-  if (input.hardPolicy && input.hardPolicy.action !== "allow") return input.hardPolicy;
+  // 2. Explicit denials remain authoritative in every mode. Auto bypasses approval requests, not a
+  // tool that policy, availability or an extension has explicitly forbidden.
+  const autoApprove = facts.auto || facts.planAutoApprove;
+  if (input.hardPolicy?.action === "deny") return input.hardPolicy;
+  if (input.hardPolicy?.action === "ask" && !autoApprove) return input.hardPolicy;
 
   // 3. A recorded denial is terminal: no later stage may loosen it.
   if (input.persisted === "denied") {
     return { action: "deny", source: "persisted", reason: "denied by the recorded decision" };
   }
 
-  // 4. Auto modes (auto, or plan execution with seeded todos). This is a candidate, not a terminal
-  // allow: an extension hook may still deny, hard policy already ran, and a mutation-policy ask
-  // (sensitive path / delete / overwrite / malformed path) overrides it below. Command analysis is skipped in auto
-  // to keep auto's "no prompts, no analyzer" behavior.
-  const autoApprove = facts.auto || facts.planExecutionAutoApprove;
+  // 4. Auto modes (explicit auto, or any active plan phase). Availability was checked first, so
+  // plan phases still deny tools they withhold; every remaining approval request is auto-accepted.
   let candidate: ToolAuthorizationDecision | undefined = autoApprove
-    ? { action: "allow", source: "auto", reason: facts.auto ? "auto mode" : "plan execution" }
+    ? { action: "allow", source: "auto", reason: facts.auto ? "auto mode" : "plan mode" }
     : undefined;
 
   // 5. Declarative requirement: this is an `ask` candidate, not a final verdict — command analysis
@@ -99,28 +98,20 @@ export async function authorizeToolCall(input: AuthorizeToolCallInput): Promise<
     candidate = { action: "ask", source: "declarative", reason: input.approval?.reason ?? "tool requires approval" };
   }
 
-  // 6. Command analysis (existing analyzer) can allow, deny or ask. A deny is terminal; an allow
-  // replaces the declarative ask and stays open to a later extension deny.
+  // 6. Command analysis runs in normal mode; write/unclassified commands can require approval while
+  // recognized read-only commands can replace the declarative ask. Auto/plan bypass approval asks.
   if (!autoApprove && input.analyzeCommand) {
     const analyzed = await input.analyzeCommand();
     if (analyzed?.action === "deny") return analyzed;
     if (analyzed) candidate = analyzed;
   }
 
-  // 6b. Non-command input policy (workspace mutation path rules). Always consulted, including in
-  // auto/plan-execution: its allow keeps auto's routine-edit fast path, but a deny or ask is a
-  // hard safety verdict (sensitive path, delete_file, overwrite, malformed/missing path,
-  // unverifiable symlink) that auto must not swallow.
+  // 6b. Non-command input policy (workspace mutation path rules). Its explicit denials remain
+  // terminal, but an ask is an approval request and auto/plan mode bypasses it like every other ask.
   if (input.analyzeMutation) {
     const analyzed = await input.analyzeMutation();
     if (analyzed?.action === "deny") return analyzed;
-    if (analyzed) {
-      if (autoApprove) {
-        if (analyzed.action === "ask") candidate = analyzed;
-      } else {
-        candidate = analyzed;
-      }
-    }
+    if (analyzed && !autoApprove) candidate = analyzed;
   }
 
   // 7. Extension hooks: a skip is a deny (terminal), even over an earlier allow.
@@ -130,8 +121,8 @@ export async function authorizeToolCall(input: AuthorizeToolCallInput): Promise<
     if (hooked?.action === "allow") candidate = hooked;
   }
 
-  // 8. Persisted decision: an answer already recorded executes once without re-prompting. It is
-  // last, so a command/extension deny above still wins; it only settles an ask candidate.
+  // 8. Persisted decision: an answer already recorded executes once without re-prompting. Explicit
+  // denials were handled above; an approval only settles a normal-mode ask candidate.
   if (input.persisted === "approved") {
     return candidate?.source === "auto"
       ? candidate
