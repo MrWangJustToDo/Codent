@@ -329,7 +329,7 @@ function makeCoordinator({
     evaluate: async () => ({ action: "allow" }),
   });
   await ctrl.coordinator.authorizePendingApprovals();
-  assert.equal(ctrl.decisions.length, 1, "auto mode still runs the hard-policy analysis, then approves");
+  assert.equal(ctrl.decisions.length, 1, "auto mode bypasses prompt-only analysis and approves");
   assert.equal(ctrl.upserts[0].status, "approved");
 }
 

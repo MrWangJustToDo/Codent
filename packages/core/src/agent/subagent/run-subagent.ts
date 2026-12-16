@@ -24,6 +24,7 @@ import { resolveSubagentStopReason, subagentStopNotice } from "./subagent-stop-r
 import { finalizeSubagentTask, subagentPreviewOutput } from "./task-result.js";
 import { SUBAGENT_DEFAULT_MAX_ITERATIONS } from "./types.js";
 
+import type { TaskRunTerminalPhase } from "./task-run-state.js";
 import type { SubagentConfig, SubagentResult, SubagentRunDeps } from "./types.js";
 import type { AgentProfileId } from "../../runtime-types/agent-profile.js";
 import type { AgentManager } from "../../runtime-types/hosts.js";
@@ -209,7 +210,7 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
      * Ownership is checked through the registry: an old child whose tool-call id was reused by a
      * newer task can neither advance that task's phase nor emit its phase event.
      */
-    const enterPhase = (phase: "summary" | "limit") => {
+    const enterPhase = (phase: TaskRunTerminalPhase) => {
       if (!taskCallId || !taskState || !isCurrentTask()) return;
       if (
         enterTaskPhase(parentManaged, taskCallId, phase, {

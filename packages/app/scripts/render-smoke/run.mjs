@@ -75,6 +75,7 @@ import { CompactionSummaryView } from "./dist/messages/CompactionSummaryView.mjs
 import { TextPartView } from "./dist/messages/TextPartView.mjs";
 import { countSourceMessages, getMessages } from "./dist/utils/get-messages.mjs";
 import { flattenNamespaceFor, getStaticFlattenSnapshot } from "./dist/utils/message-flat-cache.mjs";
+import { runWorkspaceNavigationSmoke } from "./workspace-navigation.mjs";
 
 // ── fake terminal ────────────────────────────────────────────────────────────
 
@@ -2644,6 +2645,8 @@ console.error = realConsoleError;
   record("a disabled field leaves the terminal cursor alone", disabled === null, { tail: disabled });
   disabledInstance.unmount();
 }
+
+await runWorkspaceNavigationSmoke({ FakeStdout, fakeStdin, settle, frameLines, record });
 
 const pass = results.every((r) => r.pass);
 console.log(

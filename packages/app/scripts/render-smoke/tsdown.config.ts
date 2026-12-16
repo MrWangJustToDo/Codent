@@ -48,6 +48,8 @@ export default defineConfig({
     // slicing the first N rows and letting the cursor walk off the rendered set.
     `${src}/components/SessionPicker.tsx`,
     `${src}/components/WorkspaceModeHeader.tsx`,
+    // Mounted to drive bracket bursts through the real workspace key handler and pane selection.
+    `${src}/components/WorkspaceFileMode.tsx`,
     // Mounted to pin the image preview's zoom/pan wiring: the component must ask the HOST for a
     // source window (not render bigger and crop), and the window it asks for has to match the pane.
     `${src}/components/WorkspaceImagePreview.tsx`,

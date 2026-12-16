@@ -282,7 +282,10 @@ export const WorkspaceFileMode = () => {
   // diff pane needs the keys.
   const jumpToChanged = useCallback(
     (direction: 1 | -1) => {
-      const jump = changedFileJumpTarget(env, gitStatus, rootPath, selectedPath, direction);
+      // Input reads may contain several keys, or several reads may arrive before React
+      // renders again. Advance from the store, not the selection captured by that render.
+      const currentSelection = useWorkspacePanel.getReadonlyState().selectedPath;
+      const jump = changedFileJumpTarget(env, gitStatus, rootPath, currentSelection, direction);
       if (!jump) {
         // A silent no-op reads as a dead key. Say why: no changed files at all
         // (the git status may predate the edit the user is looking for — `r`
@@ -290,10 +293,11 @@ export const WorkspaceFileMode = () => {
         setJumpNotice(gitStatus.size === 0 ? "no changed files — press r to refresh" : "no other changed files");
         return;
       }
+      setJumpNotice(null);
       if (isDiffMode) revealDiffDirs(jump.revealKeys);
       selectFile(jump.target);
     },
-    [env, gitStatus, rootPath, selectedPath, selectFile, isDiffMode, revealDiffDirs]
+    [env, gitStatus, rootPath, selectFile, isDiffMode, revealDiffDirs]
   );
 
   useEffect(() => {
@@ -533,8 +537,10 @@ export const WorkspaceFileMode = () => {
         }
         return true;
       }
-      if (inputChar === "]" || inputChar === "[") {
-        jumpToChanged(inputChar === "]" ? 1 : -1);
+      // The renderer delivers a whole stdin read, not necessarily one character. Only
+      // bracket-only chunks are navigation; mixed text and escape/mouse reports are not.
+      if (!key.ctrl && !key.meta && /^[[\]]+$/.test(inputChar)) {
+        for (const char of inputChar) jumpToChanged(char === "]" ? 1 : -1);
         return true;
       }
       return false;

@@ -698,7 +698,8 @@ const toolDef = (name) => ({
   });
 
   const off = await runner.setEnabled("hung-deactivate", false);
-  assert.equal(off.ok, true, "a hung deactivate does not fail the disable");
+  assert.equal(off.ok, false, "a hung deactivate reports incomplete cleanup without blocking the disable");
+  assert.match(off.message, /disabled with errors:.*did not settle/);
   assert.equal(runner.getExtensionInfos()[0].enabled, false, "and the extension is disabled");
 
   const on = await runner.setEnabled("hung-deactivate", true);

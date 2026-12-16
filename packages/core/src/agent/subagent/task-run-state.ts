@@ -8,6 +8,7 @@
  * - `summary`  — the subagent called `begin_summary` and is writing its own report
  * - `limit`    — the subagent was force-stopped by the step budget and the
  *                progress-summary fallback is generating the report for it
+ * - `error`    — the subagent failed and the fallback is salvaging its progress
  *
  * `limit` is deliberately NOT folded into `summary`. Both stream a report, but
  * only one of them means the task finished on its own terms — and the parent's
@@ -21,13 +22,13 @@
  * `subagent-runs.ts`: one per-parent owner, so a session switch clears both halves in one call.
  */
 
-export type TaskRunPhase = "running" | "summary" | "limit";
+export type TaskRunPhase = "running" | "summary" | "limit" | "error";
 
-/** Phases after `running`; both are terminal. */
+/** Phases after `running`; a cutoff or failure may refine a natural summary. */
 export type TaskRunTerminalPhase = Exclude<TaskRunPhase, "running">;
 
 export class TaskRunState {
-  /** Current phase — one-way running → summary | limit. */
+  /** Current phase — one-way running → summary | limit | error. */
   phase: TaskRunPhase = "running";
   /**
    * The parent run that spawned this task.
@@ -58,12 +59,10 @@ export class TaskRunState {
       this.phase = next;
       return true;
     }
-    // Already terminal: only the limit stop may upgrade a natural-summary phase,
-    // because it is the more specific description of how the run ended (the
-    // subagent called `begin_summary`, then exhausted the budget before the run
-    // closed). Everything else is a no-op.
-    if (this.phase === "summary" && next === "limit") {
-      this.phase = "limit";
+    // A summary may still end in a cutoff or failure. Preserve that cause rather than
+    // claiming the child completed its own report; a late summary cannot erase it.
+    if (this.phase === "summary" && (next === "limit" || next === "error")) {
+      this.phase = next;
       return true;
     }
     return false;

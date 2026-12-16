@@ -7,6 +7,7 @@ import { isBuiltinToolForRow, resolveToolPresentation } from "./tool-presentatio
 import { wrapTextToLines } from "./user-message-lines.js";
 
 import type { UiToolState } from "./tool-part.js";
+import type { AgentSessionSubagentSummary } from "@codent/core";
 
 /**
  * Whether a tool renders a detailed output block in full display.
@@ -86,7 +87,7 @@ export function getToolCallColor(state: UiToolState | string): string {
 
 /** A `task` run's live phase, as far as the row cares: only `limit` says the step
  * budget ended it. */
-export type TaskRowPhase = "running" | "summary" | "limit" | undefined;
+export type TaskRowPhase = AgentSessionSubagentSummary["taskPhase"];
 
 /**
  * A step-budget cutoff, which the row must render as a warning instead of a

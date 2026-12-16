@@ -130,9 +130,9 @@ export type SubagentEventPayloads = {
     /**
      * Task-level phase: running (exploring), summary (the subagent is writing its
      * own report), or limit (budget cutoff; the progress-summary fallback is
-     * writing the report instead).
+     * writing the report instead), or error (failed run; the fallback salvages progress).
      */
-    phase?: "running" | "summary" | "limit";
+    phase?: "running" | "summary" | "limit" | "error";
     parentTaskToolCallId?: string;
   };
   "subagent:progress-summary-error": {

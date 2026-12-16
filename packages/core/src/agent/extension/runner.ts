@@ -632,7 +632,10 @@ export class ExtensionRunner {
     return this.lifecycle.rankOf(id);
   }
 
-  /** Enable or disable an extension at runtime. */
+  /**
+   * Enable or disable an extension at runtime. A disable with failed resource cleanup returns
+   * `ok: false` with a diagnostic, but still revokes dispatch and releases the toggle guard.
+   */
   async setEnabled(id: string, enabled: boolean): Promise<{ ok: boolean; message: string }> {
     return this.lifecycle.setEnabled(id, enabled);
   }

@@ -15,6 +15,8 @@ import { getToolStatusGlyph, isBudgetCutoffTaskPhase, resolveSubagentRowDisplay 
 // report, and `running` has not ended at all.
 assert.equal(isBudgetCutoffTaskPhase("limit"), true);
 assert.equal(isBudgetCutoffTaskPhase("summary"), false);
+assert.equal(isBudgetCutoffTaskPhase("error"), false, "failure fallback is not budget exhaustion");
+assert.equal(resolveSubagentRowDisplay("error", "error").label, "error");
 assert.equal(isBudgetCutoffTaskPhase("running"), false);
 // `taskPhase` is optional: an absent value must degrade to the old behaviour
 // (no cutoff styling) instead of assuming one.

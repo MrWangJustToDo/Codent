@@ -137,6 +137,7 @@ export {
   readTaskRunPhase,
   readTaskRunSpawnId,
 } from "../agent/subagent/subagent-runs.js";
+export { finalizeSubagentTask } from "../agent/subagent/task-result.js";
 export { TaskRunState } from "../agent/subagent/task-run-state.js";
 export { consumeAgentStream, ensureUIChannel, runAgentOnce } from "../agent/run/run-agent-skeleton.js";
 export { extractFileOpsFromMessages, formatFileOperations } from "../agent/compaction/file-ops-tracker.js";

@@ -7,7 +7,7 @@
  * routine `edit_file` in normal mode turned normal work into a stream of prompts — and made the
  * gated declaration redundant with the fs boundary.
  *
- * Policy:
+ * Policy in normal mode (auto/active plan mode bypass these approval prompts):
  * - `edit_file` — allow ordinary in-workspace edits;
  * - `write_file` — allow creating/updating a new file, but ask when `overwrite: true` is requested;
  * - `delete_file` — always ask;
@@ -15,12 +15,11 @@
  *   extensions) — always ask.
  *
  * A malformed call with no path, a host without symlink-resolution capability, or a degraded
- * lexical echo returns an explicit `ask` from this policy rather than falling through to the
- * declarative requirement (which auto/plan-execution would otherwise treat as an ordinary routine
- * approval and auto-approve). These ask verdicts are returned through the authorization pipeline
- * even in auto/plan-execution mode, so auto keeps routine edits fast without swallowing
- * sensitive/delete/overwrite/deviation/malformed asks. The policy is only applied to the seeded
- * built-in tools; an extension shadowing one of these names keeps its own declarative gate.
+ * lexical echo returns an explicit `ask` rather than falling through to the declarative requirement.
+ * These verdicts keep unverified, sensitive, destructive and overwrite calls gated in normal mode;
+ * they are approval requests, not explicit denials. The authorization service skips this prompt-only
+ * analysis in auto/active plan mode. The policy is only applied to the seeded built-in tools; an
+ * extension shadowing one of these names keeps its own declarative gate.
  */
 
 import { defaultPath, getEnv, hasCoreEnv } from "../../env";
@@ -157,7 +156,7 @@ interface ResolvedRealTarget {
 }
 
 /**
- * Resolve the REAL target of a mutation path so a symlink cannot redirect an auto-approved edit to
+ * Resolve the REAL target of a mutation path so a symlink cannot redirect a policy-approved normal-mode edit to
  * a sensitive file (e.g. `docs/notes.ts -> .agents/hooks.json`; atomic write follows the link).
  *
  * Missing tails are tolerated by walking up to the deepest existing ancestor whose realpath the
@@ -267,7 +266,7 @@ export async function evaluateMutationApproval(
   }
 
   // Only edit_file / write_file with a concrete path are auto-approvable. A malformed call with no
-  // usable path is an explicit ask (fail closed, including auto/plan-execution mode).
+  // usable path is an explicit ask (fail closed when normal-mode analysis runs).
   if (!input.path) {
     return {
       action: "ask",

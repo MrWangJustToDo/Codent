@@ -76,6 +76,8 @@ export class ExtensionIncarnation {
   flushed = false;
   revokedPublished = false;
   deactivated = false;
+  /** Last resource-cleanup failure; retained even after the dispatch surfaces were disabled. */
+  deactivationError?: Error;
   flushInFlight?: Promise<boolean>;
   teardownInFlight?: Promise<void>;
   revokeGate?: { promise: Promise<void>; release: () => void };
@@ -404,6 +406,7 @@ export class ExtensionLifecycleEngine {
       await this.teardown.flushExtension(incarnation);
       const revokedNotice = `Extension "${instance.api.name ?? lifecycle.id}" is disabled — its tools and commands are unavailable.`;
       const disabledSections = noticeSnapshot.disabledSections;
+      let teardownError: unknown;
       try {
         await this.teardown.teardownIncarnation(lifecycle, incarnation, {
           onRevoked: () =>
@@ -415,13 +418,18 @@ export class ExtensionLifecycleEngine {
             ),
         });
       } catch (error) {
+        teardownError = error;
         this.host.emitExtensionError(instance.api.id, "teardown", errorMessage(error));
       }
       const { custom, sectionNotices } = await this.host.captureDisabledNotices(lifecycle.id, noticeSnapshot);
       if (!this.destroyed && instance.context === incarnation.context && this.lifecycles.includes(lifecycle)) {
         this.host.applyDisabledNotices(lifecycle.id, revokedNotice, custom, sectionNotices);
       }
-      return { ok: true, message: `Extension "${lifecycle.id}" disabled; its activation was revoked` };
+      return this.disabledResult(
+        incarnation,
+        `Extension "${lifecycle.id}" disabled; its activation was revoked`,
+        teardownError
+      );
     } finally {
       if (lifecycle.activating === incarnation) lifecycle.activating = undefined;
       this.releaseToggle(lifecycle);
@@ -437,7 +445,7 @@ export class ExtensionLifecycleEngine {
     const already = instance.state === "active";
     if (enabled && already) return { ok: true, message: `Extension "${id}" already enabled` };
     if (!enabled && instance.state === "inactive" && !this.hasLiveArtifacts(lifecycle)) {
-      return { ok: true, message: `Extension "${id}" already disabled` };
+      return this.disabledResult(lifecycle.latest, `Extension "${id}" already disabled`);
     }
     if (enabled && !isExtensionId(id)) {
       return { ok: false, message: `Extension "${id}" has an invalid id and cannot be enabled` };
@@ -529,12 +537,18 @@ export class ExtensionLifecycleEngine {
     const { custom, sectionNotices } = await this.host.captureDisabledNotices(id, noticeSnapshot);
     if (this.destroyed) return { ok: false, message: "ExtensionRunner has been destroyed" };
     if (instance.context !== incarnation.context || !this.lifecycles.includes(lifecycle)) {
-      return { ok: true, message: `Extension "${id}" disabled` };
+      return this.disabledResult(incarnation, `Extension "${id}" disabled`, teardownError);
     }
     this.host.applyDisabledNotices(id, genericNotice, custom, sectionNotices);
-    return teardownError === undefined
-      ? { ok: true, message: `Extension "${id}" disabled` }
-      : { ok: false, message: `Extension "${id}" disabled with errors: ${errorMessage(teardownError)}` };
+    return this.disabledResult(incarnation, `Extension "${id}" disabled`, teardownError);
+  }
+
+  /** Disabling dispatch succeeds even if resource cleanup fails; the operation must report both. */
+  private disabledResult(incarnation: ExtensionIncarnation, message: string, teardownError?: unknown): ToggleResult {
+    const error = teardownError ?? incarnation.deactivationError;
+    return error === undefined
+      ? { ok: true, message }
+      : { ok: false, message: `${message} with errors: ${errorMessage(error)}` };
   }
 
   // ==========================================================================

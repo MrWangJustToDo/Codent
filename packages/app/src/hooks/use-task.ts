@@ -6,7 +6,7 @@ import { isToolCallPart, parseToolInput } from "../utils/tool-part.js";
 
 import { useSubAgents } from "./use-sub-agents.js";
 
-import type { AgentSession, TokenUsage } from "@codent/core";
+import type { AgentSession, AgentSessionSubagentSummary, TokenUsage } from "@codent/core";
 import type { ToolCallState, UIMessage } from "@tanstack/ai";
 
 type TaskToolCall = {
@@ -20,14 +20,14 @@ export type TaskRunPhase = "tools" | "summary";
 
 /**
  * Core's live task phase. `limit` means the step budget cut the subagent off (the
- * report came from the progress-summary fallback), which is NOT a natural finish.
+ * report came from the progress-summary fallback). `error` salvages a failed run.
  */
-type CoreTaskPhase = "running" | "summary" | "limit";
+type CoreTaskPhase = NonNullable<AgentSessionSubagentSummary["taskPhase"]>;
 
 /**
  * Collapse the live phase onto this view's two-value phase.
  *
- * Both terminal phases stream a report, and every consumer here only asks "is the
+ * All report phases stream text, and every consumer here only asks "is the
  * subagent past tool work" (as the `begin_summary` scan used to decide). The
  * limit/natural distinction is surfaced separately, so it does not belong in this
  * axis — but it must not be silently dropped either: unknown phases fall back to

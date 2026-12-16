@@ -153,7 +153,7 @@ export const ToolCallPartView = memo(({ part, streamingThrottleMs }: ToolCallPar
     isTask ? Boolean(taskRowLive) : isExecuting,
     LIVE_DURATION_THRESHOLD_MS
   );
-  // Authoritative per-task phase machine (running → summary | limit): the
+  // Authoritative per-task phase machine (running → summary | limit | error): the
   // `begin_summary` call and the progress-summary fallback both transition it, so
   // the panel view no longer depends on message inference.
   const showTaskSummaryStream = Boolean(taskRowLive) && taskPhase === "summary";
@@ -168,6 +168,7 @@ export const ToolCallPartView = memo(({ part, streamingThrottleMs }: ToolCallPar
   // value can say which one this was (the subagent's own status is `completed`
   // either way). Read it from the summary the parent handed down.
   const stoppedByLimit = isTask && isBudgetCutoffTaskPhase(taskAgent?.taskPhase);
+  const taskFailed = isTask && taskAgent?.taskPhase === "error";
   // Subagent loop progress, e.g. `3/50`. Live while the task runs; after it settles the
   // frozen pair on the output keeps the row readable once the child session is gone
   // (a restore). See `formatTaskTurns`.
@@ -218,7 +219,8 @@ export const ToolCallPartView = memo(({ part, streamingThrottleMs }: ToolCallPar
   const outputFailed = !interrupted && (part.output as { success?: boolean } | undefined)?.success === false;
   // Density compact: skip success one-liners; keep failure hints. A cut-off task
   // is treated as a failure hint: it must not read as a clean finish.
-  const stateColor = errorText || outputFailed || stoppedByLimit ? COLORS.danger : getToolCallColor(uiState);
+  const stateColor =
+    errorText || outputFailed || stoppedByLimit || taskFailed ? COLORS.danger : getToolCallColor(uiState);
   // A user cancel is neither failure nor success: the header keeps its state color but the
   // row's parenthetical already says "cancelled" (via getInlineSummary), and the icon turns
   // the neutral warning glyph.
@@ -259,6 +261,7 @@ export const ToolCallPartView = memo(({ part, streamingThrottleMs }: ToolCallPar
   // completed payload — this covers the window before the part settles, and every
   // host that renders without the tool registry.
   if (stoppedByLimit && !inlineSummary) parenParts.push("limit reached");
+  if (taskFailed && !inlineSummary) parenParts.push("error");
   if (taskTurns) parenParts.push(`${taskTurns} turns`);
   if (showDuration) {
     parenParts.push(formatDuration(durationMs!));
@@ -309,7 +312,7 @@ export const ToolCallPartView = memo(({ part, streamingThrottleMs }: ToolCallPar
       <Box flexDirection="row">
         <Box flexShrink={0} width={2}>
           <ToolStatusIcon
-            state={uiState}
+            state={hasOutput && taskFailed ? "output-error" : uiState}
             toolName={toolName}
             stoppedByLimit={stoppedByLimit}
             stoppedByCancel={stoppedByCancel}

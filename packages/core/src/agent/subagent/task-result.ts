@@ -21,6 +21,7 @@ import {
 } from "./subagent-stop-reason.js";
 
 import type { SubagentStopReason } from "./subagent-stop-reason.js";
+import type { TaskRunTerminalPhase } from "./task-run-state.js";
 import type { SubagentResult } from "./types.js";
 import type { AgentProfileId } from "../../runtime-types/agent-profile.js";
 import type { Epoch } from "../../runtime-types/epoch.js";
@@ -63,7 +64,7 @@ export interface FinalizeSubagentTaskInput {
   summaryGeneration?: number;
   /** Run abort signal; stops an in-flight progress-summary after a session switch. */
   abortSignal?: AbortSignal;
-  enterPhase: (phase: "summary" | "limit") => void;
+  enterPhase: (phase: TaskRunTerminalPhase) => void;
   /** Whether this child still owns the parent task call (reused tool-call ids replace state). */
   isCurrentTask?: () => boolean;
   spawn: SummarizerSpawn;
@@ -169,7 +170,9 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
       failed
     )
   ) {
-    enterPhase("limit");
+    // The fallback salvages failed runs as well as budget cutoffs. Its existence is not
+    // evidence of a limit: preserve the cause that made this run incomplete.
+    enterPhase(failed ? "error" : "limit");
     const hub = taskStream ? parentManaged.getStreamHub() : undefined;
     if (hub && parentTaskToolCallId) {
       hub.reset({

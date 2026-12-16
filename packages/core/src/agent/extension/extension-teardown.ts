@@ -191,8 +191,8 @@ export class ExtensionTeardown {
           (!incarnation.deactivated || options.deactivateAgain === true)
         ) {
           if (options.deactivateAgain === true) incarnation.deactivated = false;
-          const ok = await this.deactivateExtension(instance);
-          if (ok) incarnation.deactivated = true;
+          incarnation.deactivationError = await this.deactivateExtension(instance);
+          incarnation.deactivated = incarnation.deactivationError === undefined;
         }
       } finally {
         // Identity-checked after the await: a re-enable that completed while deactivate() was
@@ -298,22 +298,22 @@ export class ExtensionTeardown {
    * is safe after a failed `activate()`. It may run twice for one incarnation (revoke during
    * activation); the extension contract requires teardown to be idempotent.
    */
-  private async deactivateExtension(instance: ExtensionInstance): Promise<boolean> {
-    if (!instance.api.deactivate) return true;
+  private async deactivateExtension(instance: ExtensionInstance): Promise<Error | undefined> {
+    if (!instance.api.deactivate) return undefined;
     // `activate` was never called (load-declared-disabled / invalid id). Teardown mirrors the
     // lifecycle it is paired with, not invoke deactivate on an uninitialized extension.
-    if (!instance.everActivated) return true;
+    if (!instance.everActivated) return undefined;
     try {
       await withCallbackTimeout(
         Promise.resolve(instance.api.deactivate()),
         `extension "${instance.api.id}" deactivate`,
         this.callbackTimeoutMs
       );
-      return true;
+      return undefined;
     } catch (err) {
       const error = toError(err);
       this.host.emitExtensionError(instance.api.id, "deactivate", error.message);
-      return false;
+      return error;
     }
   }
 
