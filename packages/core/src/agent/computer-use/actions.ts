@@ -27,6 +27,9 @@ import { isAbortError } from "../../runtime-types/abort.js";
 import { errorMessage, toError } from "../../utils/errors.js";
 import { truncateText } from "../../utils/text-truncation.js";
 
+import { releaseHeld } from "./input-session.js";
+
+import type { HeldInput } from "./input-session.js";
 import type { CoreEnvComputer, CoreEnvMouseButton } from "../../env";
 
 /** What the model can do. Kept flat (an `action` discriminator) so the tool list stays small. */
@@ -320,38 +323,6 @@ async function drag(
   }
 }
 
-/** What a call is currently holding down, so a failure cannot leave the user's input stuck. */
-interface HeldInput {
-  keys: string[];
-  buttons: CoreEnvMouseButton[];
-}
-
-/**
- * Release whatever is still held, best effort.
- *
- * Swallowing the errors is deliberate: this runs on the FAILURE path, and a release that throws must
- * not replace the failure that caused it (an abort would be reported as "could not release", which
- * sends the reader after the wrong thing). Every key still gets its own attempt.
- */
-async function releaseHeld(computer: CoreEnvComputer, held: HeldInput): Promise<void> {
-  for (const button of [...held.buttons].reverse()) {
-    try {
-      await computer.mouseUp(button);
-    } catch {
-      // Nothing useful to do: the alternative is masking the original error.
-    }
-  }
-  for (const key of [...held.keys].reverse()) {
-    try {
-      await computer.keyUp(key);
-    } catch {
-      // Same as above.
-    }
-  }
-  held.buttons.length = 0;
-  held.keys.length = 0;
-}
-
 /** One action, with no modifier handling — the caller wraps that. */
 async function dispatchAction(
   computer: CoreEnvComputer,
@@ -561,9 +532,9 @@ async function runWithModifiers(
 export async function performComputerAction(
   computer: CoreEnvComputer,
   input: ComputerActionInput,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  held: HeldInput = { keys: [], buttons: [] }
 ): Promise<string> {
-  const held: HeldInput = { keys: [], buttons: [] };
   try {
     return await runActions(computer, input, held, signal);
   } catch (error) {
@@ -585,6 +556,9 @@ async function runActions(
   // classifier records as a failure (`signal.aborted` is what makes a tool row neutral).
   signal?.throwIfAborted();
   const batch = input.actions;
+  if (input.action && batch?.length) {
+    throw new Error("Use either `action` or `actions`, not both. Omit `action` for a batch.");
+  }
   if (batch && batch.length > 0) {
     // A call-level `modifiers` belongs to the gesture the model is describing, so it applies to every
     // entry that can hold one. It used to be inherited by EVERY entry, which failed the batch as soon

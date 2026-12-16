@@ -152,6 +152,10 @@ const ROBOT_MODIFIERS = new Map<string, string>([
   ["win", "command"],
 ]);
 
+export function robotModifier(key: string): string | undefined {
+  return ROBOT_MODIFIERS.get(key.trim().toLowerCase());
+}
+
 /**
  * Split `["Control", "Shift", "a"]` into the key and its modifier flags.
  *

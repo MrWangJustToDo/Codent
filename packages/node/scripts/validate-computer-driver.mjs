@@ -261,10 +261,15 @@ function fakeRobot(overrides = {}) {
     ["mouseClick", "right", true],
   ]);
 
-  // A 3-click is three singles: macOS reads robotjs's double as two, and a triple as three.
+  // macOS needs an explicit native click count; robotjs exposes only singles/doubles.
   calls.length = 0;
-  await computer.click(1, 1, { count: 3 });
-  assert.equal(calls.filter(([name]) => name === "mouseClick").length, 3);
+  if (process.platform === "darwin") {
+    await assert.rejects(computer.click(1, 1, { count: 3 }), /cannot encode a native triple click/);
+    assert.equal(calls.length, 0);
+  } else {
+    await computer.click(1, 1, { count: 3 });
+    assert.equal(calls.filter(([name]) => name === "mouseClick").length, 3);
+  }
 
   // back/forward are not robotjs buttons; failing loudly beats clicking the left button instead.
   await assert.rejects(() => computer.click(1, 1, { button: "back" }), /no "back" mouse button/);

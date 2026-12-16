@@ -348,10 +348,8 @@ export interface CoreEnvComputer {
   /**
    * Hold a key down.
    *
-   * Its effect does NOT carry into a later key event on macOS: a synthesized keyboard event carries
-   * its own `flags` (the backend sets them per event, defaulting to none), so "hold Command, then
-   * send `v`" types a literal `v`. Use {@link press} for a chord — this primitive is for a modifier
-   * held across a POINTER gesture, where the application reads the modifier state.
+   * Hosts preserve held modifier flags on subsequent synthesized events. Use {@link press} for
+   * a tap chord, or keyDown/keyUp when the keys must stay down across a gesture.
    */
   keyDown(key: string, options?: CoreEnvComputerActionOptions): Promise<void>;
   /** Release one key; gets no signal, for the same reason as {@link mouseUp}. */

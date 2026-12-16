@@ -33,6 +33,7 @@ import {
   performComputerAction,
   type ComputerActionInput,
 } from "./actions.js";
+import { ComputerInputSession } from "./input-session.js";
 import { SCREENSHOT_MARKER, captureScreen, screenModelParts, type ScreenToolOutput } from "./screenshot.js";
 
 import type { CoreEnvComputer, CoreEnvImageRegion } from "../../env";
@@ -106,6 +107,8 @@ export function createComputerUseExtension(
     `the image is not ${width}x${height}, multiply what you measure by declared / seen (screen_x = ` +
     `reading_x * ${width} / image width, screen_y = reading_y * ${height} / image height).`;
 
+  let inputSession: ComputerInputSession | undefined;
+  let stopObservingTurn: (() => void) | undefined;
   return {
     id: "codent-computer-use",
     name: "Computer use",
@@ -114,6 +117,16 @@ export function createComputerUseExtension(
     order: BUILTIN_EXTENSION_ORDER,
 
     activate(ctx) {
+      const session = new ComputerInputSession(computer);
+      inputSession = session;
+      stopObservingTurn = ctx.events.observe(
+        "turn:start",
+        (event) => {
+          // Child events up-flow into the parent scope; they cannot unlock the parent's actions.
+          if (event.agentId === ctx.agentId) session.beginModelTurn();
+        },
+        { replay: false }
+      );
       ctx.registerTool({
         name: COMPUTER_SCREENSHOT_TOOL,
         description:
@@ -141,16 +154,21 @@ export function createComputerUseExtension(
         },
         toModelOutput: ({ output }) =>
           isProjectedModelContent(output) ? output : screenModelParts(output as ScreenToolOutput),
-        execute: async (input, options) => {
-          const captured = await captureScreen(
-            ctx.coreEnv,
-            computer,
-            (input as { zoom?: CoreEnvImageRegion }).zoom,
-            options.abortSignal
-          );
-          if (!captured) throw new Error("The screen could not be captured on this host.");
-          return toToolOutput(captured, computer, captured.summary);
-        },
+        execute: (input, options) =>
+          session.run(
+            async (signal) => {
+              const captured = await captureScreen(
+                ctx.coreEnv,
+                computer,
+                (input as { zoom?: CoreEnvImageRegion }).zoom,
+                signal
+              );
+              if (!captured) throw new Error("The screen could not be captured on this host.");
+              return toToolOutput(captured, computer, captured.summary);
+            },
+            options.abortSignal,
+            "screenshot"
+          ),
       });
 
       ctx.registerTool({
@@ -167,6 +185,8 @@ export function createComputerUseExtension(
           `on the entry when only that entry needs it. ` +
           `If a drag does not register, retry it with \`steps\` so the pointer travels. ` +
           `Typing is injected, not verified: the screenshot that comes back shows whether it landed. ` +
+          `If an action fails, later computer actions from the same model turn are not executed; ` +
+          `inspect the screen and decide again. ` +
           `If a name matches more than one target (a group chat and a contact called the same thing), ` +
           `ask the user which one before acting — guessing costs many actions to undo. ` +
           `Shell tools MAY not be able to launch or activate GUI apps on this host (a sandboxed ` +
@@ -189,19 +209,25 @@ export function createComputerUseExtension(
         },
         toModelOutput: ({ output }) =>
           isProjectedModelContent(output) ? output : screenModelParts(output as ScreenToolOutput),
-        execute: async (input, options) => {
-          const summary = await performComputerAction(computer, input as ComputerActionInput, options.abortSignal);
-          // A UI that has not repainted yet makes the screenshot lie about the result.
-          await delay(settleMs, options.abortSignal);
-          const captured = await captureScreen(ctx.coreEnv, computer, undefined, options.abortSignal);
-          const joined = captured ? `${summary} — ${captured.summary}` : summary;
-          return captured
-            ? toToolOutput(captured, computer, joined)
-            : { summary: joined, display: computer.display, environment: computer.environment };
-        },
+        execute: (input, options) =>
+          session.run(async (signal) => {
+            const summary = await performComputerAction(computer, input as ComputerActionInput, signal, session.held);
+            // Keep the gesture, repaint wait and its screenshot inside the same device-wide lock.
+            await delay(settleMs, signal);
+            const captured = await captureScreen(ctx.coreEnv, computer, undefined, signal);
+            const joined = captured ? `${summary} — ${captured.summary}` : summary;
+            return captured
+              ? toToolOutput(captured, computer, joined)
+              : { summary: joined, display: computer.display, environment: computer.environment };
+          }, options.abortSignal),
       });
 
       ctx.registerMessageTransformer((c) => capScreenshotHistory(c.messages, history, c.modelHasVision));
+    },
+    deactivate: () => {
+      stopObservingTurn?.();
+      stopObservingTurn = undefined;
+      return inputSession?.dispose();
     },
   };
 }

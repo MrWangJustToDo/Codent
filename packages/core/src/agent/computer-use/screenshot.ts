@@ -163,6 +163,7 @@ export async function captureScreen(
   // still pay for the whole frame. Cheap to check, and the work is discarded anyway.
   if (signal?.aborted) throw signal.reason;
   const resized = await env.resizeImage?.(bytes, { maxWidth });
+  signal?.throwIfAborted();
   const mimeType = resized ? "image/jpeg" : "image/png";
   const encoded = resized ?? bytes;
   const base64 = (env.base64Encode ?? defaultBase64Encode)(encoded);

@@ -81,6 +81,8 @@ function activate(computer, config, envOverrides = {}) {
    */
   const resizes = [];
   const ctx = {
+    agentId: "computer-test",
+    events: { observe: () => () => {} },
     coreEnv: {
       rootPath: "/tmp",
       base64Encode: (bytes) => Buffer.from(bytes).toString("base64"),
@@ -716,8 +718,11 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
     { action: "hold_key", keys: ["Shift"], ms: 50 },
     { ...OPTS, abortSignal: controller.signal }
   );
+  // Let the queued call reach keyDown before cancelling: cancelling before admission must press nothing.
+  await new Promise((resolve) => setImmediate(resolve));
   controller.abort(new Error("cancelled by the user"));
   await assert.rejects(() => pending, /cancelled by the user/);
+  await new Promise((resolve) => setImmediate(resolve)); // release finishes inside the device lock
   assert.deepEqual(
     calls.filter(([name]) => name !== "screenshot"),
     [
