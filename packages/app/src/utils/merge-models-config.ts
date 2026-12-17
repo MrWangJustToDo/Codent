@@ -56,7 +56,7 @@ export interface MergeModelsConfigOptions {
  * `remote-provider` to `direct`) really goes away instead of being kept by the
  * spread.
  */
-const WIZARD_ENTRY_KEYS = ["type", "style", "baseURL", "apiKey", "models", "url"] as const;
+const WIZARD_ENTRY_KEYS = ["name", "type", "style", "baseURL", "apiKey", "models", "url"] as const;
 
 /** Overlay the draft's connection onto an entry, keeping the entry's own keys. */
 function mergeEntry(existingEntry: unknown, draftEntry: ModelsConfigEntry): unknown {
@@ -105,9 +105,12 @@ export function mergeModelsConfig(
   // Keep the model when the new entry still offers it; otherwise fall back to the
   // entry's first id (or leave `model` off so `loadModels` resolves it).
   const offered = draftEntry.type === "direct" ? (draftEntry.models ?? []) : [];
-  const previousModel = replacesExisting ? existing?.active?.model : undefined;
+  const previousModel = replacesExisting && existing?.active?.entryIndex === index ? existing.active.model : undefined;
   const model = previousModel && offered.includes(previousModel) ? previousModel : offered[0];
   const active = { entryIndex: index, ...(model ? { model } : {}) };
+
+  // Editing an explicitly selected inactive entry must not change which provider/model is live.
+  const selectedInactiveEntry = replacesExisting && index !== (existing?.active?.entryIndex ?? 0);
 
   // Spread `existing` first so top-level unknown keys (`$schema`) survive, then
   // overwrite only what this edit owns. `global` is carried by reference, so its
@@ -116,6 +119,6 @@ export function mergeModelsConfig(
     ...(existing ?? {}),
     ...(existing?.global ? { global: existing.global } : {}),
     models: rawEntries as ModelsConfigEntry[],
-    active,
+    ...(selectedInactiveEntry ? (existing?.active ? { active: existing.active } : {}) : { active }),
   };
 }

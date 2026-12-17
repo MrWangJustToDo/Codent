@@ -1,10 +1,10 @@
 import { AGENT_DATA_DIR, parseModelsConfig } from "@codent/core";
-import { useState } from "react";
 
 import { useCoreEnv } from "../context/core-env-context.js";
 import { useCommandOutput } from "../hooks/use-command-output.js";
 import { useConfigEditor } from "../hooks/use-config-editor.js";
-import { applyModelsConfigEdit, describeEditedEntry, selectEditedEntry } from "../utils/apply-models-config-edit.js";
+import { useConfig } from "../hooks/use-config.js";
+import { applyModelsConfigEdit, describeEditedEntry } from "../utils/apply-models-config-edit.js";
 
 import { ConfigEditor } from "./ConfigEditor.js";
 
@@ -29,13 +29,13 @@ export const ConfigEditorOverlay = () => {
   const env = useCoreEnv();
 
   const mode = useConfigEditor((s) => s.mode);
-  // Capture the edit target once, not again when save runs. Append has no target or seed.
-  const [target] = useState(() => (mode === "append" ? undefined : selectEditedEntry()));
-  const command = mode === "append" ? "/settings config append" : "/settings config";
+  const configEntries = useConfig((s) => s.modelsConfig?.config.models ?? []);
+  const activeEntryIndex = useConfig((s) => s.modelsConfig?.active.entryIndex ?? 0);
+  const command = "/settings config";
 
-  const handleDone = (config: ModelsConfig): void => {
+  const handleDone = (config: ModelsConfig, selectedMode: "edit" | "append", entryIndex?: number): void => {
     close();
-    void applyModelsConfigEdit(config, { mode, entryIndex: target?.entryIndex, env }).then((result) => {
+    void applyModelsConfigEdit(config, { mode: selectedMode, entryIndex, env }).then((result) => {
       if (!result.ok) {
         showOutput(command, `Config not saved: ${result.error}`);
         return;
@@ -44,10 +44,10 @@ export const ConfigEditorOverlay = () => {
       showOutput(
         command,
         [
-          `${mode === "append" ? "Appended to" : "Saved"} ${AGENT_DATA_DIR}/config/models.json (entry ${entryIndex}: ${describeEditedEntry(result.loaded, entryIndex)})`,
+          `${selectedMode === "append" ? "Appended to" : "Saved"} ${AGENT_DATA_DIR}/config/models.json (entry ${entryIndex}: ${describeEditedEntry(result.loaded, entryIndex)})`,
           result.reloadError
             ? `Saved on disk — reloading failed: ${result.reloadError}\nRestart to reload the catalog.`
-            : mode === "append"
+            : selectedMode === "append"
               ? "Existing entries and active selection kept — run /models to select the new configuration."
               : result.model
                 ? `Live model: ${result.model} — run /models to re-pick if the new list dropped it.`
@@ -60,7 +60,8 @@ export const ConfigEditorOverlay = () => {
   return (
     <ConfigEditor
       mode={mode}
-      initialEntry={target?.entry}
+      configEntries={configEntries}
+      activeEntryIndex={activeEntryIndex}
       onCancel={close}
       onDone={handleDone}
       parseModelsConfig={parseModelsConfig}

@@ -145,6 +145,18 @@ const draft = (over = {}) => ({
   assert.equal(cleared.models[0].apiKey, undefined, "a cleared wizard field is deleted, not kept");
 }
 
+// Explicit selection can edit a non-active config without switching the live selection, and its name is saved.
+{
+  const existing = {
+    models: [direct({ name: "Personal", baseURL: "https://a/v1" }), direct({ name: "Work", baseURL: "https://b/v1" })],
+    active: { entryIndex: 1, model: "m1" },
+  };
+  const merged = mergeModelsConfig(existing, draft({ name: "Personal API" }), { entryIndex: 0 });
+  assert.equal(merged.models[0].name, "Personal API");
+  assert.equal(merged.models[1].name, "Work");
+  assert.deepEqual(merged.active, existing.active, "editing a non-active item leaves the live selection unchanged");
+}
+
 // Explicit append adds a whole independent connection and preserves all previous state.
 {
   const existing = {

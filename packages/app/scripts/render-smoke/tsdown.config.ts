@@ -66,6 +66,8 @@ export default defineConfig({
     // Mounted to pin that the first-run wizard's keys only work inside a scope.
     `${src}/components/ConfigEditor.tsx`,
     `${src}/components/ConfigEditorOverlay.tsx`,
+    `${src}/components/SelectList.tsx`,
+    `${src}/hooks/use-select-picker.ts`,
     `${src}/hooks/use-config-editor.ts`,
     `${src}/hooks/use-command-output.ts`,
     `${src}/hooks/input/index.ts`,

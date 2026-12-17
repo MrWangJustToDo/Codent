@@ -1,12 +1,11 @@
 import { Box, Text } from "ink";
-import { useMemo } from "react";
 
 import { useSelect } from "../hooks/use-select.js";
 import { COLORS } from "../theme/colors.js";
 
 import { calcScrollOffset, ScrollableList } from "./ScrollableList.js";
 
-import type { SelectOption } from "../hooks/use-select.js";
+import type { SelectOption, SelectState } from "../hooks/use-select.js";
 
 const MAX_VISIBLE = 10;
 
@@ -23,11 +22,37 @@ export const SelectList = () => {
     })
   );
 
-  const scrollOffset = useMemo(() => {
-    return calcScrollOffset(selectedIndex, options.length, MAX_VISIBLE);
-  }, [selectedIndex, options.length]);
-
   if (!visible || options.length === 0) return null;
+
+  return (
+    <SelectListView
+      options={options}
+      selectedIndex={selectedIndex}
+      selectedSet={selectedSet}
+      multiSelect={multiSelect}
+      freeformEnabled={freeformEnabled}
+      freeformDraft={freeformDraft}
+    />
+  );
+};
+
+type SelectListViewProps = {
+  options: readonly SelectOption[];
+  selectedIndex: number;
+  selectedSet?: readonly number[];
+} & Partial<Pick<SelectState, "multiSelect" | "freeformEnabled" | "freeformDraft">>;
+
+/** One visual surface for chat answers and standalone selectors, including the scrolling window. */
+export const SelectListView = ({
+  options,
+  selectedIndex,
+  selectedSet = [],
+  multiSelect = false,
+  freeformEnabled = false,
+  freeformDraft = "",
+}: SelectListViewProps) => {
+  const scrollOffset = calcScrollOffset(selectedIndex, options.length, MAX_VISIBLE);
+  if (options.length === 0) return null;
 
   const freeformIdx = freeformEnabled ? options.length - 1 : -1;
 

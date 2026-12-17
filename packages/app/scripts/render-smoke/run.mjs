@@ -76,6 +76,7 @@ import { CompactionSummaryView } from "./dist/messages/CompactionSummaryView.mjs
 import { TextPartView } from "./dist/messages/TextPartView.mjs";
 import { countSourceMessages, getMessages } from "./dist/utils/get-messages.mjs";
 import { flattenNamespaceFor, getStaticFlattenSnapshot } from "./dist/utils/message-flat-cache.mjs";
+import { runSelectPickerScopeSmoke } from "./select-picker.mjs";
 import { runWorkspaceNavigationSmoke } from "./workspace-navigation.mjs";
 
 // ── fake terminal ────────────────────────────────────────────────────────────
@@ -2382,7 +2383,7 @@ console.error = realConsoleError;
       .find((v) => v);
   const cursorStyle = () =>
     frameLines(wizardStdout)
-      .map((l) => l.match(/❯\s*(openai|anthropic)/)?.[1])
+      .map((l) => l.match(/>\s*(openai|anthropic)/)?.[1])
       .find((v) => v);
 
   const instance = render(
@@ -2400,7 +2401,16 @@ console.error = realConsoleError;
   );
   await settle(200);
 
-  record("the config wizard opens on the style step", Boolean(chosenStyle()), { styles: [chosenStyle()] });
+  record(
+    "the config wizard opens on the name step",
+    frameLines(wizardStdout).some((line) => line.includes("Configuration name")),
+    {}
+  );
+  wizardStdin.push("Smoke");
+  await settle(80);
+  wizardStdin.push("\r");
+  await settle(120);
+  record("the config wizard advances once to the style picker", Boolean(chosenStyle()), { styles: [chosenStyle()] });
   const first = cursorStyle();
   wizardStdin.push("\u001B[B"); // ↓
   await settle(120);
@@ -2647,6 +2657,7 @@ console.error = realConsoleError;
   disabledInstance.unmount();
 }
 
+await runSelectPickerScopeSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runWorkspaceNavigationSmoke({ FakeStdout, fakeStdin, settle, frameLines, record });
 

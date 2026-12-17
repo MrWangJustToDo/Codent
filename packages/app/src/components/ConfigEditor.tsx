@@ -3,17 +3,25 @@ import { Box, Text } from "ink";
 import { useState } from "react";
 
 import { useMainInput } from "../hooks/input";
+import { useSelectPicker } from "../hooks/use-select-picker.js";
 import { useSize } from "../hooks/use-size.js";
 import { WelcomePanel, welcomeTierForWidth } from "../layout/WelcomePanel.js";
 import { BG, COLORS } from "../theme/colors.js";
 import { KeyLabel, listNavHint, newlineEnterLabel } from "../utils/keyboard-labels.js";
 
 import { FullBox } from "./FullBox.js";
+import { SelectListView } from "./SelectList.js";
 import { Spinner } from "./Spinner.js";
 import { TextInput } from "./TextInput.js";
 
 import type { ModelsConfigEditMode } from "../utils/merge-models-config.js";
-import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
+import type {
+  ModelsConfig,
+  ModelsConfigEntry,
+  ModelStyle,
+  DirectModelsConfigEntry,
+  RemoteProviderConfigEntry,
+} from "@codent/core";
 
 // ============================================================================
 // ConfigEditor — model configuration editor
@@ -32,7 +40,7 @@ import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 //   current `models.json` and treats the form's output as the edited entry's
 //   connection (see `utils/merge-models-config.ts`), so the save keeps the rest
 //   of the file. The chrome drops the first-run framing.
-// - `append` (`/settings config append`): a blank connection appended to the existing
+// - `append` (chosen inside `/settings config`): a blank connection appended to the existing
 //   file without replacing entries or changing the active selection.
 //
 // TODO(models-config): this wizard is the file's only UI, and it can only reach `models[i]`
@@ -56,13 +64,13 @@ type StyleChoice = ModelStyle;
  */
 export const STYLE_OPTIONS: readonly StyleChoice[] = MODEL_STYLES;
 
-type Step = "style" | "baseURL" | "apiKey" | "models" | "confirm";
+type Step = "select" | "name" | "style" | "baseURL" | "apiKey" | "models" | "confirm";
 
 /** Ordered steps — drives the `Step N/M` progress indicator. */
-const STEP_ORDER: readonly Step[] = ["style", "baseURL", "apiKey", "models", "confirm"];
+const STEP_ORDER: readonly Step[] = ["select", "name", "style", "baseURL", "apiKey", "models", "confirm"];
 
 export interface ConfigEditorProps {
-  onDone: (config: ModelsConfig) => void;
+  onDone: (config: ModelsConfig, mode: ModelsConfigEditMode, entryIndex?: number) => void;
   onCancel: () => void;
   /**
    * Persist a validated config to the file source. Injected by the host so the
@@ -79,11 +87,19 @@ export interface ConfigEditorProps {
   mode?: ConfigEditorMode;
   /** Seed the form from the entry being edited (defaults to a blank draft). */
   initialEntry?: ModelsConfigEntry;
+  /** Existing entries shown in the edit/append picker. */
+  configEntries?: readonly ConfigPickerEntry[];
+  /** Entry currently active in the model catalog. */
+  activeEntryIndex?: number;
 }
 
 export type ConfigEditorMode = "firstRun" | ModelsConfigEditMode;
 
+type ConfigPickerEntry =
+  (Omit<DirectModelsConfigEntry, "models"> & { models?: readonly string[] }) | RemoteProviderConfigEntry;
+
 interface Draft {
+  name: string;
   style: StyleChoice;
   baseURL: string;
   apiKey: string;
@@ -91,6 +107,7 @@ interface Draft {
 }
 
 const DEFAULT_DRAFT: Draft = {
+  name: "",
   style: "openai",
   baseURL: DEFAULT_BASE_URLS.openai,
   apiKey: "",
@@ -103,9 +120,10 @@ const DEFAULT_DRAFT: Draft = {
  * has none, so it falls back to the blank draft (the user is creating the direct
  * entry that replaces it).
  */
-function draftFromEntry(entry: ModelsConfigEntry | undefined): Draft {
-  if (!entry || entry.type !== "direct") return DEFAULT_DRAFT;
+function draftFromEntry(entry: ConfigPickerEntry | undefined): Draft {
+  if (!entry || entry.type !== "direct") return { ...DEFAULT_DRAFT, name: entry?.name ?? "" };
   return {
+    name: entry.name ?? "",
     style: entry.style,
     baseURL: entry.baseURL,
     apiKey: entry.apiKey ?? "",
@@ -144,6 +162,7 @@ function parseDraft(draft: Draft, parse: ConfigEditorProps["parseModelsConfig"])
         models: [
           {
             type: "direct",
+            ...(draft.name.trim() ? { name: draft.name.trim() } : {}),
             style: draft.style,
             baseURL: draft.baseURL.trim(),
             ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
@@ -176,12 +195,15 @@ export const ConfigEditor = ({
   parseModelsConfig,
   mode = "firstRun",
   initialEntry,
+  configEntries = [],
+  activeEntryIndex = 0,
 }: ConfigEditorProps) => {
   const editing = mode !== "firstRun";
-  const appending = mode === "append";
-  const [step, setStep] = useState<Step>("style");
+  const [editorMode, setEditorMode] = useState<ModelsConfigEditMode>(mode === "append" ? "append" : "edit");
+  const appending = editorMode === "append";
+  const [step, setStep] = useState<Step>(mode === "edit" ? "select" : "name");
+  const [selectedEntryIndex, setSelectedEntryIndex] = useState(activeEntryIndex);
   const [draft, setDraft] = useState<Draft>(() => draftFromEntry(appending ? undefined : initialEntry));
-  const [styleIndex, setStyleIndex] = useState(() => Math.max(0, STYLE_OPTIONS.indexOf(draft.style)));
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -196,8 +218,57 @@ export const ConfigEditor = ({
   // Chrome (title + hints) collapses earlier than the logo so rows never crowd.
   const compactChrome = screenWidth < 72;
 
+  const configOptions = [
+    ...configEntries.map((entry, i) => ({
+      label: `${i + 1}. ${entry.name || (entry.type === "direct" ? `${entry.style} · ${entry.baseURL}` : entry.url)}${i === activeEntryIndex ? " (active)" : ""}`,
+      value: String(i),
+    })),
+    { label: "＋ Append new configuration", value: "append" },
+  ];
+  const configPicker = useSelectPicker({
+    options: configOptions,
+    initialIndex: activeEntryIndex,
+    onCancel,
+    onSelect: (_option, index) => {
+      const selected = configEntries[index];
+      setEditorMode(selected ? "edit" : "append");
+      setSelectedEntryIndex(index);
+      setDraft(draftFromEntry(selected));
+      setStep("name");
+      setText(selected?.name ?? "");
+      setError("");
+    },
+  });
+  const styleOptions = STYLE_OPTIONS.map((style) => ({ label: styleLabel(style), value: style }));
+  const stylePicker = useSelectPicker({
+    options: styleOptions,
+    initialIndex: Math.max(0, STYLE_OPTIONS.indexOf(draft.style)),
+    onCancel,
+    onSelect: (_option, index) => {
+      const nextStyle = STYLE_OPTIONS[index] ?? draft.style;
+      // Follow the API default only while the URL is still a default; keep user-entered URLs.
+      const nextBaseURL =
+        draft.baseURL.trim() === "" || draft.baseURL === DEFAULT_BASE_URLS[draft.style]
+          ? DEFAULT_BASE_URLS[nextStyle]
+          : draft.baseURL;
+      setDraft((d) => ({ ...d, style: nextStyle, baseURL: nextBaseURL }));
+      setStep("baseURL");
+      setText(nextBaseURL);
+      setError("");
+    },
+  });
+
   function commitText(): void {
-    if (step === "baseURL") {
+    if (step === "name") {
+      setDraft((d) => ({ ...d, name: text }));
+      if (!text.trim()) {
+        setError("A configuration name is required.");
+        return;
+      }
+      stylePicker.reset(Math.max(0, STYLE_OPTIONS.indexOf(draft.style)));
+      setStep("style");
+      setError("");
+    } else if (step === "baseURL") {
       setDraft((d) => ({ ...d, baseURL: text }));
       setText(draft.apiKey);
       setStep("apiKey");
@@ -219,9 +290,8 @@ export const ConfigEditor = ({
     }
   }
 
-  // The wizard's own keys stop on the text steps: there the focused <TextInput> owns the keyboard
-  // (including Esc, which it forwards to `onCancel`), so at most one handler sees a keystroke.
-  const isTextStep = step === "baseURL" || step === "apiKey" || step === "models";
+  // The screen owns input routing; pickers only process keys delegated to the active step.
+  // TextInput owns the subscription while a text field is mounted.
 
   useMainInput(
     (input, key) => {
@@ -229,37 +299,17 @@ export const ConfigEditor = ({
       // handler stays subscribed so raw mode stays on until the wizard swaps screens.
       if (saving) return;
 
-      if (key.escape) {
-        onCancel();
+      if (step === "select") {
+        configPicker.handleInput(input, key);
+        return;
+      }
+      if (step === "style") {
+        stylePicker.handleInput(input, key);
         return;
       }
 
-      if (step === "style") {
-        if (key.upArrow) {
-          setStyleIndex((i) => Math.max(0, i - 1));
-          setError("");
-          return;
-        }
-        if (key.downArrow) {
-          setStyleIndex((i) => Math.min(STYLE_OPTIONS.length - 1, i + 1));
-          setError("");
-          return;
-        }
-        if (key.return) {
-          const nextStyle = STYLE_OPTIONS[styleIndex] ?? draft.style;
-          // Follow the newly chosen style's default baseURL, but only while the field still holds
-          // the previous style's default (or nothing): a URL the user typed is never rewritten.
-          // Without this, picking `anthropic` or `responses` after `openai` presented
-          // `https://api.openai.com/v1` as that style's URL.
-          const nextBaseURL =
-            draft.baseURL.trim() === "" || draft.baseURL === DEFAULT_BASE_URLS[draft.style]
-              ? DEFAULT_BASE_URLS[nextStyle]
-              : draft.baseURL;
-          setDraft((d) => ({ ...d, style: nextStyle, baseURL: nextBaseURL }));
-          setStep("baseURL");
-          setText(nextBaseURL);
-          setError("");
-        }
+      if (key.escape) {
+        onCancel();
         return;
       }
 
@@ -271,28 +321,29 @@ export const ConfigEditor = ({
             setSaving(true);
             try {
               await saveModelsConfig(config);
-              onDone(config);
+              onDone(config, editorMode, selectedEntryIndex);
             } catch (err) {
               setSaving(false);
               setError(errorMessage(err));
             }
           })();
         } else if (input === "e" || input === "E") {
-          setStep("baseURL");
-          setText(draft.baseURL);
+          setStep("name");
+          setText(draft.name);
           setError("");
         }
         return;
       }
     },
-    { when: !isTextStep }
+    { when: step === "select" || step === "style" || step === "confirm" }
   );
 
   // ============================================================================
   // Step chrome (title, progress, hint)
   // ============================================================================
 
-  const stepNo = STEP_ORDER.indexOf(step) + 1;
+  const visibleSteps = mode === "edit" ? STEP_ORDER : STEP_ORDER.filter((item) => item !== "select");
+  const stepNo = visibleSteps.indexOf(step) + 1;
 
   const pageTitle = appending
     ? compactChrome
@@ -307,28 +358,32 @@ export const ConfigEditor = ({
         : "First-Run Model Configuration";
 
   const stepTitle =
-    step === "style"
-      ? "Provider style"
-      : step === "baseURL"
-        ? compactChrome
-          ? "Base URL"
-          : `Base URL for the ${draft.style} API`
-        : step === "apiKey"
-          ? compactChrome
-            ? "API key (optional)"
-            : "API key (empty to skip)"
-          : step === "models"
-            ? "Model ids"
-            : editing
-              ? "Ready to save"
-              : "Ready to write config";
+    step === "select"
+      ? "Choose a configuration to edit"
+      : step === "name"
+        ? "Configuration name"
+        : step === "style"
+          ? "Provider style"
+          : step === "baseURL"
+            ? compactChrome
+              ? "Base URL"
+              : `Base URL for the ${draft.style} API`
+            : step === "apiKey"
+              ? compactChrome
+                ? "API key (optional)"
+                : "API key (empty to skip)"
+              : step === "models"
+                ? "Model ids"
+                : editing
+                  ? "Ready to save"
+                  : "Ready to write config";
 
   const stepHint =
-    step === "style"
+    step === "select" || step === "style"
       ? compactChrome
         ? `(${KeyLabel.upDown} ${KeyLabel.enter} ${KeyLabel.esc})`
         : listNavHint("accept", "cancel")
-      : step === "baseURL" || step === "apiKey"
+      : step === "name" || step === "baseURL" || step === "apiKey"
         ? compactChrome
           ? `(${KeyLabel.enter} · ${KeyLabel.esc})`
           : `(${KeyLabel.enter} to continue, ${KeyLabel.esc} to cancel)`
@@ -378,19 +433,28 @@ export const ConfigEditor = ({
         </Box>
 
         {/* Body */}
+        {step === "select" && (
+          <Box flexDirection="column" marginTop={1}>
+            <SelectListView options={configOptions} selectedIndex={configPicker.selectedIndex} />
+          </Box>
+        )}
+
+        {step === "name" && (
+          <Box marginTop={1}>
+            <TextInput
+              value={text}
+              onChange={setText}
+              onSubmit={commitText}
+              onEscape={onCancel}
+              disabled={saving}
+              placeholder="e.g. Work / Local / Claude"
+            />
+          </Box>
+        )}
+
         {step === "style" && (
           <Box flexDirection="column" marginTop={1}>
-            {STYLE_OPTIONS.map((s, i) => {
-              const selected = i === styleIndex;
-              return (
-                <Box key={s} height={1}>
-                  <Text color={selected ? COLORS.primary : undefined} bold={selected}>
-                    {selected ? "❯ " : "  "}
-                    {styleLabel(s)}
-                  </Text>
-                </Box>
-              );
-            })}
+            <SelectListView options={styleOptions} selectedIndex={stylePicker.selectedIndex} />
           </Box>
         )}
 
@@ -437,6 +501,7 @@ export const ConfigEditor = ({
         {step === "confirm" && (
           <>
             <Box flexDirection="column" marginTop={1}>
+              <SummaryRow label="name" value={draft.name.trim() || "(unnamed)"} />
               <SummaryRow label="style" value={styleLabel(draft.style)} />
               <SummaryRow label="baseURL" value={draft.baseURL.trim() || "(none)"} />
               <SummaryRow label="apiKey" value={draft.apiKey.trim() ? "••••" : "(none)"} />

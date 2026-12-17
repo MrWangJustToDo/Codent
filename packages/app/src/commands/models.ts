@@ -39,7 +39,8 @@ function describeEntry(entry: LoadedModelsState["entries"][number]): string {
 
 function entryLabel(state: LoadedModelsState, index: number, model: string): string {
   const current = state.active.entryIndex === index && state.active.model === model;
-  return `${model}${current ? " (current)" : ""}`;
+  const name = state.config.models[index]?.name;
+  return `${name ? `${name} · ` : ""}${model}${current ? " (current)" : ""}`;
 }
 
 /**

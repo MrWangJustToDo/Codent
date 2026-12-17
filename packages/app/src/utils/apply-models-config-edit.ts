@@ -92,7 +92,10 @@ export async function applyModelsConfigEdit(
     //   entry the user already had.
     const existing = await readModelsConfigFile(undefined, options.env);
     const merged = mergeModelsConfig(existing, draft, options);
-    const entryIndex = options.mode === "append" ? (existing?.models.length ?? 0) : (merged.active?.entryIndex ?? 0);
+    const entryIndex =
+      options.mode === "append"
+        ? (existing?.models.length ?? 0)
+        : (options.entryIndex ?? merged.active?.entryIndex ?? 0);
 
     // Rewrite the legacy `global.toolConfig.websearchProvider` key to `provider` on an edit.
     // Append owns only the new entry: even legacy spellings in existing global settings stay put.

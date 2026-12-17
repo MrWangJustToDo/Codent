@@ -62,12 +62,7 @@ registerBuiltinCommand("settings", {
       {
         label: "config",
         value: "config",
-        description: blocked || `Edit provider / models in ${AGENT_DATA_DIR}/config/models.json`,
-      },
-      {
-        label: "config append",
-        value: "config append",
-        description: blocked || "Append a complete new provider configuration (keep existing entries)",
+        description: blocked || `Edit named providers in ${AGENT_DATA_DIR}/config/models.json`,
       },
     ];
   },
@@ -80,7 +75,7 @@ registerBuiltinCommand("settings", {
     const usageError = () => ({
       ok: false as const,
       error:
-        `Usage: /settings theme|display|diff|thinking (each toggles) or /settings config [append] — ` +
+        `Usage: /settings theme|display|diff|thinking (each toggles) or /settings config — ` +
         `explicit values also accepted: ` +
         `theme ${THEME_NAMES.join("|")} · display ${DISPLAY_MODES.join("|")} · diff lite|full · thinking on|off | ` +
         `now: theme ${theme.getTheme()} · display ${display.getMode()} · diff ${diff.getMode()} · ` +
@@ -93,13 +88,12 @@ registerBuiltinCommand("settings", {
     if (!head) return usageError();
 
     if (head === "config") {
-      if (tail && tail !== "append") return usageError();
-      if (trimmed.split(/\s+/).length > 2) return usageError();
+      if (tail) return usageError();
       const blocked = configEditBlockedReason();
       if (blocked) return { ok: false, error: blocked };
       // Opens the full-screen editor; Agent swaps it in and the editor's own
       // onCancel/onDone close it again (see useConfigEditor).
-      useConfigEditor.getActions().open(tail === "append" ? "append" : "edit");
+      useConfigEditor.getActions().open("edit");
       return { ok: true };
     }
 

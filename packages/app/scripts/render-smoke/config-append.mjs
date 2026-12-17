@@ -41,7 +41,7 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
   const loaded = await loadModels({ kind: "file", env });
   useConfig.getActions().setModelsConfig(loaded);
   const actions = useConfigEditor.getActions();
-  actions.open("append");
+  actions.open();
   const Screen = () => {
     const open = useConfigEditor((s) => s.view === "open");
     return createElement(
@@ -65,11 +65,32 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
   try {
     await settle(200);
     record(
+      "config editor shows the active connection and the append choice in the shared selector",
+      /Choose a configuration/.test(frame()) &&
+        />\s*1\. responses/.test(frame()) &&
+        /Append new configuration/.test(frame()),
+      {}
+    );
+    await send("\u001b[B");
+    record("down selects append", />\s*＋ Append new configuration/.test(frame()), {});
+    await send("\u001b[A");
+    record("up selects the existing config", />\s*1\. responses/.test(frame()), {});
+    await send("\u001b[B");
+    await send("\r");
+    record("append opens at the name step", /Append Model/.test(frame()) && /Configuration name/.test(frame()), {});
+    await send("New API");
+    await send("\r");
+    record(
       "append editor opens a blank connection instead of seeding the active one",
-      /Append Model/.test(frame()) && /❯\s*openai/.test(frame()),
+      /Provider style/.test(frame()) && />\s*openai/.test(frame()),
       {}
     );
     await send("\r");
+    record(
+      "accepting style advances once to the URL",
+      /Base URL/.test(frame()) && !/API key \(empty/.test(frame()),
+      {}
+    );
     await send("\u0001"); // Ctrl+A
     await send("\u000b"); // Ctrl+K
     await send("https://new.example/v1");
@@ -94,6 +115,7 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
       "append form writes one complete independent configuration",
       writes === 1 &&
         written.models.length === 2 &&
+        newEntry?.name === "New API" &&
         newEntry?.style === "openai" &&
         newEntry?.baseURL === "https://new.example/v1" &&
         newEntry?.apiKey === "new-key" &&
@@ -113,17 +135,66 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
       "append reloads the catalog without selecting the new connection",
       useConfig.getReadonlyState().modelsConfig.entries.length === 2 &&
         useConfig.getReadonlyState().modelsConfig.active.model === "old-model" &&
-        output.title === "/settings config append" &&
+        output.title === "/settings config" &&
         output.lines.some((line) => /run \/models to select/.test(line)),
       { title: output.title }
     );
 
-    actions.open("append");
+    actions.open();
     await settle(150);
+    await send("\u001b[A"); // wrap from the first row to append
+    await send("\r");
     await send("\u001b");
     record("cancelling append never writes", writes === 1 && useConfigEditor.getReadonlyState().view === "closed", {
       writes,
     });
+
+    actions.open();
+    await settle(150);
+    await send("\u001b[B");
+    await send("\r");
+    record(
+      "choosing an existing non-active config seeds its saved name without changing the active entry",
+      /Configuration name/.test(frame()) &&
+        /New API/.test(frame()) &&
+        useConfig.getReadonlyState().modelsConfig.active.entryIndex === 0,
+      {}
+    );
+    await send("\r");
+    record("existing config uses the shared style picker", />\s*openai/.test(frame()), {});
+    await send("\u001b");
+    record(
+      "escaping the style picker cancels without saving",
+      writes === 1 && useConfigEditor.getReadonlyState().view === "closed",
+      {}
+    );
+
+    disk = JSON.stringify({
+      models: Array.from({ length: 14 }, (_, i) => ({ ...original.models[0], name: `Config ${i + 1}` })),
+      active: { entryIndex: 11, model: "old-model" },
+    });
+    useConfig.getActions().setModelsConfig(await loadModels({ kind: "file", env }));
+    actions.open();
+    await settle(150);
+    record(
+      "a long config list scrolls to the initially active entry",
+      />\s*12\. Config 12 \(active\)/.test(frame()) && /more\)/.test(frame()),
+      {}
+    );
+    for (let i = 0; i < 3; i += 1) await send("\u001b[B");
+    record(
+      "append stays reachable beyond the first scroll window",
+      />\s*＋ Append new configuration/.test(frame()),
+      {}
+    );
+    await send("\r");
+    record(
+      "the scrolled append row opens a blank named draft",
+      /Configuration name/.test(frame()) && /Append Model/.test(frame()),
+      {}
+    );
+    await send("\u001b");
+    record("scrolling and cancellation do not write", writes === 1, { writes });
   } finally {
     instance.unmount();
     actions.close();

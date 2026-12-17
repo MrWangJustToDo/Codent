@@ -154,10 +154,13 @@ assert.equal(noV1.baseURL, "https://gateway.example.com/api");
   // Responses entry a user writes (or the config wizard emits) into a validation failure.
   const parsed = parseModelsConfig(
     JSON.stringify({
-      models: [{ type: "direct", style: "responses", baseURL: DEFAULT_BASE_URLS.responses, models: ["gpt-5"] }],
+      models: [
+        { type: "direct", name: "Work", style: "responses", baseURL: DEFAULT_BASE_URLS.responses, models: ["gpt-5"] },
+      ],
     })
   );
   assert.equal(parsed.models[0].style, "responses", "models.json keeps the responses style verbatim");
+  assert.equal(parsed.models[0].name, "Work", "models.json preserves the config display name");
 }
 
 console.log("model-config validation passed");

@@ -69,6 +69,7 @@ const globalSchema = z.object({
 
 const directEntrySchema = z.object({
   type: z.literal("direct"),
+  name: z.string().trim().min(1).optional(),
   style: modelStyleSchema,
   baseURL: z.string().min(1),
   apiKey: z.string().optional(),
@@ -77,6 +78,7 @@ const directEntrySchema = z.object({
 
 const remoteProviderEntrySchema = z.object({
   type: z.literal("remote-provider"),
+  name: z.string().trim().min(1).optional(),
   url: z.string().min(1),
 });
 
@@ -124,6 +126,8 @@ export interface ModelsConfigGlobal {
 
 export interface DirectModelsConfigEntry {
   type: "direct";
+  /** Optional human-readable name used to distinguish entries in menus. */
+  name?: string;
   style: ModelStyle;
   baseURL: string;
   apiKey?: string;
@@ -132,6 +136,8 @@ export interface DirectModelsConfigEntry {
 
 export interface RemoteProviderConfigEntry {
   type: "remote-provider";
+  /** Optional human-readable name used to distinguish entries in menus. */
+  name?: string;
   url: string;
 }
 
