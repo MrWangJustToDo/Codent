@@ -5,6 +5,7 @@ import { ExecutionError } from "../../../../env/types.js";
 import { isAbortError, TOOL_CANCELLED_MESSAGE } from "../../../../runtime-types/abort.js";
 import { compareCodeUnits } from "../../../../utils/code-unit-order.js";
 import { headDisplayLines } from "../../../../utils/display-lines.js";
+import { errorMessage } from "../../../../utils/errors.js";
 import { toPosixPath, toPosixPathKey } from "../../../../utils/posix-path.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
@@ -293,7 +294,7 @@ export const createTreeTool = () => {
             if (code !== "timeout") throw err;
             result = {
               stdout: "",
-              stderr: err instanceof Error ? err.message : String(err),
+              stderr: errorMessage(err),
               missing: false,
               killed: true,
             };

@@ -349,7 +349,7 @@ export function buildAgentRunner(
   // Preserve the strict function schema when the adapter cannot declare a native computer tool.
   // Native input is normalized and validated inside the approved executor.
   const wireTools = prepareComputerTools(tools, modelStyle, textAdapter.model, {
-    nativeResponses: managed.canUseNativeComputerUse(),
+    nativeResponses: deps.canUseNativeComputerUse(),
   }) as ServerTool[];
 
   return new AgentRunner({

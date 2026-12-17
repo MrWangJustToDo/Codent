@@ -45,6 +45,9 @@ function makeChannel(initial = []) {
     setMessages(next) {
       this.messages = next;
     },
+    patchMessages(next) {
+      this.messages = next;
+    },
   };
 }
 

@@ -218,6 +218,9 @@ const channel = {
   setMessages(next) {
     this.messages = next;
   },
+  patchMessages(next) {
+    this.messages = next;
+  },
 };
 let persistedCount = 0;
 const wire = [
@@ -264,6 +267,9 @@ const notifChannel = {
   setMessages(next) {
     this.messages = next;
   },
+  patchMessages(next) {
+    this.messages = next;
+  },
 };
 const notifWire = [{ role: "user", content: "run in bg" }];
 const notifResult = injectSyntheticMessages(
@@ -291,6 +297,9 @@ assert.equal(notifResult.messages[1].content.includes("job done"), true);
       return this.messages;
     },
     setMessages(next) {
+      this.messages = next;
+    },
+    patchMessages(next) {
       this.messages = next;
     },
   };

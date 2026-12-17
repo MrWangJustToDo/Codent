@@ -54,6 +54,9 @@ function harness(options) {
     setMessages: (next) => {
       messages = next;
     },
+    patchMessages: (next) => {
+      messages = next;
+    },
   };
   const middleware = createStepBudgetMiddleware({
     isSubagent: () => options.isSubagent ?? true,

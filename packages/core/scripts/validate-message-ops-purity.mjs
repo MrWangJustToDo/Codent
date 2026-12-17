@@ -46,6 +46,9 @@ function makeChannel(ids) {
     setMessages(next) {
       this.messages = next;
     },
+    patchMessages(next) {
+      this.messages = next;
+    },
   };
 }
 

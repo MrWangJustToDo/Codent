@@ -104,6 +104,8 @@ export interface AgentRunDeps {
   getBackgroundWork: () => BackgroundWorkService;
   getCompactionConfig: () => CompactionConfig | null;
   getModelInfo: () => ModelInfo | null;
+  /** Whether the current model/endpoint may receive the native Responses computer tool. */
+  canUseNativeComputerUse: () => boolean;
   getToolCompactCache: () => ToolCompactCache;
   getWireProjectionCache: () => WireProjectionCache;
   /**
@@ -205,6 +207,7 @@ export function buildManagedAgentDeps(managed: ManagedAgent, manager: AgentManag
     getBackgroundWork: () => managed.getBackgroundWork(),
     getCompactionConfig: () => managed.getCompactionConfig(),
     getModelInfo: () => managed.getModelInfo(),
+    canUseNativeComputerUse: () => managed.canUseNativeComputerUse(),
     getToolCompactCache: () => managed.getToolCompactCache(),
     getWireProjectionCache: () => managed.getWireProjectionCache(),
     hasUnhydratedMedia: () => managed.hasUnhydratedMedia(),

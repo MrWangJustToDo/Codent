@@ -293,6 +293,9 @@ assert.deepEqual(resolveAutoCompactTrigger({ compactAtPercent: 80 }, 32_000), {
     setMessages: (next) => {
       written.splice(0, written.length, ...next);
     },
+    patchMessages: (next) => {
+      written.splice(0, written.length, ...next);
+    },
   };
   const applied = applyCompactionResult({}, [], channel, new UsageTracker(), {
     compacted: true,

@@ -137,6 +137,7 @@ function makeManagedStub() {
     getFrozenSystemPrompt: () => "",
     getCompactionConfig: () => ({}),
     getModelInfo: () => undefined,
+    canUseNativeComputerUse: () => false,
     getConfig: () => ({}),
     getToolCompactCache: () => undefined,
     getDynamicTurnContextSections: () => [],

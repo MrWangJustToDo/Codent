@@ -109,6 +109,9 @@ import {
       setWireContinuationArmed(value) {
         observed.continuationArmed = value;
       },
+      getMaxOutputTokensOverride() {
+        return observed.maxOutputTokens || undefined;
+      },
       setMaxOutputTokensOverride(value) {
         observed.maxOutputTokens = value;
       },

@@ -311,6 +311,16 @@ const CATCHER_TOOLS = [
     ],
   },
   {
+    file: "agent/tools/builtin/fs/read-file-tool.ts",
+    name: "read_file",
+    marker: "cancelled",
+    evidence: [
+      [/cancelled: true/, "settles its own abort with `cancelled: true` instead of throwing"],
+      [/isAbortError\(/, "classifies the abort through the shared predicate"],
+      [/readTextPieces\(fsys, filePath, undefined, abortSignal\)/, "threads the signal into the window read"],
+    ],
+  },
+  {
     file: "agent/tools/builtin/web/fetch/tool.ts",
     name: "webfetch",
     marker: "cancelled",
@@ -389,10 +399,6 @@ const CATCHER_TOOLS = [
  * shared factories were invisible). The marker-freeness assertion below reads that exact file.
  */
 const NO_MARKER_REASON = {
-  read_file: {
-    file: "agent/tools/builtin/fs/read-file-tool.ts",
-    why: "no partial output worth keeping; the fallback marks the row",
-  },
   list_file: {
     file: "agent/tools/builtin/fs/list-file-tool.ts",
     why: "directory listing; one atomic read, nothing partial to report",

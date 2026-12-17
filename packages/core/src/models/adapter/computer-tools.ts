@@ -5,6 +5,9 @@ import type { ModelInfo, ModelStyle } from "../types.js";
 import type { AnyTool } from "@tanstack/ai";
 import type { AnthropicChatModelToolCapabilitiesByName } from "@tanstack/ai-anthropic";
 
+/** Provider error prose word (not a built-in tool-identity comparison). */
+const COMPUTER_TOOL_TYPE_WORD = "computer";
+
 type NativeAnthropicModel = {
   [Model in keyof AnthropicChatModelToolCapabilitiesByName]: Extract<
     AnthropicChatModelToolCapabilitiesByName[Model][number],
@@ -28,7 +31,7 @@ const nativeAnthropicModelIds = new Set<string>(nativeAnthropicModels);
 function matchesUnsupportedToolTypeMessage(message: string): boolean {
   const normalized = message.toLowerCase();
   if (normalized.includes("unsupported_tool_type")) return true;
-  if (!normalized.includes("computer")) return false;
+  if (!normalized.includes(COMPUTER_TOOL_TYPE_WORD)) return false;
   // Argument/validation errors also mention "computer" and "tool"; they must not permanently flip
   // the wire format for the model. Only a rejected tool TYPE is the deterministic fallback signal.
   if (/(argument|parameter|schema|tool[ _-]?call)/.test(normalized)) return false;

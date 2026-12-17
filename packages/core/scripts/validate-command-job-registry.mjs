@@ -654,6 +654,7 @@ console.log("teardown log deletion OK");
     const ui = {
       getMessages: () => messages,
       setMessages: (next) => (messages = next),
+      patchMessages: (next) => (messages = next),
       // The staleness guard samples the session generation (a switch invalidates the injection).
       getSessionGeneration: () => 0,
     };
@@ -763,6 +764,7 @@ console.log("teardown log deletion OK");
     const ui = {
       getMessages: () => channelRows,
       setMessages: (next) => (channelRows = next),
+      patchMessages: (next) => (channelRows = next),
       getSessionGeneration: () => 0,
     };
     const notified = [];
@@ -858,6 +860,7 @@ console.log("teardown log deletion OK");
     const ui = {
       getMessages: () => notificationMessages,
       setMessages: (next) => (notificationMessages = next),
+      patchMessages: (next) => (notificationMessages = next),
       getSessionGeneration: () => 0,
     };
     // The registry as a trunk SOURCE (its real behaviour, the port's shape): a background command's
