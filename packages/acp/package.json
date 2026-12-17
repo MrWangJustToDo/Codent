@@ -68,7 +68,7 @@
     "@agentclientprotocol/sdk": "1.8.0",
     "@codent/core": "workspace:*",
     "@codent/node": "workspace:*",
-    "@tanstack/ai": "^1.10.1"
+    "@tanstack/ai": "^1.15.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.4",
