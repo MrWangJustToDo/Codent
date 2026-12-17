@@ -22,7 +22,8 @@ const nativeAnthropicModelIds = new Set<string>(nativeAnthropicModels);
 export function prepareComputerTools(tools: AnyTool[], style: ModelStyle | undefined, model: string): AnyTool[] {
   const native = style === "responses" || (style === "anthropic" && nativeAnthropicModelIds.has(model));
   return tools.map((tool) => {
-    if (tool.name !== "computer" || tool.metadata?.["__kind"] !== "computer_use") return tool;
+    // Only the computer-use tool carries the portable marker; a shadowing user tool does not.
+    if (tool.metadata?.["__kind"] !== "computer_use") return tool;
     if (native) return { ...tool, inputSchema: z.looseObject({}) };
     const { __kind: _kind, ...metadata } = tool.metadata;
     return { ...tool, metadata };

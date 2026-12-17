@@ -366,7 +366,11 @@ async function dispatchAction(
             else await computer.move(point.x, point.y, { signal });
           }
         } finally {
-          await computer.mouseUp(button);
+          try {
+            await computer.mouseUp(button);
+          } catch {
+            // Preserve the action/abort failure, like the interpolated drag path.
+          }
         }
       } else {
         await drag(computer, from, to, button, input.steps ?? 1, signal);

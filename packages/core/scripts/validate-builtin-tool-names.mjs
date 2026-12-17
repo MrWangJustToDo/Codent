@@ -169,6 +169,10 @@ const NAME_LITERAL_EXEMPT = [
     why: "log categories, one of which is named `todo`",
   },
   {
+    file: "utils/native-computer-history.ts",
+    why: 'OpenAI Responses SDK metadata value (`openaiUserTool: "computer"`) — a protocol label, not the registered tool name',
+  },
+  {
     file: "agent/stream-hub/agent-stream-hub.ts",
     why: "a summary SOURCE (`task` | `compact`), not a tool name",
   },

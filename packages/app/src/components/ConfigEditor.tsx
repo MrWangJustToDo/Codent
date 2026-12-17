@@ -261,7 +261,7 @@ export const ConfigEditor = ({
   function commitText(): void {
     if (step === "name") {
       setDraft((d) => ({ ...d, name: text }));
-      if (!text.trim()) {
+      if (!text.trim() && appending) {
         setError("A configuration name is required.");
         return;
       }

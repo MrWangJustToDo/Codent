@@ -62,7 +62,4 @@ export default defineConfig({
       transformMixedEsModules: true,
     },
   },
-  esbuild: {
-    target: "es2022",
-  },
 });
