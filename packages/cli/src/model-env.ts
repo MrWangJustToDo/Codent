@@ -80,6 +80,8 @@ export const ModelEnvConfigSchema = z.object({
   reasoningMaxBudget: z.number().int().positive().optional(),
   /** Whether this should be the default model for its provider. */
   isDefault: z.boolean().optional(),
+  /** Explicit native hosted computer-tool support for this model/endpoint. */
+  supportsComputerUse: z.boolean().optional(),
 });
 export type ModelEnvConfig = z.infer<typeof ModelEnvConfigSchema>;
 
@@ -104,6 +106,7 @@ export const MODEL_ENV_KEYS = [
   "MODEL_REASONING_EFFORT_VALUES",
   "MODEL_REASONING_BUDGET",
   "MODEL_IS_DEFAULT",
+  "MODEL_SUPPORTS_COMPUTER_USE",
 ] as const;
 
 /**
@@ -202,6 +205,9 @@ export function parseModelEnvConfig(env: Record<string, string | undefined>): Mo
       ? { reasoningMaxBudget: parseNumber(env.MODEL_REASONING_BUDGET) }
       : {}),
     ...(parseBoolean(env.MODEL_IS_DEFAULT) !== undefined ? { isDefault: parseBoolean(env.MODEL_IS_DEFAULT) } : {}),
+    ...(parseBoolean(env.MODEL_SUPPORTS_COMPUTER_USE) !== undefined
+      ? { supportsComputerUse: parseBoolean(env.MODEL_SUPPORTS_COMPUTER_USE) }
+      : {}),
   };
 
   const parsed = ModelEnvConfigSchema.safeParse(raw);
@@ -300,6 +306,7 @@ export function resolveModelInfoFromEnv(
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(reasoningConfig ? { reasoningConfig } : {}),
     ...(envConfig.isDefault !== undefined ? { isDefault: envConfig.isDefault } : {}),
+    ...(envConfig.supportsComputerUse !== undefined ? { supportsComputerUse: envConfig.supportsComputerUse } : {}),
   };
 }
 

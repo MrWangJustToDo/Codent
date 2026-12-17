@@ -160,6 +160,7 @@ export async function bootstrapLocalAcp(
     style: ModelStyle;
     baseURL?: string;
     apiKey?: string;
+    supportsComputerUse?: boolean;
   }): ModelCatalogRead => ({
     entries: [
       {
@@ -168,6 +169,7 @@ export async function bootstrapLocalAcp(
         baseURL: c.baseURL ?? "",
         ...(c.apiKey ? { apiKey: c.apiKey } : {}),
         models: [c.model],
+        ...(c.supportsComputerUse !== undefined ? { supportsComputerUse: c.supportsComputerUse } : {}),
       },
     ],
   });
@@ -221,6 +223,9 @@ export async function bootstrapLocalAcp(
       style: envConnection.style,
       baseURL: envConnection.baseURL,
       apiKey: envConnection.apiKey,
+      ...(envConnection.supportsComputerUse !== undefined
+        ? { supportsComputerUse: envConnection.supportsComputerUse }
+        : {}),
     });
     modelInfo = resolvedInfo;
     provider = createDirectModelProvider({
@@ -228,6 +233,9 @@ export async function bootstrapLocalAcp(
       style: connection.style,
       baseURL: connection.baseURL,
       apiKey: connection.apiKey,
+      ...(envConnection.supportsComputerUse !== undefined
+        ? { supportsComputerUse: envConnection.supportsComputerUse }
+        : {}),
     });
     registerModelProvider(provider);
     model = connection.model;
@@ -239,6 +247,9 @@ export async function bootstrapLocalAcp(
       style: connection.style,
       baseURL: connection.baseURL,
       apiKey: connection.apiKey,
+      ...(envConnection.supportsComputerUse !== undefined
+        ? { supportsComputerUse: envConnection.supportsComputerUse }
+        : {}),
     });
     modelsDefaultEntryIndex = 0;
   } else {
@@ -274,23 +285,38 @@ export async function bootstrapLocalAcp(
       // old exact-match copy, which turned `Anthropic` into the default `openai` here only.
       const connection = resolveModelConnectionFromEnv(process.env);
       if (connection.model?.trim()) {
+        const resolved = await resolveModelConfig({
+          model: connection.model,
+          style: connection.style,
+          baseURL: connection.baseURL,
+          apiKey: connection.apiKey,
+          ...(connection.supportsComputerUse !== undefined
+            ? { supportsComputerUse: connection.supportsComputerUse }
+            : {}),
+        });
+        modelInfo = resolved.modelInfo;
         provider = createDirectModelProvider({
           model: connection.model,
           style: connection.style,
           baseURL: connection.baseURL,
           apiKey: connection.apiKey,
+          ...(connection.supportsComputerUse !== undefined
+            ? { supportsComputerUse: connection.supportsComputerUse }
+            : {}),
         });
         registerModelProvider(provider);
         model = connection.model;
         style = connection.style;
         baseURL = connection.baseURL;
         apiKey = connection.apiKey;
-        modelInfo = undefined;
         models = singleModelRead({
           model: connection.model,
           style: connection.style,
           baseURL: connection.baseURL,
           apiKey: connection.apiKey,
+          ...(connection.supportsComputerUse !== undefined
+            ? { supportsComputerUse: connection.supportsComputerUse }
+            : {}),
         });
         // Same single entry as the flag plane: record it, or a session can only first-match a
         // duplicated model id when it advertises the selector.

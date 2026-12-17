@@ -8,13 +8,16 @@ import assert from "node:assert/strict";
 
 import { createTextAdapter, maxTokensOption } from "../dist/dev.mjs";
 import {
+  createDirectModelProvider,
   DEFAULT_BASE_URLS,
   DEFAULT_LOCAL_OPENAI_BASE_URL,
   parseModelStyle,
   parseModelsConfig,
   resolveModelConfig,
+  resolveModelConfigFromProvider,
   resolveModelConnection,
   resolveModelConnectionFromEnv,
+  supportsComputerUseForModel,
 } from "../dist/index.mjs";
 
 assert.equal(parseModelStyle("anthropic"), "anthropic");
@@ -49,6 +52,62 @@ assert.equal(parseModelStyle(undefined), "openai");
   assert.equal(overridden.model, "flag-model", "a flag wins over the record");
   assert.equal(overridden.style, "openai", "a flag wins on the style too");
   assert.equal(resolveModelConnectionFromEnv({}).model, "", "an empty record resolves an empty connection");
+}
+
+{
+  const envFlag = resolveModelConnectionFromEnv({
+    MODEL: "gpt-5.4",
+    MODEL_STYLE: "responses",
+    MODEL_SUPPORTS_COMPUTER_USE: "false",
+  });
+  assert.equal(envFlag.supportsComputerUse, false, "an explicit env false is preserved (not dropped as falsy)");
+  assert.equal(
+    resolveModelConnectionFromEnv({ MODEL: "gpt-5.4", MODEL_STYLE: "responses" }).supportsComputerUse,
+    undefined,
+    "an unset env flag stays omitted"
+  );
+  const direct = createDirectModelProvider({ ...envFlag });
+  const fromProvider = await resolveModelConfigFromProvider({}, direct);
+  assert.equal(fromProvider.modelInfo?.supportsComputerUse, false, "provider env flag reaches ModelInfo");
+  const explicitlyEnabled = await resolveModelConfig({
+    model: "proxy-model",
+    style: "responses",
+    baseURL: "https://proxy.example/v1",
+    supportsComputerUse: true,
+  });
+  assert.equal(
+    explicitlyEnabled.modelInfo?.supportsComputerUse,
+    true,
+    "explicit flag survives even when models.dev has no metadata for the model"
+  );
+  const remoteProvider = {
+    getConnection: async () => ({
+      mode: "remote",
+      style: "responses",
+      model: "served",
+      baseURL: "https://proxy.example/v1",
+      apiKey: "remote-provider",
+      models: ["served", "other"],
+      supportsComputerUse: true,
+    }),
+  };
+  assert.equal(
+    (await resolveModelConfigFromProvider({ model: "served" }, remoteProvider)).modelInfo?.supportsComputerUse,
+    true,
+    "remote provider flag applies to the served model"
+  );
+  assert.equal(
+    (await resolveModelConfigFromProvider({ model: "other" }, remoteProvider)).modelInfo?.supportsComputerUse,
+    undefined,
+    "remote provider flag must not leak to another model in its catalog"
+  );
+  const directEntry = { type: "direct", supportsComputerUse: true };
+  assert.equal(supportsComputerUseForModel(directEntry, "any"), true, "a direct entry flag applies to its models");
+  assert.equal(
+    supportsComputerUseForModel({ type: "remote", supportsComputerUse: true, servedModel: "served" }, "other"),
+    undefined,
+    "a remote entry flag applies only to its served model"
+  );
 }
 
 const openaiDefault = resolveModelConnection({ style: "openai", model: "gpt-4.1" });

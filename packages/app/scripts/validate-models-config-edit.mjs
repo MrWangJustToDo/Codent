@@ -63,10 +63,11 @@ try {
   const first = await applyModelsConfigEdit(
     draft({
       type: "direct",
-      style: "anthropic",
+      style: "responses",
       baseURL: "https://new.example",
       apiKey: "sk-new",
       models: ["claude-x"],
+      supportsComputerUse: true,
     }),
     { entryIndex: 0 }
   );
@@ -77,7 +78,9 @@ try {
   assert.equal(w1.models.length, 2, "sibling entry preserved");
   assert.equal(w1.models[1].baseURL, "https://sibling.example/v1", "sibling untouched");
   assert.equal(w1.models[0].baseURL, "https://new.example", "edited entry rewritten");
-  assert.equal(w1.models[0].style, "anthropic", "style follows the draft");
+  assert.equal(w1.models[0].style, "responses", "style follows the draft");
+  assert.equal(w1.models[0].supportsComputerUse, true, "entry-level computer-use capability is saved");
+  assert.equal(first.loaded.entries[0].supportsComputerUse, true, "loaded entry carries computer-use capability");
   assert.equal(w1.global.maxIterations, 25, "a hand-written global key is preserved by the raw write");
   assert.equal(w1.global.toolConfig.braveApiKey, "sk-brave-keep-me", "nested global preserved");
   assert.deepEqual(w1.active, { entryIndex: 0, model: "claude-x" }, "active follows the draft's models");
@@ -123,6 +126,7 @@ try {
         models: ["gpt-4o"],
         headers: { "X-Custom": "keep-me" },
         label: "my-own-field",
+        supportsComputerUse: true,
       },
       {
         type: "direct",
@@ -152,6 +156,7 @@ try {
   assert.deepEqual(raw.models[1].headers, { "X-Sib": "keep" }, "untouched entry's unknown key survived");
   assert.equal(raw.models[0].baseURL, "https://newer.example", "the wizard's field was applied");
   assert.equal(raw.models[0].style, "anthropic");
+  assert.equal(raw.models[0].supportsComputerUse, undefined, "an omitted capability clears the old field");
 
   // And the same document must still validate + load through the normal pipeline
   // (unknown keys are inert, not corrupting).

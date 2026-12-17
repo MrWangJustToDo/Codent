@@ -4,6 +4,7 @@ import type { AgentRetryState } from "@codent/core";
 export const RETRY_STRATEGY_LABEL: Record<AgentRetryState["strategy"], string> = {
   transient: "provider busy",
   capability: "content stripped",
+  tool_fallback: "using function tools",
   reactive_compact: "context compacted",
   max_tokens: "output limit",
 };

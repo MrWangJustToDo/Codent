@@ -267,6 +267,7 @@ export {
   resolveModelsConfigFromProvider,
   saveModelsConfig,
   selectableModelIds,
+  supportsComputerUseForModel,
   writeModelsConfigFile,
 } from "./models/config/models-config.js";
 export { selectModel } from "./models/config/model-selection.js";

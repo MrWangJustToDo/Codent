@@ -44,9 +44,10 @@ import type {
 //   file without replacing entries or changing the active selection.
 //
 // TODO(models-config): this wizard is the file's only UI, and it can only reach `models[i]`
-// (`style` / `baseURL` / `apiKey` / `models`). It has NO field for `global.toolConfig` (websearch
-// keys/provider), so that block is hand-edit-only; `firstRun` also writes a document with neither
-// `global` nor `active` (`parseDraft` below), so a fresh install has no place for it to live.
+// (`style` / `baseURL` / `apiKey` / `models` / Responses `supportsComputerUse`). It has NO field
+// for `global.toolConfig` (websearch keys/provider), so that block is hand-edit-only; `firstRun`
+// also writes a document with neither `global` nor `active` (`parseDraft` below), so a fresh
+// install has no place for it to live.
 //
 // It also only ever emits a `direct` entry, so the schema's other member — `remote-provider`
 // (`RemoteProviderConfigEntry`: a server URL that holds the keys) — has no UI at all and must be
@@ -64,10 +65,17 @@ type StyleChoice = ModelStyle;
  */
 export const STYLE_OPTIONS: readonly StyleChoice[] = MODEL_STYLES;
 
-type Step = "select" | "name" | "style" | "baseURL" | "apiKey" | "models" | "confirm";
+type Step = "select" | "name" | "style" | "baseURL" | "apiKey" | "models" | "computerUse" | "confirm";
 
 /** Ordered steps — drives the `Step N/M` progress indicator. */
-const STEP_ORDER: readonly Step[] = ["select", "name", "style", "baseURL", "apiKey", "models", "confirm"];
+const BASE_STEP_ORDER: readonly Step[] = ["select", "name", "style", "baseURL", "apiKey", "models", "confirm"];
+
+/** Responses entries additionally ask how the native hosted computer tool should be exposed. */
+function stepOrderForStyle(style: StyleChoice): readonly Step[] {
+  return style === "responses"
+    ? ["select", "name", "style", "baseURL", "apiKey", "models", "computerUse", "confirm"]
+    : BASE_STEP_ORDER;
+}
 
 export interface ConfigEditorProps {
   onDone: (config: ModelsConfig, mode: ModelsConfigEditMode, entryIndex?: number) => void;
@@ -104,6 +112,8 @@ interface Draft {
   baseURL: string;
   apiKey: string;
   modelsCsv: string;
+  /** Responses only: explicit native computer-tool opt-in/out; undefined = automatic. */
+  supportsComputerUse?: boolean;
 }
 
 const DEFAULT_DRAFT: Draft = {
@@ -113,6 +123,26 @@ const DEFAULT_DRAFT: Draft = {
   apiKey: "",
   modelsCsv: "",
 };
+
+type ComputerUseChoice = "auto" | "enabled" | "disabled";
+
+const COMPUTER_USE_OPTIONS: ReadonlyArray<{ label: string; value: ComputerUseChoice }> = [
+  { label: "Auto — native only for known official OpenAI/Azure GA computer-use models", value: "auto" },
+  { label: "Enabled — always send the native computer tool", value: "enabled" },
+  { label: "Disabled — always use the portable function tool", value: "disabled" },
+];
+
+function computerUseChoice(value: boolean | undefined): ComputerUseChoice {
+  return value === true ? "enabled" : value === false ? "disabled" : "auto";
+}
+
+function computerUseOptionIndex(value: boolean | undefined): number {
+  return COMPUTER_USE_OPTIONS.findIndex((option) => option.value === computerUseChoice(value));
+}
+
+function computerUseLabel(value: boolean | undefined): string {
+  return value === true ? "enabled" : value === false ? "disabled" : "auto";
+}
 
 /**
  * Seed the draft from the entry being edited. Only a `direct` entry has
@@ -128,6 +158,7 @@ function draftFromEntry(entry: ConfigPickerEntry | undefined): Draft {
     baseURL: entry.baseURL,
     apiKey: entry.apiKey ?? "",
     modelsCsv: (entry.models ?? []).join(", "),
+    ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
   };
 }
 
@@ -167,6 +198,10 @@ function parseDraft(draft: Draft, parse: ConfigEditorProps["parseModelsConfig"])
             baseURL: draft.baseURL.trim(),
             ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
             models,
+            // Preserve a hand-written flag on a non-responses entry while editing it; switching AWAY
+            // from responses clears the draft field in the style picker, so WIZARD_ENTRY_KEYS then
+            // removes it from the file on save.
+            ...(draft.supportsComputerUse !== undefined ? { supportsComputerUse: draft.supportsComputerUse } : {}),
           },
         ],
       })
@@ -251,9 +286,28 @@ export const ConfigEditor = ({
         draft.baseURL.trim() === "" || draft.baseURL === DEFAULT_BASE_URLS[draft.style]
           ? DEFAULT_BASE_URLS[nextStyle]
           : draft.baseURL;
-      setDraft((d) => ({ ...d, style: nextStyle, baseURL: nextBaseURL }));
+      setDraft((d) => ({
+        ...d,
+        style: nextStyle,
+        baseURL: nextBaseURL,
+        ...(d.style === "responses" && nextStyle !== "responses" ? { supportsComputerUse: undefined } : {}),
+      }));
       setStep("baseURL");
       setText(nextBaseURL);
+      setError("");
+    },
+  });
+  const computerUsePicker = useSelectPicker({
+    options: COMPUTER_USE_OPTIONS,
+    initialIndex: computerUseOptionIndex(draft.supportsComputerUse),
+    onCancel,
+    onSelect: (_option, index) => {
+      const value = COMPUTER_USE_OPTIONS[index]?.value ?? "auto";
+      setDraft((d) => ({
+        ...d,
+        supportsComputerUse: value === "auto" ? undefined : value === "enabled",
+      }));
+      setStep("confirm");
       setError("");
     },
   });
@@ -279,13 +333,19 @@ export const ConfigEditor = ({
       setStep("models");
       setError("");
     } else if (step === "models") {
-      setDraft((d) => ({ ...d, modelsCsv: text }));
-      const config = parseDraft({ ...draft, modelsCsv: text }, parseModelsConfig);
+      const nextDraft = { ...draft, modelsCsv: text };
+      setDraft(nextDraft);
+      const config = parseDraft(nextDraft, parseModelsConfig);
       if (!config) {
         setError("Provide at least one model id (one per line).");
         return;
       }
-      setStep("confirm");
+      if (nextDraft.style === "responses") {
+        computerUsePicker.reset(computerUseOptionIndex(nextDraft.supportsComputerUse));
+        setStep("computerUse");
+      } else {
+        setStep("confirm");
+      }
       setError("");
     }
   }
@@ -305,6 +365,10 @@ export const ConfigEditor = ({
       }
       if (step === "style") {
         stylePicker.handleInput(input, key);
+        return;
+      }
+      if (step === "computerUse") {
+        computerUsePicker.handleInput(input, key);
         return;
       }
 
@@ -335,14 +399,15 @@ export const ConfigEditor = ({
         return;
       }
     },
-    { when: step === "select" || step === "style" || step === "confirm" }
+    { when: step === "select" || step === "style" || step === "computerUse" || step === "confirm" }
   );
 
   // ============================================================================
   // Step chrome (title, progress, hint)
   // ============================================================================
 
-  const visibleSteps = mode === "edit" ? STEP_ORDER : STEP_ORDER.filter((item) => item !== "select");
+  const orderedSteps = stepOrderForStyle(draft.style);
+  const visibleSteps = mode === "edit" ? orderedSteps : orderedSteps.filter((item) => item !== "select");
   const stepNo = visibleSteps.indexOf(step) + 1;
 
   const pageTitle = appending
@@ -374,12 +439,14 @@ export const ConfigEditor = ({
                 : "API key (empty to skip)"
               : step === "models"
                 ? "Model ids"
-                : editing
-                  ? "Ready to save"
-                  : "Ready to write config";
+                : step === "computerUse"
+                  ? "Native computer tool"
+                  : editing
+                    ? "Ready to save"
+                    : "Ready to write config";
 
   const stepHint =
-    step === "select" || step === "style"
+    step === "select" || step === "style" || step === "computerUse"
       ? compactChrome
         ? `(${KeyLabel.upDown} ${KeyLabel.enter} ${KeyLabel.esc})`
         : listNavHint("accept", "cancel")
@@ -414,7 +481,7 @@ export const ConfigEditor = ({
             </Text>
           </Box>
           <Text color={COLORS.muted} dimColor>
-            Step {stepNo}/{STEP_ORDER.length}
+            Step {stepNo}/{visibleSteps.length}
           </Text>
         </Box>
 
@@ -498,6 +565,12 @@ export const ConfigEditor = ({
           </Box>
         )}
 
+        {step === "computerUse" && (
+          <Box flexDirection="column" marginTop={1}>
+            <SelectListView options={COMPUTER_USE_OPTIONS} selectedIndex={computerUsePicker.selectedIndex} />
+          </Box>
+        )}
+
         {step === "confirm" && (
           <>
             <Box flexDirection="column" marginTop={1}>
@@ -506,6 +579,9 @@ export const ConfigEditor = ({
               <SummaryRow label="baseURL" value={draft.baseURL.trim() || "(none)"} />
               <SummaryRow label="apiKey" value={draft.apiKey.trim() ? "••••" : "(none)"} />
               <SummaryRow label="models" value={modelList} />
+              {draft.style === "responses" && (
+                <SummaryRow label="computer" value={computerUseLabel(draft.supportsComputerUse)} />
+              )}
               {appending && (
                 <Text color={COLORS.muted}>Append a new entry; existing entries and active selection are kept.</Text>
               )}

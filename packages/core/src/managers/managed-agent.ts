@@ -119,6 +119,7 @@ import { type TurnContextSection } from "../agent/turn-context/turn-context-mess
 import { UsageHistoryService } from "../agent/usage/usage-history-service.js";
 import { UsageStore } from "../agent/usage/usage-store.js";
 import { getEnv } from "../env";
+import { supportsNativeResponsesComputerUse } from "../models/adapter/computer-tools.js";
 import { offerableReasoningEfforts } from "../models/types.js";
 import { DEFAULT_AGENT_MAX_ITERATIONS } from "../runtime-types/agent-limits.js";
 import {
@@ -630,7 +631,7 @@ export class ManagedAgent {
   private readonly runnerWiring: RunnerWiring;
 
   /** Package-internal TanStack runner wiring — not part of the host-facing surface. */
-  resolveTextAdapter?: () => Promise<TextAdapterConfig | null>;
+  resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   /** Live command/task/compact streams for the session `summary` / `tool` projection. */
   private readonly streamHub: AgentStreamHub;
   private chatController?: AgentChatController;
@@ -661,6 +662,12 @@ export class ManagedAgent {
    * someone else's cause.
    */
   private pendingWakeCause?: BackgroundWakeCause;
+  /**
+   * Fingerprints (`style|model|baseURL`) for which the endpoint rejected the native Responses
+   * `computer` tool. Kept per model/endpoint so a switch can try again, while returning to a model
+   * that already rejected it stays on the portable function schema.
+   */
+  private nativeComputerUseRejectedFor = new Set<string>();
   /** Set by AgentManager to route events to listeners. */
   dispatchEvent?: (event: AgentEvent) => void;
   /** Scoped unified event bus for this agent (set by the factory). */
@@ -2151,6 +2158,14 @@ export class ManagedAgent {
   }
 
   /**
+   * Effective model metadata for final consumers: the stored metadata with the active catalog
+   * entry's explicit `supportsComputerUse` overlaid (without mutating stored metadata).
+   */
+  getEffectiveModelInfo(): ModelInfo | null {
+    return this.modelFacet.effectiveModelInfo();
+  }
+
+  /**
    * Switch the agent's model at runtime without rebuilding the session.
    *
    * Updates the frozen model config, drops the cached text adapter so the next
@@ -2654,7 +2669,7 @@ export class ManagedAgent {
       emitSideQuery: (type: "side-query:mode" | "side-query:error", payload: Record<string, unknown>) =>
         this.emitEvent(type, payload as never),
       captureEpoch: () => this.captureEpoch(),
-      resolveTextAdapter: async () => (await this.resolveTextAdapter?.()) ?? null,
+      resolveTextAdapter: () => this.resolveTextAdapter?.() ?? null,
       getExtensionConnection: () => ({
         ...(this.config.modelStyle ? { style: this.config.modelStyle } : {}),
         ...(this.config.modelBaseURL ? { baseURL: this.config.modelBaseURL } : {}),
@@ -3027,6 +3042,46 @@ export class ManagedAgent {
   /** Record why a promptless turn is starting (called by whoever enqueues it). */
   setPendingWakeCause(cause: BackgroundWakeCause): void {
     this.pendingWakeCause = cause;
+  }
+
+  /** The effective model style the adapter resolves from this agent's config/metadata. */
+  private effectiveModelStyle(): ModelStyle {
+    return this.config.modelStyle ?? this.modelInfo?.style ?? "openai";
+  }
+
+  private nativeComputerUseKey(style: ModelStyle): string {
+    return `${style}\u0000${this.config.model}\u0000${this.config.modelBaseURL ?? ""}\u0000${String(
+      this.modelFacet.supportsComputerUseForActiveModel(style) ?? "auto"
+    )}`;
+  }
+
+  /**
+   * Whether the current model/endpoint may receive the native Responses `computer` tool.
+   *
+   * Only the Responses path uses a hosted computer tool; Anthropic gates on its own model
+   * capability list and other styles are always portable function tools, so they return false here
+   * rather than being recorded as rejected. For Responses the default is the portable function
+   * schema unless the model metadata explicitly says computer use is supported or the endpoint is
+   * official OpenAI/Azure with a known GA computer-use model.
+   */
+  canUseNativeComputerUse(): boolean {
+    const style = this.effectiveModelStyle();
+    if (style !== "responses") return false;
+    const supportsComputerUse = this.modelFacet.supportsComputerUseForActiveModel(style);
+    const supported = supportsNativeResponsesComputerUse({
+      style,
+      model: this.config.model,
+      baseURL: this.config.modelBaseURL,
+      modelInfo: { supportsComputerUse },
+    });
+    if (!supported) return false;
+    return !this.nativeComputerUseRejectedFor.has(this.nativeComputerUseKey(style));
+  }
+
+  /** Remember that this model/endpoint rejected native computer use; rebuild without it. */
+  markNativeComputerUseUnsupported(): void {
+    const style = this.effectiveModelStyle();
+    this.nativeComputerUseRejectedFor.add(this.nativeComputerUseKey(style));
   }
 
   /** Read and clear the wake cause — `run:wake` is the one consumer, so it reads once. */

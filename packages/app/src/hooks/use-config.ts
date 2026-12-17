@@ -5,6 +5,7 @@ import {
   loadModels,
   mergeModelsConfigToolConfig,
   registerModelProviderForEntry,
+  supportsComputerUseForModel,
   type CoreEnv,
   type LoadedModelEntry,
   type LoadedModelsState,
@@ -104,6 +105,7 @@ export const useConfig = createState(
                 state.config.baseURL = entry.baseURL;
                 state.config.apiKey = entry.apiKey ?? "";
                 state.config.providerMode = entry.type === "remote" ? "remote" : "direct";
+                state.config.supportsComputerUse = supportsComputerUseForModel(entry, state.config.model);
               }
             }
             state.modelsConfig = loaded;
@@ -153,6 +155,7 @@ export const useConfig = createState(
         state.config.baseURL = entry.baseURL;
         state.config.apiKey = entry.apiKey ?? "";
         state.config.providerMode = entry.type === "remote" ? "remote" : "direct";
+        state.config.supportsComputerUse = supportsComputerUseForModel(entry, model);
       },
 
       setConfig: <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {

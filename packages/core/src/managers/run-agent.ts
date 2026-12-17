@@ -60,15 +60,19 @@ export interface RunAgentStreamInput {
 // Text adapter resolution
 // ============================================================================
 
-export async function resolveTextAdapterForManaged(managed: ManagedAgent): Promise<TextAdapterConfig> {
+export function resolveTextAdapterForManaged(managed: ManagedAgent): TextAdapterConfig {
   const cached = managed.getTextAdapter();
   if (cached) return cached;
 
   const { config } = managed;
+  // Resolve the final effective metadata here once (catalog entry capability overlaid on stored
+  // modelInfo), rather than mutating modelInfo on every setModel/metadata refresh.
+  const modelInfo =
+    typeof managed.getEffectiveModelInfo === "function" ? managed.getEffectiveModelInfo() : managed.getModelInfo();
   // `modelStyle` is optional on the create contract because `modelInfo` carries the same fact. Fall
   // back to it rather than failing a session whose connection was resolved but whose style flag was
   // not repeated.
-  const style = config.modelStyle ?? managed.getModelInfo()?.style;
+  const style = config.modelStyle ?? modelInfo?.style;
   if (!style) {
     throw new Error(
       `Agent "${managed.id}" has no modelStyle configured. Set modelStyle (or pass modelInfo with a style) on create.`
@@ -80,7 +84,7 @@ export async function resolveTextAdapterForManaged(managed: ManagedAgent): Promi
     model: config.model,
     baseURL: config.modelBaseURL ?? DEFAULT_BASE_URLS[style],
     apiKey: config.modelApiKey,
-    modelInfo: managed.getModelInfo(),
+    modelInfo,
   });
   managed.setTextAdapter(adapter);
   return adapter;
@@ -344,7 +348,9 @@ export function buildAgentRunner(
   const modelStyle = textAdapter.modelStyle ?? config.modelStyle ?? deps.getModelInfo()?.style;
   // Preserve the strict function schema when the adapter cannot declare a native computer tool.
   // Native input is normalized and validated inside the approved executor.
-  const wireTools = prepareComputerTools(tools, modelStyle, textAdapter.model) as ServerTool[];
+  const wireTools = prepareComputerTools(tools, modelStyle, textAdapter.model, {
+    nativeResponses: managed.canUseNativeComputerUse(),
+  }) as ServerTool[];
 
   return new AgentRunner({
     adapter: textAdapter.adapter,
@@ -377,11 +383,13 @@ function runnerConfigKey(managed: ManagedAgent): string {
     reasoningEffort: managed.config.reasoningEffort,
     // Rebuild when plan mode hides/restores tools
     planPhase: managed.getModeState().toolAvailability().phase,
+    // A rejected native computer tool rebuilds the runner as a portable function tool.
+    nativeComputerUse: managed.canUseNativeComputerUse(),
   });
 }
 
-export async function ensureAgentRunner(_manager: AgentManager, managed: ManagedAgent): Promise<AgentRunner> {
-  const textAdapter = await resolveTextAdapterForManaged(managed);
+export function ensureAgentRunner(_manager: AgentManager, managed: ManagedAgent): AgentRunner {
+  const textAdapter = resolveTextAdapterForManaged(managed);
   const configKey = runnerConfigKey(managed);
 
   const existing = managed.getRunner();
@@ -435,7 +443,7 @@ async function executeManagedAgentRun(
     abortSignal: input.abortSignal,
   });
 
-  const runner = await ensureAgentRunner(manager, managed);
+  const runner = ensureAgentRunner(manager, managed);
 
   // Use the RunCoordinator controller created in prepareForRun so ManagedAgent.abort()
   // cancels the same AbortController identity TanStack chat listens to.
@@ -450,15 +458,19 @@ async function executeManagedAgentRun(
     manager,
     signal: abortController.signal,
     getMessages: () => managed.getUI()?.getMessages() ?? [],
-    run: (runMessages) =>
-      runner.run({
+    // Re-resolve per attempt: a capability fallback (e.g. the native computer tool rejected with
+    // `unsupported_tool_type`) invalidates the cached runner, and the retry must use the rebuilt one.
+    run: (runMessages) => {
+      const currentRunner = ensureAgentRunner(manager, managed);
+      return currentRunner.run({
         agentId,
         messages: runMessages,
         abortController,
         threadId: input.threadId ?? managed.getEventSessionId(),
         runId: input.runId,
         maxOutputTokens: managed.run.getMaxOutputTokensOverride(),
-      }),
+      });
+    },
     runner,
   });
 }

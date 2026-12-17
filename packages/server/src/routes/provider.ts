@@ -44,7 +44,12 @@ function sanitizeConfigForClient(config: ModelsConfig, connection: ModelConnecti
     if (entry.type !== "direct") return entry;
     // Redact upstream secrets by omitting them — clients only need the model list;
     // the proxy injects baseURL/apiKey server-side.
-    return { type: entry.type, style: entry.style, models: entry.models };
+    return {
+      type: entry.type,
+      style: entry.style,
+      models: entry.models,
+      ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
+    };
   });
   // `global.toolConfig` carries server-side websearch keys (braveApiKey/exaApiKey/
   // parallelApiKey/tavilyApiKey). It is a server secret like a direct entry's apiKey,
@@ -426,7 +431,10 @@ async function proxyStream(
  * the selectable model ids — upstream `baseURL`/`apiKey` never leave the server.
  */
 export type SanitizedProviderConfig = Omit<ModelsConfig, "models" | "global"> & {
-  models: Array<{ type: "direct"; style: string; models?: string[] } | { type: "remote-provider"; url: string }>;
+  models: Array<
+    | { type: "direct"; style: string; models?: string[]; supportsComputerUse?: boolean }
+    | { type: "remote-provider"; url: string }
+  >;
 };
 
 export interface ProviderInfoResponse {
@@ -435,6 +443,8 @@ export interface ProviderInfoResponse {
   model: string;
   /** Absolute-path adapter baseURL on this server (no host). */
   basePath: string;
+  /** Explicit native computer-tool capability for the served model, when configured on this server. */
+  supportsComputerUse?: boolean;
   /** Server's own models.json (sanitized) — lets clients resolve the list. */
   config?: SanitizedProviderConfig;
 }
@@ -461,11 +471,17 @@ export const providerRoutes = new Hono()
     const basePath =
       style === "anthropic" ? anthropicProxyBasePath(connection.baseURL) : openaiProxyBasePath(connection.baseURL);
     const serverConfig = await loadServerModelsConfig();
+    const servedEntry = serverConfig?.models.find(
+      (entry): entry is Extract<ModelsConfigEntry, { type: "direct" }> =>
+        entry.type === "direct" && (entry.models ?? []).includes(connection.model)
+    );
+    const supportsComputerUse = servedEntry?.supportsComputerUse ?? connection.supportsComputerUse;
     const body: ProviderInfoResponse = {
       mode: "remote",
       style,
       model: connection.model,
       basePath,
+      ...(supportsComputerUse !== undefined ? { supportsComputerUse } : {}),
       // Strip direct-entry apiKey/baseURL secrets: clients only need the model list.
       ...(serverConfig ? { config: sanitizeConfigForClient(serverConfig, connection) } : {}),
     };

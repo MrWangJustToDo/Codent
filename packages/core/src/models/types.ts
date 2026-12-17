@@ -267,6 +267,15 @@ export interface ModelInfo {
   reasoningEchoField?: ReasoningEchoField;
   /** Whether this is a recommended/default model for its style */
   isDefault?: boolean;
+  /**
+   * Explicit native hosted computer-tool capability, when the host/model metadata knows it.
+   *
+   * `undefined` means unknown: Responses only uses the native `{ type: "computer" }` tool when this
+   * is explicitly true or the endpoint/model is a known official OpenAI GA computer-use target;
+   * every other provider/model gets the portable function schema (so an unsupported model never
+   * sees a first-request `400 unsupported_tool_type`).
+   */
+  supportsComputerUse?: boolean;
   /** Optional API base URL override (merged into connection resolution) */
   baseURL?: string;
 }

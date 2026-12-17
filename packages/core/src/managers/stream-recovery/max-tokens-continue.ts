@@ -77,9 +77,9 @@ export function handleMaxTokensTruncation(options: {
   if (!truncation.maxTokensEscalated && runner) {
     // Run-scoped: the runner is cached across turns (see `runnerConfigKey`), so mutating it
     // made one truncated turn raise the cap forever.
-    const metadataMaxTokens = managed.getModelInfo()?.defaultMaxTokens;
+    const metadataMaxTokens = managed.getModelInfo?.()?.defaultMaxTokens;
     const configuredCap =
-      managed.config.maxTokens ??
+      managed.config?.maxTokens ??
       (typeof metadataMaxTokens === "number" && metadataMaxTokens > 0 ? metadataMaxTokens : undefined);
     const currentCap = managed.run.getMaxOutputTokensOverride() ?? configuredCap;
     // Never LOWER an already-higher cap: a model/connection configured above the escalation

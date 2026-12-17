@@ -71,7 +71,7 @@ export async function generateAndApplySessionTitle(
   const epoch = managed.captureEpoch();
   if (managed.isDestroyed?.() === true) return { ok: false, error: "Agent has been destroyed" };
 
-  const textAdapter = await resolveTextAdapterForManaged(managed);
+  const textAdapter = resolveTextAdapterForManaged(managed);
   if (!textAdapter) {
     return { ok: false, error: "No text adapter available for title generation" };
   }

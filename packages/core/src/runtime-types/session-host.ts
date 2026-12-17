@@ -63,7 +63,7 @@ export interface SessionPersistInput {
   epoch?: Epoch;
   /** The run that requested this write (see `generateSessionTitle`'s side-query rows). */
   runId?: string;
-  resolveTextAdapter?: () => Promise<TextAdapterConfig | null>;
+  resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   emitEvent?: EmitAgentTelemetryFn;
   /**
    * Report a title attempt's outcome (`session:title`).
@@ -167,7 +167,7 @@ export interface SessionHost {
    * Optional for structural hosts; absent ⇒ the cancel marker is written (the previous behaviour).
    */
   getSettledBackgroundTasks?: (sessionId: string) => ReadonlyMap<string, readonly RestoredTaskSettlement[]>;
-  resolveTextAdapter?: () => Promise<TextAdapterConfig | null>;
+  resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   emitEvent: EmitAgentTelemetryFn;
   /** Update the agent's display name (broadcast via the state channel). */
   setDisplayName?: (name: string) => void;

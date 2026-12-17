@@ -19,6 +19,7 @@
 import {
   registerModelProviderForEntry,
   resolveModelInfoFromModelsDev,
+  supportsComputerUseForModel,
   type AgentSession,
   type LoadedModelsState,
 } from "@codent/core";
@@ -59,7 +60,8 @@ export async function applyModelSelection(
     await registerModelProviderForEntry({ ...state, active: { entryIndex, model } });
   }
 
-  const modelInfo = await resolveModelInfoFromModelsDev(model, entry.style);
+  const supportsComputerUse = entry.type === "session" ? undefined : supportsComputerUseForModel(entry, model);
+  const modelInfo = await resolveModelInfoFromModelsDev(model, entry.style, supportsComputerUse);
   const result = await session.dispatch({
     type: "model.set",
     model,

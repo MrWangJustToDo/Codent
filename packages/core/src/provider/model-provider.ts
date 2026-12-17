@@ -38,6 +38,8 @@ export interface ModelProviderConnection {
    * `selectModel`); `model` remains the fallback for a request the list does not offer.
    */
   models?: readonly string[];
+  /** Explicit native hosted computer-tool capability from the provider's model config. */
+  supportsComputerUse?: boolean;
 }
 
 /** LLM connection source — orthogonal to {@link import("../env").CoreEnv}. */
@@ -65,6 +67,7 @@ export function createDirectModelProvider(input: ResolveModelConfigInput = {}): 
         model: connection.model,
         baseURL: connection.baseURL,
         apiKey: connection.apiKey,
+        ...(input.supportsComputerUse !== undefined ? { supportsComputerUse: input.supportsComputerUse } : {}),
       };
     },
   };

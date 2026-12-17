@@ -52,7 +52,7 @@ export interface RunLifecycleHost {
   getMessagesForLLM: (canon?: ModelMessage[]) => ModelMessage[];
   collectExtensionPromptHooks: (prompt: string) => Promise<void>;
   emitEvent: EmitAgentTelemetryFn;
-  resolveTextAdapter?: () => Promise<TextAdapterConfig | null>;
+  resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   usage: UsageTracker;
   getUI?: () => AgentUIChannel | undefined;
   run: RunCoordinator;

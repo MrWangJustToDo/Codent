@@ -6,6 +6,7 @@
 export type AgentRetryStrategy =
   | "transient" // 429 / gateway / network — exponential backoff, same messages
   | "capability" // multimodal parts stripped after provider schema rejection
+  | "tool_fallback" // native hosted tool downgraded to a function tool after rejection
   | "reactive_compact" // emergency context compaction on prompt_too_long
   | "max_tokens"; // output truncation — escalate max_tokens / continuation prompt
 

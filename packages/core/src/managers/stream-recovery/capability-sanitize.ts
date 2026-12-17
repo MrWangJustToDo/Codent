@@ -1,8 +1,11 @@
+import { getPlanModeToolExcludeSet } from "../../agent/plan/plan-tools.js";
 import {
   chatMessagesHaveMultimodal,
   isMultimodalUnsupportedError,
   unsupportedMultimodalPartTypes,
 } from "../../models/adapter/capability-message-utils.js";
+import { hasPortableComputerUseTool, isUnsupportedNativeToolTypeError } from "../../models/adapter/computer-tools.js";
+import { errorMessage } from "../../utils/errors.js";
 import { MULTIMODAL_PART_TYPES, type MultimodalPartType } from "../../utils/multimodal-part-types.js";
 
 import type { ManagedAgent } from "../managed-agent.js";
@@ -49,6 +52,55 @@ export function armCapabilityStrip(managed: ManagedAgent, messages?: Array<UIMes
       { level: "warn" }
     );
   }
+  return true;
+}
+
+/** Whether a portable computer-use tool is actually part of the current wire tool set. */
+function hasWireComputerUseTool(managed: ManagedAgent): boolean {
+  const tools = managed.tools ?? {};
+  const facts = managed.getPolicyFacts?.();
+  if (!facts) return hasPortableComputerUseTool(Object.values(tools));
+  if (facts.profile === "internal") return hasPortableComputerUseTool(Object.values(tools));
+
+  const excluded = new Set(facts.unavailableTools ?? []);
+  if (facts.toolAvailability?.restrictsMutations) {
+    const resolvePresentation =
+      typeof managed.getToolPresentation === "function"
+        ? (name: string) => managed.getToolPresentation!(name)
+        : undefined;
+    for (const name of getPlanModeToolExcludeSet(tools, resolvePresentation)) {
+      excluded.add(name);
+    }
+  }
+  for (const [name, tool] of Object.entries(tools)) {
+    if (excluded.has(name)) continue;
+    if (hasPortableComputerUseTool([tool])) return true;
+  }
+  return false;
+}
+
+/**
+ * One-shot fallback from the native Responses computer tool to the portable function tool.
+ *
+ * Some OpenAI-compatible Responses endpoints (and older OpenAI models) reject any hosted tool
+ * type with `400 unsupported_tool_type`. The native tool is a wire-only transformation, so the
+ * retry simply strips the marker and rebuilds the runner with the function schema.
+ */
+export function tryNativeComputerUseFallbackRetry(managed: ManagedAgent, error: unknown): boolean {
+  // Structural hosts / validation doubles may predate the native-tool capability surface.
+  if (typeof managed.canUseNativeComputerUse !== "function" || !managed.canUseNativeComputerUse()) return false;
+  if (typeof managed.markNativeComputerUseUnsupported !== "function") return false;
+  if (!hasWireComputerUseTool(managed)) return false;
+  if (!isUnsupportedNativeToolTypeError(error)) return false;
+
+  managed.markNativeComputerUseUnsupported();
+  managed.invalidateRunner?.();
+  managed.emitDiagnostic?.(
+    "capability",
+    "Native computer tool rejected by this model/endpoint — retrying with function-tool schema",
+    { level: "warn", error: errorMessage(error) }
+  );
+  managed.setError?.("");
   return true;
 }
 

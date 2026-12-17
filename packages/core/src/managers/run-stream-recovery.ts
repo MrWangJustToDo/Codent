@@ -3,7 +3,11 @@ import { readRetryAfterMs, runErrorFromChunk } from "../agent/stream/stream-erro
 import { discardRegisteredPrefork } from "../agent/subagent/subagent-runs.js";
 import { errorMessage, toError } from "../utils/errors.js";
 
-import { armCapabilityStrip, tryCapabilitySanitizeRetry } from "./stream-recovery/capability-sanitize.js";
+import {
+  armCapabilityStrip,
+  tryCapabilitySanitizeRetry,
+  tryNativeComputerUseFallbackRetry,
+} from "./stream-recovery/capability-sanitize.js";
 import {
   createTruncationState,
   handleMaxTokensTruncation,
@@ -18,7 +22,11 @@ import type { AgentRunner } from "../agent/runner/agent-runner.js";
 import type { AgentRetryStrategy, AgentRetryState } from "../runtime-types/agent-retry.js";
 import type { ModelMessage, StreamChunk, UIMessage } from "@tanstack/ai";
 
-export { armCapabilityStrip, tryCapabilitySanitizeRetry } from "./stream-recovery/capability-sanitize.js";
+export {
+  armCapabilityStrip,
+  tryCapabilitySanitizeRetry,
+  tryNativeComputerUseFallbackRetry,
+} from "./stream-recovery/capability-sanitize.js";
 export { tryReactiveCompactRetry } from "./stream-recovery/reactive-compact-retry.js";
 export {
   extractRetryAfterSeconds,
@@ -79,6 +87,8 @@ interface RecoveryResult {
   strategy: AgentRetryStrategy;
   /** Prefer provider Retry-After when present (seconds). */
   retryAfterSeconds?: number;
+  /** Deterministic wire fallback (no provider backoff needed): retry the next attempt immediately. */
+  immediate?: boolean;
 }
 
 interface AttemptRecoveryOptions {
@@ -96,6 +106,15 @@ async function attemptErrorRecovery(
 ): Promise<RecoveryResult | null> {
   // Never start a new recovery strategy for an already-cancelled run.
   if (options.signal?.aborted) return null;
+
+  // A native computer tool rejected as an unsupported hosted tool type is a deterministic wire
+  // fact, not a transient failure: retry immediately with the portable function schema. It is a
+  // one-shot wire fix (not a recovery attempt), so it must still work after the shared budget was
+  // consumed by transient/continuation attempts.
+  if (tryNativeComputerUseFallbackRetry(options.managed, error)) {
+    return { multimodalStripAttempted, strategy: "tool_fallback", immediate: true };
+  }
+
   if (recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
     // A note, not a second `agent:stream-error`: the stream's own failure emits that row (and does
     // so once). Same text under the same event type produced two identical errors for one fault.
@@ -163,7 +182,7 @@ export interface RecoveryOptions {
   managed: ManagedAgent;
   manager: AgentManager;
   getMessages: () => Array<UIMessage | ModelMessage>;
-  run: (messages: Array<UIMessage | ModelMessage>) => AsyncIterable<StreamChunk>;
+  run: (messages: Array<UIMessage | ModelMessage>) => AsyncIterable<StreamChunk> | Promise<AsyncIterable<StreamChunk>>;
   /** Optional — needed for max_tokens escalation on truncation */
   runner?: AgentRunner;
   /** Run abort signal — cancels the retry/backoff loop so Esc is not delayed. */
@@ -230,6 +249,7 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
     let retryAfterSeconds: number | undefined;
     let lastErrorMessage = "";
     let retryStrategy: AgentRetryStrategy | undefined;
+    let retryImmediate = false;
     /**
      * A `RUN_ERROR` chunk the ladder evaluated and declined. It is carried out of the loop and
      * thrown AFTER the `try` instead of inside it: throwing from the loop lands in this attempt's
@@ -244,16 +264,19 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
       multimodalStripAttempted = result.multimodalStripAttempted;
       retryAfterSeconds = result.retryAfterSeconds;
       retryStrategy = result.strategy;
+      retryImmediate = result.immediate === true;
+      // The native→function tool downgrade is a deterministic wire fix, not provider recovery.
+      countsAsRecoveryAttempt = result.strategy !== "tool_fallback";
     };
 
     // Each attempt owns its terminal hooks until this loop decides to replace it.
     options.managed.run.clearAttemptRecovering();
     // Read the live channel per attempt: reactive compaction / synthetic injections can change the
     // wire while a retry is awaited, and a restart must resume from the latest projection.
-    const stream = options.run(options.getMessages());
-    assertAsyncIterable<StreamChunk>(stream, "AgentRunner.run");
-
     try {
+      const stream = await options.run(options.getMessages());
+      if (cancelled()) return;
+      assertAsyncIterable<StreamChunk>(stream, "AgentRunner.run");
       for await (const chunk of stream) {
         // The continuation prompt belongs to the ATTEMPT that consumed it. Every model call rebuilds
         // the wire from the channel, so leaving it armed re-injected "Output token limit hit…" on
@@ -325,7 +348,10 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
           // every attempt, so setting it here costs nothing when the recovery gives up.
           options.managed.run.markAttemptRecovering();
           applyRecovery(result);
-        } else throw error;
+        } else {
+          options.managed.setRetry?.(null);
+          throw error;
+        }
       }
     }
 
@@ -364,14 +390,16 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
       prepareRestartStyleRetry(options, ownsTranscript);
     }
 
-    const delay = retryDelayMs(recoveryAttempts, retryAfterSeconds);
+    const delay = retryImmediate ? 0 : retryDelayMs(recoveryAttempts, retryAfterSeconds);
 
     // Truncation labels itself from its own state, so the escalation and each continuation report
     // their own `n/max` instead of reusing the error-retry label (they do consume that shared budget,
     // but they are not the same sequence the user is watching).
     const progress = truncationDetected
       ? readTruncationProgress(truncation)
-      : { attempt: recoveryAttempts + 1, maxAttempts: MAX_RECOVERY_ATTEMPTS };
+      : retryStrategy === "tool_fallback"
+        ? { attempt: 1, maxAttempts: 1 }
+        : { attempt: recoveryAttempts + 1, maxAttempts: MAX_RECOVERY_ATTEMPTS };
 
     // Surface retry progress to the UI + telemetry (attempt is 1-based).
     recordRetry(options.managed, {

@@ -6,8 +6,13 @@
  * cluster, and the rules can be exercised without constructing an agent.
  */
 
+import { withSupportsComputerUse } from "../models/config/model-connection.js";
 import { selectModel } from "../models/config/model-selection.js";
-import { resolveModelInfoFromModelsDev, selectableModelIds } from "../models/config/models-config.js";
+import {
+  resolveModelInfoFromModelsDev,
+  selectableModelIds,
+  supportsComputerUseForModel,
+} from "../models/config/models-config.js";
 import { errorMessage } from "../utils/errors.js";
 
 import { AgentConfigSchema } from "./agent-config.js";
@@ -151,6 +156,57 @@ export class ModelFacet {
     // restore path) "correct" the session record back to a style the adopted connection does not use,
     // so every later resume re-applied the adoption and rewrote the same wrong value.
     return { changed: true, model: selection.model, ...(finalStyle ? { modelStyle: finalStyle } : {}) };
+  }
+
+  /**
+   * Explicit native computer-tool capability the runtime's model catalog attaches to `model`.
+   *
+   * Direct entries apply their flag to the ids they advertise; a remote entry only to the server's
+   * served model. A model the catalog does not advertise keeps auto inference (`undefined`).
+   */
+  resolveEntrySupportsComputerUse(model: string, style?: ModelStyle, baseURL?: string): boolean | undefined {
+    const entries = this.host.runtime?.models?.entries ?? [];
+    const advertisers = entries.filter((entry) => entry.models.includes(model));
+    if (advertisers.length === 0) return undefined;
+    const exact = advertisers.find((entry) => entry.baseURL === baseURL && entry.style === style);
+    const matched = exact ?? advertisers.find((entry) => entry.style === style) ?? advertisers[0]!;
+    return supportsComputerUseForModel(matched, model);
+  }
+
+  /**
+   * Explicit native computer-tool capability for the active model, resolved at its final use point.
+   *
+   * Catalog declaration wins over host metadata (`ModelInfo`) so model switches and metadata
+   * refreshes do not need to copy the entry flag into stored modelInfo. Structural hosts without a
+   * catalog keep the explicit `ModelInfo` value.
+   */
+  supportsComputerUseForActiveModel(style?: ModelStyle): boolean | undefined {
+    const info = this.currentModelInfo();
+    const effectiveStyle = style ?? this.host.config.modelStyle ?? info?.style;
+    return (
+      this.resolveEntrySupportsComputerUse(this.host.config.model, effectiveStyle, this.host.config.modelBaseURL) ??
+      info?.supportsComputerUse
+    );
+  }
+
+  /**
+   * Model metadata with the active catalog entry's explicit computer-tool capability overlaid.
+   *
+   * Stored `modelInfo` remains pure host/models.dev metadata; final consumers (adapter resolution
+   * and the native computer-tool decision) read this view instead of mutating `setModelInfo` on
+   * every switch/refresh.
+   */
+  effectiveModelInfo(): ModelInfo | null {
+    const info = this.currentModelInfo();
+    const supportsComputerUse = this.supportsComputerUseForActiveModel(this.host.config.modelStyle ?? info?.style);
+    if (supportsComputerUse === undefined || info?.supportsComputerUse === supportsComputerUse) return info;
+    return (
+      withSupportsComputerUse(info ?? undefined, {
+        model: this.host.config.model,
+        style: this.host.config.modelStyle ?? info?.style,
+        supportsComputerUse,
+      }) ?? null
+    );
   }
 
   /**

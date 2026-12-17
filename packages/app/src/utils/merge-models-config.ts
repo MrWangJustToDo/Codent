@@ -56,7 +56,16 @@ export interface MergeModelsConfigOptions {
  * `remote-provider` to `direct`) really goes away instead of being kept by the
  * spread.
  */
-const WIZARD_ENTRY_KEYS = ["name", "type", "style", "baseURL", "apiKey", "models", "url"] as const;
+const WIZARD_ENTRY_KEYS = [
+  "name",
+  "type",
+  "style",
+  "baseURL",
+  "apiKey",
+  "models",
+  "url",
+  "supportsComputerUse",
+] as const;
 
 /** Overlay the draft's connection onto an entry, keeping the entry's own keys. */
 function mergeEntry(existingEntry: unknown, draftEntry: ModelsConfigEntry): unknown {

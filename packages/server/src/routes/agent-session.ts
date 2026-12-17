@@ -232,16 +232,23 @@ function isModelStyle(value: unknown): value is ModelStyle {
 async function resolveServerModelConnection(model: string, style?: ModelStyle) {
   const { resolveModelConfig, resolveModelConnection } = await loadCore();
   const config = await loadServerModelsConfig();
+  const envConnection = readServerModelEnv();
   const entry = (config?.models ?? []).find(
     (e): e is Extract<ModelsConfigEntry, { type: "direct" }> => e.type === "direct" && !!e.models?.includes(model)
   );
   if (entry) {
-    return await resolveModelConfig({ model, style: entry.style, baseURL: entry.baseURL, apiKey: entry.apiKey });
+    const supportsComputerUse = entry.supportsComputerUse ?? envConnection.supportsComputerUse;
+    return await resolveModelConfig({
+      model,
+      style: entry.style,
+      baseURL: entry.baseURL,
+      apiKey: entry.apiKey,
+      ...(supportsComputerUse !== undefined ? { supportsComputerUse } : {}),
+    });
   }
   // The model is not in any models.json entry. Falling back to the server's `.env` connection is the
   // documented default, but it must not become a way to run an ARBITRARY id on the server's key:
   // the proxy plane refuses ids outside the allowlist, and this plane runs the same credential.
-  const envConnection = readServerModelEnv();
   const allowed = collectAllowedModels(config, envConnection);
   // Only enforce the allowlist when there is something to protect: a configured credential, a
   // configured endpoint/model, or a models.json entry. With NO server-side connection at all there is
@@ -262,6 +269,21 @@ async function resolveServerModelConnection(model: string, style?: ModelStyle) {
     (config?.models?.length ?? 0) > 0;
   if (hasServerCredential && !allowed.has(model)) return { error: modelNotAllowedMessage(model, allowed) };
   return await resolveModelConfig({ ...envConnection, model, ...(style ? { style } : {}) });
+}
+
+/**
+ * Client-supplied modelInfo wins for display metadata (models.dev labels), but the server's
+ * resolved connection owns an explicit `supportsComputerUse` from its models.json entry/env — the
+ * client's models.dev lookup never carries that field and must not erase the server's flag.
+ */
+function preferServerComputerUse(
+  clientInfo: ModelInfo | null | undefined,
+  serverInfo: ModelInfo | undefined
+): ModelInfo | undefined {
+  const base = clientInfo ?? serverInfo;
+  if (!base) return undefined;
+  if (serverInfo?.supportsComputerUse === undefined) return base;
+  return { ...base, supportsComputerUse: serverInfo.supportsComputerUse };
 }
 
 async function resolveServerModelSetCommand(
@@ -285,7 +307,7 @@ async function resolveServerModelSetCommand(
       modelStyle: connection.style,
       modelBaseURL: connection.baseURL,
       ...(connection.apiKey ? { modelApiKey: connection.apiKey } : {}),
-      modelInfo: command.modelInfo ?? modelInfo ?? null,
+      modelInfo: preferServerComputerUse(command.modelInfo, modelInfo) ?? null,
     },
   };
 }
@@ -515,7 +537,7 @@ export const agentSessionRoutes = new Hono()
       modelStyle: connection.style,
       modelBaseURL: connection.baseURL,
       modelApiKey: connection.apiKey,
-      modelInfo: (body.modelInfo as ModelInfo | undefined) ?? modelInfo,
+      modelInfo: preferServerComputerUse(body.modelInfo as ModelInfo | undefined, modelInfo),
       continueSession: body.continueSession,
       resumeSessionId: body.resumeSessionId,
       ...(toolConfig ? { toolConfig } : {}),

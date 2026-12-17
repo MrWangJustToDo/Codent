@@ -29,6 +29,7 @@ import {
   encodeModelChoice,
   offerableReasoningEfforts,
   resolveModelInfoFromModelsDev,
+  supportsComputerUseForModel,
   supportedReasoningEfforts,
 } from "@codent/core";
 
@@ -37,6 +38,7 @@ import type {
   AgentSessionSnapshot,
   AgentMode,
   AgentSession,
+  LoadedModelEntry,
   ModelCatalogRead,
   ModelStyle,
   ReasoningEffort,
@@ -64,10 +66,13 @@ export const MODE_META: Record<AgentMode, { name: string; description: string }>
  */
 export interface AcpModelCatalogEntry {
   index: number;
+  type: LoadedModelEntry["type"];
   style: ModelStyle;
   baseURL: string;
   apiKey?: string;
   models: string[];
+  supportsComputerUse?: boolean;
+  servedModel?: string;
 }
 
 function modeConfigOption(current: AgentMode): SessionConfigOption {
@@ -127,10 +132,13 @@ function thoughtLevelConfigOption(snapshot: AgentSessionSnapshot): SessionConfig
 function entriesOf(read: ModelCatalogRead | undefined): AcpModelCatalogEntry[] | undefined {
   return read?.entries.map((entry, index) => ({
     index,
+    type: entry.type,
     style: entry.style,
     baseURL: entry.baseURL,
     ...(entry.apiKey ? { apiKey: entry.apiKey } : {}),
     models: entry.models,
+    ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
+    ...(entry.servedModel ? { servedModel: entry.servedModel } : {}),
   }));
 }
 
@@ -367,7 +375,7 @@ export async function applyModel(
   let modelInfo: Awaited<ReturnType<typeof resolveModelInfoFromModelsDev>>;
   if (entry) {
     try {
-      modelInfo = await resolveModelInfoFromModelsDev(model, entry.style);
+      modelInfo = await resolveModelInfoFromModelsDev(model, entry.style, supportsComputerUseForModel(entry, model));
     } catch {
       modelInfo = undefined;
     }

@@ -26,7 +26,9 @@ import { resolveComputerUseTool as resolveOpenAIComputerUse } from "@tanstack/op
 import assert from "node:assert/strict";
 
 import {
+  isUnsupportedNativeToolTypeError,
   prepareComputerTools,
+  supportsNativeResponsesComputerUse,
   ResponsesTextAdapter,
   COMPUTER_ACTIONS,
   COMPUTER_ACTION_TOOL,
@@ -395,6 +397,79 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   assert.equal(fallbackTools[0].inputSchema, write.inputSchema);
   assert.equal(fallbackTools[0].metadata.__kind, undefined);
   assert.equal(prepareComputerTools([write], "chat-completions", "gpt-5")[0].inputSchema, write.inputSchema);
+  assert.equal(
+    prepareComputerTools([write], "responses", "gpt-5.4")[0].metadata.__kind,
+    undefined,
+    "Responses defaults to the portable function tool unless capability says native"
+  );
+  assert.equal(
+    supportsNativeResponsesComputerUse({
+      style: "responses",
+      model: "gpt-5.4",
+      baseURL: "https://api.openai.com/v1",
+    }),
+    true,
+    "official OpenAI Responses + GA gpt-5.4 enables native computer use"
+  );
+  assert.equal(
+    isUnsupportedNativeToolTypeError(new Error("400 unsupported_tool_type for computer")),
+    true,
+    "provider code/message identifies an unsupported hosted tool type"
+  );
+  assert.equal(
+    isUnsupportedNativeToolTypeError({ error: { message: "Tool type 'computer' is not supported" } }),
+    true,
+    "prose naming the computer tool type as unsupported triggers fallback"
+  );
+  assert.equal(
+    isUnsupportedNativeToolTypeError(new Error("Invalid arguments for computer tool")),
+    false,
+    "argument validation errors must not be mistaken for an unsupported tool type"
+  );
+  assert.equal(
+    isUnsupportedNativeToolTypeError({ error: { message: "invalid tool call for computer" } }),
+    false,
+    "invalid tool-call errors must not be mistaken for an unsupported tool type"
+  );
+  for (const [label, input, expected] of [
+    [
+      "official OpenAI older model",
+      { style: "responses", model: "gpt-5.3", baseURL: "https://api.openai.com/v1" },
+      false,
+    ],
+    [
+      "official OpenAI nano model",
+      { style: "responses", model: "gpt-5.4-nano", baseURL: "https://api.openai.com/v1" },
+      false,
+    ],
+    [
+      "custom proxy with a GA model name",
+      { style: "responses", model: "gpt-5.4", baseURL: "https://proxy.example.com/v1" },
+      false,
+    ],
+    [
+      "explicit opt-in on a custom proxy",
+      {
+        style: "responses",
+        model: "gpt-5.4",
+        baseURL: "https://proxy.example.com/v1",
+        modelInfo: { supportsComputerUse: true },
+      },
+      true,
+    ],
+    [
+      "explicit opt-out on official OpenAI",
+      {
+        style: "responses",
+        model: "gpt-5.4",
+        baseURL: "https://api.openai.com/v1",
+        modelInfo: { supportsComputerUse: false },
+      },
+      false,
+    ],
+  ]) {
+    assert.equal(supportsNativeResponsesComputerUse(input), expected, `native computer gating: ${label}`);
+  }
   const aliasAdapter = createAnthropicChat("custom-claude-alias", "test-key", {
     fetch: fetchFor([
       {
@@ -432,7 +507,9 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
       threadId: "native-computer-test",
       adapter,
       messages: [{ role: "user", content: "Click" }],
-      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model),
+      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model, {
+        nativeResponses: true,
+      }),
     }))
       chunks.push(chunk);
     const request = requests.at(-1);
@@ -463,7 +540,9 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
       threadId: "native-computer-test",
       adapter: stoppedAdapter,
       messages: snapshot.messages,
-      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model),
+      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model, {
+        nativeResponses: true,
+      }),
       middleware: [
         {
           name: "approved-native-call",
@@ -490,7 +569,9 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
       threadId: "native-computer-replay",
       adapter,
       messages: [...snapshot.messages, { role: "tool", toolCallId: call.id, content }],
-      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model),
+      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model, {
+        nativeResponses: true,
+      }),
     }))
       void chunk;
     const replay = requests.at(-1);
@@ -520,7 +601,7 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
           threadId: "native-history",
           adapter,
           messages,
-          tools: prepareComputerTools([write], "responses", adapter.model),
+          tools: prepareComputerTools([write], "responses", adapter.model, { nativeResponses: true }),
         }))
           void chunk;
         assert.equal(requests.length, before + 1, "history must reach the actual SDK transport");

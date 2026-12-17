@@ -35,6 +35,7 @@ import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
 import { MODEL_STYLES } from "../types.js";
 
+import { withSupportsComputerUse } from "./model-connection.js";
 import { selectModel } from "./model-selection.js";
 
 import type { CoreEnv, ResolvedCoreEnv } from "../../env";
@@ -74,6 +75,8 @@ const directEntrySchema = z.object({
   baseURL: z.string().min(1),
   apiKey: z.string().optional(),
   models: z.array(z.string().min(1)).optional(),
+  /** Explicit native hosted computer-tool capability for this entry's models (Responses style). */
+  supportsComputerUse: z.boolean().optional(),
 });
 
 const remoteProviderEntrySchema = z.object({
@@ -132,6 +135,12 @@ export interface DirectModelsConfigEntry {
   baseURL: string;
   apiKey?: string;
   models?: string[];
+  /**
+   * Explicit native hosted computer-tool capability for Responses models in this entry. Omitted
+   * means auto: only official OpenAI/Azure GA computer-use models use the native tool, everything
+   * else stays on the portable function schema.
+   */
+  supportsComputerUse?: boolean;
 }
 
 export interface RemoteProviderConfigEntry {
@@ -193,6 +202,8 @@ export interface LoadedModelEntry {
   apiKey?: string;
   /** Selectable model ids (direct: `entry.models`; remote: server's list). */
   models: string[];
+  /** Explicit native computer-tool capability carried from the direct config entry. */
+  supportsComputerUse?: boolean;
   /**
    * Remote entries only: the model the provider server serves (its `/api/provider/info`
    * `model`). It is the FALLBACK for a selection the entry does not offer — the client picks
@@ -438,6 +449,7 @@ export async function loadModelEntries(
         baseURL: entry.baseURL,
         apiKey: entry.apiKey,
         models: entry.models ?? [],
+        ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
       });
       continue;
     }
@@ -454,6 +466,7 @@ export async function loadModelEntries(
       apiKey: REMOTE_PROVIDER_API_KEY,
       models: remoteModels,
       ...(info.model ? { servedModel: info.model } : {}),
+      ...(info.supportsComputerUse !== undefined ? { supportsComputerUse: info.supportsComputerUse } : {}),
     });
   }
   return entries;
@@ -556,16 +569,40 @@ export async function registerModelProviderForEntry(state: LoadedModelsState): P
       style: entry.style,
       baseURL: entry.baseURL,
       apiKey: entry.apiKey,
+      ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
     })
   );
   return entry.style;
 }
 
-/** Resolve modelInfo for a model id (via models.dev) — used by `/models` switching. */
+/**
+ * The explicit native computer-tool capability a catalog entry contributes to `model`.
+ *
+ * Direct entries own their `models` list, so their flag applies to every id they advertise. A
+ * remote-provider entry's flag belongs to the server's SERVED model only — selecting another id
+ * from the same proxy catalog must not inherit it.
+ */
+export function supportsComputerUseForModel(
+  entry: Pick<LoadedModelEntry, "type" | "supportsComputerUse" | "servedModel">,
+  model?: string
+): boolean | undefined {
+  if (entry.supportsComputerUse === undefined) return undefined;
+  if (entry.type === "remote" && entry.servedModel && model && entry.servedModel !== model) return undefined;
+  return entry.supportsComputerUse;
+}
+
+/**
+ * Resolve modelInfo for a model id (via models.dev) — used by `/models` switching.
+ *
+ * `supportsComputerUse` overlays a models.json entry's explicit capability; when metadata lookup
+ * has no entry (or fails) the minimal ModelInfo still carries the explicit flag to the runtime.
+ */
 export async function resolveModelInfoFromModelsDev(
   modelId: string,
-  style?: ModelStyle
+  style?: ModelStyle,
+  supportsComputerUse?: boolean
 ): Promise<ModelInfo | undefined> {
   const { lookupModelFromModelsDev } = await import("../../provider/models-dev/lookup.js");
-  return lookupModelFromModelsDev(modelId, style);
+  const info = await lookupModelFromModelsDev(modelId, style);
+  return withSupportsComputerUse(info, { model: modelId, style, supportsComputerUse });
 }

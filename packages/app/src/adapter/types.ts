@@ -78,6 +78,11 @@ export interface AppConfig {
   /** Optional model metadata override (hosts may parse MODEL_* env vars) */
   modelInfo?: ModelInfo;
   /**
+   * Explicit native hosted computer-tool capability from the active `models.json` entry.
+   * `undefined` leaves the auto inference / host `modelInfo` value in charge.
+   */
+  supportsComputerUse?: boolean;
+  /**
    * Set by the CLI bootstrap when any explicit model flag (`--model` / `--style` /
    * `--base-url` / `--api-key`) was passed. It makes the session **isolated from the
    * on-disk `.agents/config/models.json`**: the flags are authoritative, `initConfig`

@@ -856,6 +856,75 @@ assert.ok(abortElapsed < 1000, `abort returns promptly, took ${abortElapsed}ms`)
   assert.equal(mixedRetries[1].attempt, 1, "the transient budget starts fresh, not depleted by truncation");
 }
 
+// --- native-tool fallback is a deterministic wire fix, not a recovery budget item ---
+//
+// Even after the shared retry budget was exhausted by transient failures, an
+// `unsupported_tool_type` rejection must still flip the wire to the function tool (otherwise the
+// deterministic fix is lost and the run dies on a wire format this build already knows how to fix).
+{
+  const fallbackRetries = [];
+  let fallbackAttempts = 0;
+  let nativeAllowed = true;
+  let markedUnsupported = 0;
+  const fallbackRun = makeRunCoordinatorStub();
+  const fallbackManaged = {
+    run: fallbackRun,
+    usage: null,
+    tools: { computer_action: { metadata: { __kind: "computer_use" } } },
+    getUI: () => undefined,
+    getPolicyFacts: () => ({
+      profile: "root",
+      unavailableTools: new Set(),
+      toolAvailability: { restrictsMutations: false },
+    }),
+    canUseNativeComputerUse: () => nativeAllowed,
+    markNativeComputerUseUnsupported() {
+      markedUnsupported += 1;
+      nativeAllowed = false;
+    },
+    invalidateRunner() {},
+    emitDiagnostic() {},
+    setError() {},
+    setRetry(state) {
+      if (state) fallbackRetries.push(state);
+    },
+    emitEvent() {},
+    statusController: { onRecoveryRetry() {} },
+  };
+
+  async function* exhaustThenFallback() {
+    fallbackAttempts += 1;
+    if (fallbackAttempts <= 3) throw new RateLimitError();
+    if (fallbackAttempts === 4) {
+      yield { type: "RUN_ERROR", message: "unsupported_tool_type: computer", code: "unsupported_tool_type" };
+      return;
+    }
+    yield { type: "TEXT_MESSAGE_CONTENT", delta: "ok" };
+    yield { type: "RUN_FINISHED", finishReason: "stop" };
+  }
+
+  const fallbackOut = [];
+  for await (const chunk of runStreamWithRecovery({
+    managed: fallbackManaged,
+    manager: {},
+    getMessages: () => msgs,
+    run: () => exhaustThenFallback(),
+  })) {
+    fallbackOut.push(chunk.type);
+  }
+
+  assert.equal(fallbackAttempts, 5, "3 transient retries + tool fallback + success all ran");
+  assert.equal(markedUnsupported, 1, "the fallback marked native computer use unsupported once");
+  assert.equal(
+    fallbackRetries.at(-1).strategy,
+    "tool_fallback",
+    "tool_fallback runs even after the shared transient budget is exhausted"
+  );
+  assert.equal(fallbackRetries.at(-1).attempt, 1, "tool_fallback reports its own one-shot attempt");
+  assert.equal(fallbackRetries.at(-1).maxAttempts, 1);
+  assert.deepEqual(fallbackOut, ["TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]);
+}
+
 // --- already-aborted signal never starts a stream ---
 
 const preAborted = new AbortController();

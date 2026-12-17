@@ -21,6 +21,8 @@ export interface ProviderInfoResponse {
   style: ModelStyle;
   model: string;
   basePath: string;
+  /** Explicit native computer-tool capability for the served model, when configured on the server. */
+  supportsComputerUse?: boolean;
   /** The server's sanitized models.json — selectable ids live in the entries plus the active pick. */
   config?: ModelsConfig;
 }
@@ -89,6 +91,7 @@ export async function createRemoteProvider(serverUrl: string, fetcher: typeof fe
       baseURL: `${baseUrl}${info.basePath}`,
       apiKey: REMOTE_PROVIDER_API_KEY,
       models: serverAdvertisedModels(info),
+      ...(info.supportsComputerUse !== undefined ? { supportsComputerUse: info.supportsComputerUse } : {}),
     }),
   };
 }

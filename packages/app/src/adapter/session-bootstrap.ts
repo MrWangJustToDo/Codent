@@ -81,6 +81,7 @@ export async function createAgentSessionFromConfig({
       baseURL: config.baseURL,
       apiKey: config.apiKey,
       modelInfo: config.modelInfo,
+      ...(config.supportsComputerUse !== undefined ? { supportsComputerUse: config.supportsComputerUse } : {}),
     },
     // The runtime's provider — so a CodentAgent's LLM keys/baseURL resolve from its own
     // runtime (remote-session / no-provider runtimes leave ambient resolution).

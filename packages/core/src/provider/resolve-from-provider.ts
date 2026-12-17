@@ -58,12 +58,17 @@ export async function resolveModelConfigFromProvider(
   // (`clientSuppliedConnection`); this is the same rule one layer down.
   const baseURL = input.baseURL?.trim();
   const apiKey = input.apiKey?.trim();
+  // Precedence: explicit input/modelInfo > the provider connection's config entry. For a
+  // remote-provider connection the entry flag describes the server's SERVED model only, so it is
+  // applied after selection only when that model is actually the one being run.
+  const explicitSupportsComputerUse = input.supportsComputerUse ?? input.modelInfo?.supportsComputerUse;
   const merged: ResolveModelConfigInput = {
     ...input,
     model: input.model?.trim() ? input.model : providerConn.model,
     style: input.style ?? asStyle(providerConn.style),
     baseURL: baseURL ? baseURL : providerConn.baseURL,
     apiKey: apiKey ? apiKey : providerConn.apiKey,
+    supportsComputerUse: explicitSupportsComputerUse ?? providerConn.supportsComputerUse,
   };
 
   if (providerConn.mode === "remote") {
@@ -82,6 +87,9 @@ export async function resolveModelConfigFromProvider(
     merged.apiKey = providerConn.apiKey;
     merged.style = providerConn.style;
     merged.model = selection.model;
+    merged.supportsComputerUse =
+      explicitSupportsComputerUse ??
+      (selection.model === providerConn.model ? providerConn.supportsComputerUse : undefined);
 
     const resolved = await resolveModelConfig(merged);
 

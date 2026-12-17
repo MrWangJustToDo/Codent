@@ -49,7 +49,7 @@ export interface MemoryExtractionInput {
    * Text adapter for the extraction and consolidation queries. Resolved by the
    * host so extraction runs through the same provider/model as the turn.
    */
-  resolveTextAdapter?: () => Promise<TextAdapterConfig | null>;
+  resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   /** Abort signal from the owning run — lets abort interrupt the queries. */
   abortSignal?: AbortSignal;
   /**
