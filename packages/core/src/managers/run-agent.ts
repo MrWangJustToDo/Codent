@@ -4,6 +4,7 @@ import { AgentRunner } from "../agent/runner/agent-runner.js";
 import { peekTaskPreforkCoordinator } from "../agent/subagent/subagent-runs.js";
 import { resolveToolsRecord } from "../agent/tools/catalog/tool-set.js";
 import { createTextAdapter } from "../models/adapter/adapter-factory.js";
+import { prepareComputerTools } from "../models/adapter/computer-tools.js";
 import { resolvePromptCacheKey } from "../models/cache/prompt-cache.js";
 import { DEFAULT_BASE_URLS } from "../models/config/model-connection.js";
 import { DEFAULT_AGENT_MAX_ITERATIONS } from "../runtime-types/agent-limits.js";
@@ -339,17 +340,23 @@ export function buildAgentRunner(
     config.maxTokens ??
     (typeof metadataMaxTokens === "number" && metadataMaxTokens > 0 ? metadataMaxTokens : undefined);
 
+  const tools = resolveTanStackTools(managed, deps.resolveToolPresentation, deps.getPolicyFacts);
+  const modelStyle = textAdapter.modelStyle ?? config.modelStyle ?? deps.getModelInfo()?.style;
+  // Preserve the strict function schema when the adapter cannot declare a native computer tool.
+  // Native input is normalized and validated inside the approved executor.
+  const wireTools = prepareComputerTools(tools, modelStyle, textAdapter.model) as ServerTool[];
+
   return new AgentRunner({
     adapter: textAdapter.adapter,
     model: textAdapter.model,
     maxIterations: midIterationMax,
     systemPrompts: systemPrompt ? [systemPrompt] : undefined,
-    tools: resolveTanStackTools(managed, deps.resolveToolPresentation, deps.getPolicyFacts),
+    tools: wireTools,
     middleware: instrumentMiddlewareLog(middleware, emitEvent),
     temperature: config.temperature,
     maxOutputTokens,
     reasoningEffort: config.reasoningEffort ?? deps.getModelInfo()?.reasoningConfig?.defaultEffort,
-    modelStyle: config.modelStyle,
+    modelStyle,
     lazyToolsConfig: config.lazyToolsConfig,
     // The owning runtime's env reaches tools via the run context; ambient otherwise.
     coreEnv: deps.coreEnv,

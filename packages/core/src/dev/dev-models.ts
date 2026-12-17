@@ -5,6 +5,8 @@
 
 export { resolveModelConfigFromProvider } from "../provider/resolve-from-provider.js";
 export { createTextAdapter } from "../models/adapter/adapter-factory.js";
+export { ResponsesTextAdapter } from "../models/adapter/responses-text-adapter.js";
+export { prepareComputerTools } from "../models/adapter/computer-tools.js";
 export { liftToolMediaForChatCompletions } from "../models/adapter/lift-tool-media-for-chat-completions.js";
 export {
   buildReasoningContentFromThinking,

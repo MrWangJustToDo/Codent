@@ -20,9 +20,14 @@
  * Run: pnpm --filter @codent/core run validate:computer-use
  */
 
+import { chat } from "@tanstack/ai";
+import { createAnthropicChat } from "@tanstack/ai-anthropic";
+import { resolveComputerUseTool as resolveOpenAIComputerUse } from "@tanstack/openai-base";
 import assert from "node:assert/strict";
 
 import {
+  prepareComputerTools,
+  ResponsesTextAdapter,
   COMPUTER_ACTIONS,
   COMPUTER_ACTION_TOOL,
   COMPUTER_SCREENSHOT_TOOL,
@@ -148,6 +153,16 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
   assert.equal(write.description.includes("do that here"), false, "no pointer at a capability the tool lacks");
   assert.ok(write.description.includes("launcher"), "the model is given a way to open an app");
   assert.ok(write.description.includes("Cmd+Space on macOS"), "…that exists on macOS");
+  assert.deepEqual(
+    write.metadata,
+    {
+      __kind: "computer_use",
+      display: DISPLAY,
+      environment: "linux",
+      capabilities: { zoom: true, cursorPosition: true },
+    },
+    "the write tool carries TanStack's portable native-computer marker"
+  );
 
   // The action schema is the model-facing contract; a dropped action is a capability loss.
   for (const action of COMPUTER_ACTIONS) {
@@ -158,6 +173,452 @@ const OPTS = { toolCallId: "call_1", abortSignal: undefined };
     );
   }
   assert.equal(write.inputSchema.safeParse({ actions: [{ action: "teleport" }] }).success, false);
+}
+
+// ============================================================================
+// Native provider input: adapters keep our execute function, but replace the wire shape
+// ============================================================================
+
+{
+  const { computer, calls } = fakeComputer();
+  const { tools } = activate(computer, { settleMs: 0 });
+  const write = tools.get(COMPUTER_ACTION_TOOL);
+
+  await write.execute({ action: { type: "click", x: 12, y: 34, button: "left" } }, OPTS);
+  await write.execute({ action: { type: "keypress", keys: ["CTRL", "A"] } }, OPTS);
+  await write.execute({ action: "left_click", coordinate: [56, 78] }, OPTS);
+  await write.execute({ action: "key", text: "CTRL+S" }, OPTS);
+  await write.execute({ action: "scroll", coordinate: [60, 80], scroll_direction: "up", scroll_amount: 2 }, OPTS);
+  assert.deepEqual(
+    calls.filter(([kind]) => kind === "click").map(([, x, y]) => [x, y]),
+    [
+      [12, 34],
+      [56, 78],
+    ],
+    "native OpenAI and Anthropic click calls normalize into the portable dispatcher"
+  );
+  assert.ok(calls.some(([kind, keys]) => kind === "press" && keys.join("+") === "Control+A"));
+  assert.ok(calls.some(([kind, keys]) => kind === "press" && keys.join("+") === "Control+S"));
+  assert.ok(calls.some(([kind, , , , deltaY]) => kind === "scroll" && deltaY === -200));
+  await assert.rejects(
+    write.execute({ action: { type: "unsupported" } }, OPTS),
+    /Unsupported native computer action/,
+    "an unrecognized provider action must fail before touching the desktop"
+  );
+
+  const openAI = resolveOpenAIComputerUse(write);
+  assert.equal(openAI.metadata.__kind, "openai.computer_use");
+  assert.equal(openAI.execute, write.execute, "the adapter must preserve Codent's approved executor");
+  const before = calls.length;
+  for (const checks of [[{ id: "safety_1", message: "Confirm sensitive action" }], "invalid", null]) {
+    await assert.rejects(
+      write.execute({ action: { type: "click", x: 1, y: 1 }, pending_safety_checks: checks }, OPTS),
+      /safety checks require explicit acknowledgement/
+    );
+  }
+  assert.equal(calls.length, before, "unacknowledged safety checks must not touch the device");
+  await write.execute(
+    {
+      actions: [
+        { type: "click", x: 90, y: 91 },
+        { type: "type", text: "hello" },
+      ],
+    },
+    OPTS
+  );
+  assert.ok(calls.some(([kind, text]) => kind === "type" && text === "hello"));
+  await write.execute(
+    {
+      action: {
+        type: "drag",
+        path: [
+          { x: 1, y: 2 },
+          { x: 5, y: 8 },
+          { x: 9, y: 3 },
+        ],
+      },
+    },
+    OPTS
+  );
+  assert.ok(calls.some(([kind, x, y]) => kind === "move" && x === 5 && y === 8));
+  assert.ok(calls.some(([kind, x, y]) => kind === "move" && x === 9 && y === 3));
+  await write.execute({ action: "left_click" }, OPTS);
+  assert.ok(calls.some(([kind, x, y]) => kind === "click" && x === 10 && y === 20));
+  await write.execute({ action: "zoom", region: [10, 20, 50, 80] }, OPTS);
+  assert.ok(calls.some(([kind, region]) => kind === "zoom" && region.x === 10 && region.width === 40));
+  await write.execute({ action: { type: "click", x: 10, y: 20, keys: ["CTRL"] } }, OPTS);
+  assert.ok(calls.some(([kind, key]) => kind === "keyDown" && key === "Control"));
+  const beforeInvalid = calls.length;
+  await assert.rejects(
+    write.execute({ action: { type: "click", x: 1, y: 2, button: "invalid" } }, OPTS),
+    /Unsupported native mouse button/
+  );
+  await assert.rejects(
+    write.execute(
+      {
+        action: {
+          type: "drag",
+          path: [
+            { x: 1, y: 2 },
+            { x: Infinity, y: 3 },
+          ],
+        },
+      },
+      OPTS
+    ),
+    /finite x/
+  );
+  assert.equal(calls.length, beforeInvalid, "malformed native actions must fail before desktop input");
+}
+
+{
+  const { computer, calls } = fakeComputer({
+    cursorPosition: async () => {
+      throw new Error("cursor unavailable");
+    },
+  });
+  const write = activate(computer, { settleMs: 0 }).tools.get(COMPUTER_ACTION_TOOL);
+  await write.execute({ action: { type: "click", x: 1, y: 2, keys: null, button: "wheel" } }, OPTS);
+  assert.ok(calls.some(([kind, , , button]) => kind === "click" && button === "middle"));
+  await write.execute({ action: "key", text: "a", repeat: 3 }, OPTS);
+  assert.equal(calls.filter(([kind, keys]) => kind === "press" && keys.join() === "a").length, 3);
+  await write.execute({ action: "type", text: "hello" }, OPTS);
+  await write.execute({ action: "wait", duration: 0 }, OPTS);
+  await write.execute({ action: "left_click_drag", start_coordinate: [1, 2], coordinate: [3, 4], text: "ctrl" }, OPTS);
+  assert.ok(calls.some(([kind, key]) => kind === "keyDown" && key === "Control"));
+  assert.ok(calls.some(([kind, key]) => kind === "keyUp" && key === "Control"));
+  const before = calls.length;
+  await assert.rejects(
+    write.execute(
+      {
+        actions: [
+          {
+            action: "drag",
+            x: 1,
+            y: 2,
+            to_x: 3,
+            to_y: 4,
+            path: [
+              { x: 1, y: 2 },
+              { x: 500, y: 400 },
+            ],
+          },
+        ],
+      },
+      OPTS
+    ),
+    /endpoints must match/
+  );
+  assert.equal(calls.length, before);
+  const output = await write.execute(
+    {
+      actions: [
+        {
+          action: "drag",
+          x: 1,
+          y: 2,
+          to_x: 3,
+          to_y: 4,
+          path: [
+            { x: 1, y: 2 },
+            { x: 3, y: 4 },
+          ],
+        },
+      ],
+    },
+    OPTS
+  );
+  assert.doesNotMatch(output.summary, /does not use path/);
+}
+
+// Exercise the installed adapters, including their native tool mapping and call parsing.
+// All transport traffic stays inside these in-memory fetch implementations.
+{
+  const { computer, calls } = fakeComputer();
+  const write = activate(computer, { settleMs: 0 }).tools.get(COMPUTER_ACTION_TOOL);
+  const requests = [];
+  const sse = (events) =>
+    new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  const fetchFor = (events) => async (_input, init) => {
+    requests.push(JSON.parse(init.body));
+    return sse(events);
+  };
+  const model = "claude-opus-4-6";
+  const anthropic = createAnthropicChat(model, "test-key", {
+    fetch: fetchFor([
+      {
+        type: "message_start",
+        message: {
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          model,
+          content: [],
+          usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
+      {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "tool_use", id: "call_anthropic", name: "computer", input: {} },
+      },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: {
+          type: "input_json_delta",
+          partial_json: JSON.stringify({ action: "left_click", coordinate: [12, 34] }),
+        },
+      },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } },
+      { type: "message_stop" },
+    ]),
+  });
+  const item = {
+    type: "computer_call",
+    id: "item_1",
+    call_id: "call_openai",
+    actions: [{ type: "click", x: 12, y: 34 }],
+    pending_safety_checks: [],
+    status: "completed",
+  };
+  const fetch = fetchFor([
+    { type: "response.output_item.added", output_index: 0, item },
+    { type: "response.output_item.done", output_index: 0, item },
+    { type: "response.completed", response: { id: "resp_1", status: "completed", output: [item] } },
+  ]);
+  const responses = new ResponsesTextAdapter({ apiKey: "test-key", fetch }, "gpt-5.4");
+  const fallbackTools = prepareComputerTools([write], "anthropic", "custom-claude-alias");
+  assert.equal(fallbackTools[0].inputSchema, write.inputSchema);
+  assert.equal(fallbackTools[0].metadata.__kind, undefined);
+  assert.equal(prepareComputerTools([write], "chat-completions", "gpt-5")[0].inputSchema, write.inputSchema);
+  const aliasAdapter = createAnthropicChat("custom-claude-alias", "test-key", {
+    fetch: fetchFor([
+      {
+        type: "message_start",
+        message: {
+          id: "alias",
+          type: "message",
+          role: "assistant",
+          model: "custom-claude-alias",
+          content: [],
+          usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } },
+      { type: "message_stop" },
+    ]),
+  });
+  const beforeAlias = requests.length;
+  for await (const chunk of chat({
+    threadId: "alias-fallback",
+    adapter: aliasAdapter,
+    messages: [{ role: "user", content: "Hello" }],
+    tools: fallbackTools,
+  }))
+    void chunk;
+  assert.equal(requests.length, beforeAlias + 1, "unknown Anthropic model must still reach transport");
+  assert.equal(requests.at(-1).tools.find((tool) => tool.name === "computer").type, "custom");
+  assert.equal(calls.length, 0);
+  for (const [adapter, expectedType, expectedInput] of [
+    [anthropic, "computer_20251124", { action: "left_click", coordinate: [12, 34] }],
+    [responses, "computer", { actions: item.actions, pending_safety_checks: [] }],
+  ]) {
+    const chunks = [];
+    for await (const chunk of chat({
+      threadId: "native-computer-test",
+      adapter,
+      messages: [{ role: "user", content: "Click" }],
+      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model),
+    }))
+      chunks.push(chunk);
+    const request = requests.at(-1);
+    assert.ok(
+      request.tools.some((tool) => tool.type.startsWith("computer")),
+      JSON.stringify(request.tools)
+    );
+    assert.equal(request.tools.find((tool) => tool.type.startsWith("computer")).type, expectedType);
+    const snapshot = chunks.findLast((chunk) => chunk.type === "MESSAGES_SNAPSHOT");
+    const call = snapshot?.messages.flatMap((message) => message.toolCalls ?? [])[0];
+    assert.ok(call, "the real adapter must produce a persisted tool call");
+    assert.deepEqual(JSON.parse(call.function.arguments), expectedInput);
+    const finished = chunks.findLast((chunk) => chunk.type === "RUN_FINISHED");
+    assert.equal(finished?.outcome?.type, "interrupt");
+    assert.equal(finished.outcome.interrupts[0].toolCallId, call.id);
+    assert.equal(calls.length, 0, "native calls cannot operate the device before approval");
+
+    const stoppedAdapter = {
+      kind: "text",
+      name: "stopped",
+      model: "test",
+      "~types": {},
+      async *chatStream() {
+        yield { type: "RUN_FINISHED", finishReason: "stop" };
+      },
+    };
+    for await (const chunk of chat({
+      threadId: "native-computer-test",
+      adapter: stoppedAdapter,
+      messages: snapshot.messages,
+      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model),
+      middleware: [
+        {
+          name: "approved-native-call",
+          onConfig: () => ({ resumeToolState: { approvals: new Map([[call.id, true]]) } }),
+        },
+      ],
+    }))
+      void chunk;
+    assert.ok(
+      calls.some(([kind, x, y]) => kind === "click" && x === 12 && y === 34),
+      "an approved native call reaches CoreEnv"
+    );
+    calls.length = 0;
+    const content = write.toModelOutput({
+      output: {
+        summary: "screen",
+        display: DISPLAY,
+        environment: "linux",
+        base64: Buffer.from(PNG_BYTES).toString("base64"),
+        mimeType: "image/png",
+      },
+    });
+    for await (const chunk of chat({
+      threadId: "native-computer-replay",
+      adapter,
+      messages: [...snapshot.messages, { role: "tool", toolCallId: call.id, content }],
+      tools: prepareComputerTools([write], adapter === responses ? "responses" : "anthropic", adapter.model),
+    }))
+      void chunk;
+    const replay = requests.at(-1);
+    if (adapter === responses) {
+      const result = replay.input.find((entry) => entry.type === "computer_call_output");
+      assert.equal(result?.call_id, call.id);
+      assert.equal(result.output.type, "computer_screenshot");
+      assert.ok(result.output.image_url.endsWith(Buffer.from(PNG_BYTES).toString("base64")));
+      const owner = snapshot.messages.find((message) => message.toolCalls?.some((entry) => entry.id === call.id));
+      const nativeMetadata = owner.metadata.tanstack.toolCallMetadata[call.id];
+      const history = [];
+      for (let index = 0; index < 5; index++) {
+        const id = `history_${index}`;
+        history.push({
+          role: "assistant",
+          content: "",
+          toolCalls: [{ ...call, id, metadata: { ...nativeMetadata, itemId: `item_history_${index}` } }],
+        });
+        history.push({ role: "tool", toolCallId: id, content: index % 2 ? JSON.stringify(content) : content });
+      }
+      history.push({ role: "tool", toolCallId: "ordinary_screenshot", content });
+      const durable = JSON.stringify(history);
+      const projected = capScreenshotHistory(history, 3, true);
+      const replayHistory = async (messages) => {
+        const before = requests.length;
+        for await (const chunk of chat({
+          threadId: "native-history",
+          adapter,
+          messages,
+          tools: prepareComputerTools([write], "responses", adapter.model),
+        }))
+          void chunk;
+        assert.equal(requests.length, before + 1, "history must reach the actual SDK transport");
+        return requests.at(-1).input;
+      };
+      const wire = await replayHistory(projected);
+      assert.equal(wire.filter((entry) => entry.type === "computer_call").length, 2);
+      assert.equal(wire.filter((entry) => entry.type === "computer_call_output").length, 2);
+      assert.match(JSON.stringify(wire), /Do not repeat them automatically/);
+      assert.match(JSON.stringify(wire), /Recorded call/);
+      assert.equal(JSON.stringify(history), durable, "wire repair cannot mutate durable history");
+      const insertion = { type: "reasoning", id: "reasoning_after_pruned_history", summary: [] };
+      const reasoningWire = responses.convertMessagesToInput(
+        [...projected, { role: "assistant", content: "Following answer" }],
+        responses.model,
+        new Map([[projected.length, [insertion]]])
+      );
+      const insertionIndex = reasoningWire.findIndex((entry) => entry.id === insertion.id);
+      assert.ok(insertionIndex >= 0);
+      assert.match(JSON.stringify(reasoningWire[insertionIndex + 1]), /Following answer/);
+      const failedDevice = fakeComputer({
+        screenshot: async () => {
+          throw new Error("capture failed");
+        },
+      });
+      const failedWrite = activate(failedDevice.computer, { settleMs: 0 }).tools.get(COMPUTER_ACTION_TOOL);
+      const failedResult = await failedWrite.execute(expectedInput, OPTS);
+      assert.equal(failedDevice.calls.filter(([kind]) => kind === "click").length, 1);
+      assert.equal(failedResult.base64, undefined);
+      const failedWire = await replayHistory([
+        ...snapshot.messages,
+        { role: "tool", toolCallId: call.id, content: failedWrite.toModelOutput({ output: failedResult }) },
+      ]);
+      assert.equal(failedWire.filter((entry) => entry.type.startsWith("computer_call")).length, 0);
+      assert.match(JSON.stringify(failedWire), /may already have executed/);
+      for (const error of ["Approval denied", "Invalid input"]) {
+        const mixedCall = { ...call, id: "ordinary", function: { name: "ordinary", arguments: "{}" }, metadata: {} };
+        const mixed = await replayHistory([
+          { ...owner, toolCalls: [call, mixedCall] },
+          { role: "tool", toolCallId: call.id, content: "Failed", error },
+          { role: "tool", toolCallId: "ordinary", content: "ordinary result" },
+        ]);
+        const ordinaryResults = mixed.filter(
+          (entry) => entry.type === "function_call_output" && entry.call_id === "ordinary"
+        );
+        assert.equal(ordinaryResults.length, 1, "parallel results must never be duplicated by SDK replay repair");
+        assert.equal(ordinaryResults[0].output, "ordinary result");
+        assert.match(JSON.stringify(mixed), new RegExp(error));
+      }
+      for (const encoded of [false, true]) {
+        const media = "UNIQUE_PRIVATE_SCREENSHOT_BYTES";
+        const errorContent = [
+          { type: "text", content: "Failed capture" },
+          { type: "image", source: { type: "data", mimeType: "image/png", value: media } },
+        ];
+        const wireError = await replayHistory([
+          owner,
+          {
+            role: "tool",
+            toolCallId: call.id,
+            content: encoded ? JSON.stringify(errorContent) : errorContent,
+            error: "capture unavailable",
+          },
+        ]);
+        assert.doesNotMatch(JSON.stringify(wireError), new RegExp(media));
+        assert.match(JSON.stringify(wireError), /capture unavailable/);
+        const repairedImages = [{ type: "image", source: { type: "url", value: "" } }, ...content];
+        const imagesWire = await replayHistory([
+          owner,
+          { role: "tool", toolCallId: call.id, content: encoded ? JSON.stringify(repairedImages) : repairedImages },
+        ]);
+        assert.ok(
+          imagesWire
+            .find((entry) => entry.type === "computer_call_output")
+            .output.image_url.endsWith(Buffer.from(PNG_BYTES).toString("base64"))
+        );
+      }
+      const secondCall = {
+        ...call,
+        id: "second_computer",
+        metadata: { ...nativeMetadata, itemId: "item_second_computer" },
+      };
+      const parallel = await replayHistory([
+        { ...owner, toolCalls: [call, secondCall] },
+        { role: "tool", toolCallId: call.id, content: "observation unavailable" },
+        { role: "tool", toolCallId: secondCall.id, content },
+      ]);
+      assert.equal(parallel.filter((entry) => entry.type === "computer_call_output").length, 1);
+      assert.equal(parallel.find((entry) => entry.type === "computer_call_output").call_id, secondCall.id);
+    } else {
+      const result = replay.messages
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+        .find((entry) => entry.type === "tool_result");
+      assert.equal(result?.tool_use_id, call.id);
+      assert.ok(result.content.some((entry) => entry.type === "image"));
+    }
+    assert.equal(calls.length, 0, "replaying tool results must not repeat device actions");
+  }
 }
 
 // ============================================================================

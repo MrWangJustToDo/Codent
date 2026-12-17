@@ -1,9 +1,11 @@
 /**
  * Built-in computer-use extension — a provider-agnostic view of, and hand on, the real screen.
  *
- * Nothing here asks a provider for a native "computer" tool. The capability is `tool call + vision`,
- * which every capable model already has, and the screen itself comes from the host through
- * `CoreEnv.computer`. Two consequences worth stating, because they are the design:
+ * The host supplies screen and input primitives through `CoreEnv.computer`. Responses and Anthropic
+ * adapters use the portable tool metadata to declare a native computer tool. Other adapters keep the
+ * function-call schema. Both paths share the executor, input session and cleanup.
+ *
+ * The host capability and approval boundaries are shared by both protocols.
  *
  * - **Presence is the feature test.** `createNodeComputer()` returns `null` when the optional native
  *   addon is missing, there is no display server, or the OS refused the connection; bootstrap then
@@ -26,14 +28,9 @@ import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
 import { parseStringifiedMultimodalContent } from "../media/repair-stringified-multimodal.js";
 import { isProjectedModelContent } from "../tools/runtime/projected-model-content.js";
 
-import {
-  DEFAULT_SETTLE_MS,
-  computerActionSchema,
-  delay,
-  performComputerAction,
-  type ComputerActionInput,
-} from "./actions.js";
+import { DEFAULT_SETTLE_MS, computerActionSchema, delay, performComputerAction } from "./actions.js";
 import { ComputerInputSession } from "./input-session.js";
+import { needsComputerCursor, normalizeComputerActionInput } from "./native-actions.js";
 import { SCREENSHOT_MARKER, captureScreen, screenModelParts, type ScreenToolOutput } from "./screenshot.js";
 
 import type { CoreEnvComputer, CoreEnvImageRegion } from "../../env";
@@ -208,9 +205,43 @@ export function createComputerUseExtension(
         },
         toModelOutput: ({ output }) =>
           isProjectedModelContent(output) ? output : screenModelParts(output as ScreenToolOutput),
+        // The portable marker is consumed by TanStack's OpenAI Responses and Anthropic adapters. They
+        // replace only the wire schema; the execute function remains ours and normalizes native input.
+        metadata: {
+          __kind: "computer_use",
+          display: { width, height },
+          environment: computer.environment,
+          capabilities: computer.capabilities,
+        },
         execute: (input, options) =>
           session.run(async (signal) => {
-            const summary = await performComputerAction(computer, input as ComputerActionInput, signal, session.held);
+            if (typeof input === "object" && input !== null && "action" in input && input.action === "zoom") {
+              const { region } = z
+                .object({
+                  region: z.tuple([z.number(), z.number(), z.number(), z.number()]),
+                })
+                .parse(input);
+              const [x, y, right, bottom] = region;
+              if (right <= x || bottom <= y) throw new Error("Native zoom needs a non-empty region.");
+              const captured = await captureScreen(
+                ctx.coreEnv,
+                computer,
+                { x, y, width: right - x, height: bottom - y },
+                signal
+              );
+              if (!captured) throw new Error("The screen could not be captured on this host.");
+              return toToolOutput(captured, computer, captured.summary);
+            }
+            const cursor =
+              needsComputerCursor(input) && computer.cursorPosition
+                ? await computer.cursorPosition({ signal })
+                : undefined;
+            const summary = await performComputerAction(
+              computer,
+              normalizeComputerActionInput(input, cursor),
+              signal,
+              session.held
+            );
             // Keep the gesture, repaint wait and its screenshot inside the same device-wide lock.
             await delay(settleMs, signal);
             const captured = await captureScreen(ctx.coreEnv, computer, undefined, signal);

@@ -310,6 +310,7 @@ export class AgentToolService {
           ctx.getExtensionContext?.()
         ),
       present: def.present,
+      metadata: def.metadata,
       toModelOutput: def.toModelOutput,
     });
 

@@ -143,6 +143,8 @@ export function defineServerTool<
    * for the same reason as {@link toModelOutput}.
    */
   present?: ToolPresentation;
+  /** Provider-facing metadata copied to the live TanStack tool. */
+  metadata?: Record<string, unknown>;
 }): ServerTool<TInput, TOutput, TName> {
   const modelOutput: ToModelOutputFn | undefined = wrapModelOutput<TInput, TOutput>(config.toModelOutput);
 
@@ -153,6 +155,7 @@ export function defineServerTool<
     outputSchema: config.outputSchema,
     needsApproval: config.needsApproval,
     lazy: config.lazy,
+    metadata: config.metadata,
   }).server(async (args, ctx) => {
     const runContext = ctx?.context as ToolRunContext | undefined;
     const execCtx: ToolExecuteCtx = {

@@ -3,8 +3,8 @@
  *
  * Every action maps to a `CoreEnvComputer` primitive, so this module knows nothing about screens,
  * OSes or addons — the host does. That is what keeps the capability provider-agnostic: the model
- * decides from a tool call plus the screenshot it can see, and nothing here asks a provider for a
- * native "computer" tool.
+ * decides from a tool call plus the screenshot it can see. Provider input normalization lives in
+ * `native-actions.ts` and the provider declaration is handled by the model adapter.
  *
  * Coordinates are in the space of the screenshot the model is looking at
  * (`CoreEnvComputer.display`); the host scales them to real screen pixels.
@@ -19,7 +19,7 @@
  *   full screenshot each time; a form with ten fields should not cost ten images.
  * - **`steps`** — robotjs moves the pointer instantly, and HTML5 drag-and-drop (plus most canvas
  *   apps) only registers a drag when the pointer actually travels. OpenAI sends a `path` of
- *   waypoints; interpolating between two points is the same thing with less schema.
+ *   waypoints, which are preserved when native calls supply them.
  */
 import { z } from "zod";
 
@@ -155,6 +155,11 @@ export const computerActionEntrySchema = z.object({
         "`key`. On `key` they are attached to the keystroke. `type` and `wait` ignore modifiers " +
         "and report it in the result. On macOS Control+click IS the secondary click."
     ),
+  path: z
+    .array(z.strictObject({ x: z.number(), y: z.number() }))
+    .min(2)
+    .max(MAX_DRAG_STEPS + 1)
+    .optional(),
   steps: z
     .number()
     .int()
@@ -345,7 +350,27 @@ async function dispatchAction(
       assertInDisplay(from, computer.display, "drag");
       const to = requireDragTarget(input);
       assertInDisplay(to, computer.display, "drag");
-      await drag(computer, from, to, button, input.steps ?? 1, signal);
+      if (input.path) {
+        const first = input.path[0]!;
+        const last = input.path[input.path.length - 1]!;
+        if (first.x !== from.x || first.y !== from.y || last.x !== to.x || last.y !== to.y) {
+          throw new Error("Drag path endpoints must match x/y and to_x/to_y.");
+        }
+        for (const point of input.path) assertInDisplay(point, computer.display, "drag");
+        await computer.move(from.x, from.y, { signal });
+        await computer.mouseDown(button, { signal });
+        try {
+          for (const point of input.path.slice(1)) {
+            signal?.throwIfAborted();
+            if (computer.dragMove) await computer.dragMove(point.x, point.y, button, { signal });
+            else await computer.move(point.x, point.y, { signal });
+          }
+        } finally {
+          await computer.mouseUp(button);
+        }
+      } else {
+        await drag(computer, from, to, button, input.steps ?? 1, signal);
+      }
       return `drag ${from.x},${from.y} → ${to.x},${to.y}`;
     }
 
@@ -627,7 +652,7 @@ const ACTION_PAYLOAD_FIELDS: Record<ComputerAction, readonly string[]> = {
   double_click: ["x", "y", "button"],
   triple_click: ["x", "y", "button"],
   move: ["x", "y"],
-  drag: ["x", "y", "to_x", "to_y", "button", "steps"],
+  drag: ["x", "y", "to_x", "to_y", "button", "steps", "path"],
   scroll: ["x", "y", "delta_x", "delta_y"],
   type: ["text"],
   key: ["keys", "repeat"],

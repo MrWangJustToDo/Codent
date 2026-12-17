@@ -63,6 +63,8 @@ export interface ExtensionToolDefinition {
   present?: ToolPresentation;
   /** Optional model-facing output transform (registered on the TanStack tool). */
   toModelOutput?: (ctx: ToModelOutputContext) => Promise<ModelToolContent> | ModelToolContent;
+  /** Optional provider-facing metadata, such as TanStack's portable computer-use marker. */
+  metadata?: Record<string, unknown>;
   /**
    * Require explicit user approval before this tool runs (the same gate built-in
    * tools use). Without it the approval system was closed to third-party tools:

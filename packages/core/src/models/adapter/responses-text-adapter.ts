@@ -1,7 +1,14 @@
-import { OpenAIBaseResponsesTextAdapter } from "@tanstack/openai-base";
+import {
+  OpenAIBaseResponsesTextAdapter,
+  convertComputerUseToolToAdapterFormat,
+  resolveComputerUseTool,
+} from "@tanstack/openai-base";
 import OpenAI from "openai";
 
-import type { ModelReasoning } from "@tanstack/ai";
+import { repairComputerHistory } from "./responses-computer-history.js";
+
+import type { AnyTool, ModelMessage, ModelReasoning } from "@tanstack/ai";
+import type { ResponseInput, Tool as ResponsesTool } from "openai/resources/responses/responses";
 
 // ============================================================================
 // Responses API adapter
@@ -12,6 +19,7 @@ export interface ResponsesTextAdapterConfig {
   baseURL?: string;
   maxRetries?: number;
   dangerouslyAllowBrowser?: boolean;
+  fetch?: typeof fetch;
 }
 
 /**
@@ -28,9 +36,9 @@ export interface ResponsesTextAdapterConfig {
  * - `reasoning` is a first-class request field, so a thinking model streams REASONING_* events
  *   without the DeepSeek-style `reasoning_content` echo (`reasoning-chat-completions-adapter`);
  * - the output-token cap is `max_output_tokens` (see `maxTokensOption`), not `max_completion_tokens`.
- * The subclass also supplies the provider's reasoning mapping, including an explicit `off` mapping
- * so TanStack does not clamp it to the minimum effort. The remaining request and stream behavior is
- * provided by `OpenAIBaseResponsesTextAdapter`. */
+ * The subclass declares native computer tools and supplies the provider's reasoning mapping,
+ * including an explicit `off` mapping so TanStack does not clamp it to the minimum effort.
+ * The base adapter handles native computer calls and screenshot result replay. */
 export class ResponsesTextAdapter extends OpenAIBaseResponsesTextAdapter<
   string,
   Record<string, unknown>,
@@ -48,8 +56,28 @@ export class ResponsesTextAdapter extends OpenAIBaseResponsesTextAdapter<
         baseURL: config.baseURL,
         maxRetries: config.maxRetries,
         dangerouslyAllowBrowser: config.dangerouslyAllowBrowser ?? true,
-      })
+        fetch: config.fetch,
+      }),
+      { fetch: config.fetch }
     );
+  }
+
+  protected override convertMessagesToInput(
+    messages: ModelMessage[],
+    targetModel?: string,
+    insertBefore?: ReadonlyMap<number, ResponseInput>
+  ): ResponseInput {
+    const projected = repairComputerHistory(messages, insertBefore);
+    return super.convertMessagesToInput(projected.messages, targetModel, projected.insertBefore);
+  }
+
+  protected override convertTools(tools: Array<AnyTool>): Array<ResponsesTool> {
+    return tools.flatMap((tool) => {
+      const resolved = resolveComputerUseTool(tool);
+      return resolved.metadata?.["__kind"] === "openai.computer_use"
+        ? [convertComputerUseToolToAdapterFormat(resolved)]
+        : super.convertTools([tool]);
+    });
   }
 
   /**
