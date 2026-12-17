@@ -29,17 +29,21 @@ export const READ_TEXT_CHUNK_BYTES = 64 * 1024;
 export async function* readTextPieces(
   fs: ReadTextPiecesFs,
   filePath: string,
-  chunkBytes = READ_TEXT_CHUNK_BYTES
+  chunkBytes = READ_TEXT_CHUNK_BYTES,
+  signal?: AbortSignal
 ): AsyncGenerator<string> {
   if (!fs.readFileRange) {
     throw new Error("readTextPieces requires CoreEnvFs.readFileRange");
   }
+  signal?.throwIfAborted();
   const size = (await fs.stat?.(filePath))?.size ?? 0;
   if (size <= 0) return;
 
   let from = 0;
   while (from < size) {
+    signal?.throwIfAborted();
     const chunk = await fs.readFileRange(filePath, from, Math.min(from + chunkBytes, size));
+    signal?.throwIfAborted();
     if (!chunk) return;
     const lastNewline = chunk.lastIndexOf("\n");
     // The remaining file is shorter than a full window (or is exactly one unterminated window):

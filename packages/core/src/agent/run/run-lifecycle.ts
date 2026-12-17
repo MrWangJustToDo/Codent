@@ -116,6 +116,9 @@ export async function prepareManagedAgentForRun(
   }
 
   if (!forcedNewTurn && !host.parentId) {
+    // A cause left by a wake that never became a promptless turn (merged user input, refused
+    // admission) must not label this or a later turn's `run:wake`.
+    host.takePendingWakeCause();
     // The user's ask, when this run has one: a run started from `messages` (resume, queued send,
     // wake) carries no `prompt` string, and both consumers below used to receive the literal
     // placeholder "(structured)" — every prompt row claimed a 12-byte prompt and an extension's

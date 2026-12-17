@@ -13,7 +13,12 @@ import { toolOutputBaseSchema } from "../../shared/schemas.js";
 import { withDuration } from "../../shared/tool-result.js";
 import { canExecArgs, execArgs } from "../shell/exec-args.js";
 
-import { isCommandNotFound, quoteForShell, resolveSearchPath } from "./search/search-command.js";
+import {
+  isCommandNotFound,
+  quoteForShell,
+  resolveSearchPath,
+  SEARCH_COMMAND_TIMEOUT,
+} from "./search/search-command.js";
 
 /** Maximum characters for tree output */
 const MAX_TREE_CHARS = OUTPUT_LIMITS.MAX_CONTENT_CHARS;
@@ -271,17 +276,27 @@ export const createTreeTool = () => {
           try {
             const envResult = await coreEnv.runCommand(`tree ${treeArgs.map(quoteForShell).join(" ")}`, {
               cwd: coreEnv.rootPath,
+              timeout: SEARCH_COMMAND_TIMEOUT,
               signal: abortSignal,
             });
             result = {
               stdout: envResult.stdout,
               stderr: envResult.stderr,
               missing: isCommandNotFound(envResult.exitCode),
-              killed: false,
+              // `runCommand` reports a timeout as a thrown ExecutionError on the Node host; the
+              // host's own "not finished" sentinel (-1, e.g. a safety kill) is still a killed run.
+              killed: envResult.exitCode === -1,
             };
           } catch (err) {
-            if (!isAbortError(err, abortSignal)) throw err;
-            return cancelledOutput();
+            if (isAbortError(err, abortSignal)) return cancelledOutput();
+            const code = (err as { code?: unknown } | null)?.code;
+            if (code !== "timeout") throw err;
+            result = {
+              stdout: "",
+              stderr: err instanceof Error ? err.message : String(err),
+              missing: false,
+              killed: true,
+            };
           }
         }
 

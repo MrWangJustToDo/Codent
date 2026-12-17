@@ -851,7 +851,10 @@ export class SessionLifecycleService {
     // the load commits `getSessionData()` is the target.
     const leaving = this.rt.transcript.getSessionData();
     const leavingId = leaving?.id;
-    const leavingMessageCount = leaving?.uiMessages.length ?? 0;
+    // Updated AFTER the leaving flush below: the persisted record's `uiMessages` is only updated
+    // by persistence, so counting before `unloadCurrent` omitted the tail this switch was meant
+    // to flush. The snapshot here is only the fallback for hosts without a live transcript.
+    let leavingMessageCount = leaving?.uiMessages.length ?? 0;
     // The unload half clears the queue. If the load never commits the user is still on this
     // conversation, so its queued input must come back (a failed `/resume` is a no-op).
     let queued: QueuedMessagesSnapshot | undefined;
@@ -929,6 +932,8 @@ export class SessionLifecycleService {
         throw error;
       }
       queued = await this.unloadCurrent("session-resume");
+      // The flush happened inside the unload half; count what is actually being left behind.
+      leavingMessageCount = this.rt.transcript.getTranscriptMessages?.().length ?? leaving?.uiMessages.length ?? 0;
 
       // Restore-time logs belong to the target. A load that never commits re-points the sink at the
       // still-active leaving session in the catch below.

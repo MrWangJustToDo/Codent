@@ -49,7 +49,10 @@ export function appendChannelMessages(
   if (fresh.length === 0) return [];
 
   const next = [...ui.getMessages(), ...fresh];
-  ui.setMessages(next);
+  // Copy-on-write patch, not `setMessages`: a synthetic row appended between model calls must not
+  // refresh the run-boundary historical id snapshot, or `shouldSuppressStaleTextChunk` would drop
+  // later text chunks for the still-open assistant message.
+  ui.patchMessages(next);
   options.persist?.(next);
 
   return fresh;

@@ -76,6 +76,12 @@ export function formatReadFileToolResult(output: ReadFileOutput): ModelToolConte
   // breaking the `image_url` lift.
   if (isProjectedModelContent(output)) return output;
 
+  // Same per-tool notice other abortable tools emit in their model projection; the STATUS itself
+  // is the shared `cancelled: true` marker read by the generic cancel handlers.
+  if (output.cancelled === true) {
+    return [{ type: "text", content: `[Read cancelled by user.] ${output.path}` }];
+  }
+
   if (output.type === "image" || output.type === "pdf") {
     const { line, part } = describeReadFileMedia(output);
     return [{ type: "text", content: line }, part];

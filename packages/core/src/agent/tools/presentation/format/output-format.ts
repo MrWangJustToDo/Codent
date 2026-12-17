@@ -165,6 +165,9 @@ function formatKillCommandOutput(output: KillCommandOutput): string {
 }
 
 function formatReadFileOutput(output: ReadFileOutput): string {
+  // A cancelled read has no lines to report; "Read path (lines 1-0 of 0)" would be a fabricated
+  // result. Same rule as the glob/grep formatters, with the generic marker as the trigger.
+  if (output.cancelled === true) return TOOL_CANCELLED_MESSAGE;
   // Derive a summary from structured fields instead of the removed `message`.
   if (output.type === "text") {
     return `Read ${output.path} (lines ${output.startLine}-${output.endLine} of ${output.totalLines})`;

@@ -169,7 +169,7 @@ export class AgentToolRegistry {
     if (remaining.length === 0 || remaining.every((entry) => entry.tool === undefined)) {
       this.stacks.delete(name);
       delete (this.tools as Record<string, unknown>)[name];
-      return true;
+      return liveBefore !== undefined;
     }
     this.stacks.set(name, remaining);
     this.materialize(name);

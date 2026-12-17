@@ -1,7 +1,7 @@
 import { getEnv, hasCoreEnv } from "../../env";
 import { mergeAbortSignals } from "../../runtime-types/abort.js";
 import { errorMessage } from "../../utils/errors.js";
-import { createAgentEventBus, snapshotInterceptorRewrite } from "../agent-event-bus";
+import { createAgentEventBus, isInterceptorTimedOut, snapshotInterceptorRewrite } from "../agent-event-bus";
 import { compareDispatchRank } from "../dispatch-order.js";
 
 import { isBuiltinExtension } from "./builtin-origin.js";
@@ -250,7 +250,7 @@ export class ExtensionRunner {
           this.options.onRegisterTool?.(def, ownerId, rank, this.isBuiltinExtensionId(extensionId));
         } catch (error) {
           // The host refused the registration. Put the previous entry back and let the failure surface.
-          if (previous) this.stacks.registerTool(ownerId, previous.def, rank);
+          if (previous) this.stacks.registerTool(ownerId, previous.def, previous.rank);
           else this.stacks.removeTool(def.name, ownerId);
           throw error;
         }
@@ -696,6 +696,9 @@ export class ExtensionRunner {
       try {
         return await handler(event, this.lifecycle.contextFor(extensionId));
       } catch (err) {
+        // The bus already timed this handler out (rolled back, set `skip` + `handlerError`);
+        // ignore the abandoned handler's late rejection so it cannot undo that verdict.
+        if (isInterceptorTimedOut(event)) return undefined;
         this.reportInterceptorFailure(extensionId, pattern, event.type, err);
         rollback();
         event.handlerError = true;

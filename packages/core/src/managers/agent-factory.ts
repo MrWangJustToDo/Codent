@@ -187,11 +187,12 @@ export async function buildManagedAgent({
         modelStyle: config.modelStyle ?? resolvedModelInfo?.style ?? "openai",
         model: restConfig.model,
       });
-      // Adopt a pre-resolved restore target's id BEFORE the log sink attaches
-      // (`createManagedAgent`), so bootstrap entries land in the reused session's
-      // session timeline instead of a transient id. Only the id is needed here: the local host
-      // loads the transcript once in `restoreSession`; loading it here too made every
-      // large resume read the log twice.
+      // Adopt a pre-resolved restore target's id AFTER bootstrap and the log-sink attach. Bootstrap
+      // entries already resolve the pre-adoption identity through `initialSessionId` in the event
+      // context; this placeholder is created afterwards only so later state writes before transcript
+      // adoption are refused instead of landing on a stand-in. Only the id is needed here: the local
+      // host loads the transcript once in `restoreSession` (loading it here too made every large
+      // resume read the log twice).
       if (initialSessionId) {
         const placeholder = sessionStore.create({
           modelStyle: config.modelStyle ?? resolvedModelInfo?.style ?? "openai",

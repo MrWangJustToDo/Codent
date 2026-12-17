@@ -36,9 +36,8 @@ export class FileSync {
    * correct behaviour: the source of truth is the file on disk, so we sync whatever is there then.
    */
   private syntheticPending = new Map<string, string>(); // uri -> absPath
+  /** Bounded only by teardown/dispose: a completion can legitimately hold the lock longer than 2s. */
   private syntheticTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Consecutive polls. Bounded so a completion that never releases the lock cannot poll forever. */
-  private syntheticPolls = 0;
   private maxTracked: number;
   private readFile: (absPath: string) => Promise<string>;
   private exists: (p: string) => Promise<boolean>;
@@ -183,7 +182,6 @@ export class FileSync {
           // A synthetic-dot completion owns the text right now. Replay after it reverts instead of
           // dropping the edit (see `syntheticPending`).
           this.syntheticPending.set(uri, absPath);
-          this.syntheticPolls = 0;
           this.scheduleSyntheticFlush();
           this.touchAndEvict(uri);
           return;
@@ -210,13 +208,9 @@ export class FileSync {
    */
   private scheduleSyntheticFlush(): void {
     if (this.syntheticTimer) return;
-    this.syntheticPolls += 1;
-    // 40 x 50ms = 2s: a completion that has not reverted in that time is not coming back, and the
-    // next real write (or `setManager`) will sync the file anyway.
-    if (this.syntheticPolls > 40) {
-      this.syntheticPending.clear();
-      return;
-    }
+    // Keep polling until the lock is released (the completion's `finally` always releases it) or
+    // the extension tears the poller down. Capping this at ~2s dropped edits whenever a slow
+    // completion held the lock longer — the exact writes the deferral exists to preserve.
     this.syntheticTimer = setTimeout(() => {
       this.syntheticTimer = null;
       void this.flushSyntheticPending();
@@ -268,7 +262,6 @@ export class FileSync {
     this.syntheticPending.clear();
     this.pendingSync.clear();
     this.tracked.clear();
-    this.syntheticPolls = 0;
   }
 
   /** Get the number of tracked documents. */

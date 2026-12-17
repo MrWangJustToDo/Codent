@@ -7,10 +7,12 @@
  * Keeping the fields and that rule in one place is what makes "changing the tools
  * without dropping the cached runner" unexpressible rather than merely discouraged.
  *
- * The runner is memoized per {@link RunnerWiring.getRunnerConfigKey}, and the key
- * is derived from the frozen system prompt + model style + the tool set (see
- * `run-agent.ts`) — so the key and the runner must move together, which is the
- * second reason they are not spread across the class body.
+ * The runner is memoized per {@link RunnerWiring.getRunnerConfigKey}, and the key is derived from
+ * the model / style / tool set / plan phase (see `run-agent.ts`) — NOT the system prompt. Prompt
+ * changes invalidate the cache separately (`TurnContextController.resetSystemPrompt()` calls
+ * `invalidateRunner()`), so any new caller that changes `config.systemPrompt` must invalidate too.
+ * The key and the runner must move together, which is the second reason they are not spread across
+ * the class body.
  *
  * Extracted from `ManagedAgent` (architecture debt P1-15). The host interface is
  * the codebase's standard seam shape (see `managers/compact-facet.ts`): pass

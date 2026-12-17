@@ -188,7 +188,7 @@ export class RemoteSessionClient implements AgentSession {
   private cachesSeeded = false;
   private readonly summaryCache = new Map<string, AgentStreamSnapshot>();
   /** Summary stream subscribers currently expecting cache refreshes (reconnect replay). */
-  private readonly summarySubscribers = new Set<AgentSessionSubscriber>();
+  private readonly summarySubscribers = new Set<RemoteSubscriberEntry>();
   private readonly toolBufferCache: ToolBufferMap = new Map();
   /** This session's tool descriptors; never a process-global hydration layer. */
   private readonly toolPresentations = new Map<string, ToolPresentation>();
@@ -451,7 +451,10 @@ export class RemoteSessionClient implements AgentSession {
   private emitSummary(payload: AgentStreamEvent & { ts?: number }): void {
     const { ts = Date.now(), ...event } = payload;
     const message: AgentSessionEvent = { channel: "summary", payload: event as AgentStreamEvent, ts };
-    for (const handler of this.summarySubscribers) handler(message);
+    // Route through the same channel-filtered, failure-contained delivery as every other channel:
+    // a subscriber that only asked for `state` must not receive summary frames just because its
+    // callback is also registered for summary, and a throwing handler must not abort delivery.
+    for (const entry of this.summarySubscribers) this.deliverToEntry(entry, message);
   }
 
   subscribe(handler: AgentSessionSubscriber, options?: AgentSessionSubscribeOptions): () => void {
@@ -467,7 +470,7 @@ export class RemoteSessionClient implements AgentSession {
     };
     const hadSubscribers = this.sseSubscribers.size > 0;
     this.sseSubscribers.add(entry);
-    if (entry.wantsSummary) this.summarySubscribers.add(handler);
+    if (entry.wantsSummary) this.summarySubscribers.add(entry);
 
     // The open stream is already filtered server-side, so a subscriber that needs a channel outside
     // the union must force a reconnect. The last unsubscribe stops the shared loop below.
@@ -487,7 +490,7 @@ export class RemoteSessionClient implements AgentSession {
 
     return () => {
       if (!this.sseSubscribers.delete(entry)) return;
-      this.summarySubscribers.delete(handler);
+      this.summarySubscribers.delete(entry);
       if (this.sseSubscribers.size === 0) this.stopSseLoop();
     };
   }
@@ -533,13 +536,19 @@ export class RemoteSessionClient implements AgentSession {
 
   private deliverToEntry(entry: RemoteSubscriberEntry, event: AgentSessionEvent): void {
     if (entry.channels && !entry.channels.has(event.channel)) return;
-    try {
-      entry.handler(event);
-    } catch (error) {
+    const report = (error: unknown): void => {
       entry.errors += 1;
       if (entry.errors === 1) {
         console.error("[RemoteSessionClient] session subscriber threw; the event was dropped", error);
       }
+    };
+    try {
+      const result = entry.handler(event) as unknown;
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        void Promise.resolve(result).catch(report);
+      }
+    } catch (error) {
+      report(error);
     }
   }
 

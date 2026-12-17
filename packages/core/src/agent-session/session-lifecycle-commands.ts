@@ -25,9 +25,9 @@ const epochIsStable = (epoch: EpochLike | undefined): boolean => (epoch ? epoch.
 /**
  * The one title/rename write path: delegate to `SessionService.writeSessionName` (the single
  * authoritative optimistic-update / persist / rollback implementation), persist through the host,
- * and report the WRITE's outcome rather than the intent. A switch during the await means the write
- * did not land in this session; the in-memory name is rolled back and the display/event are only
- * touched while this session is still stable (never against the target).
+ * and report the WRITE's outcome rather than the intent. A switch during the await does not turn a
+ * persisted write into a failure: the leaving record keeps the written name, while the display/event
+ * are only touched while this session is still stable (never against the target).
  */
 async function applyPersistedName(
   managed: ManagedAgent,

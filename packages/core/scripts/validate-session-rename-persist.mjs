@@ -2,10 +2,11 @@
  * `/rename` and the auto-title receipt must describe the WRITE, not the intent.
  *
  * Both paths go through `SessionService.writeSessionName`: mutate the record optimistically,
- * broadcast the display name, await the persist, and report the persisted outcome. A switch during
- * the write must roll the leaving record back without touching the target's display name; a failed
- * write while still on the same session must restore the display name too (even when the switch
- * flag already made `isStable` false), so UI and SessionData cannot disagree.
+ * broadcast the display name, await the persist, and report the persisted outcome. A switch that
+ * lands while the write is in flight does not turn a persisted write into a failure: the leaving
+ * record keeps the name that reached disk, while no display/event update is applied to the target.
+ * A failed write while still on the same session must restore the display name too (even when the
+ * switch flag already made `isStable` false), so UI and SessionData cannot disagree.
  *
  * Run: pnpm --filter @codent/core run validate:session-rename-persist
  */
@@ -179,7 +180,7 @@ function fakeManaged({ name = "old name", save, hasSession = true } = {}) {
 }
 
 // --- a switch during the write: the disk keeps THIS session's name, -----------
-// --- but the display name and the event belong to the TARGET ------------------
+// --- the result stays a success, and display/event belong to the TARGET --------
 {
   let releaseSave;
   const saveGate = new Promise((resolve) => {
@@ -214,8 +215,8 @@ function fakeManaged({ name = "old name", save, hasSession = true } = {}) {
   releaseSave();
   const result = await renamePromise;
 
-  assert.equal(result.ok, false, "the rename did not land");
-  assert.equal(beforeLeaving.name, "old name", "the leaving session's own record is rolled back");
+  assert.deepEqual(result, { ok: true, name: "renamed during a switch" }, "the persisted rename landed");
+  assert.equal(beforeLeaving.name, "renamed during a switch", "the leaving record keeps the name that reached disk");
   assert.equal(managed.getSessionData().id, "ses-2");
   assert.equal(managed.getSessionData().name, "target name", "the target record is untouched");
   assert.deepEqual(

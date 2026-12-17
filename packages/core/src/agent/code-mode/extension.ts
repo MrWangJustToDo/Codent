@@ -239,8 +239,17 @@ export function createCodeModeExtension(options: CodeModeExtensionConfig = {}): 
             .join(", ")}`
         );
       }
+      // Resolve lazy membership through the original names: a collision-disambiguated binding
+      // (`<binding>_<hash>`) no longer equals the normalised original, which silently dropped the
+      // lazy flag for those tools. Map each original to its final binding before testing.
+      const lazyBindings = new Set<string>();
+      for (const tool of tools) {
+        const normalized = normalizeBindingName(tool.name);
+        if (!lazyNames.has(normalized)) continue;
+        lazyBindings.add(renames.get(tool.name) ?? normalized);
+      }
       const codeModeTools = renamedTools.map((t) =>
-        lazyNames.has(t.name) ? { ...t, lazy: true } : t
+        lazyBindings.has(t.name) ? { ...t, lazy: true } : t
       ) as Array<CodeModeTool>;
 
       const { tool, discoveryTool, systemPrompt } = createCodeMode({

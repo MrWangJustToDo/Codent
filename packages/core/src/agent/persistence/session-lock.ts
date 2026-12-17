@@ -120,7 +120,16 @@ export class SessionLockController {
       this.markLost(sessionId, error);
       throw error;
     }
-    if (this.lostSessionId === sessionId && lock.getSessionId() === sessionId) this.lostSessionId = undefined;
+    // `acquireAttempt` can return `ok` without holding anything when it was cancelled by a
+    // concurrent release/dispose. A handover that did not actually take the target is a failure,
+    // not a success that leaves the old lock released and the new session unowned.
+    if (lock.getSessionId() !== sessionId) {
+      await releaseOld();
+      const error = new Error(`Failed to acquire the session lock for "${sessionId}"`);
+      this.markLost(sessionId, error);
+      throw error;
+    }
+    if (this.lostSessionId === sessionId) this.lostSessionId = undefined;
   }
 
   private async acquireOwned(

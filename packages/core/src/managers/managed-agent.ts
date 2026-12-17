@@ -545,6 +545,8 @@ export class ManagedAgent {
    * consumers that classify by `event` counted cancels and failures as resets.
    */
   private stateBatchLastEvent: AgentStateEventType | null = null;
+  /** The wait established by the last status move in the batch (if any). */
+  private stateBatchWait: "approval" | "question" | undefined;
 
   // ============================================================================
   // Composed services / controllers
@@ -960,6 +962,9 @@ export class ManagedAgent {
       onPhaseChange: () => {
         this.invalidateRunner();
         this.emitStateChange();
+        // A background completion refused while plan mode was `ready`/`planning` was never
+        // re-armed; leaving those phases re-checks pending work so an idle session wakes.
+        void this.wakeForBackgroundWork();
       },
       // Every phase transition is session state. `enablePlan`/`setAuto` already persist through
       // `ModeCoordinator`; execute/retro/complete/cancel reach here instead.
@@ -1447,6 +1452,7 @@ export class ManagedAgent {
         // `null`, not "keep the previous value": a later status move with no event must not label
         // the merged row with an older transition's cause.
         this.stateBatchLastEvent = stateEvent ?? null;
+        this.stateBatchWait = wait;
       }
     }
     this.emitStateChange();
@@ -1734,6 +1740,7 @@ export class ManagedAgent {
       this.stateBatchStartStatus = this.currentStatus;
       this.stateBatchStatusPending = false;
       this.stateBatchLastEvent = null;
+      this.stateBatchWait = undefined;
     }
     this.stateBatchDepth += 1;
   }
@@ -1749,9 +1756,11 @@ export class ManagedAgent {
     // move named no event, the field is absent rather than a fabricated `reset` — "we cannot say"
     // is not evidence of a reset (the setter stores `null` on an event-less move).
     const stateEvent = this.stateBatchLastEvent ?? undefined;
+    const stateWait = this.stateBatchWait;
     this.stateBatchStartStatus = null;
     this.stateBatchStatusPending = false;
     this.stateBatchLastEvent = null;
+    this.stateBatchWait = undefined;
     // A net status move is still a timeline fact (`error`/`aborted` are NOTABLE_STATUSES even when
     // the switch's own row exists). One merged row, attributed to the transition that produced it.
     if (statusChanged && start !== null && start !== this.currentStatus) {
@@ -1759,6 +1768,7 @@ export class ManagedAgent {
         from: start,
         to: this.currentStatus,
         ...(stateEvent ? { event: stateEvent } : {}),
+        ...(stateWait ? { wait: stateWait } : {}),
         ...statusError(this.currentStatus, this.getError()),
       });
     }
@@ -2543,6 +2553,9 @@ export class ManagedAgent {
     // order erased `lastIteration` (the reading ACP classifies as `max_turn_requests`) and reset
     // the retained iteration channel before the idempotency guard rejected the finalize.
     if (!this.run.canFinalizeTurn()) return;
+    // A wake cause that never reached a promptless turn's `run:wake` (aborted before prepare)
+    // must not survive into the next turn.
+    this.pendingWakeCause = undefined;
     // Keep the reading before the reset: the turn may have ended exactly at its budget, and the
     // stop reason is classified AFTER finalize (ACP). `captureFinalIteration` already put it on the
     // terminal frame; this stays as the fallback for a direct `finalizeRun` caller.

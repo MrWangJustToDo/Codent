@@ -178,6 +178,9 @@ export class CompactionController {
       this.active = null;
       return null;
     }
+    // A status observer that ran during the transition may have claimed its own lease. Never
+    // overwrite that live owner with this claim; the phase it owns is already the one we wanted.
+    if (this.active !== null && this.active.lease !== lease) return this.active.lease;
     if (kind === "auto") {
       this.deps.emitEvent(
         "compaction:auto-start",
@@ -218,6 +221,13 @@ export class CompactionController {
     // Captured before the await-free body clears `this.active`: the fallback below may have to
     // restore without a lease, and `restoreStatusFor` needs the lease's `previousStatus`.
     const previousStatus = this.active!.previousStatus;
+    // Detach BEFORE publishing anything observable. Outcome events are synchronous, and an observer
+    // (an extension or status writer) may call `begin()` immediately: keeping `this.active` on the
+    // finishing lease let that new claim supersede this one, after which this method's restore and
+    // unconditional clear ended/dropped the NEW lease. Ownership is settled first; the restore and
+    // event follow in that order so a re-entrant `begin()` sees the status the compaction returned
+    // to, and any later throw cannot clear a lease it no longer owns.
+    this.active = null;
     let failure: unknown;
     try {
       if (outcome.status === "completed") {
@@ -225,6 +235,9 @@ export class CompactionController {
         // (see `clearAutoRetryFloor`). Owned here so a new kind cannot forget it, and applied before the
         // status write: a throwing host writer must not leave the floor armed after a real checkpoint.
         this.clearAutoRetryFloor();
+      }
+      this.restoreStatusFor(lease.kind, previousStatus, outcome);
+      if (outcome.status === "completed") {
         if (lease.kind === "reactive") {
           this.deps.emitEvent("compaction:reactive-complete", {
             originalCount: outcome.originalCount,
@@ -258,17 +271,8 @@ export class CompactionController {
           });
         }
       }
-      this.restoreStatusFor(lease.kind, previousStatus, outcome);
     } catch (error) {
       failure = error;
-    } finally {
-      // The lease must never outlive the workflow. EVERY host writer in this method can throw:
-      // the restore calls `transition` / `setStatus` / `setError`, and the outcome events resolve
-      // through the bus (observer throws and a throwing `resolveMeta` are contained there; the sink
-      // is not an observer). Leaving `active` set strands the phase on a finished workflow —
-      // `isRunning()` stays true, so `/compact` is refused and the queue drain never runs. Same rule
-      // the retry floor already follows in `begin`.
-      this.active = null;
     }
     if (failure !== undefined) {
       // Dropping the lease removed the only owner that could publish `compaction-end`, and the
@@ -276,7 +280,7 @@ export class CompactionController {
       // Without this fallback a throwing sink wedged `run: "compacting"` with `active === null`,
       // which rejects every later `prepare` / `compaction-start` — the exact shape this class
       // exists to prevent. Best-effort: the original error is what the caller must see.
-      this.forceEndCompaction();
+      if (this.active === null) this.forceEndCompaction();
       throw failure;
     }
     return true;
@@ -291,19 +295,19 @@ export class CompactionController {
   release(lease: CompactionLease): void {
     if (!this.isCurrent(lease)) return;
     const previousStatus = this.active!.previousStatus;
+    // Detach before restoring (see `finish`): the restore can publish status events, and a
+    // re-entrant claim must not be cleared or restored by this finished lease.
+    this.active = null;
     let failure: unknown;
     try {
       this.restoreStatusFor(lease.kind, previousStatus);
     } catch (error) {
       failure = error;
-    } finally {
-      // See `finish`: a throwing host writer must not strand the lease on a finished workflow.
-      this.active = null;
     }
     if (failure !== undefined) {
       // The producer is releasing from a `finally`, so nobody else can restore the phase. See
       // `finish` for why the fallback cannot depend on the lease surviving.
-      this.forceEndCompaction();
+      if (this.active === null) this.forceEndCompaction();
       throw failure;
     }
   }
@@ -493,6 +497,8 @@ export class CompactionController {
    */
   private forceEndCompaction(): void {
     try {
+      // A newer lease owns the phase now: never end it on behalf of an older workflow's failure.
+      if (this.active !== null) return;
       const state = this.deps.getAgentState?.();
       const wedged = state ? state.run === "compacting" : this.deps.getStatus() === "compacting";
       if (!wedged) return;
@@ -507,6 +513,9 @@ export class CompactionController {
   }
 
   private restoreStatusFor(kind: CompactionKind, previous: AgentStatus | undefined, outcome?: CompactionOutcome): void {
+    // A newer claim owns the phase now: an older workflow's restore (including one reached from a
+    // status observer re-entering `begin`) must never publish `compaction-end` for it.
+    if (this.active !== null) return;
     // Only an owner may restore, and only from the phase it published. A cancel (aborted), a
     // session switch (reset) or a newer run (running) already moved on.
     //

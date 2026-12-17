@@ -73,8 +73,8 @@ function harness() {
   assert.equal(h.controller.isRunning(), false, "the lease is dropped (otherwise /compact is refused forever)");
   assert.equal(h.state.run, "idle", "the fallback published compaction-end and cleared the run phase");
   assert.ok(
-    h.events.some((event) => event.type === "compaction:auto-complete"),
-    "the outcome event still fired before the restore failed"
+    !h.events.some((event) => event.type === "compaction:auto-complete"),
+    "completion is not published when the restore failed"
   );
 }
 

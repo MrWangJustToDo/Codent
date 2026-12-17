@@ -368,12 +368,13 @@ export class SessionService {
    * The one name write path for `/rename` and manual title generation.
    *
    * Mutates the record optimistically, broadcasts the display name, awaits the persist passed by
-   * the host, then checks the SAME guards as the write it is reporting (epoch stability, destroyed
-   * state, closed writer). A write that did not land is rolled back in memory; the display name is
-   * restored whenever this record is STILL the live session (`this.data === session`), even if a
-   * switch is merely in flight (`isStable` false), so the UI cannot show the rolled-back name while
-   * `SessionData` shows the old one. Once a switch adopted another record the display belongs to
-   * the target and is left untouched. The caller owns emitting the `session:title` outcome.
+   * the host, then treats a persisted write as success even if a switch landed while it was in
+   * flight (`stable` reports the switch separately). A write that did not land is rolled back in
+   * memory; the display name is restored whenever this record is STILL the live session
+   * (`this.data === session`), even if a switch is merely in flight (`isStable` false), so the UI
+   * cannot show the rolled-back name while `SessionData` shows the old one. Once a switch adopted
+   * another record the display belongs to the target and is left untouched. The caller owns
+   * emitting the `session:title` outcome.
    *
    * Rollback is revision-guarded: if a newer name write (a concurrent `/rename` or the auto-title)
    * landed while this persist awaited, this call neither overwrites the record nor broadcasts a
@@ -391,8 +392,8 @@ export class SessionService {
     const stillStable = stable();
     // A closed service has no durable writer: it must not report a landed rename even if a host
     // double returned true for the persist callback.
-    const landed = persisted && stillStable && !this.closed;
-    if (!landed) {
+    const persistedOk = persisted && !this.closed;
+    if (!persistedOk) {
       // CAS on BOTH identity and revision: if another rename / auto-title landed while this write
       // was awaiting, rolling back to the old name would overwrite the newer value.
       const stillOwnsName = this.nameRevision(session) === revision && session.name === input.name;
@@ -403,6 +404,9 @@ export class SessionService {
       }
       return { ok: false, stable: stillStable };
     }
+    // The write reached disk. A switch that lands during or after the persist belongs to the
+    // leaving record's final flush, not a rollback: restoring the old name in memory here would
+    // let that flush overwrite the rename the host was told succeeded.
     return { ok: true, name: input.name, stable: stillStable };
   }
 

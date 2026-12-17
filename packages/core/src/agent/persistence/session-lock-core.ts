@@ -323,7 +323,8 @@ export class SessionLock {
       // Mirror `refreshOwnership`: a read failure is not evidence of a takeover, a foreign owner is.
       let held: SessionLockRecord | null | undefined;
       try {
-        held = await this.inspect(sessionId);
+        const fresh = await this.inspectFresh(sessionId);
+        held = fresh.state === "held" ? fresh.record : null;
       } catch {
         held = undefined;
       }
@@ -360,8 +361,20 @@ export class SessionLock {
       }
       return { result: { ok: true }, token };
     }
-    const taken = await this.inspect(sessionId);
+    const fresh = await this.inspectFresh(sessionId);
     if (cancelled()) return { result: { ok: true } };
+    // A fresh lock file we cannot read is evidence someone may be writing: fail closed, exactly as
+    // `throwIfLockedByAnotherProcess` does. Treating it as absent let this process overwrite a
+    // peer's live lock on a transient read failure.
+    if (fresh.state === "unreadable") {
+      return {
+        result: {
+          ok: false,
+          held: { owner: "unknown (unreadable lock file)", since: 0 },
+        },
+      };
+    }
+    const taken = fresh.state === "held" ? fresh.record : null;
     // A holder in THIS process is not a conflict: the in-process `SessionOwnership` already
     // arbitrates between agents (and two runtime harnesses in one process share that table or
     // deliberately do not). Only another PROCESS can corrupt the log behind our back.
@@ -603,15 +616,14 @@ export class SessionLock {
   }
 
   /**
-   * Read the current holder, treating an expired file as absent.
+   * Read the current holder, keeping the three-state result including `unreadable`.
    *
    * `stat` is the freshness source: a host whose fs cannot report mtime cannot distinguish a live
-   * owner from a dead one, so it reports "not held" and the feature degrades to the old behaviour
+   * owner from a dead one, so it reports "absent" and the feature degrades to the old behaviour
    * (in-process only) rather than blocking every resume.
    */
-  private async inspect(sessionId: string): Promise<SessionLockRecord | null> {
-    const fresh = await readFreshLock(this.env, sessionId);
-    return fresh.state === "held" ? fresh.record : null;
+  private async inspectFresh(sessionId: string): Promise<FreshLock> {
+    return readFreshLock(this.env, sessionId);
   }
 
   private record(since: number, attempt?: number): SessionLockRecord {
@@ -706,7 +718,8 @@ export class SessionLock {
       ) {
         return this.lost ? "lost" : "held";
       }
-      const held = await this.inspect(sessionId);
+      const freshLock = await this.inspectFresh(sessionId);
+      const held = freshLock.state === "held" ? freshLock.record : null;
       // A release/dispose (or a switch to another session) that landed while we were reading must
       // win: without this re-check the write below recreated a lock the teardown had just deleted.
       if (cancelled() || this.current !== sessionId || this.currentToken !== token || this.lost) {

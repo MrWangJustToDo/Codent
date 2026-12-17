@@ -76,7 +76,9 @@ interface ParserInstance {
 
 export class TreeSitterManager {
   private initialized = false;
-  private initializing: Promise<void> | null = null;
+  private initializing: Promise<boolean> | null = null;
+  /** Bumped by shutdown(): in-flight init/language/parser loads must not repopulate caches. */
+  private epoch = 0;
   private ws: WebTreeSitterModule | null = null;
   private wsError: unknown = null;
   private languages: Map<string, Language> = new Map();
@@ -120,16 +122,27 @@ export class TreeSitterManager {
       return;
     }
     if (!this.locateGrammar) return;
-    this.initializing = this.doInit();
-    await this.initializing;
-    this.initialized = true;
+    const initEpoch = this.epoch;
+    // A previous dynamic-import failure (module temporarily unavailable) must not pin the manager
+    // to "unavailable" for the life of the process: retry the load on the next init.
+    this.wsError = null;
+    const attempt = this.doInit();
+    this.initializing = attempt;
+    try {
+      const ok = await attempt;
+      if (ok && this.epoch === initEpoch) this.initialized = true;
+    } finally {
+      // Clear on failure too: a transient import/WASM error must not be cached forever.
+      if (this.initializing === attempt) this.initializing = null;
+    }
   }
 
-  private async doInit(): Promise<void> {
+  private async doInit(): Promise<boolean> {
     const mod = await this.loadModule();
-    if (!mod) return;
+    if (!mod) return false;
     // `init` is a static method on the Parser class in web-tree-sitter.
     await mod.Parser.init();
+    return true;
   }
 
   /** Get the language ID for a file path based on extension. */
@@ -158,19 +171,21 @@ export class TreeSitterManager {
     const grammarFile = LANGUAGE_TO_GRAMMAR[languageId];
     if (!grammarFile || !this.locateGrammar) return null;
 
+    const epoch = this.epoch;
     const loadPromise = (async (): Promise<Language | null> => {
       const mod = await this.loadModule();
       if (!mod) return null;
       try {
         const data = await this.locateGrammar!(grammarFile);
-        if (data == null) return null;
+        if (data == null || this.epoch !== epoch) return null;
         const language = await mod.Language.load(data);
+        if (this.epoch !== epoch) return null;
         this.languages.set(languageId, language);
         return language;
       } catch {
         return null;
       } finally {
-        this.loadingLanguages.delete(languageId);
+        if (this.epoch === epoch) this.loadingLanguages.delete(languageId);
       }
     })();
 
@@ -183,13 +198,18 @@ export class TreeSitterManager {
     const existing = this.parsers.get(languageId);
     if (existing) return existing;
 
+    const epoch = this.epoch;
     const language = await this.getLanguage(languageId);
-    if (!language) return null;
+    if (!language || this.epoch !== epoch) return null;
     const mod = this.ws;
     if (!mod) return null;
 
     const parser = new mod.Parser();
     parser.setLanguage(language);
+    if (this.epoch !== epoch) {
+      parser.delete();
+      return null;
+    }
     this.parsers.set(languageId, parser);
     return parser;
   }
@@ -238,11 +258,15 @@ export class TreeSitterManager {
 
   /** Shut down — free all resources. */
   shutdown(): void {
+    // Fence in-flight loads first, so anything that resolves after teardown cannot repopulate
+    // the language/parser caches we are about to clear.
+    this.epoch += 1;
     for (const [, cached] of this.cachedTrees) cached.tree.delete();
     this.cachedTrees.clear();
     for (const [, parser] of this.parsers) parser.delete();
     this.parsers.clear();
     this.languages.clear();
+    this.loadingLanguages.clear();
   }
 
   /** Alias for shutdown(). */

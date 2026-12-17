@@ -115,7 +115,6 @@ export type ToolEventPayloads = {
      * which is exactly why the distinction has to be carried here.
      */
     cancelled?: boolean;
-    timestamp?: number;
   };
   /** A tool's model-facing projection (`toModelOutput`) failed; the call still settles. */
   "tool:projection-error": {

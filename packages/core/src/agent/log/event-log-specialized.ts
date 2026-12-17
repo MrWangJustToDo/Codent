@@ -350,7 +350,8 @@ function logSessionDiagnostic(log: AgentLog, event: AgentEvent): void {
     d.details !== undefined && typeof d.details === "object" && d.details !== null
       ? summarizePayload(d.details as Record<string, unknown>)
       : undefined;
-  const errorText = typeof d.error === "string" ? eventError(d.error) : undefined;
+  const errorText =
+    typeof d.error === "string" ? eventError(d.error) : level === "error" ? eventError(message) : undefined;
   entry(log, event, level, category, message, details, errorText);
 }
 
@@ -389,7 +390,12 @@ function logExtensionLog(log: AgentLog, event: AgentEvent): void {
   const label = isLifecycle
     ? `lifecycle:${typeof d.hook === "string" ? d.hook : "hook"}`
     : `extension:${typeof d.extensionId === "string" ? d.extensionId : "unknown"}`;
-  entry(log, event, level, category, `[${label}] ${message}`);
+  const fullMessage = `[${label}] ${message}`;
+  // Every fault row carries structured `entry.error`, not only rows synthesized by the bridge:
+  // an extension/diagnostic row at `level: "error"` with no payload `error` still needs it for
+  // readers that filter failures by that field.
+  const errorText = level === "error" ? eventError(message || label) : undefined;
+  entry(log, event, level, category, fullMessage, undefined, errorText);
 }
 
 /**

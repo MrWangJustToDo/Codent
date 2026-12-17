@@ -136,16 +136,24 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
     taskCallId ? { taskCallId } : {}
   );
 
-  // If the abort landed while spawnSubagent was awaiting, the child already exists. A user cancel
-  // keeps the task preview; a lifecycle/session abort discards the just-spawned child, because it
-  // would otherwise survive into the new session's subtask catalog.
-  if (abortSignal?.aborted && !retainsAbortedPreview(abortSignal.reason)) {
+  // If the abort landed OR the parent's session moved on while spawnSubagent was awaiting, the
+  // child already exists. A user cancel keeps the task preview; a session switch / lifecycle abort
+  // discards the just-spawned child, because it would otherwise survive into the new session's
+  // subtask catalog and emit its lifecycle events with the new session scope.
+  const epochStale = !parentEpoch.isCurrent();
+  const userCancelPreview = abortSignal?.aborted && retainsAbortedPreview(abortSignal.reason);
+  if (epochStale || (abortSignal?.aborted && !userCancelPreview)) {
     try {
       manager.destroyAgent(subagentId);
     } catch {
       // Cleanup must never mask the abort.
     }
-    return abortedBeforeStartResult(subagentId, effectiveProfileId, maxIterations, abortSignal.reason);
+    return abortedBeforeStartResult(
+      subagentId,
+      effectiveProfileId,
+      maxIterations,
+      abortSignal?.aborted ? abortSignal.reason : "session-switch"
+    );
   }
 
   // link task to agent, for unstable input

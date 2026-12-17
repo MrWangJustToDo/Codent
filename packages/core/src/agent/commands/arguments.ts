@@ -56,36 +56,41 @@ export function parseModeCommand(rawArgs = ""): ModeCommandIntent | undefined {
 
   switch (head) {
     case "":
+      return tokens.length === 0 ? { kind: "toggle" } : undefined;
     case "toggle":
-      return { kind: "toggle" };
+      return tokens.length === 1 ? { kind: "toggle" } : undefined;
     case "plan":
-      return { kind: "set", mode: second === "off" ? "normal" : "plan" };
+      if (tokens.length === 1) return { kind: "set", mode: "plan" };
+      if (tokens.length === 2 && second === "off") return { kind: "set", mode: "normal" };
+      return undefined;
     case "auto":
-      return { kind: "set", mode: second === "off" ? "normal" : "auto" };
+      if (tokens.length === 1) return { kind: "set", mode: "auto" };
+      if (tokens.length === 2 && second === "off") return { kind: "set", mode: "normal" };
+      return undefined;
     case "switch":
-      if (second === "plan") return { kind: "set", mode: "plan" };
-      if (second === "auto") return { kind: "set", mode: "auto" };
+      if (tokens.length === 2 && second === "plan") return { kind: "set", mode: "plan" };
+      if (tokens.length === 2 && second === "auto") return { kind: "set", mode: "auto" };
       return undefined;
     case "off":
     case "normal":
-      return { kind: "set", mode: "normal" };
+      return tokens.length === 1 ? { kind: "set", mode: "normal" } : undefined;
     case "status":
-      return { kind: "status" };
+      return tokens.length === 1 ? { kind: "status" } : undefined;
     case "execute":
     case "run":
     case "build":
-      return { kind: "execute" };
+      return tokens.length === 1 ? { kind: "execute" } : undefined;
     case "done":
     case "complete":
-      return { kind: "done" };
+      return tokens.length === 1 ? { kind: "done" } : undefined;
     case "cancel":
-      return { kind: "cancel" };
+      return tokens.length === 1 ? { kind: "cancel" } : undefined;
     case "save":
       return { kind: "save", ...(rest ? { name: rest } : {}) };
     case "load":
       return rest ? { kind: "load", name: rest } : undefined;
     case "list":
-      return { kind: "list" };
+      return tokens.length === 1 ? { kind: "list" } : undefined;
     default:
       return undefined;
   }
