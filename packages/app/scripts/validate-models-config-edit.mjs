@@ -101,7 +101,11 @@ try {
   assert.equal(w2.models.length, 2);
   assert.equal(w2.models[0].baseURL, "https://new.example", "entry 0 survived the second edit");
   assert.equal(w2.models[1].baseURL, "https://b.example/v1", "entry 1 rewritten");
-  assert.deepEqual(w2.active, { entryIndex: 0, model: "claude-x" }, "editing an inactive entry keeps the live selection");
+  assert.deepEqual(
+    w2.active,
+    { entryIndex: 0, model: "claude-x" },
+    "editing an inactive entry keeps the live selection"
+  );
   assert.equal(second.entryIndex, 1, "the reported entryIndex still names the edited entry");
   assert.equal(second.loaded.active.model, "claude-x", "reload keeps the live selection");
 
