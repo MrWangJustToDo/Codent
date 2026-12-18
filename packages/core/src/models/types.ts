@@ -35,6 +35,13 @@ export const MODEL_STYLES = ["openai", "anthropic", "responses"] as const;
 export type ModelStyle = (typeof MODEL_STYLES)[number];
 
 /**
+ * Portable computer-use tool metadata marker shared by the built-in computer-use extension and the
+ * model adapters that translate it into provider-native schemas. Keep this string in exactly one
+ * place: the extension writes it, and `models/adapter/computer-tools.ts` reads/strips it.
+ */
+export const COMPUTER_USE_TOOL_MARKER = "computer_use" as const;
+
+/**
  * Internal model identifier used as registry key.
  * Format: vendor-scoped (e.g. "claude-4-sonnet", "gpt-4.1", "deepseek-chat")
  * or prefixed for gateways (e.g. "openrouter/claude-4-sonnet").

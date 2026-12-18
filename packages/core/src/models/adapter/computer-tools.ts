@@ -1,6 +1,8 @@
 import { ANTHROPIC_MODELS } from "@tanstack/ai-anthropic";
 import { z } from "zod";
 
+import { COMPUTER_USE_TOOL_MARKER } from "../types.js";
+
 import type { ModelInfo, ModelStyle } from "../types.js";
 import type { AnyTool } from "@tanstack/ai";
 import type { AnthropicChatModelToolCapabilitiesByName } from "@tanstack/ai-anthropic";
@@ -17,8 +19,9 @@ type NativeAnthropicModel = {
     : Model;
 }[keyof AnthropicChatModelToolCapabilitiesByName];
 
-// Every model exported by the installed adapter currently supports native computer use.
-// The assignment fails on an SDK update that adds a model without that capability.
+// Every model exported by the installed adapter currently supports native computer use. The
+// assignment fails on an SDK update that adds a model without that capability; the adapter's own
+// resolveComputerUseTool still performs the runtime per-model mapping (ANTHROPIC_MODEL_TOOLS).
 const nativeAnthropicModels: readonly NativeAnthropicModel[] = ANTHROPIC_MODELS;
 const nativeAnthropicModelIds = new Set<string>(nativeAnthropicModels);
 
@@ -77,7 +80,7 @@ export function hasPortableComputerUseTool(tools: Iterable<unknown>): boolean {
     if (
       tool &&
       typeof tool === "object" &&
-      (tool as { metadata?: Record<string, unknown> }).metadata?.["__kind"] === "computer_use"
+      (tool as { metadata?: Record<string, unknown> }).metadata?.["__kind"] === COMPUTER_USE_TOOL_MARKER
     ) {
       return true;
     }
@@ -150,7 +153,7 @@ export function prepareComputerTools(
     (style === "anthropic" && nativeAnthropicModelIds.has(model));
   return tools.map((tool) => {
     // Only the computer-use tool carries the portable marker; a shadowing user tool does not.
-    if (tool.metadata?.["__kind"] !== "computer_use") return tool;
+    if (tool.metadata?.["__kind"] !== COMPUTER_USE_TOOL_MARKER) return tool;
     if (native) return { ...tool, inputSchema: z.looseObject({}) };
     const { __kind: _kind, ...metadata } = tool.metadata;
     return { ...tool, metadata };

@@ -24,8 +24,10 @@
  */
 import { z } from "zod";
 
+import { COMPUTER_USE_TOOL_MARKER } from "../../models/types.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
 import { parseStringifiedMultimodalContent } from "../media/repair-stringified-multimodal.js";
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { isProjectedModelContent } from "../tools/runtime/projected-model-content.js";
 
 import { DEFAULT_SETTLE_MS, computerActionSchema, delay, performComputerAction } from "./actions.js";
@@ -40,10 +42,10 @@ import type { ContentPart, ModelMessage } from "@tanstack/ai";
 /** How many screenshots stay as images before older ones are replaced with a text stub. */
 const DEFAULT_SCREENSHOT_HISTORY = 3;
 
-/** Tool name of the read half (no approval). */
-export const COMPUTER_SCREENSHOT_TOOL = "computer_screenshot";
-/** Tool name of the write half (approval required). */
-export const COMPUTER_ACTION_TOOL = "computer";
+/** Tool name of the read half (no approval); derived from the canonical built-in registry. */
+export const COMPUTER_SCREENSHOT_TOOL = BUILTIN_TOOL_NAMES.computerScreenshot;
+/** Tool name of the write half (approval required); derived from the canonical built-in registry. */
+export const COMPUTER_ACTION_TOOL = BUILTIN_TOOL_NAMES.computerAction;
 
 /** Text that replaces a screenshot image the model no longer needs to see again. */
 const ELIDED_SCREENSHOT = `${SCREENSHOT_MARKER} (earlier screenshot removed to save context)`;
@@ -208,7 +210,7 @@ export function createComputerUseExtension(
         // The portable marker is consumed by TanStack's OpenAI Responses and Anthropic adapters. They
         // replace only the wire schema; the execute function remains ours and normalizes native input.
         metadata: {
-          __kind: "computer_use",
+          __kind: COMPUTER_USE_TOOL_MARKER,
           display: { width, height },
           environment: computer.environment,
           capabilities: computer.capabilities,

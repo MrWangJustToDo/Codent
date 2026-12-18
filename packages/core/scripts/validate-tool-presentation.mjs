@@ -20,7 +20,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { AgentToolService, BUILTIN_EXTENSION_ORDER, keepsCompactRow } from "../dist/dev.mjs";
+import { AgentToolService, BUILTIN_EXTENSION_ORDER, BUILTIN_TOOL_NAMES, keepsCompactRow } from "../dist/dev.mjs";
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 const TABLE_FILE = join(SRC, "agent/tools/presentation/builtin.ts");
@@ -52,8 +52,10 @@ const CONSTANT_NAMED = new Map([
 /** Resolve `name: CONST,` … `present: { … }` for one constant-named definition site. */
 function collectConstantDeclaration(name, { file, constant }) {
   const src = readFileSync(join(SRC, file), "utf8");
-  const valueMatch = src.match(new RegExp(`const ${constant}\\s*=\\s*"([a-z_]+)"`));
-  if (!valueMatch || valueMatch[1] !== name) return undefined;
+  const literalMatch = src.match(new RegExp(`const ${constant}\\s*=\\s*"([a-z_]+)"`));
+  const aliasMatch = src.match(new RegExp(`const ${constant}\\s*=\\s*BUILTIN_TOOL_NAMES\\.([A-Za-z0-9_]+)`));
+  const value = literalMatch?.[1] ?? (aliasMatch ? BUILTIN_TOOL_NAMES[aliasMatch[1]] : undefined);
+  if (value !== name) return undefined;
   const nameIndex = src.search(new RegExp(`name:\\s*${constant}\\s*,`));
   if (nameIndex < 0) return undefined;
   const presentMatch = src.slice(nameIndex).match(/present:\s*\{([^}]*)\}/);
