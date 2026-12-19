@@ -5,30 +5,38 @@ export interface FormatDurationOptions {
   /**
    * Report whole seconds: no tenths, and no `ms` below one second.
    *
-   * For a value that TICKS in place while the user waits, the tenths change on every tick and
-   * read as noise — the display only has to answer "how long has this been running", and a
-   * second is the smallest unit worth showing. A one-shot duration (a tool call's elapsed time)
-   * keeps its tenths, which is why this is off by default.
+   * For a value that TICKS in place while the user waits, tenths read as noise. A one-shot
+   * duration keeps its tenths, which is why this is off by default.
    */
   wholeSeconds?: boolean;
 }
 
-/** Format duration in milliseconds to a human-readable string. */
+/**
+ * Format milliseconds consistently across hosts and UI surfaces.
+ *
+ * Short one-shot values retain useful precision (`250ms`, `1.5s`); live timers can request
+ * whole seconds. At minute/hour boundaries values are rounded before splitting, and subordinate
+ * units are zero-padded (`1m 05s`, `1h 02m`) so rounding cannot produce `60s` or `60m`.
+ */
 export function formatDuration(ms: number, options: FormatDurationOptions = {}): string {
-  if (options.wholeSeconds) {
-    // Round once, then split: rounding inside the branches let 59.6s render as `60s`.
-    const wholeSeconds = Math.round(ms / 1000);
-    if (wholeSeconds < 60) return `${wholeSeconds}s`;
-    return `${Math.floor(wholeSeconds / 60)}m ${wholeSeconds % 60}s`;
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+
+  if (!options.wholeSeconds && ms < 1000) {
+    return `${Math.round(ms)}ms`;
   }
-  if (ms < 1000) {
-    return `${ms}ms`;
+
+  if (!options.wholeSeconds && ms < 60_000) {
+    const tenths = Math.round(ms / 100);
+    if (tenths < 600) {
+      return tenths % 10 === 0 ? `${tenths / 10}s` : `${(tenths / 10).toFixed(1)}s`;
+    }
   }
-  const seconds = ms / 1000;
-  if (seconds < 60) {
-    return `${seconds.toFixed(1)}s`;
-  }
-  const minutes = Math.floor(seconds / 60);
-  const remainingSeconds = seconds % 60;
-  return `${minutes}m ${remainingSeconds.toFixed(0)}s`;
+
+  const totalSeconds = Math.round(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  if (totalSeconds >= 60) return `${Math.floor(totalSeconds / 60)}m ${String(seconds).padStart(2, "0")}s`;
+  return `${totalSeconds}s`;
 }

@@ -398,6 +398,7 @@ function createHarness() {
   // repeated in every expected string. The style itself is asserted above.
   assert.equal(plain(summarizeJobs([running(2000)], now)), "⏳ 1 running · 2s");
   assert.equal(plain(summarizeJobs([running(90_000)], now)), "⏳ 1 running · 1m 30s");
+  assert.equal(plain(summarizeJobs([running(3_600_000 + 2 * 60_000)], now)), "⏳ 1 running · 1h 02m");
 
   // Counts lead with what the user is waiting on, and `exited` is never counted — a success is the
   // uninteresting outcome, so a mixed line must not bury the failure behind it. The pending count
@@ -430,7 +431,7 @@ function createHarness() {
   assert.equal(plain(summarizeJobs([running(250)], now)), "⏳ 1 running · 0s");
   assert.equal(
     plain(summarizeJobs([running(59_600)], now)),
-    "⏳ 1 running · 1m 0s",
+    "⏳ 1 running · 1m 00s",
     "rounding to a whole seconds value carries into the minute unit"
   );
 

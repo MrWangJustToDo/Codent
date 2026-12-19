@@ -1,10 +1,10 @@
 import { getCliElapsedMs } from "./cli-session-start.js";
 import { formatCompactNumber } from "./format-usage.js";
-import { formatCost } from "./format.js";
+import { formatCost, formatDuration } from "./format.js";
 
-// Kept exported from this module (the exit summary's own test imports it here); the definition is
-// `./format.ts`, shared with the footer and `/usage`.
-export { formatCost };
+// Kept exported from this module (the exit summary's own test imports it here); the definitions are
+// `./format.ts`, shared with the footer, `/usage`, and every duration display.
+export { formatCost, formatDuration };
 
 /**
  * The exit summary, rendered as plain text: session identity, what it cost, and how to come back.
@@ -30,18 +30,6 @@ export interface ExitSummaryInput {
     llmOutputTokens: number;
   };
   todos?: { status: string }[];
-}
-
-/** `1h 02m`, `3m 04s`, `12s` — two units at most, so the line stays readable. */
-export function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "0s";
-  const totalSeconds = Math.floor(ms / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
-  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-  return `${seconds}s`;
 }
 
 /** Cost trend for the whole run: no cost, or generation that never ran, both report `-`. */

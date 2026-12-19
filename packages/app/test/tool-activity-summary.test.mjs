@@ -271,7 +271,7 @@ assert.equal(
       output: { error: "boom", durationMs: 600 },
     },
   ]),
-  "1 read, 1 error · a.ts, b.ts · 1.0s"
+  "1 read, 1 error · a.ts, b.ts · 1s"
 );
 
 // Duration below threshold is not shown.

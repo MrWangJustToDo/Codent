@@ -14,10 +14,18 @@ const {
   CLAMP_MARKER,
 } = await import(new URL("../dist/index.mjs", import.meta.url).href);
 
-test("formatDuration formats millisecond, second, and minute durations", () => {
+test("formatDuration formats durations consistently across precisions and boundaries", () => {
   assert.equal(formatDuration(250), "250ms");
   assert.equal(formatDuration(1500), "1.5s");
-  assert.equal(formatDuration(65_000), "1m 5s");
+  assert.equal(formatDuration(65_000), "1m 05s");
+  assert.equal(formatDuration(59_960), "1m 00s", "rounding carries across a minute boundary");
+  assert.equal(formatDuration(3_600_000 + 2 * 60_000 + 59_600), "1h 03m", "hours show padded minutes");
+  assert.equal(formatDuration(Number.NaN), "0s");
+  assert.equal(formatDuration(Number.POSITIVE_INFINITY), "0s");
+  assert.equal(formatDuration(-500), "0s");
+  assert.equal(formatDuration(1500, { wholeSeconds: true }), "2s");
+  assert.equal(formatDuration(59_600, { wholeSeconds: true }), "1m 00s");
+  assert.equal(formatDuration(3_600_000 + 2 * 60_000, { wholeSeconds: true }), "1h 02m");
 });
 
 test("formatToolInput renders tool-specific summaries", () => {
