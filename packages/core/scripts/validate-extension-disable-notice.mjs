@@ -182,24 +182,27 @@ async function disableText(runner, id) {
     assert.equal(await section(), "turn live", "prepared turn carries the live section");
 
     await runner.setEnabled("turn", false);
-    // The disable publishes BEFORE the `disabledContent` producer is awaited: that callback is the
-    // seam that withdraws the section, and a third-party producer must not delay it (up to one
-    // bound per named section). So THIS turn sees the generic notice...
-    assert.match(
-      (await section()) ?? "",
-      /is disabled — its tools and commands are unavailable/,
-      "mid-turn disable withdraws the section immediately with the generic notice"
+    // The disable publishes the generic notice BEFORE the `disabledContent` producer is awaited
+    // (withdrawing the section immediately), then updates the CURRENT turn with the producer's
+    // custom wording once captured.
+    assert.equal(await section(), "turn off", "the custom notice updates the current turn snapshot");
+    assert.deepEqual(
+      events,
+      [
+        ["disabled", "turn"],
+        ["disabled", "turn"],
+      ],
+      "disable notifies once immediately and once with the producer's final wording"
     );
-    assert.deepEqual(events, [["disabled", "turn"]], "disable notifies the host once");
-    // ...and the producer's own wording is what the NEXT prepared turn carries.
     await controller.collectExtensionPromptHooks("next");
-    assert.equal(await section(), "turn off", "the producer's wording lands on the next prepared turn");
+    assert.equal(await section(), "turn off", "the producer's wording also lands on the next prepared turn");
 
     await runner.setEnabled("turn", true);
     assert.equal(await section(), undefined, "mid-turn re-enable removes the disabled notice from this turn");
     assert.deepEqual(
       events,
       [
+        ["disabled", "turn"],
         ["disabled", "turn"],
         ["enabled", "turn"],
       ],
@@ -212,6 +215,31 @@ async function disableText(runner, id) {
 
     await controller.collectExtensionPromptHooks("next");
     assert.equal(await section(), "turn live", "the live section returns on the next prepared turn");
+
+    // A huge custom notice is bounded on the CURRENT turn snapshot too (same 32KB budget as the
+    // stored notice), not only on the next prepared turn.
+    await runner.loadExtension({
+      id: "big-notice",
+      name: "Big Notice",
+      activate(ctx) {
+        ctx.registerContextProvider({
+          content: () => "big live",
+          // Put an astral character right at the byte boundary: truncation must not split it.
+          disabledContent: () => `${"a".repeat(32_749)}😀${"b".repeat(100)}`,
+        });
+      },
+    });
+    await controller.collectExtensionPromptHooks("big");
+    await runner.setEnabled("big-notice", false);
+    const bigNotice =
+      (await controller.getDynamicTurnContextSections()).find((s) => s.key === "ext:big-notice")?.content ?? "";
+    assert.ok(Buffer.byteLength(bigNotice, "utf8") <= 32_768, "current-turn disabled notice keeps the 32KB budget");
+    assert.equal(bigNotice.isWellFormed(), true, "truncation never leaves an unpaired surrogate");
+    assert.equal((bigNotice.match(/\[\.\.\. truncated\]/g) ?? []).length, 1, "the notice is bounded exactly once");
+    await controller.collectExtensionPromptHooks("next-big");
+    const nextBig =
+      (await controller.getDynamicTurnContextSections()).find((s) => s.key === "ext:big-notice")?.content ?? "";
+    assert.equal(nextBig, bigNotice, "current and next turn carry the same bounded wording");
   } finally {
     clearCoreEnv();
   }

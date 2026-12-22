@@ -46,8 +46,9 @@ export interface CommandApprovalDecision {
   /** Human/LLM-readable reason (used for denials). */
   reason?: string;
   /**
-   * True when an `ask` verdict must stay pending for the user even in auto mode (env overrides
-   * are a hard policy gate, not an ordinary approval prompt).
+   * True when an `ask` verdict is a policy gate (env override / hard safety policy) rather than an
+   * ordinary approval prompt. In auto / plan-execution modes prompt-only asks are bypassed; explicit
+   * denials still win (see `authorizeToolCall`).
    */
   hard?: boolean;
 }

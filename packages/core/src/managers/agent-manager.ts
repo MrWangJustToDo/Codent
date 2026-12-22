@@ -179,14 +179,14 @@ export class AgentManager {
         // was silent during the phase most likely to explain a broken session.
         const agentId = this.agentIdForLog(log);
         if (!agentId) return;
-        const sessionId = this.retainedMeta.get(agentId)?.sessionId;
-        this.busScope.root.emit(
+        this.busScope.emitFor(
+          agentId,
           "session:save-error",
           {
             target: "agent log",
             error: `${info.error} (stage: ${info.stage}, dropped: ${info.dropped}, consecutive: ${info.consecutiveFailures})`,
           },
-          { agentId, ...(sessionId ? { sessionId } : {}) }
+          this.retainedEnvelopeMeta(agentId)
         );
       },
     });
@@ -460,12 +460,17 @@ export class AgentManager {
     }
     const agentId = this.agentIdForLog(log);
     if (!agentId) return;
-    const sessionId = this.retainedMeta.get(agentId)?.sessionId;
-    this.busScope.root.emit(
+    this.busScope.emitFor(
+      agentId,
       "session:save-error",
       { target: "agent log", error },
-      { agentId, ...(sessionId ? { sessionId } : {}) }
+      this.retainedEnvelopeMeta(agentId)
     );
+  }
+
+  /** Envelope identity retained for a construction/teardown log (see `retainedMeta`). */
+  private retainedEnvelopeMeta(agentId: string): { sessionId?: string; runId?: string } {
+    return this.retainedMeta.get(agentId) ?? {};
   }
 
   // ============================================================================
@@ -570,6 +575,10 @@ export class AgentManager {
           managed.setBootstrapEvents(() => emitSessionBootstrapEvents(managed!, bootstrap));
         } else {
           await emitSessionBootstrapEvents(managed, bootstrap);
+          // Concurrent destroy during the await: never return a dead agent to the caller.
+          if (this.disposed || managed.isDestroyed?.() === true || !this.agents.has(managed.id)) {
+            throw new Error("Agent was destroyed while its bootstrap events were being emitted");
+          }
         }
       }
 

@@ -72,7 +72,7 @@ export interface ContextFactoryHost {
     ownerId: string,
     toolName: string,
     decorator: ToModelOutputDecorator,
-    options?: { followIncumbent?: boolean }
+    options?: { followIncumbent?: boolean; followName?: boolean }
   ) => (() => void) | undefined;
   registerCommand: (extensionId: string, ownerId: string, cmd: ExtensionCommand, rank: DispatchRank) => void;
   registerInterceptor: <T extends InterceptableEvent>(

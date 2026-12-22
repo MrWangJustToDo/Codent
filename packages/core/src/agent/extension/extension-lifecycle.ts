@@ -22,11 +22,11 @@ import { withCallbackTimeout } from "./callback-timeout.js";
 import { isExtensionId } from "./extension-id.js";
 import { ExtensionTeardown } from "./extension-teardown.js";
 import { createExtensionRegistrations, hasLiveRegistrations } from "./registration-ledger.js";
+import { boundSectionContent, type DisabledNoticeCapture, type DisabledNoticeSnapshot } from "./turn-context.js";
 
 import type { LogCategory, LogLevel } from "../agent-log/types.js";
 import type { DispatchRank } from "../dispatch-order.js";
 import type { ExtensionTeardownHost } from "./extension-teardown.js";
-import type { DisabledNoticeCapture, DisabledNoticeSnapshot } from "./turn-context.js";
 import type {
   ExtensionAPI,
   ExtensionActivation,
@@ -215,6 +215,10 @@ export class ExtensionLifecycleEngine {
   ): Promise<ExtensionInstance> {
     const duplicate = existing.instance;
     const duplicateWasActive = duplicate.state === "active";
+    // Snapshot the old provider's disabled-content producers BEFORE teardown unsubscribes them,
+    // so replacing with a disabled (or failed) instance keeps the same custom/section notices a
+    // normal runtime disable would announce.
+    const noticeSnapshot = duplicateWasActive ? this.host.snapshotDisabledNotices(api.id) : undefined;
     this.host.writeExtensionLog(
       "warn",
       api.id,
@@ -246,7 +250,11 @@ export class ExtensionLifecycleEngine {
     // A host callback may destroy the runner synchronously; never install a new incarnation into a
     // destroyed lifecycle engine (its registrations would have no teardown path left).
     if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
-    return this.installExtension(api, config, duplicateWasActiveAndDisabled);
+    return this.installExtension(api, config, {
+      wasActive: duplicateWasActive,
+      announcedNotice: replacementNotice,
+      ...(noticeSnapshot ? { noticeSnapshot } : {}),
+    });
   }
 
   /**
@@ -304,7 +312,7 @@ export class ExtensionLifecycleEngine {
   private async installExtension(
     api: ExtensionAPI,
     config?: ExtensionConfig,
-    duplicateWasActiveAndDisabled = false
+    replacement?: { wasActive: boolean; noticeSnapshot?: DisabledNoticeSnapshot; announcedNotice?: string }
   ): Promise<ExtensionInstance> {
     if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
     const registrations = createExtensionRegistrations(api.id);
@@ -328,21 +336,115 @@ export class ExtensionLifecycleEngine {
       return instance;
     }
     if (config?.enabled === false) {
-      if (duplicateWasActiveAndDisabled) {
-        this.host.setDisabledNotice(
-          api.id,
-          `Extension "${api.name ?? api.id}" is disabled — its tools and commands are unavailable.`
-        );
+      if (replacement?.wasActive) {
+        const genericNotice = `Extension "${api.name ?? api.id}" is disabled — its tools and commands are unavailable.`;
+        if (replacement.noticeSnapshot) {
+          const applied = await this.applyReplacementDisabledNotices(
+            lifecycle,
+            incarnation,
+            replacement.noticeSnapshot,
+            genericNotice,
+            replacement.announcedNotice
+          );
+          if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
+          if (!applied) return instance;
+        } else {
+          this.host.setDisabledNotice(api.id, genericNotice);
+        }
       }
       this.notifyStateChanged(api.id);
       return instance;
     }
-    const outcome = await this.activateInstance(lifecycle, incarnation);
+    const outcome = await this.activateInstance(lifecycle, incarnation, {
+      // A replacement of an ACTIVE instance that fails/inactivates must announce its disabled state
+      // (the old tools/sections were already torn down by `quiesceForReplacement`).
+      announceDisabled: replacement?.wasActive === true,
+    });
     // destroyAll() may have run during the awaited activation: never report a dead instance as a
     // successful install.
     if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
+    if (outcome.kind === "inactive" && replacement?.wasActive) {
+      const genericNotice = `Extension "${api.name ?? api.id}" is loaded but inactive: ${outcome.reason} — its tools and commands are unavailable.`;
+      if (replacement.noticeSnapshot) {
+        const applied = await this.applyReplacementDisabledNotices(
+          lifecycle,
+          incarnation,
+          replacement.noticeSnapshot,
+          genericNotice,
+          replacement.announcedNotice
+        );
+        if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
+        if (!applied) return instance;
+      } else {
+        this.host.setDisabledNotice(api.id, genericNotice);
+      }
+    } else if (outcome.kind === "failed" && replacement?.wasActive && replacement.noticeSnapshot) {
+      const genericNotice = `Extension "${api.name ?? api.id}" failed to activate (${outcome.error.message}); its tools and commands are unavailable.`;
+      const applied = await this.applyReplacementDisabledNotices(
+        lifecycle,
+        incarnation,
+        replacement.noticeSnapshot,
+        genericNotice,
+        replacement.announcedNotice
+      );
+      if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
+      if (!applied) return instance;
+    }
     if (outcome.kind !== "revoked") this.notifyStateChanged(api.id);
     return instance;
+  }
+
+  /** True while `incarnation` is still the latest live owner of `lifecycle` and was not revoked. */
+  private replacementOwns(lifecycle: ExtensionLifecycle, incarnation: ExtensionIncarnation): boolean {
+    return (
+      this.lifecycles.includes(lifecycle) &&
+      lifecycle.latest === incarnation &&
+      lifecycle.instance.context === incarnation.context &&
+      !incarnation.revoked
+    );
+  }
+
+  /** Update the CURRENT turn snapshot with custom wording when it differs from the generic notice. */
+  private publishFinalDisabledNotice(extensionId: string, genericNotice: string, custom: string | undefined): void {
+    const finalNotice = custom === undefined ? genericNotice : boundSectionContent(custom);
+    if (finalNotice === genericNotice) return;
+    this.host.runHostCallback(
+      "onExtensionDisabled",
+      () => this.host.onExtensionDisabled(extensionId, finalNotice),
+      extensionId
+    );
+  }
+
+  /**
+   * Apply the old provider's snapshotted custom/section disabled notices to a replacement whose
+   * activation ended disabled/inactive/failed. Returns false when a concurrent replacement/disable
+   * took ownership while the notice producers were awaited (nothing may be written then).
+   */
+  private async applyReplacementDisabledNotices(
+    lifecycle: ExtensionLifecycle,
+    incarnation: ExtensionIncarnation,
+    snapshot: DisabledNoticeSnapshot,
+    genericNotice: string,
+    announcedNotice?: string
+  ): Promise<boolean> {
+    if (!this.replacementOwns(lifecycle, incarnation)) return false;
+    const { custom, sectionNotices } = await this.host.captureDisabledNotices(lifecycle.id, snapshot);
+    if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
+    if (!this.replacementOwns(lifecycle, incarnation)) return false;
+    const instance = lifecycle.instance;
+    const disabledSections = snapshot.disabledSections;
+    if (disabledSections) instance.disabledSections = [...disabledSections.keys()];
+    this.host.setDisabledNotice(lifecycle.id, genericNotice);
+    this.host.applyDisabledNotices(lifecycle.id, genericNotice, custom, sectionNotices);
+    const finalNotice = custom === undefined ? genericNotice : boundSectionContent(custom);
+    if (finalNotice !== announcedNotice) {
+      this.host.runHostCallback(
+        "onExtensionDisabled",
+        () => this.host.onExtensionDisabled(lifecycle.id, finalNotice),
+        lifecycle.id
+      );
+    }
+    return true;
   }
 
   // ==========================================================================
@@ -424,6 +526,7 @@ export class ExtensionLifecycleEngine {
       const { custom, sectionNotices } = await this.host.captureDisabledNotices(lifecycle.id, noticeSnapshot);
       if (!this.destroyed && instance.context === incarnation.context && this.lifecycles.includes(lifecycle)) {
         this.host.applyDisabledNotices(lifecycle.id, revokedNotice, custom, sectionNotices);
+        this.publishFinalDisabledNotice(lifecycle.id, revokedNotice, custom);
       }
       return this.disabledResult(
         incarnation,
@@ -472,8 +575,14 @@ export class ExtensionLifecycleEngine {
       const wasActivated = instance.everActivated === true;
       const outcome = await this.activateInstance(lifecycle, incarnation, { announceDisabled: true });
       // A destroy while the activation was awaited must not touch host callbacks/notices or report
-      // success.
+      // success. A concurrent disable/replace during activation also revokes this incarnation; the
+      // old activation must not overwrite the newer disable notice or state.
       if (this.destroyed) return { ok: false, message: "ExtensionRunner has been destroyed" };
+      const stillOwnsActivation =
+        !incarnation.revoked && lifecycle.latest === incarnation && instance.context === context;
+      if (!stillOwnsActivation) {
+        return { ok: false, message: `Extension "${id}" was disabled while activating` };
+      }
       if (outcome.kind === "active") {
         this.host.setEnabledNotice(
           id,
@@ -487,6 +596,8 @@ export class ExtensionLifecycleEngine {
         this.notifyStateChanged(id);
         return { ok: true, message: `Extension "${id}" enabled` };
       }
+      // Defensive: `stillOwnsActivation` above normally rejects a revoked outcome already; keep the
+      // explicit result for hosts whose activation path can return revoked with the lease still owned.
       if (outcome.kind === "revoked") {
         return { ok: false, message: `Extension "${id}" was disabled while activating` };
       }
@@ -540,6 +651,7 @@ export class ExtensionLifecycleEngine {
       return this.disabledResult(incarnation, `Extension "${id}" disabled`, teardownError);
     }
     this.host.applyDisabledNotices(id, genericNotice, custom, sectionNotices);
+    this.publishFinalDisabledNotice(id, genericNotice, custom);
     return this.disabledResult(incarnation, `Extension "${id}" disabled`, teardownError);
   }
 
@@ -596,6 +708,11 @@ export class ExtensionLifecycleEngine {
         } catch (teardownError) {
           this.host.emitExtensionError(lifecycle.id, "activate-teardown", toError(teardownError).message);
         }
+        // A concurrent disable/replace revoked this activation while the inactive-branch teardown
+        // was awaited: that operation owns the verdict/notice now.
+        if (incarnation.revoked || lifecycle.latest !== incarnation) {
+          return { kind: "revoked" };
+        }
         if (instance.context === context) {
           instance.state = "inactive";
           instance.error = undefined;
@@ -637,7 +754,7 @@ export class ExtensionLifecycleEngine {
         if (announceOnFailure) {
           this.host.setDisabledNotice(
             lifecycle.id,
-            `Extension "${lifecycle.id}" failed to activate (${error.message}); its tools and commands are unavailable.`
+            `Extension "${instance.api.name ?? lifecycle.id}" failed to activate (${error.message}); its tools and commands are unavailable.`
           );
         }
       }

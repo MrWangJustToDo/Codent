@@ -187,6 +187,13 @@ export interface HookRunResult {
   timedOut: boolean;
   /** Wall time of the command, for `/hooks`' average. 0 when it never started. */
   durationMs: number;
+  /** The activation was aborted (disabled/destroyed) before or during the run; not a real verdict. */
+  aborted?: boolean;
+}
+
+/** Neutral result for a hook that never produced a verdict because its activation was aborted. */
+export function abortedHookResult(hook: ResolvedHook): HookRunResult {
+  return { hook, exitCode: 0, stdout: "", stderr: "", timedOut: false, durationMs: 0, aborted: true };
 }
 
 /**

@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 
-import { createAgentEventBus, emitAgentTelemetry } from "../dist/dev.mjs";
+import { AgentEventBusScope, AgentLog, ManagedAgent, createAgentEventBus, emitAgentTelemetry } from "../dist/dev.mjs";
 
 const events = [];
 
@@ -111,6 +111,43 @@ assert.equal(events.length, 3);
   });
   emit("agent:stop", { outcome: "x" });
   assert.equal(bound[0].parentId, "agent-parent", "the bound emitter carries the parent link");
+}
+
+// --- explicit runId: null survives the real ManagedAgent -> scoped bus bridge ---
+//
+// dispatchAgentTelemetry omits `runId` from the public envelope for a pinned "no run" event; the
+// bus's buildEventAt must not re-resolve the live run for it. A fake dispatchEvent collector
+// bypasses that layer, so assert through a real scoped bus.
+{
+  const scope = new AgentEventBusScope({
+    resolveLogOwner: () => undefined,
+    resolveMeta: () => ({ sessionId: "ses-1", runId: "run-live" }),
+  });
+  const managed = new ManagedAgent(
+    { name: "run-pin", model: "m" },
+    { log: new AgentLog(), tools: {}, todoManager: null }
+  );
+  const bus = scope.of(managed.id);
+  managed.setEventBus(bus);
+  const seen = [];
+  bus.on("prompt:submit", (event) => seen.push(event));
+
+  emitAgentTelemetry(
+    managed,
+    "prompt:submit",
+    { prompt: "pinned idle", contextMessageCount: 0 },
+    { sessionId: "ses-1", runId: null }
+  );
+  assert.equal(seen.length, 1);
+  assert.equal("runId" in seen[0], false, "a pinned runId: null stays absent even with a live run resolver");
+
+  emitAgentTelemetry(
+    managed,
+    "prompt:submit",
+    { prompt: "live fallback", contextMessageCount: 0 },
+    { sessionId: "ses-1" }
+  );
+  assert.equal(seen[1].runId, "run-live", "an unpinned event still resolves the live run");
 }
 
 console.log("agent-event-envelope validation passed");

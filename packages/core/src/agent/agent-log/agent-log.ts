@@ -517,7 +517,7 @@ export class AgentLog {
    * knob silently ineffective for them (every debug row landed). A later explicit `setMinLevel`
    * still wins.
    */
-  attachFileSink(options: AgentLogFileSinkOptions): () => void {
+  attachFileSink(options: AgentLogFileSinkOptions): () => Promise<void> {
     const level = configuredLogLevel();
     if (level) this.applyEnvMinLevel(level);
     // `attachSink` flushes the previous sink before re-pointing the seam (see its note): this is
@@ -527,7 +527,7 @@ export class AgentLog {
     // an inert sink drained the pending buffer into nothing, made `hasSink()` report true, and
     // suppressed both the "no sink was bound before teardown" warning and any persist error. An
     // unbound seam keeps the entries buffered (bounded) so a later sink can still receive them.
-    if (!sink) return () => {};
+    if (!sink) return async () => {};
     this.attachSink(sink);
     // The documented embedded-host fallback must join the crash/exit guards too. Production paths
     // register through `AgentLogBinding`, but a host that calls this directly had its final batch
@@ -535,14 +535,14 @@ export class AgentLog {
     // `flushActiveAgentLogsSync()` iterates that registry. The Set is idempotent, so the binding's
     // own register is harmless.
     registerActiveAgentLog(this);
-    return () => {
-      void sink.detach().catch(() => undefined);
-      // Unregister only while THIS sink is still the bound one: a host may attach a second sink
-      // (the superseded handle is then inert), and unconditionally dropping the log from the
-      // crash/exit registry made the live sink lose its final batch.
+    return async () => {
+      // Unbind the seam FIRST: `sink.detach()` synchronously marks the sink disposed and then may
+      // await a remote flush, and leaving the seam bound during that await silently dropped entries.
       const wasBound = this.sinkEntry === sink.handleEntry;
       this.detachSink(sink.handleEntry);
       if (wasBound) unregisterActiveAgentLog(this);
+      // Awaitable: a remote CoreEnv can only land the final batch asynchronously. Never rejects.
+      await sink.detach().catch(() => undefined);
     };
   }
 

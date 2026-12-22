@@ -16,6 +16,7 @@
  * one producer silently never persisted.
  */
 
+import { truncateToUtf8Bytes, utf8ByteLength } from "../../utils/bytes.js";
 import { errorMessage } from "../../utils/errors.js";
 import { sortByDispatchRank } from "../dispatch-order.js";
 
@@ -35,6 +36,26 @@ import type {
 /** Allowed section names — interpolated into `<ctx kind="id:name">`, whose recovery splits on space. */
 const SECTION_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]*$/;
 const EXTENSION_KIND_PREFIX = "ext:";
+/**
+ * Uniform byte budget for one extension section / disabled notice. A misbehaving or remote-backed
+ * extension (MCP instructions, etc.) could otherwise inject unbounded content into every turn and
+ * the persisted session; hooks and skills already bound their own contributions.
+ */
+const MAX_EXTENSION_SECTION_BYTES = 32_768;
+
+const EXTENSION_SECTION_TRUNCATION_MARKER = "\n[... truncated]";
+
+/** Trim and bound one section body to the shared byte budget (marker counted in the budget). */
+export function boundSectionContent(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return "";
+  // Already within the full budget (including an already-appended marker): idempotent.
+  if (utf8ByteLength(trimmed) <= MAX_EXTENSION_SECTION_BYTES) return trimmed;
+  // Marker is ASCII, so its length is its UTF-8 byte cost.
+  const contentBudget = MAX_EXTENSION_SECTION_BYTES - EXTENSION_SECTION_TRUNCATION_MARKER.length;
+  const { text: kept } = truncateToUtf8Bytes(trimmed, contentBudget);
+  return `${kept}${EXTENSION_SECTION_TRUNCATION_MARKER}`;
+}
 
 /**
  * The `<ctx kind>` an extension section is admitted under.
@@ -195,7 +216,7 @@ export class ExtensionTurnContext {
         // pre-await snapshot.
         if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) continue;
         if (typeof value === "string" && value.trim()) {
-          turnContextSections.push({ id: this.sectionKind(id), content: value.trim() });
+          turnContextSections.push({ id: this.sectionKind(id), content: boundSectionContent(value) });
         }
       } catch (err) {
         this.deps.reportFailure(id, "turn-context", errorMessage(err));
@@ -223,7 +244,7 @@ export class ExtensionTurnContext {
           );
           if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) break;
           if (typeof body === "string" && body.trim()) {
-            turnContextSections.push({ id: this.sectionKind(id, name), content: body.trim() });
+            turnContextSections.push({ id: this.sectionKind(id, name), content: boundSectionContent(body) });
           }
         } catch (err) {
           this.deps.reportFailure(id, "turn-context", `section "${name}": ${errorMessage(err)}`);
@@ -238,6 +259,8 @@ export class ExtensionTurnContext {
     for (const [extensionId, notice] of this.statusNotices) {
       const kind = this.sectionKind(extensionId);
       if (!notice.trim() || turnContextSections.some((section) => section.id === kind)) continue;
+      // Notices are bounded when stored (`setDisabledNotice`); re-truncating here would cut the
+      // stored truncation marker a second time.
       turnContextSections.push({ id: kind, content: notice.trim() });
     }
     for (const [id, notice] of this.sectionNotices) {
@@ -385,7 +408,7 @@ export class ExtensionTurnContext {
     // both refuse an invalid id). Writing one anyway puts a `<ctx kind="ext:<bad id>">` into the
     // session that the notice parser cannot recover — so the notice is dropped, the disable is not.
     if (!isExtensionId(extensionId)) return;
-    const trimmed = notice.trim();
+    const trimmed = boundSectionContent(notice);
     if (trimmed) this.statusNotices.set(extensionId, trimmed);
     else this.statusNotices.delete(extensionId);
   }
@@ -400,7 +423,7 @@ export class ExtensionTurnContext {
    */
   setEnabledNotice(extensionId: string, notice: string, sectionNames: readonly string[] = []): void {
     if (!isExtensionId(extensionId)) return;
-    const trimmed = notice.trim();
+    const trimmed = boundSectionContent(notice);
     if (trimmed) this.statusNotices.set(extensionId, trimmed);
     for (const name of sectionNames) {
       const key = this.sectionKind(extensionId, name);
@@ -417,7 +440,7 @@ export class ExtensionTurnContext {
     // unparseable kind: both halves become part of the envelope. Depth in front of
     // `normalizeSections` (the producer-side validation) rather than a second source of it.
     if (!isExtensionId(extensionId) || !SECTION_NAME_RE.test(sectionName)) return;
-    const trimmed = content.trim();
+    const trimmed = boundSectionContent(content);
     if (trimmed) this.sectionNotices.set(this.sectionKind(extensionId, sectionName), { extensionId, content: trimmed });
   }
 

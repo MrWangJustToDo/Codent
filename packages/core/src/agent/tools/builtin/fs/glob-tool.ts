@@ -398,7 +398,7 @@ export const createGlobTool = () => {
           type: fileType,
           exclude: normalizedExclude,
           absoluteSearchPath,
-          excludeDirs: activeExcludeDirs(searchPath, policy),
+          excludeDirs: activeExcludeDirs(searchPath, policy, coreEnv.rootPath),
           noIgnore: await searchTargetBypassesIgnore(coreEnv, policy, searchPath, {
             isFile: false,
             signal: abortSignal,

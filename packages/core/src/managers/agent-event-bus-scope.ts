@@ -10,7 +10,13 @@ import { createAgentEventBus } from "../agent/agent-event-bus";
 import { handlerFailureKey } from "../utils/contained-report.js";
 import { errorMessage } from "../utils/errors.js";
 
-import type { AgentEventListener, AgentEventBus, AgentEventType, HandlerFailureInfo } from "../agent/agent-event-bus";
+import type {
+  AgentEventListener,
+  AgentEventBus,
+  AgentEventPayload,
+  AgentEventType,
+  HandlerFailureInfo,
+} from "../agent/agent-event-bus";
 
 export interface AgentEventBusScopeDeps {
   /**
@@ -185,6 +191,26 @@ export class AgentEventBusScope {
     this.parents.set(agentId, parentId);
     this.recentParents.delete(agentId);
     return bus;
+  }
+
+  /**
+   * Emit an event for an agent id that may not be registered yet / anymore, preserving its scope
+   * and semantic parent when known. Falls back to the root bus with an explicit `agentId`/`parentId`.
+   */
+  emitFor<T extends AgentEventType>(
+    agentId: string,
+    type: T,
+    payload: AgentEventPayload<T>,
+    meta?: { sessionId?: string; runId?: string | null; parentId?: string }
+  ): void {
+    const parentId = meta?.parentId ?? this.parents.get(agentId) ?? this.recentParents.get(agentId);
+    const target = this.scopes.get(agentId) ?? this.root;
+    target.emit(type, payload, {
+      agentId,
+      ...(parentId !== undefined ? { parentId } : {}),
+      ...(meta?.sessionId !== undefined ? { sessionId: meta.sessionId } : {}),
+      ...(meta?.runId !== undefined ? { runId: meta.runId } : {}),
+    });
   }
 
   /** Drop a destroyed agent's scope, keeping its semantic parent briefly for teardown diagnostics. */

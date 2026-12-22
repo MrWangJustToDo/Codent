@@ -109,6 +109,8 @@ class FileJobLogWriter implements CommandJobLogWriter {
   private stopped = false;
   /** Whether the next stderr line begins at a line boundary (chunks split mid-line). */
   private stderrAtLineStart = true;
+  /** Whether the last output fed to the log ended with a newline (across timer flushes too). */
+  private outputAtLineStart = true;
   /** Removes this writer's process-exit flush (see `flushSync`). */
   private exitFlushDisposer: (() => void) | undefined;
 
@@ -144,9 +146,9 @@ class FileJobLogWriter implements CommandJobLogWriter {
     if (this.finalized || this.stopped) return;
     this.finalized = true;
     const footer = `[exit ${exitCode ?? "n/a"} · ${status} · finished ${new Date(endedAt).toISOString()}]\n`;
-    if (this.pending.length > 0 && !this.pending[this.pending.length - 1].endsWith("\n")) {
-      this.pending.push("\n");
-    }
+    // Tracked across flushes: the last chunk may already have landed via the 250ms timer, leaving
+    // `pending` empty while the file itself does not end at a line boundary.
+    if (!this.outputAtLineStart) this.pending.push("\n");
     this.pending.push(footer);
     this.clearTimer();
     await this.flush();
@@ -236,6 +238,7 @@ class FileJobLogWriter implements CommandJobLogWriter {
   private enqueue(text: string): void {
     if (this.stopped || this.finalized) return;
     this.pending.push(text);
+    if (text.length > 0) this.outputAtLineStart = text.endsWith("\n");
     this.schedule();
   }
 
@@ -378,7 +381,10 @@ export interface JobLogFooter {
 
 /** Parse the terminal footer the writer appends (also used to recover a crashed process). */
 export function parseJobLogFooter(text: string): JobLogFooter | null {
-  const match = /\[exit (n\/a|-?\d+) · ([a-z]+) · finished ([^\]]+)\]\s*$/m.exec(text);
+  // No `m` flag: `$` must mean END OF TEXT, not "any line end"; and the footer must START a line
+  // so ordinary command output containing a footer-shaped substring cannot be mistaken for it.
+  // A range read can begin mid-line, hence `(?:^|\n)`.
+  const match = /(?:^|\n)\[exit (n\/a|-?\d+) · ([a-z]+) · finished ([^\]]+)\]\s*$/.exec(text);
   if (!match) return null;
   const [, code, status, iso] = match;
   return {

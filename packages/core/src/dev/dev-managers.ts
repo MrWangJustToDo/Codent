@@ -65,6 +65,7 @@ export { MemoryService } from "../managers/services/memory-service.js";
 export { ExtensionRegistryService } from "../managers/services/extension-registry-service.js";
 export { AgentCommandService } from "../managers/services/agent-command-service.js";
 export { formatCommandBody } from "../managers/services/agent-command-service.js";
+export { parseJobLogFooter } from "../agent/tools/builtin/shell/jobs/output-log.js";
 export { resolveTextAdapterForManaged } from "../managers/run-agent.js";
 export {
   armCapabilityStrip,

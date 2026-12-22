@@ -390,8 +390,8 @@ export class AgentBootstrap {
     managed.extensions.setExtensionLoader(extensionLoader);
 
     // Snapshot the built-in bindings before user extensions load. Code Mode's external_* bindings
-    // are static for the lifetime of an isolate; a later extension that shadows `read_file` or
-    // `run_command` must not silently become the implementation used inside the sandbox (and must
+    // are static for the lifetime of an isolate; a later extension that shadows a bound tool (e.g.
+    // `read_file`) must not silently become the implementation used inside the sandbox (and must
     // not resurrect a previously-disabled override).
     const codeModeTools = CODE_MODE_TOOL_NAMES.map((name) => managed.tools[name]).filter(
       (tool): tool is AnyServerTool => Boolean(tool && "execute" in tool)
@@ -410,35 +410,47 @@ export class AgentBootstrap {
           "client process. Load extensions in-process (config.extensions) instead."
       );
     } else {
-      const extensionDirs = await getDefaultExtensionDirs(config.extensionDirs, env);
-      // "Why is my extension not loaded" needs the list we actually searched. It used to be a
-      // direct debug log and was dropped by the convergence; `details.dirs` keeps it greppable.
-      this.emitEvent("session:diagnostic", {
-        area: "extension",
-        level: "debug",
-        message: "Extension search directories",
-        details: { dirs: extensionDirs.join(", ") },
-      });
-
-      const fromDisk = await extensionLoader.loadFromDirectories(extensionDirs);
-      for (const err of fromDisk.errors) {
-        recordExtensionError(report, "disk", err);
-        // No instance exists for a module that failed to import, so the runner cannot report it.
-        this.extensionError("disk", err.message);
+      let extensionDirs: string[] | undefined;
+      try {
+        extensionDirs = await getDefaultExtensionDirs(config.extensionDirs, env);
+      } catch (err) {
+        // Directory discovery is optional: a failing homedir/env read (remote CoreEnv) must not
+        // abort bootstrap and prevent every in-process + built-in extension from loading.
+        this.warnBootstrap(
+          "extension",
+          `Extension directory discovery failed; continuing with in-process extensions only: ${errorMessage(err)}`
+        );
       }
-      for (const api of fromDisk.loaded) {
-        // The runner emits `agent:extension-error` when `activate` throws; bootstrap only accounts.
-        // The event is visible now because the log is bound before bootstrap (bindConstructionLog).
-        //
-        // Guarded like the `config.extensions` and built-in loops below: `loadExtension` contains an
-        // `activate` failure, but it builds the context BEFORE that try, so one malformed disk
-        // extension could otherwise escape this loop and skip every remaining extension AND all
-        // built-ins — one bad file would silently disable the feature set.
-        try {
-          recordExtensionResult(report, api.id, await extensionRunner.loadExtension(api));
-        } catch (err) {
-          recordExtensionError(report, api.id, err);
-          this.extensionError("disk", errorMessage(err), api.id);
+      if (extensionDirs) {
+        // "Why is my extension not loaded" needs the list we actually searched. It used to be a
+        // direct debug log and was dropped by the convergence; `details.dirs` keeps it greppable.
+        this.emitEvent("session:diagnostic", {
+          area: "extension",
+          level: "debug",
+          message: "Extension search directories",
+          details: { dirs: extensionDirs.join(", ") },
+        });
+
+        const fromDisk = await extensionLoader.loadFromDirectories(extensionDirs);
+        for (const err of fromDisk.errors) {
+          recordExtensionError(report, "disk", err);
+          // No instance exists for a module that failed to import, so the runner cannot report it.
+          this.extensionError("disk", err.message);
+        }
+        for (const api of fromDisk.loaded) {
+          // The runner emits `agent:extension-error` when `activate` throws; bootstrap only accounts.
+          // The event is visible now because the log is bound before bootstrap (bindConstructionLog).
+          //
+          // Guarded like the `config.extensions` and built-in loops below: `loadExtension` contains an
+          // `activate` failure, but it builds the context BEFORE that try, so one malformed disk
+          // extension could otherwise escape this loop and skip every remaining extension AND all
+          // built-ins — one bad file would silently disable the feature set.
+          try {
+            recordExtensionResult(report, api.id, await extensionRunner.loadExtension(api));
+          } catch (err) {
+            recordExtensionError(report, api.id, err);
+            this.extensionError("disk", errorMessage(err), api.id);
+          }
         }
       }
     }

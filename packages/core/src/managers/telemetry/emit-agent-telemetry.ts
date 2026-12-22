@@ -1,3 +1,5 @@
+import { AGENT_EVENT_RUN_ID_PINNED } from "../../runtime-types/agent-events.js";
+
 import type { AgentEvent } from "../../agent/agent-event-bus";
 import type { AgentEventPayloadMap } from "../../runtime-types/agent-event-payloads.js";
 import type {
@@ -122,13 +124,14 @@ export function dispatchAgentTelemetry<T extends TelemetryEventType>(
   const currentSessionId = emitter.getEventSessionId?.() ?? emitter.getSessionData?.()?.id;
   const sessionId = explicitSessionId ?? currentSessionId;
   const runId =
-    options?.runId ??
-    (explicitSessionId !== undefined && explicitSessionId !== currentSessionId
-      ? undefined
-      : (emitter.getCurrentRunId?.() ?? undefined));
+    options?.runId !== undefined
+      ? (options.runId ?? undefined)
+      : explicitSessionId !== undefined && explicitSessionId !== currentSessionId
+        ? undefined
+        : (emitter.getCurrentRunId?.() ?? undefined);
   const body = (payload ?? {}) as AgentEventPayloadMap[T];
 
-  emitter.dispatchEvent({
+  const event = {
     type,
     ts: Date.now(),
     agentId: options?.agentId ?? emitter.id,
@@ -138,5 +141,11 @@ export function dispatchAgentTelemetry<T extends TelemetryEventType>(
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(runId !== undefined ? { runId } : {}),
     payload: body,
-  } as AgentEvent);
+  } as AgentEvent & { [AGENT_EVENT_RUN_ID_PINNED]?: boolean };
+  // Carry the explicit `runId: null` pin past the public envelope (which has no null spelling);
+  // otherwise dispatchEvent -> buildEventAt re-resolves the live run and stamps a later turn.
+  if (options?.runId === null) {
+    Object.defineProperty(event, AGENT_EVENT_RUN_ID_PINNED, { value: true, enumerable: false });
+  }
+  emitter.dispatchEvent(event);
 }

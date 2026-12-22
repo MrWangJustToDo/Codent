@@ -66,6 +66,8 @@ export async function restoreTargetSession(
   options?: {
     repairRuntime?: boolean;
     silent?: boolean;
+    /** Same-session reload: keep background work still live in the running agent. */
+    preserveLiveBackground?: boolean;
     /** Bounded wait for the read/apply. On timeout the restore is marked stale synchronously before
      * the caller's failure recovery runs, so a late completion cannot mutate or adopt the host. */
     timeoutMs?: number;
@@ -101,6 +103,9 @@ export async function restoreTargetSession(
   const restoreOptions = {
     ...(options?.repairRuntime !== undefined ? { repairRuntime: options.repairRuntime } : {}),
     ...(options?.silent !== undefined ? { silent: options.silent } : {}),
+    ...(options?.preserveLiveBackground !== undefined
+      ? { preserveLiveBackground: options.preserveLiveBackground }
+      : {}),
     isStale,
     onAdopted: () => {
       adopted = true;

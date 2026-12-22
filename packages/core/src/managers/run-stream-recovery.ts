@@ -244,6 +244,7 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
     if (cancelled()) return;
     let shouldRetry = false;
     let truncationDetected = false;
+    let truncationRecovery: ReturnType<typeof handleMaxTokensTruncation> | undefined;
     /** Whether this retry consumes `MAX_RECOVERY_ATTEMPTS` (truncation owns its own budget). */
     let countsAsRecoveryAttempt = true;
     let retryAfterSeconds: number | undefined;
@@ -326,11 +327,24 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
         if (chunk.type === "RUN_FINISHED") {
           const finishReason = (chunk as { finishReason?: string }).finishReason;
           if (finishReason === "length") {
-            truncationDetected = true;
-            // Same guard as RUN_ERROR: `handleMaxTokensTruncation` decides the continuation AFTER
-            // this stop, and the stop itself must not settle the run as aborted.
-            options.managed.run.markAttemptRecovering();
-            break;
+            // Decide BEFORE breaking: when the truncation budget is exhausted this terminal chunk
+            // IS the run's verdict, so the attempt must settle normally (terminal hooks + usage).
+            // Marking it as a replaced attempt and then synthesizing a second RUN_FINISHED left
+            // `attemptRecovering` set, swallowing the last response's `onFinish` / `llm:response`.
+            const outcome = handleMaxTokensTruncation({
+              managed: options.managed,
+              runner: options.runner,
+              truncation,
+            });
+            if (outcome.shouldRetry) {
+              truncationDetected = true;
+              truncationRecovery = outcome;
+              // Same guard as RUN_ERROR: the continuation will replace this attempt, so the stop
+              // itself must not settle the run as aborted.
+              options.managed.run.markAttemptRecovering();
+              break;
+            }
+            // Exhausted: fall through and yield the original terminal chunk with the flag cleared.
           }
         }
 
@@ -358,27 +372,12 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
     if (terminalError) throw terminalError;
 
     if (truncationDetected) {
-      const truncationResult = handleMaxTokensTruncation({
-        managed: options.managed,
-        runner: options.runner,
-        truncation,
-      });
-      if (truncationResult.shouldRetry) {
-        shouldRetry = true;
-        countsAsRecoveryAttempt = truncationResult.countsAsRecoveryAttempt;
-        lastErrorMessage = "";
-        retryStrategy = "max_tokens";
-      } else {
-        // Truncation budget exhausted. The original RUN_FINISHED was swallowed by
-        // the `break` above, so without this the stream ends with no terminal chunk
-        // at all — consumers that read the finish reason (subagent run stats) then
-        // see a clean stop and report a cut-off run as a complete one. Re-emit the
-        // truncation as the terminal chunk so "we stopped because the output hit the
-        // limit" survives, which is exactly what `reachedLimit`/`incomplete` need.
-        truncationDetected = false;
-        yield { type: "RUN_FINISHED", finishReason: "length" } as StreamChunk;
-        return;
-      }
+      // `truncationDetected` is set only when the truncation decision asked for a retry (the
+      // exhausted path yields the original RUN_FINISHED normally above).
+      shouldRetry = true;
+      countsAsRecoveryAttempt = truncationRecovery?.countsAsRecoveryAttempt ?? false;
+      lastErrorMessage = "";
+      retryStrategy = "max_tokens";
     }
 
     if (!shouldRetry) return;

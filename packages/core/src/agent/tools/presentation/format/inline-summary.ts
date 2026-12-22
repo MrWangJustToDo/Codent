@@ -2,8 +2,10 @@ import { isExtensionDeniedOutput } from "../../../../runtime-types/tool-denial.j
 import { isBareToolErrorResult } from "../../../../runtime-types/tool-error.js";
 import { TRUNCATED_TOOL_CALL_SUMMARY, isInterruptedToolOutput } from "../../../../runtime-types/tool-truncation.js";
 import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
-import { countGrepMatches } from "../../shared/grep-matches.js";
+import { countGrepMatches, grepOutputDisplayMode, sumGrepCounts } from "../../shared/grep-matches.js";
 import { isCancelledToolCall } from "../state.js";
+
+import { effectivePageTotal } from "./effective-total.js";
 
 import type { ToolCallPart } from "@tanstack/ai";
 
@@ -71,25 +73,58 @@ export function getInlineSummary(part: ToolCallPart, toolName: string): string |
     }
     case BUILTIN_TOOL_NAMES.listFile: {
       // The BODY reports the directory total; the summary must not contradict it with the page size
-      // ("1 entries" beside "100 entries: … and 95 more").
-      const total = (output.totalEntries as number | undefined) ?? (output.count as number | undefined);
-      return total !== undefined ? `${total} ${total === 1 ? "entry" : "entries"}` : null;
+      // ("1 entries" beside "100 entries: … and 95 more"). Inconsistent legacy parts (total smaller
+      // than offset + returned page) use the same effective total too.
+      const returned = Array.isArray(output.entries) ? (output.entries as unknown[]).length : 0;
+      const reported = (output.totalEntries as number | undefined) ?? (output.count as number | undefined);
+      if (reported === undefined && returned === 0) return null;
+      const total = effectivePageTotal(reported, output.offset as number | undefined, returned);
+      return `${total} ${total === 1 ? "entry" : "entries"}`;
     }
     case BUILTIN_TOOL_NAMES.grep: {
-      const matches = output.matches as Array<{ kind?: string }> | undefined;
+      const matches = output.matches as
+        Array<{ kind?: string; lineNumber?: number; content?: string; file?: string }> | undefined;
       if (!matches) return null;
       // Context rows are display-only; counting them made a single hit with `context: 3` read as
       // "7 matches" (see `grep-matches.ts`, the one rule).
-      const hits = countGrepMatches(matches);
+      const rows = matches.map((row) => ({
+        kind: row.kind,
+        file: row.file ?? "",
+        lineNumber: row.lineNumber ?? 0,
+        ...(row.content !== undefined ? { content: row.content } : {}),
+      }));
+      const hits = countGrepMatches(rows);
       // The true total when the search saw everything, so an empty page past the end reads
       // "12 matches" — the body says "page past the end" — instead of the contradicting "no matches".
-      const total = (output.totalKnown as number | undefined) ?? hits;
+      const total = effectivePageTotal(
+        output.totalKnown as number | undefined,
+        output.offset as number | undefined,
+        hits
+      );
+      const mode = grepOutputDisplayMode(output.outputMode as string | undefined, rows);
+      if (mode === "files") return total === 0 ? "no files" : `${total} file${total !== 1 ? "s" : ""}`;
+      if (mode === "count") {
+        const pageMatches = sumGrepCounts(rows);
+        const reportedMatches = output.totalMatches as number | undefined;
+        const totalMatches = reportedMatches !== undefined ? Math.max(reportedMatches, pageMatches) : undefined;
+        if (totalMatches !== undefined) {
+          return totalMatches === 0
+            ? "no matches"
+            : `${totalMatches} match${totalMatches !== 1 ? "es" : ""} in ${total} file${total !== 1 ? "s" : ""}`;
+        }
+        if (rows.length === 0) return total === 0 ? "no matches" : `${total} file${total !== 1 ? "s" : ""}`;
+        return `${pageMatches} match${pageMatches !== 1 ? "es" : ""} on this page in ${rows.length} file${rows.length !== 1 ? "s" : ""}`;
+      }
       return total === 0 ? "no matches" : `${total} match${total !== 1 ? "es" : ""}`;
     }
     case BUILTIN_TOOL_NAMES.glob: {
       const files = output.files as string[] | undefined;
       if (!files) return null;
-      const total = (output.totalKnown as number | undefined) ?? files.length;
+      const total = effectivePageTotal(
+        output.totalKnown as number | undefined,
+        output.offset as number | undefined,
+        files.length
+      );
       return total === 0 ? "no files" : `${total} file${total !== 1 ? "s" : ""}`;
     }
     case BUILTIN_TOOL_NAMES.writeFile:
@@ -161,6 +196,8 @@ export function getInlineSummary(part: ToolCallPart, toolName: string): string |
       }
       if ((warnings ?? 0) > 0) return `${warnings} warning${warnings !== 1 ? "s" : ""}`;
       if (count !== undefined && count > 0) return `${count} issue${count !== 1 ? "s" : ""}`;
+      // Only a real diagnostics result with zero findings reads "clean"; `fallback` / `unavailable`
+      // results omit `count` so they show no misleading clean summary.
       return count === 0 ? "clean" : null;
     }
     case BUILTIN_TOOL_NAMES.lspDefinition: {

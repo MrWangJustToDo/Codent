@@ -46,6 +46,7 @@ export function registerEventBacked(
     runHook: (hook: ResolvedHook, context: HookEventContext) => Promise<HookRunResult>;
     context: ContextSink;
     logger: ExtensionContext["logger"];
+    signal: AbortSignal;
   }
 ): void {
   // Group by SOURCE event, not by config point: `agent:stop` and `subagent:stop` are two filters on
@@ -64,21 +65,27 @@ export function registerEventBacked(
 
   for (const [source, bindings] of bySource) {
     ctx.events.observe(source, (event) => {
+      if (deps.signal.aborted) return;
       for (const { point, hooks } of bindings) {
         if (!bindingApplies(point, event)) continue;
         const eventContext = buildObservedContext(point, source, event, deps.cwd);
         for (const hook of hooks) {
+          if (deps.signal.aborted) return;
           // Observer dispatch is fire-and-forget: a settled turn or a claimed compaction must never
           // wait on a shell command, so even a synchronous hook runs off the emitter.
           void deps
             .runHook(hook, eventContext)
             .then((result) => {
+              if (result.aborted) return;
               logFailure(deps.logger, result);
+              if (deps.signal.aborted) return;
               if (hookInjection(hook.entry) !== "context") return;
               const note = formatHookNote([result]);
               if (note !== undefined) deps.context.push(note);
             })
-            .catch((error: unknown) => deps.logger.warn(`hooks: ${point} hook failed (${errorMessage(error)})`));
+            .catch((error: unknown) => {
+              if (!deps.signal.aborted) deps.logger.warn(`hooks: ${point} hook failed (${errorMessage(error)})`);
+            });
         }
       }
     });

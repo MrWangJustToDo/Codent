@@ -58,11 +58,11 @@ export class SessionFacet {
     this.persistence.resetTracker(uiMessages);
   }
 
-  persistSession(options?: { allowDuringSwitch?: SessionPersistAllowance }): void {
+  persistSession(options?: { allowDuringSwitch?: SessionPersistAllowance; runId?: string | null }): void {
     this.persistence.persistState(options);
   }
 
-  persistSessionNow(): Promise<boolean> {
-    return this.persistence.persistStateNow();
+  persistSessionNow(runIdOverride?: string | null): Promise<boolean> {
+    return this.persistence.persistStateNow(runIdOverride);
   }
 }

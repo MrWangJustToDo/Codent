@@ -82,6 +82,9 @@ export const BUILTIN_TOOL_NAMES = {
   computerAction: "computer",
 } as const;
 
+/** Prefix of every MCP tool name (one definition for the manager and plan-mode filtering). */
+export const MCP_TOOL_PREFIX = "mcp__";
+
 /**
  * Tools the CLIENT answers — the UI supplies the result instead of a server `execute`.
  *

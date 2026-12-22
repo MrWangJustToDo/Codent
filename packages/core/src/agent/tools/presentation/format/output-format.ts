@@ -11,9 +11,10 @@ import { formatByteSize } from "../../../../utils/byte-size.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { isToolOutputCacheHint } from "../../shared/cache/tool-output-cache.js";
-import { grepMatchRows } from "../../shared/grep-matches.js";
+import { grepMatchRows, grepOutputDisplayMode, parseGrepCount, sumGrepCounts } from "../../shared/grep-matches.js";
 import { getBuiltinToolPresentation } from "../builtin.js";
 
+import { effectivePageTotal } from "./effective-total.js";
 import { splitStreamingLines } from "./lines.js";
 
 import type { TaskOutput } from "../../../subagent/task-tool.js";
@@ -68,9 +69,10 @@ function formatListFileOutput(output: ListFileOutput): string {
   // `totalEntries` is absent on old persisted parts, where the page size is the best answer.
   // `Math.max`: a legacy/inconsistent part whose total is smaller than the page must still show every
   // row it returned (and the "... more" line) rather than under-reporting a lie.
-  const total = Math.max(totalEntries > 0 ? totalEntries : 0, entries.length);
-  if (total > maxShow) {
-    lines.push(`  ... and ${total - maxShow} more`);
+  const total = effectivePageTotal(totalEntries, output.offset, entries.length);
+  const remaining = total - (output.offset ?? 0) - shown.length;
+  if (remaining > 0) {
+    lines.push(`  ... and ${remaining} more`);
   }
 
   return `${total} entries:\n${lines.join("\n")}`;
@@ -212,13 +214,14 @@ function formatGlobOutput(output: GlobOutput): string {
     return "No files found";
   }
 
-  const total = output.totalKnown ?? files.length;
+  const total = effectivePageTotal(output.totalKnown, output.offset, files.length);
   const maxShow = 5;
   const shown = files.slice(0, maxShow);
   const lines = shown.map((file) => `  ${file}`);
 
-  if (total > maxShow) {
-    lines.push(`  ... and ${total - maxShow} more`);
+  const remaining = total - (output.offset ?? 0) - shown.length;
+  if (remaining > 0) {
+    lines.push(`  ... and ${remaining} more`);
   }
 
   return `${total} files found:\n${lines.join("\n")}`;
@@ -230,26 +233,42 @@ function formatGrepOutput(output: GrepOutput): string {
   // See {@link formatGlobOutput}: a cancelled search reports a cancel, and only when it has nothing
   // to show — a stopped `grep` certainly is not a `grep` that found nothing.
   if (output.cancelled === true && hits.length === 0) return TOOL_CANCELLED_MESSAGE;
+  const mode = grepOutputDisplayMode(output.outputMode, hits);
   if (hits.length === 0) {
-    // Same distinction as glob: `totalKnown` makes "past the end of a page" provable.
+    // Same distinction as glob: `totalKnown` makes "past the end of a page" provable. Its unit is
+    // files for files/count modes and matches for content mode.
     if (output.totalKnown !== undefined && output.totalKnown > 0) {
-      return `No matches on this page (${output.totalKnown} total; offset ${output.offset} is past the end)`;
+      const noun = mode === "content" ? "matches" : "files";
+      return `No ${noun} on this page (${output.totalKnown} total; offset ${output.offset} is past the end)`;
     }
-    return "No matches found";
+    return mode === "files" ? "No files found" : "No matches found";
   }
 
-  const total = output.totalKnown ?? hits.length;
+  const total = effectivePageTotal(output.totalKnown, output.offset, hits.length);
   const maxShow = 5;
   const shown = hits.slice(0, maxShow);
   const lines = shown.map((match) => {
+    if (mode === "files") return `  ${match.file}`;
+    if (mode === "count") return `  ${match.file}: ${parseGrepCount(match.content) ?? 0}`;
     const line = Number.isFinite(match.lineNumber) && match.lineNumber > 0 ? match.lineNumber : "?";
     return `  ${match.file}:${line}`;
   });
 
-  if (total > maxShow) {
-    lines.push(`  ... and ${total - maxShow} more matches`);
+  const remaining = total - (output.offset ?? 0) - shown.length;
+  if (remaining > 0) {
+    lines.push(`  ... and ${remaining} more ${mode === "content" ? "matches" : "files"}`);
   }
 
+  if (mode === "files") return `${total} file${total !== 1 ? "s" : ""}:\n${lines.join("\n")}`;
+  if (mode === "count") {
+    const pageMatches = sumGrepCounts(hits);
+    const totalMatches = output.totalMatches !== undefined ? Math.max(output.totalMatches, pageMatches) : undefined;
+    const header =
+      totalMatches !== undefined
+        ? `${totalMatches} match${totalMatches !== 1 ? "es" : ""} in ${total} file${total !== 1 ? "s" : ""}`
+        : `${pageMatches} match${pageMatches !== 1 ? "es" : ""} on this page in ${hits.length} file${hits.length !== 1 ? "s" : ""}`;
+    return `${header}:\n${lines.join("\n")}`;
+  }
   return `${total} matches:\n${lines.join("\n")}`;
 }
 

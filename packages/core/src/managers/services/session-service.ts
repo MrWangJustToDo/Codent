@@ -608,7 +608,14 @@ export class SessionService {
     emitEvent: EmitAgentTelemetryFn | undefined,
     data: SessionData,
     target: string,
-    options: { admitted?: boolean; epoch?: SessionPersistInput["epoch"] } = {}
+    options: {
+      admitted?: boolean;
+      epoch?: SessionPersistInput["epoch"];
+      /** Restore repair writes: do not inherit the DEPARTURE session's persist gate. */
+      ignorePersistGate?: boolean;
+      /** Run identity captured by the caller; explicit `null` pins "no run" on save-error rows. */
+      runId?: string | null;
+    } = {}
   ): Promise<SaveToStoreOutcome> {
     const catalog = this.catalog;
     // A queued persist was admitted before `close()`; it must still land. Direct writers
@@ -623,7 +630,9 @@ export class SessionService {
     // The direct writer (async title save) is not part of `persistQueue`, so it needs the same
     // lost-lock guard. It does not re-acquire: the queued path owns that recovery.
     if (this.sessionLock.hasLost(data.id)) return "refused";
-    if (this.persistGate.isBlocked()) return "refused";
+    // A restore repair targets the session about to be adopted; a persistGate latched by a FAILED
+    // switch belongs to the departure and must not swallow this target's consistency write.
+    if (!options.ignorePersistGate && this.persistGate.isBlocked()) return "refused";
     // Track the direct write too: `generateSessionTitle` calls this outside `persistQueue`, and
     // `close()` must be able to wait for it before the log is deleted.
     const run = (async (): Promise<SaveToStoreOutcome> => {
@@ -636,7 +645,11 @@ export class SessionService {
         // This is the direct (queue-bypassing) writer — the async title save — so `data` may be a
         // session that was switched away from before the write failed. Name it explicitly; the
         // envelope default ("the current session") would file the failure under the target.
-        emitEvent?.("session:save-error", { target, error: errorMsg }, { sessionId: data.id });
+        emitEvent?.(
+          "session:save-error",
+          { target, error: errorMsg },
+          options.runId !== undefined ? { sessionId: data.id, runId: options.runId } : { sessionId: data.id }
+        );
         return "failed";
       }
     })();
@@ -903,8 +916,8 @@ export class SessionService {
               target: "session+uiMessages",
               error: errorMessage(err),
             },
-            // The write belongs to `data`, which may no longer be the live session.
-            { sessionId: data.id }
+            // The write belongs to `data`, which may no longer be the live session. Pin the run too.
+            input.runId !== undefined ? { sessionId: data.id, runId: input.runId } : { sessionId: data.id }
           );
         }
       }
@@ -936,7 +949,7 @@ export class SessionService {
           resolveTextAdapter,
           epoch: input.epoch,
           sessionId: target.id,
-          ...(input.runId ? { runId: input.runId } : {}),
+          ...(input.runId !== undefined ? { runId: input.runId } : {}),
           ...(emitSessionTitle ? { emitSessionTitle } : {}),
           ...(emitEvent ? { emitEvent } : {}),
         })
@@ -964,6 +977,7 @@ export class SessionService {
                 target.name = "New Session";
                 const saved = await this.saveToStore(emitEvent, target, "session-title", {
                   epoch: input.epoch,
+                  ...(input.runId !== undefined ? { runId: input.runId } : {}),
                 });
                 if (saved !== "written") {
                   if (this.nameRevision(target) === blankRevision && target.name === "New Session") {
@@ -983,7 +997,10 @@ export class SessionService {
             // landed. A failed write rolls the in-memory name back (only if it is still ours) and
             // emits `session:title{ok:false}` (the unified save path also emits `session:save-error`
             // target `session-title`).
-            const saved = await this.saveToStore(emitEvent, target, "session-title", { epoch: input.epoch });
+            const saved = await this.saveToStore(emitEvent, target, "session-title", {
+              epoch: input.epoch,
+              ...(input.runId !== undefined ? { runId: input.runId } : {}),
+            });
             if (saved !== "written") {
               if (this.nameRevision(target) === titleRevision && target.name === trimmed) {
                 target.name = previousName;
@@ -1028,7 +1045,10 @@ export class SessionService {
     const saveTarget = uiMessages !== undefined ? "session+uiMessages" : "session";
     // Await so callers that `await persistSession` observe durability; emit on
     // failure (do not rethrow — persist remains best-effort for fire-and-forget hosts).
-    const saved = await this.saveToStore(emitEvent, data, saveTarget, { admitted: true });
+    const saved = await this.saveToStore(emitEvent, data, saveTarget, {
+      admitted: true,
+      ...(input.runId !== undefined ? { runId: input.runId } : {}),
+    });
     return messagesPersisted && saved === "written";
   }
 
@@ -1170,7 +1190,7 @@ export class SessionService {
     session: SessionData,
     uiMessages: UIMessage[],
     emitEvent?: EmitAgentTelemetryFn,
-    options: { isStale?: () => boolean } = {}
+    options: { isStale?: () => boolean; runId?: string | null } = {}
   ): Promise<RestoredRepairOutcome> {
     const catalog = this.catalog;
     if (!this.store || !catalog) return "refused";
@@ -1184,15 +1204,19 @@ export class SessionService {
       return "canonicalize-failed";
     }
     if (isStale()) return "stale";
-    // Through the write gate, not a direct `store.save`: this used to bypass `closed`, the lost-lock
-    // guard and `persistGate`. During a restore that window is exactly when another process may have
-    // taken the log over, and appending the repair behind it is the merged-transcript failure the
-    // lock exists to prevent. (`readSessionForRestore` still writes the canonical form directly —
-    // it runs before adoption, on a transcript the gate does not describe.)
-    const outcome = await this.saveToStore(emitEvent, session, "session+uiMessages");
+    // Through the write gate, not a direct `store.save`: `closed`, the lost-lock guard and the
+    // deleted/placeholder checks still apply. Only the DEPARTURE's `persistGate` is intentionally
+    // bypassed — this repair target is about to be adopted, and an earlier failed switch's blocked
+    // gate must not swallow its consistency write. (`readSessionForRestore` still writes the
+    // canonical form directly before adoption.)
+    const outcome = await this.saveToStore(emitEvent, session, "session+uiMessages", {
+      ignorePersistGate: true,
+      ...(options.runId !== undefined ? { runId: options.runId } : {}),
+    });
     if (isStale()) return "stale";
     // Preserve the gate-vs-write distinction: a write failure was already reported by saveToStore,
-    // while a refusal (closed / placeholder / deleted / lost lock / blocked gate) was not.
+    // while a refusal (closed / placeholder / deleted / lost lock) was not. `persistGate` was
+    // bypassed above, so "blocked gate" is not a refusal cause here.
     return outcome === "written" ? "written" : outcome === "failed" ? "failed" : "refused";
   }
 

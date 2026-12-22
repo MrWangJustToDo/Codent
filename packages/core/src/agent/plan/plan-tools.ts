@@ -1,6 +1,6 @@
 import { DISCOVERY_TOOL_NAME } from "@tanstack/ai";
 
-import { BUILTIN_TOOL_NAMES, isBuiltinToolName } from "../tools/catalog/tool-names.js";
+import { BUILTIN_TOOL_NAMES, isBuiltinToolName, MCP_TOOL_PREFIX } from "../tools/catalog/tool-names.js";
 import { getBuiltinToolPresentation } from "../tools/presentation/builtin.js";
 
 import type { ModeState } from "../mode/mode-state.js";
@@ -66,7 +66,7 @@ export const PLAN_AUTHORING_TOOL_NAMES: ReadonlySet<string> = new Set([
 export const PLAN_COMPLETION_TOOL_NAMES: ReadonlySet<string> = new Set([BUILTIN_TOOL_NAMES.completePlan]);
 
 export function isMcpToolName(name: string): boolean {
-  return name.startsWith("mcp__");
+  return name.startsWith(MCP_TOOL_PREFIX);
 }
 
 /** Build exclude set for {@link resolveToolsRecord} during planning/ready. */

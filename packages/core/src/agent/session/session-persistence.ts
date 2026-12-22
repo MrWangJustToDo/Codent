@@ -56,27 +56,31 @@ export class SessionPersistence {
     // a `/resume`/`/new` commits before it runs. Only the leaving flush (`session-switch`) is
     // whitelisted to write while the switch is in flight.
     const epoch = this.host.captureEpoch?.();
+    // Pin the RUN too (including "none"): an async write/record started while idle must not be
+    // stamped with a run that starts before it completes.
+    const runId = this.host.getCurrentRunId?.() ?? null;
     const allowDuringSwitch: SessionPersistAllowance | undefined =
       reason === "session-switch" ? "session-switch" : undefined;
     if (!this.tracker.shouldPersist(uiMessages, { reason })) {
       // The fingerprint short-circuit is a write DECISION worth seeing: "nothing was written" and
       // "the write failed" were indistinguishable in the timeline.
-      this.emitPersist(reason, uiMessages.length, Date.now(), false, sessionId, true);
+      this.emitPersist(reason, uiMessages.length, Date.now(), false, sessionId, true, runId);
       return undefined;
     }
     const startedAt = Date.now();
     return saveSessionUIMessages(this.host, uiMessages, this.tracker, {
       ...(sessionId ? { sessionId } : {}),
       ...(epoch ? { epoch } : {}),
+      runId,
       ...(allowDuringSwitch ? { allowDuringSwitch } : {}),
     }).then(
       (saved) => {
-        this.emitPersist(reason, uiMessages.length, startedAt, saved, sessionId);
+        this.emitPersist(reason, uiMessages.length, startedAt, saved, sessionId, false, runId);
         return saved;
       },
       (err) => {
-        this.emitPersist(reason, uiMessages.length, startedAt, false, sessionId);
-        this.reportBackgroundPersistError(err, sessionId);
+        this.emitPersist(reason, uiMessages.length, startedAt, false, sessionId, false, runId);
+        this.reportBackgroundPersistError(err, sessionId, runId);
         return false;
       }
     );
@@ -86,15 +90,17 @@ export class SessionPersistence {
   save(uiMessages: UIMessage[]): void {
     const sessionId = this.host.session.getSessionData()?.id;
     const epoch = this.host.captureEpoch?.();
+    const runId = this.host.getCurrentRunId?.() ?? null;
     const startedAt = Date.now();
     void saveSessionUIMessages(this.host, uiMessages, this.tracker, {
       ...(sessionId ? { sessionId } : {}),
       ...(epoch ? { epoch } : {}),
+      runId,
     }).then(
-      (saved) => this.emitPersist("force", uiMessages.length, startedAt, saved, sessionId),
+      (saved) => this.emitPersist("force", uiMessages.length, startedAt, saved, sessionId, false, runId),
       (err) => {
-        this.emitPersist("force", uiMessages.length, startedAt, false, sessionId);
-        this.reportBackgroundPersistError(err, sessionId);
+        this.emitPersist("force", uiMessages.length, startedAt, false, sessionId, false, runId);
+        this.reportBackgroundPersistError(err, sessionId, runId);
       }
     );
   }
@@ -108,18 +114,20 @@ export class SessionPersistence {
   persistUiMessagesNow(uiMessages: UIMessage[]): Promise<boolean> {
     const sessionId = this.host.session.getSessionData()?.id;
     const epoch = this.host.captureEpoch?.();
+    const runId = this.host.getCurrentRunId?.() ?? null;
     const startedAt = Date.now();
     return saveSessionUIMessages(this.host, uiMessages, this.tracker, {
       ...(sessionId ? { sessionId } : {}),
       ...(epoch ? { epoch } : {}),
+      runId,
     }).then(
       (saved) => {
-        this.emitPersist("force", uiMessages.length, startedAt, saved, sessionId);
+        this.emitPersist("force", uiMessages.length, startedAt, saved, sessionId, false, runId);
         return saved;
       },
       (err) => {
-        this.emitPersist("force", uiMessages.length, startedAt, false, sessionId);
-        this.reportBackgroundPersistError(err, sessionId);
+        this.emitPersist("force", uiMessages.length, startedAt, false, sessionId, false, runId);
+        this.reportBackgroundPersistError(err, sessionId, runId);
         return false;
       }
     );
@@ -142,7 +150,8 @@ export class SessionPersistence {
     startedAt: number,
     written: boolean,
     sessionId: string | undefined,
-    skipped = false
+    skipped = false,
+    runId?: string | null
   ): void {
     this.host.emitEvent(
       "session:persist",
@@ -155,17 +164,20 @@ export class SessionPersistence {
       },
       // Options object, not a spread array: the array form only worked because it was length 0 or
       // 1, and a second scope field would silently become a positional argument.
-      sessionId ? { sessionId } : undefined
+      sessionId !== undefined || runId !== undefined
+        ? { ...(sessionId ? { sessionId } : {}), ...(runId !== undefined ? { runId } : {}) }
+        : undefined
     );
   }
 
   /** Awaitable state-only persist (rename/title need the write to land before returning). */
-  async persistStateNow(): Promise<boolean> {
+  async persistStateNow(runIdOverride?: string | null): Promise<boolean> {
     const sessionId = this.host.session.getSessionData()?.id;
     const epoch = this.host.captureEpoch?.();
+    const runId = runIdOverride !== undefined ? runIdOverride : (this.host.getCurrentRunId?.() ?? null);
     return this.host.session.persistSession(
       () => ({
-        ...getSessionPersistInput(this.host, undefined, epoch ?? null),
+        ...getSessionPersistInput(this.host, undefined, epoch ?? null, runId),
         ...(sessionId ? { sessionId } : {}),
       }),
       {
@@ -176,13 +188,14 @@ export class SessionPersistence {
   }
 
   /** Persist model/state only (usage, todos, mode); does not write `uiMessages`. */
-  persistState(options?: { allowDuringSwitch?: SessionPersistAllowance }): void {
+  persistState(options?: { allowDuringSwitch?: SessionPersistAllowance; runId?: string | null }): void {
     const sessionId = this.host.session.getSessionData()?.id;
     const epoch = this.host.captureEpoch?.();
+    const runId = options?.runId !== undefined ? options.runId : (this.host.getCurrentRunId?.() ?? null);
     void this.host.session
       .persistSession(
         () => ({
-          ...getSessionPersistInput(this.host, undefined, epoch ?? null),
+          ...getSessionPersistInput(this.host, undefined, epoch ?? null, runId),
           ...(sessionId ? { sessionId } : {}),
         }),
         {
@@ -191,7 +204,7 @@ export class SessionPersistence {
           ...(options?.allowDuringSwitch ? { allowDuringSwitch: options.allowDuringSwitch } : {}),
         }
       )
-      .catch((err) => this.reportBackgroundPersistError(err, sessionId));
+      .catch((err) => this.reportBackgroundPersistError(err, sessionId, runId));
   }
 
   /** Restore the store snapshot + agent state; called inside `ManagedAgent.restoreSession`. */
@@ -200,6 +213,7 @@ export class SessionPersistence {
     options?: {
       repairRuntime?: boolean;
       silent?: boolean;
+      preserveLiveBackground?: boolean;
       isStale?: () => boolean;
       onAdopted?: () => void;
     }
@@ -269,7 +283,7 @@ export class SessionPersistence {
    * rejection — and there is no global `unhandledRejection` handler, so the host
    * process would crash. Surface it as `session:save-error` instead.
    */
-  private reportBackgroundPersistError(error: unknown, sessionId?: string): void {
+  private reportBackgroundPersistError(error: unknown, sessionId?: string, runId?: string | null): void {
     const message = errorMessage(error);
     // One fact, one row: this used to write the seam directly AND emit the same failure, so a
     // background persist error appeared twice (and only one of the two carried `event`).
@@ -282,7 +296,9 @@ export class SessionPersistence {
     this.host.emitEvent(
       "session:save-error",
       { target: "session+uiMessages", error: message },
-      sessionId !== undefined ? { sessionId } : undefined
+      sessionId !== undefined || runId !== undefined
+        ? { ...(sessionId !== undefined ? { sessionId } : {}), ...(runId !== undefined ? { runId } : {}) }
+        : undefined
     );
   }
 }

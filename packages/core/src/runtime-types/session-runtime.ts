@@ -107,6 +107,8 @@ export interface SessionModePort {
 /** Everything the switch ends or rebuilds beside the transcript: work, tools, children, logs. */
 export interface SessionSidecarPort {
   getCompaction(): CompactionService;
+  /** Drop the auto-compact failure retry floor (lives on CompactionController, not the service). */
+  clearCompactionRetryFloor?(): void;
   readonly memory: MemoryService;
   readonly usage: UsageTracker;
   readonly streamHub: AgentStreamHub;

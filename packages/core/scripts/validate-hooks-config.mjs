@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- schema, loader, gates, observers, notes and /hooks rendering share one fake-env/context fixture. */
 /**
  * Validation for the configurable hooks extension (`.agents/hooks.json`).
  *
@@ -89,6 +90,7 @@ function createFakeEnv(files = {}, { homedir = "/home/u", cwd = ROOT } = {}) {
 function createFakeExtensionContext(env) {
   const interceptors = new Map();
   const decorators = new Map();
+  const decoratorOptions = new Map();
   const providers = [];
   const observers = new Map();
   const extensionCommands = new Map();
@@ -106,6 +108,7 @@ function createFakeExtensionContext(env) {
     },
     interceptors,
     decorators,
+    decoratorOptions,
     providers,
     observers,
     extensionCommands,
@@ -129,9 +132,13 @@ function createFakeExtensionContext(env) {
       interceptors.set(hook, handler);
       return () => interceptors.delete(hook);
     },
-    registerToolOutputDecorator: (toolName, decorator) => {
+    registerToolOutputDecorator: (toolName, decorator, options) => {
       decorators.set(toolName, decorator);
-      return () => decorators.delete(toolName);
+      decoratorOptions.set(toolName, options);
+      return () => {
+        decorators.delete(toolName);
+        decoratorOptions.delete(toolName);
+      };
     },
     registerContextProvider: (provider) => {
       providers.push(provider);
@@ -465,9 +472,10 @@ async function activateWith(hooks, { runCommand } = {}) {
 
 {
   const { activation, ctx } = await activateWith([]);
-  assert.deepEqual(activation?.inactive !== undefined, true, "no entries means the extension reports itself inactive");
+  assert.equal(activation?.inactive, undefined, "no entries stays active so /hooks diagnostics stay reachable");
   assert.equal(ctx.interceptors.size, 0);
-  pass("an empty config registers nothing and says why");
+  assert.ok(ctx.extensionCommands.has("hooks"), "an empty config still registers the /hooks command");
+  pass("an empty config registers nothing but /hooks diagnostics");
 
   // Format-after-edit: the note must reach the model through the decorator. The interceptor does not
   // mutate its input; it puts the note on `modifiedResult`, which the middleware persists into the
@@ -536,6 +544,11 @@ async function activateWith(hooks, { runCommand } = {}) {
 
   const decorator = afterCtx.decorators.get("edit_file");
   assert.ok(decorator, "the annotated tool gets a decorator, or the note is invisible to the model");
+  assert.equal(
+    afterCtx.decoratorOptions.get("edit_file")?.followName,
+    true,
+    "hook notes follow the tool NAME so a re-registered/shadowing implementation still gets the note"
+  );
   const rendered = await decorator({ output: event.payload.modifiedResult }, async () => "Edited src/a.ts");
   assert.match(rendered, /Edited src\/a\.ts\n\n<hook/);
   pass("format-after-edit: command runs with $CODENT_FILE, note rides modifiedResult, decorator makes it visible");
@@ -631,7 +644,8 @@ async function activateWith(hooks, { runCommand } = {}) {
     { event: "notification", command: "notify" },
   ]);
   assert.equal(lifeCtx.interceptors.size, 0, "an undispatched point never registers");
-  assert.equal(lifeActivation?.inactive !== undefined, true, "and the extension reports itself inactive");
+  assert.equal(lifeActivation?.inactive, undefined, "the extension stays active so /hooks can report the problem");
+  assert.ok(lifeCtx.extensionCommands.has("hooks"), "the diagnostics command remains reachable");
   pass("a point this build does not dispatch is refused at load time, not silently ignored");
 }
 
@@ -847,8 +861,8 @@ async function activateWith(hooks, { runCommand } = {}) {
     assert.match(body, /await this\.admitPrompt\(content\)/, `${method} must admit the message before queuing`);
     assert.match(
       body,
-      /dropIfSwitching\("(steer|follow-up)"\)/,
-      `${method} must re-check a switch that started during the awaited gate`
+      /dropIfStale\(epoch, "(steer|follow-up)"\)/,
+      `${method} must re-check a stale epoch (including a switch that completed during the awaited gate)`
     );
     assert.match(
       body,

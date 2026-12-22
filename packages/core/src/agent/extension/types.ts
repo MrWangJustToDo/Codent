@@ -511,15 +511,19 @@ export interface ExtensionContext {
    * Decorate a tool's model-facing output for this agent. The runner removes the decorator when
    * the extension is disabled or destroyed; the returned disposer removes it earlier.
    *
-   * `followIncumbent` targets the SEEDED built-in implementation even while another extension
-   * shadows the name — and keeps targeting it after that shadow is removed. Core's built-ins use it
-   * (LSP diagnostics must survive a user tool shadowing `write_file`); a user decorator should leave
-   * it off, so the implementation it was registered against is the only one it ever wraps.
+   * `followIncumbent` targets the SEEDED built-in implementation only: it does not wrap a live
+   * shadow, and applies again once that shadow is removed (LSP diagnostics use it for `write_file` /
+   * `edit_file`). A user decorator should leave it off, so the implementation it was registered
+   * against is the only one it ever wraps.
+   *
+   * `followName` wraps whatever implementation currently runs under the tool name (including after
+   * an extension tool is re-registered with a new object/owner). It takes precedence over
+   * `followIncumbent` and is used by config-driven decorators (hook notes), which match by name.
    */
   registerToolOutputDecorator(
     toolName: string,
     decorator: ToModelOutputDecorator,
-    options?: { followIncumbent?: boolean }
+    options?: { followIncumbent?: boolean; followName?: boolean }
   ): () => void;
   registerCommand(cmd: ExtensionCommand): void;
   registerInterceptor<T extends InterceptableEvent>(

@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import {
   ApprovalDecisionCoordinator,
   ToolApprovalTable,
+  createEpoch,
   defaultPath,
   evaluateMutationApproval,
   isSensitiveMutationPath,
@@ -67,6 +68,8 @@ const defaultMutationEnv = {
 
 function makeCoordinator({
   messages: initial = messages,
+  getMessages,
+  persistHook,
   auto = false,
   planPhase,
   todosSeeded,
@@ -75,6 +78,7 @@ function makeCoordinator({
   extensionHook,
   isIncumbentTool,
   coreEnv,
+  captureEpoch,
 } = {}) {
   const decisions = [];
   const upserts = [];
@@ -82,7 +86,7 @@ function makeCoordinator({
   let persists = 0;
   let pumps = 0;
   const coordinator = new ApprovalDecisionCoordinator({
-    getMessages: () => initial,
+    getMessages: () => (getMessages ? getMessages() : initial),
     addToolApprovalResponse: (approvalId, approved, reason, overwrite) => {
       const at = 100 + decisions.length;
       decisions.push({ approvalId, approved, reason, ...(overwrite ? { overwrite } : {}), at });
@@ -102,11 +106,13 @@ function makeCoordinator({
     },
     persist: () => {
       persists += 1;
+      persistHook?.();
     },
     enqueueRun: async () => {
       pumps += 1;
     },
     isSessionSwitching: () => false,
+    ...(captureEpoch ? { captureEpoch } : {}),
     getCoreEnv: () => coreEnv ?? defaultMutationEnv,
     ...(evaluate ? { evaluateCommandSafety: evaluate } : {}),
     ...(diagnostic ? { reportDiagnostic: diagnostic } : {}),
@@ -152,6 +158,192 @@ function makeCoordinator({
   assert.equal(ctrl.decisions.length, 2);
   assert.equal(ctrl.upserts.length, 2);
   assert.deepEqual(ctrl.stats(), { reconciles: 1, persists: 1, pumps: 1 }, "N decisions → one pump");
+}
+
+// Auto-mode approval after a parked turn: the coordinator captures an epoch while the run token is
+// an already-invalidated tombstone (the pump completed on `waiting`). That must count as "outside
+// a run", or every asynchronous analyzer would return stale and no pending approval would ever be
+// answered when the user switches to auto mode.
+{
+  const parked = { valid: false };
+  const epoch = createEpoch({
+    getSessionGeneration: () => 1,
+    getLifecycleGeneration: () => 1,
+    getRunToken: () => ({
+      id: 1,
+      get isCurrent() {
+        return parked.valid;
+      },
+    }),
+    isSessionSwitching: () => false,
+  });
+  const ctrl = makeCoordinator({
+    auto: true,
+    evaluate: async () => ({ action: "allow" }),
+    captureEpoch: () => epoch,
+  });
+  await ctrl.coordinator.authorizeAndResume();
+  assert.equal(ctrl.decisions.length, 2, "the parked-turn epoch is not falsely stale");
+  assert.deepEqual(ctrl.stats(), { reconciles: 1, persists: 1, pumps: 1 });
+}
+
+// Negative epoch cases: a capture that becomes stale during the awaited analyzer writes nothing
+// and never schedules a pump; a stale epoch after decisions were recorded suppresses enqueue.
+{
+  const state = { lifecycle: 1 };
+  const epoch = createEpoch({
+    getSessionGeneration: () => 1,
+    getLifecycleGeneration: () => state.lifecycle,
+    getRunToken: () => ({ id: 1, isCurrent: true }),
+    isSessionSwitching: () => false,
+  });
+  const ctrl = makeCoordinator({
+    evaluate: async () => {
+      state.lifecycle = 2; // superseded while the analyzer awaited
+      return { action: "allow" };
+    },
+    captureEpoch: () => epoch,
+  });
+  await ctrl.coordinator.authorizeAndResume();
+  assert.equal(ctrl.decisions.length, 0, "a stale capture records no approval decision");
+  assert.equal(ctrl.upserts.length, 0);
+  assert.equal(ctrl.stats().pumps, 0, "a stale capture schedules no pump");
+
+  const lateState = { lifecycle: 1 };
+  const lateEpoch = createEpoch({
+    getSessionGeneration: () => 1,
+    getLifecycleGeneration: () => lateState.lifecycle,
+    getRunToken: () => ({ id: 1, isCurrent: true }),
+    isSessionSwitching: () => false,
+  });
+  const late = makeCoordinator({
+    evaluate: async () => ({ action: "allow" }),
+    captureEpoch: () => lateEpoch,
+    persistHook: () => {
+      lateState.lifecycle = 2; // stale after decisions landed, before enqueueRun
+    },
+  });
+  await late.coordinator.authorizeAndResume();
+  assert.equal(late.decisions.length, 2, "decisions written before staleness stay durable");
+  assert.equal(late.stats().pumps, 0, "the coordinator does not enqueue a pump after its epoch went stale");
+}
+
+// A run token that was valid when captured, then invalidated as its parked pump finished, must
+// not suppress the session-scoped approval decision / resume scheduling.
+{
+  const run = { valid: true };
+  const epoch = createEpoch({
+    getSessionGeneration: () => 1,
+    getLifecycleGeneration: () => 1,
+    getRunToken: () => ({
+      id: 1,
+      get isCurrent() {
+        return run.valid;
+      },
+    }),
+    isSessionSwitching: () => false,
+  });
+  const ctrl = makeCoordinator({
+    auto: true,
+    evaluate: async () => {
+      run.valid = false;
+      return { action: "allow" };
+    },
+    captureEpoch: () => epoch,
+  });
+  await ctrl.coordinator.authorizeAndResume();
+  assert.equal(ctrl.decisions.length, 2, "the parked pump's token invalidation is not staleness");
+  assert.equal(ctrl.stats().pumps, 1, "the approval still schedules the resume pump");
+}
+
+// Reused approvalId + toolCallId inside ONE message: only the LAST occurrence is live, and the
+// older occurrence must not be re-evaluated against the newer call's arguments.
+{
+  const commands = [];
+  const duplicate = [
+    {
+      id: "a-dup",
+      role: "assistant",
+      parts: [
+        toolCall("call_dup", "run_command", "git status", "ap_dup"),
+        toolCall("call_dup", "run_command", "rm -rf x", "ap_dup"),
+      ],
+    },
+  ];
+  const ctrl = makeCoordinator({
+    messages: duplicate,
+    evaluate: async (input) => {
+      commands.push(input.command);
+      return { action: "deny", reason: "blocked" };
+    },
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.deepEqual(commands, ["rm -rf x"], "only the live (last) occurrence is analyzed");
+  assert.equal(ctrl.decisions.length, 1, "one decision for the live occurrence");
+  assert.equal(ctrl.upserts[0].status, "denied");
+}
+
+// Same message + same approvalId, but a NEW duplicate occurrence is appended while the analyzer
+// awaits: the original part's partIndex no longer matches the live part, so it is not written onto
+// the newly appended occurrence.
+{
+  const base = [
+    {
+      id: "a-same",
+      role: "assistant",
+      parts: [toolCall("call_same", "run_command", "git status", "ap_same")],
+    },
+  ];
+  let liveMessages = base;
+  const ctrl = makeCoordinator({
+    messages: base,
+    getMessages: () => liveMessages,
+    evaluate: async () => {
+      liveMessages = [
+        {
+          id: "a-same",
+          role: "assistant",
+          parts: [...base[0].parts, toolCall("call_same", "run_command", "git status", "ap_same")],
+        },
+      ];
+      return { action: "allow" };
+    },
+  });
+  await ctrl.coordinator.authorizePendingApprovals();
+  assert.equal(ctrl.decisions.length, 0, "a new same-approval occurrence invalidates the original part identity");
+  assert.equal(ctrl.upserts.length, 0);
+}
+
+// Reused approval ids must not write onto a different message / toolCall after the await.
+{
+  for (const mutate of [
+    () => [
+      {
+        id: "other-message",
+        role: "assistant",
+        parts: [toolCall("call_a", "run_command", "git status", "ap_a")],
+      },
+    ],
+    () => [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [toolCall("call_other", "run_command", "git status", "ap_a")],
+      },
+    ],
+  ]) {
+    let liveMessages = messages;
+    const ctrl = makeCoordinator({
+      getMessages: () => liveMessages,
+      evaluate: async () => {
+        liveMessages = mutate(liveMessages);
+        return { action: "allow" };
+      },
+    });
+    await ctrl.coordinator.authorizePendingApprovals();
+    assert.equal(ctrl.decisions.length, 0, "a reused approval id in another message/call is not written");
+    assert.equal(ctrl.upserts.length, 0);
+  }
 }
 
 {

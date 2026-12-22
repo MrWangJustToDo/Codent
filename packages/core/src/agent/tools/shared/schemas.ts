@@ -215,8 +215,18 @@ export const grepOutputSchema = z.object({
     .describe("Array of matches found."),
   offset: z.number().describe("The offset used for pagination (0-indexed)."),
   limit: z.number().describe("The limit used for pagination."),
-  /** See {@link globOutputSchema.shape.totalKnown}: absent = unknown, so an empty page is not "no match". */
-  totalKnown: z.number().int().nonnegative().optional().describe("Total matches when the search saw every result."),
+  /** See {@link globOutputSchema.shape.totalKnown}: absent = unknown, so an empty page is not "no match".
+   * Unit depends on `outputMode`: matches (content), files (files_with_matches), files (count). */
+  totalKnown: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("Total rows when the search saw every result (files in files/count modes, matches in content mode)."),
+  /** The requested output mode; lets formatters label an empty page and count totals correctly. */
+  outputMode: z.enum(["content", "files_with_matches", "count"]).optional(),
+  /** Count mode: total matches across all files when `totalKnown` says the whole set was seen. */
+  totalMatches: z.number().int().nonnegative().optional(),
   content: z.string().describe("The full grep output as a string (for caching)."),
   /**
    * Present when the USER aborted the run while the search was running. `matches` is then empty

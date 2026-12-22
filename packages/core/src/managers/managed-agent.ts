@@ -70,6 +70,7 @@ import {
 } from "../agent/extension/tool-before-hook.js";
 import {
   backgroundWakeCause,
+  COMMAND_JOB_KIND,
   SESSION_END_CANCELLED_MESSAGE,
   TASK_JOB_KIND,
   type BackgroundWakeCause,
@@ -121,6 +122,7 @@ import { UsageStore } from "../agent/usage/usage-store.js";
 import { getEnv } from "../env";
 import { supportsNativeResponsesComputerUse } from "../models/adapter/computer-tools.js";
 import { offerableReasoningEfforts } from "../models/types.js";
+import { AGENT_EVENT_RUN_ID_PINNED } from "../runtime-types/agent-events.js";
 import { DEFAULT_AGENT_MAX_ITERATIONS } from "../runtime-types/agent-limits.js";
 import {
   coerceSettledOutcome,
@@ -217,7 +219,12 @@ import type { TelemetryEventType, EmitAgentTelemetryOptions, EmitPayloadArgs } f
 import type { AgentProfileId } from "../runtime-types/agent-profile.js";
 import type { AgentRetryState } from "../runtime-types/agent-retry.js";
 import type { AgentStatus, RunFinalizeReason } from "../runtime-types/agent-status.js";
-import type { RestoredTaskSettlement, SessionPersistAllowance } from "../runtime-types/session-host.js";
+import type {
+  RestoredCommandSettlement,
+  RestoredTaskSettlement,
+  RunningBackgroundWork,
+  SessionPersistAllowance,
+} from "../runtime-types/session-host.js";
 import type {
   QueuedMessageContent,
   AgentIterationState,
@@ -568,14 +575,10 @@ export class ManagedAgent {
   /** Cached live accessors handed to extensions (`ctx.llm`, run/session facts). */
   private extensionRuntime: ExtensionRuntimeAccess | null = null;
   /**
-   * Extension completion budget for the CURRENT run. Keyed by the run's abort signal so the counter
-   * resets when a new run starts without touching the run lifecycle.
+   * Extension completion budgets per run id. A late completion from an older run charges its own
+   * bucket instead of resetting the current run's counter; bounded LRU keeps memory bounded.
    */
-  private extensionLlmBudget: { runId: string | null; count: number; reported: boolean } = {
-    runId: null,
-    count: 0,
-    reported: false,
-  };
+  private readonly extensionLlmBudgets = new Map<string, { count: number; reported: boolean }>();
   readonly statusController: AgentStatusController;
   /** End-of-run sequence (outcome → persist → finalize → turn summary). */
   readonly runFinalizer: RunFinalizer;
@@ -672,6 +675,8 @@ export class ManagedAgent {
   dispatchEvent?: (event: AgentEvent) => void;
   /** Scoped unified event bus for this agent (set by the factory). */
   private eventBus?: AgentEventBus;
+  /** Disposers for the retained providers this agent registers on its scoped bus. */
+  private retainedDisposers: Array<() => void> = [];
   /** Owning manager — set when registered via {@link AgentManager.createManagedAgent}. */
   manager?: AgentManager;
   /** Deferred bootstrap telemetry for hosts that must restore/init chat before session:start. */
@@ -1065,10 +1070,10 @@ export class ManagedAgent {
           peekQueuedInput: () => this.getChatController()?.getQueuedMessages() ?? { steer: [], followUp: [] },
           clearQueuedInput: () => this.clearQueuedMessages(),
           abortManualCompaction: (reason) => {
+            // Do NOT clear the auto-compact retry floor here: this runs in every unload, including
+            // a failed `/resume` whose recovery re-opens the same session. The floor is cleared at
+            // a committed session reset (`resetTransientState`), not on teardown.
             this.compactions.abortForTeardown(reason);
-            // The retry floor is a fact about the session being left (its fill, its summarizer
-            // failures); the target session starts with a clean slate.
-            this.compactions.clearAutoRetryFloor();
           },
           cascadeAbortToChildren: (reason) => this.cascadeAbortToChildren(reason),
           discardPreforkRuns: () => this.discardPreforkRuns(),
@@ -1128,6 +1133,7 @@ export class ManagedAgent {
         },
         sidecars: {
           getCompaction: () => this.compaction,
+          clearCompactionRetryFloor: () => this.compactions.clearAutoRetryFloor(),
           memory: this.memory,
           usage: this.usage,
           streamHub: this.streamHub,
@@ -1669,6 +1675,46 @@ export class ManagedAgent {
   }
 
   /**
+   * Terminal background-command snapshots still held by this agent for `sessionId`.
+   * Scoped to the live session and non-creating; absent service ⇒ nothing to replay.
+   */
+  getSettledBackgroundCommands(sessionId: string): ReadonlyMap<string, RestoredCommandSettlement> {
+    return this.commandService?.settledForSession(sessionId) ?? new Map();
+  }
+
+  /**
+   * Background commands/tasks still RUNNING in this agent for `sessionId`.
+   *
+   * A same-session `/resume` reload keeps the background registries alive; the restore repair pass
+   * asks for these sets so it leaves still-running tool parts untouched instead of rewriting them
+   * to "session ended" while the ledger can still settle them.
+   */
+  getRunningBackgroundWork(sessionId: string): RunningBackgroundWork {
+    const commandJobIds = new Set<string>();
+    const taskToolCalls: Array<{ toolCallId: string; partOccurrence?: number }> = [];
+    const work = this.backgroundWork;
+    // `BackgroundWorkService.list()` filters commands by the CURRENT owner session; only report
+    // them when that owner is the requested session (a cross-session target must not inherit them).
+    if (work && this.getSessionData()?.id === sessionId) {
+      for (const row of work.list()) {
+        if (row.status === "running" && row.kind === COMMAND_JOB_KIND) commandJobIds.add(row.jobId);
+      }
+    }
+    const runs = peekSubagentRuns(this);
+    if (runs) {
+      for (const run of runs.backgroundRows()) {
+        if (run.ownerSessionId === sessionId && run.status === "running") {
+          taskToolCalls.push({
+            toolCallId: run.toolCallId,
+            ...(run.partOccurrence !== undefined ? { partOccurrence: run.partOccurrence } : {}),
+          });
+        }
+      }
+    }
+    return { commandJobIds, taskToolCalls };
+  }
+
+  /**
    * Child-agent list for the retained `subagents` channel.
    *
    * Same projection as the snapshot's `subagents` field, and the reason it needs a channel at all:
@@ -1889,15 +1935,21 @@ export class ManagedAgent {
       /** Shallow detail fields; the event payload calls them `details` (never an open bag). */
       data?: Record<string, string | number | boolean | null | readonly number[]>;
       error?: string;
+      /** Explicit run pin (`null` = none) for async diagnostics. */
+      runId?: string | null;
     }
   ): void {
-    this.emitEvent("session:diagnostic", {
-      area,
-      message,
-      ...(options?.level ? { level: options.level } : {}),
-      ...(options?.data ? { details: options.data } : {}),
-      ...(options?.error ? { error: options.error } : {}),
-    });
+    this.emitEvent(
+      "session:diagnostic",
+      {
+        area,
+        message,
+        ...(options?.level ? { level: options.level } : {}),
+        ...(options?.data ? { details: options.data } : {}),
+        ...(options?.error ? { error: options.error } : {}),
+      },
+      options?.runId !== undefined ? { runId: options.runId } : undefined
+    );
   }
 
   emitEvent<T extends TelemetryEventType>(type: T, ...args: EmitEventArgs<T>): void;
@@ -1959,6 +2011,9 @@ export class ManagedAgent {
     // the live agent's snapshots back. (Skipping it left `agent:state` reporting `destroyed` and every
     // other channel frozen at the failed build's values, for every later subscriber and reconnect.)
     if (!options.force && this.eventBus === bus) return;
+    // Release this agent's previous retained providers before re-registering (a forced rebind on the
+    // same bus must not leave the old entries in the scope's retained map and warn "replaced").
+    this.disposeRetainedProviders();
     this.eventBus = bus;
     this.usage.setEventBus(bus);
     this.streamHub.setEventBus(bus);
@@ -1970,7 +2025,7 @@ export class ManagedAgent {
       // A subagent has no TodoManager, but `session:todos` is a retained channel for every session.
       // Without a provider a default `subscribe()` warns ("declared retained but no provider") and
       // never receives an initial frame; an empty list is the truthful snapshot.
-      bus.retain("session:todos", () => ({ items: [], title: null }));
+      this.retainedDisposers.push(bus.retain("session:todos", () => ({ items: [], title: null })));
     }
     if (this.chatController) {
       this.chatController.setEventBus(bus);
@@ -1979,18 +2034,26 @@ export class ManagedAgent {
     // and reports an empty queue when it does not (a subagent never initializes one). Retaining it in
     // `AgentChatController.setEventBus` as well meant `initChat` — which runs AFTER this — replaced
     // the provider, which `retain` correctly reports as a second owner.
-    bus.retain("session:queues", () => this.chatController?.getQueuedMessages() ?? { steer: [], followUp: [] });
-    bus.retain("agent:state", () => this.getL1State());
-    bus.retain("session:mode", () => this.readModeProjection());
-    bus.retain("session:extensions", () => readExtensionSummary(this.extensions.getExtensionRunner()));
-    bus.retain("session:tool-presentation", () => ({ descriptors: this.getToolPresentationCatalog() }));
-    bus.retain("session:mcp", () => this.getMcpManager()?.getStatusPayload() ?? { servers: [] });
-    bus.retain("session:interaction", () => this.readInteractions());
-    bus.retain("agent:iteration", () => this.readIteration());
-    bus.retain("session:jobs", () => this.readJobs());
+    this.retainedDisposers.push(
+      bus.retain("session:queues", () => this.chatController?.getQueuedMessages() ?? { steer: [], followUp: [] })
+    );
+    this.retainedDisposers.push(bus.retain("agent:state", () => this.getL1State()));
+    this.retainedDisposers.push(bus.retain("session:mode", () => this.readModeProjection()));
+    this.retainedDisposers.push(
+      bus.retain("session:extensions", () => readExtensionSummary(this.extensions.getExtensionRunner()))
+    );
+    this.retainedDisposers.push(
+      bus.retain("session:tool-presentation", () => ({ descriptors: this.getToolPresentationCatalog() }))
+    );
+    this.retainedDisposers.push(
+      bus.retain("session:mcp", () => this.getMcpManager()?.getStatusPayload() ?? { servers: [] })
+    );
+    this.retainedDisposers.push(bus.retain("session:interaction", () => this.readInteractions()));
+    this.retainedDisposers.push(bus.retain("agent:iteration", () => this.readIteration()));
+    this.retainedDisposers.push(bus.retain("session:jobs", () => this.readJobs()));
     // Carries the queue too: a waiting `task` has no subagent yet, so it appears in neither a row nor
     // `agent:tool-start`, and this retained snapshot is what a late subscriber reads it from.
-    bus.retain("session:subagents", () => this.readSubagents());
+    this.retainedDisposers.push(bus.retain("session:subagents", () => this.readSubagents()));
     // Route telemetry through this agent's scoped bus (up-flows to the root
     // observer / Event→Log bridge) instead of the process-wide root bus.
     // A new bus has no subscribers that saw the old frames; do not suppress its first snapshot.
@@ -2004,12 +2067,14 @@ export class ManagedAgent {
     this.jobTransitions.clear();
     this.interactionsRevision = -1;
     this.dispatchEvent = (event) => {
+      const runIdPinned =
+        (event as unknown as { [AGENT_EVENT_RUN_ID_PINNED]?: boolean })[AGENT_EVENT_RUN_ID_PINNED] === true;
       bus.emit(event.type as never, event.payload as never, {
         ts: event.ts,
         agentId: event.agentId,
         ...(event.parentId !== undefined ? { parentId: event.parentId } : {}),
         ...(event.sessionId !== undefined ? { sessionId: event.sessionId } : {}),
-        ...(event.runId !== undefined ? { runId: event.runId } : {}),
+        ...(event.runId !== undefined ? { runId: event.runId } : runIdPinned ? { runId: null } : {}),
       });
       // Any `subagent:*` transition can change a child row, which is what the retained `subagents`
       // summary carries. This is the ONE dispatch point every telemetry path reaches — the bound
@@ -2031,6 +2096,21 @@ export class ManagedAgent {
   /** @internal Scoped unified event bus (undefined before factory wiring). */
   getEventBus(): AgentEventBus | undefined {
     return this.eventBus;
+  }
+
+  /** Release every retained provider this agent and its domain objects registered on the bus. */
+  private disposeRetainedProviders(): void {
+    for (const dispose of this.retainedDisposers) {
+      try {
+        dispose();
+      } catch {
+        // Best-effort: a throwing disposer must not block releasing the rest.
+      }
+    }
+    this.retainedDisposers = [];
+    this.usage.detachEventBus();
+    this.planMode.detachEventBus();
+    this.getTodoManager()?.detachEventBus();
   }
 
   /** Derived mode projection payload (plan phase + auto mode). */
@@ -2531,9 +2611,8 @@ export class ManagedAgent {
    * could outlive the transaction and let a later `/new`/`/resume` write pass the unstable-epoch gate
    * under a stale restore reason.
    */
-  persistSession(options?: { allowDuringSwitch?: SessionPersistAllowance }): void {
-    const allowance = options?.allowDuringSwitch;
-    this.sessionFacet.persistSession(allowance ? { allowDuringSwitch: allowance } : undefined);
+  persistSession(options?: { allowDuringSwitch?: SessionPersistAllowance; runId?: string | null }): void {
+    this.sessionFacet.persistSession(options);
   }
 
   /**
@@ -2553,8 +2632,8 @@ export class ManagedAgent {
   }
 
   /** Awaitable state persist; used by rename/title where the caller reports success after disk. */
-  persistSessionNow(): Promise<boolean> {
-    return this.sessionFacet.persistSessionNow();
+  persistSessionNow(runIdOverride?: string | null): Promise<boolean> {
+    return this.sessionFacet.persistSessionNow(runIdOverride);
   }
 
   /**
@@ -2659,15 +2738,25 @@ export class ManagedAgent {
       emitDiagnostic: (
         area: "extension",
         message: string,
-        options?: { level?: "debug" | "info" | "warn"; data?: Record<string, unknown>; error?: string }
+        options?: {
+          level?: "debug" | "info" | "warn";
+          data?: Record<string, unknown>;
+          error?: string;
+          runId?: string | null;
+        }
       ) =>
         this.emitDiagnostic(area, message, {
           ...(options?.level ? { level: options.level } : {}),
           ...(options?.data ? { data: diagnosticDetails(options.data) } : {}),
           ...(options?.error ? { error: options.error } : {}),
+          ...(options?.runId !== undefined ? { runId: options.runId } : {}),
         }),
-      emitSideQuery: (type: "side-query:mode" | "side-query:error", payload: Record<string, unknown>) =>
-        this.emitEvent(type, payload as never),
+      emitSideQuery: (
+        type: "side-query:mode" | "side-query:error",
+        payload: Record<string, unknown>,
+        options?: { runId?: string | null }
+      ) => this.emitEvent(type, payload as never, { runId: options?.runId ?? null }),
+      getCurrentRunId: () => this.getCurrentRunId(),
       captureEpoch: () => this.captureEpoch(),
       resolveTextAdapter: () => this.resolveTextAdapter?.() ?? null,
       getExtensionConnection: () => ({
@@ -2679,7 +2768,8 @@ export class ManagedAgent {
       getExtensionSignal: () => this.extensionRunSignal(),
       getExtensionModel: () => this.config.model || this.getModelInfo()?.id,
       getExtensionMaxOutputTokens: () => this.config.extensionLlm?.maxOutputTokens,
-      consumeExtensionBudget: (extensionId: string) => this.consumeExtensionLlmBudget(extensionId),
+      consumeExtensionBudget: (extensionId: string, runIdOverride?: string | null) =>
+        this.consumeExtensionLlmBudget(extensionId, runIdOverride),
       refundExtensionBudget: (runToken: string | null) => this.refundExtensionLlmBudget(runToken),
     };
 
@@ -2737,42 +2827,57 @@ export class ManagedAgent {
    * Keyed by the run's abort signal rather than reset by the run lifecycle: a fresh controller means a
    * fresh run, and no lifecycle wiring is needed for a limit that is only ever read here.
    */
-  private consumeExtensionLlmBudget(extensionId: string): string | null {
+  private consumeExtensionLlmBudget(extensionId: string, runIdOverride?: string | null): string | null {
     // Keyed by the user turn (`currentRunId`), not by the abort controller: tool phases mint a new
     // controller inside one turn (which reset the counter mid-turn), and an idle call has no run to
     // charge. Idle completions are bounded by the output-token cap instead — a command the user typed
-    // is not a runaway loop.
-    const runId = this.getCurrentRunId();
+    // is not a runaway loop. The override pins the STARTING run captured before adapter resolution.
+    const runId = runIdOverride !== undefined ? runIdOverride : this.getCurrentRunId();
     if (runId === null) return null;
-    if (this.extensionLlmBudget.runId !== runId) {
-      this.extensionLlmBudget = { runId, count: 0, reported: false };
+    let bucket = this.extensionLlmBudgets.get(runId);
+    if (bucket) {
+      // Refresh LRU position for an active run.
+      this.extensionLlmBudgets.delete(runId);
+    } else {
+      bucket = { count: 0, reported: false };
+    }
+    this.extensionLlmBudgets.set(runId, bucket);
+    while (this.extensionLlmBudgets.size > 64) {
+      const oldest = this.extensionLlmBudgets.keys().next().value;
+      if (oldest === undefined || oldest === runId) break;
+      this.extensionLlmBudgets.delete(oldest);
     }
     const limit = this.config.extensionLlm?.callsPerRun ?? DEFAULT_EXTENSION_CALLS_PER_RUN;
-    if (this.extensionLlmBudget.count >= limit) {
-      if (!this.extensionLlmBudget.reported) {
-        this.extensionLlmBudget.reported = true;
-        this.emitEvent("agent:extension-error", {
-          extensionId,
-          phase: "model-access",
-          error: `Extension model budget exhausted (${limit} completions per run).`,
-        });
+    if (bucket.count >= limit) {
+      if (!bucket.reported) {
+        bucket.reported = true;
+        this.emitEvent(
+          "agent:extension-error",
+          {
+            extensionId,
+            phase: "model-access",
+            error: `Extension model budget exhausted (${limit} completions per run).`,
+          },
+          { runId }
+        );
       }
       throw new ExtensionLlmError(
         "budget-exceeded",
         `Extension model budget exhausted: ${limit} completions are allowed per run.`
       );
     }
-    this.extensionLlmBudget.count += 1;
+    bucket.count += 1;
     return runId;
   }
 
   /** Return one budget slot after an attempt that was not billed (see `refundExtensionBudget`). */
   private refundExtensionLlmBudget(runToken: string | null): void {
-    // The completion can outlive the turn that charged it. Refunding unconditionally decremented
-    // whatever run happened to hold the counter, so a stale failure bought the NEW turn an extra
-    // call — the exact cross-run leak the token exists to stop.
-    if (runToken === null || this.extensionLlmBudget.runId !== runToken) return;
-    if (this.extensionLlmBudget.count > 0) this.extensionLlmBudget.count -= 1;
+    // The completion can outlive the turn that charged it. Refund the bucket that actually charged
+    // the slot, never whichever run happens to hold the current counter.
+    if (runToken === null) return;
+    const bucket = this.extensionLlmBudgets.get(runToken);
+    if (!bucket) return;
+    if (bucket.count > 0) bucket.count -= 1;
   }
 
   getExtensionLoader(): ExtensionLoader | null {
@@ -3000,6 +3105,13 @@ export class ManagedAgent {
     } catch {
       // Best-effort teardown.
     }
+    // The failed-build path never reaches LifecycleCoordinator.destroy, which is the normal owner
+    // of this release; dispose it here or its bus subscription pins the scope / dead build.
+    try {
+      this.getStreamHub().dispose();
+    } catch {
+      // Best-effort teardown.
+    }
     try {
       await this.getExtensionRunner()?.destroyAll();
     } catch {
@@ -3163,9 +3275,10 @@ export class ManagedAgent {
           ...(previousStatus !== undefined ? { previousStatus } : {}),
           exitCode: row.exitCode,
         },
-        // An explicit run id suppresses the live-run fallback (`emit-agent-telemetry`), so a job
-        // that outlived its turn cannot be stamped with a later one.
-        startedIn ? { runId: startedIn } : undefined
+        // Pin the run, INCLUDING "no run" (`null`): an explicit runId suppresses the live-run
+        // fallback (`emit-agent-telemetry`), so a unit first seen outside a run is not stamped with
+        // whichever later run happens to be current when it ends.
+        { runId: startedIn ?? null }
       );
     }
     // Signature-deduped like every other retained channel (`session:subagents`,
@@ -3801,6 +3914,14 @@ export class ManagedAgent {
     // A destroyed runtime has no in-flight retry to report: the terminal-status branch of
     // `applyStatus` is unreachable here (teardown projects `idle`), so clear it explicitly.
     this.run.setRetryState(null);
+    // Release bus-retained providers so a scoped bus still referenced by a session subscriber does
+    // not keep this destroyed agent graph alive (and cannot replay its snapshots to late readers).
+    try {
+      this.disposeRetainedProviders();
+      this.getUI()?.detachEventBus();
+    } catch {
+      // Best-effort teardown; the coordinator detaches the channel again below.
+    }
   }
 
   /** Whether {@link markDestroyed} ran. */
@@ -3977,7 +4098,7 @@ export class ManagedAgent {
     toolName: string,
     fn: Parameters<AgentToolService["registerDecorator"]>[1],
     ownerId = this.id,
-    options?: { followIncumbent?: boolean }
+    options?: { followIncumbent?: boolean; followName?: boolean }
   ): () => void {
     return this.toolFacet.registerToolOutputDecorator(toolName, fn, ownerId, options);
   }

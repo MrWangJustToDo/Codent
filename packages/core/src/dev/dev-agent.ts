@@ -567,3 +567,10 @@ export { TOOL_CANCELLED_MESSAGE, syntheticCancelMessage } from "../runtime-types
 export { createMcpExtension } from "../agent/mcp";
 export { mcpConfigFromServers } from "../agent/mcp/options.js";
 export { McpManager } from "../agent/mcp/manager.js";
+export {
+  isWithinSearchPath,
+  isWindowsRootPath,
+  normalizeSearchPath,
+  workspaceRelativePath as searchWorkspaceRelativePath,
+} from "../agent/tools/builtin/fs/search/glob-pattern.js";
+export { searchPathSegments } from "../agent/tools/builtin/fs/search/search-policy.js";

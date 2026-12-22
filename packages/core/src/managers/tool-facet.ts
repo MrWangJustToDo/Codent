@@ -124,7 +124,7 @@ export class ToolFacet {
     toolName: string,
     fn: Parameters<AgentToolService["registerDecorator"]>[1],
     ownerId: string,
-    options?: { followIncumbent?: boolean }
+    options?: { followIncumbent?: boolean; followName?: boolean }
   ): () => void {
     const dispose = this.host.getToolService().registerDecorator(toolName, fn, ownerId, options);
     this.host.getToolCompactCache().clear();

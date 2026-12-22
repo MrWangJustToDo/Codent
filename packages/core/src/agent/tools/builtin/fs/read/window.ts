@@ -17,6 +17,8 @@
  * trailing newline starts one more.
  */
 
+import { sliceAtCodePoint } from "../../../../../utils/text-truncation.js";
+
 /** Appended to a line cut at `maxLineChars`. */
 export const LINE_TRUNCATION_SUFFIX = "... (line truncated)";
 
@@ -70,7 +72,7 @@ export async function scanTextWindow(
       pending += text;
       return;
     }
-    pending += text.slice(0, room);
+    pending += sliceAtCodePoint(text, room);
     pendingTruncated = true;
   };
 
@@ -80,7 +82,7 @@ export async function scanTextWindow(
     if (inWindow && !truncatedByChars) {
       const over = pendingTruncated || pending.length > request.maxLineChars;
       if (over) truncatedByLength = true;
-      const text = over ? `${pending.slice(0, request.maxLineChars)}${LINE_TRUNCATION_SUFFIX}` : pending;
+      const text = over ? `${sliceAtCodePoint(pending, request.maxLineChars)}${LINE_TRUNCATION_SUFFIX}` : pending;
       const line = `${rendered.length === 0 ? "" : "\n"}${totalLines}: ${text}`;
       const room = request.maxWindowChars - windowChars;
       if (line.length <= room) {
@@ -88,7 +90,7 @@ export async function scanTextWindow(
         windowChars += line.length;
       } else {
         // The cut lands inside this line exactly as `fullJoin.slice(0, maxWindowChars)` would.
-        if (room > 0) rendered.push(line.slice(0, room));
+        if (room > 0) rendered.push(sliceAtCodePoint(line, room));
         truncatedByChars = true;
       }
     }

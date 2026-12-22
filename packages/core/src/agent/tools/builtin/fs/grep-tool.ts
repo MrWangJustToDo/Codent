@@ -4,7 +4,7 @@ import { isAbortError } from "../../../../runtime-types/abort.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
-import { grepMatchRows } from "../../shared/grep-matches.js";
+import { grepMatchRows, grepOutputDisplayMode, parseGrepCount, sumGrepCounts } from "../../shared/grep-matches.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
 import { grepOutputSchema } from "../../shared/schemas.js";
 import { withDuration } from "../../shared/tool-result.js";
@@ -168,7 +168,7 @@ export const createGrepTool = () => {
         // whether the repository's own ignore rules apply. `noIgnore` is the ONE deliberate
         // exception — an explicitly targeted tree that those rules would otherwise skip.
         const policy = defaultSearchPolicy();
-        const excludeDirs = activeExcludeDirs(searchPath, policy);
+        const excludeDirs = activeExcludeDirs(searchPath, policy, coreEnv.rootPath);
         const noIgnore = await searchTargetBypassesIgnore(coreEnv, policy, searchPath, {
           isFile: searchPathIsFile,
           signal: abortSignal,
@@ -187,6 +187,7 @@ export const createGrepTool = () => {
             content: `include expands to more than ${MAX_BRACE_EXPANSIONS} brace alternatives (the limit). Narrow the brace groups or run separate grep calls.`,
             offset: skip,
             limit: take,
+            outputMode: mode,
             cachedOutputPath: null,
           };
         }
@@ -221,6 +222,7 @@ export const createGrepTool = () => {
             content: "",
             offset: skip,
             limit: take,
+            outputMode: mode,
             cancelled: true,
           };
         }
@@ -242,7 +244,9 @@ export const createGrepTool = () => {
             content: hint.trim(),
             offset: skip,
             limit: take,
+            outputMode: mode,
             totalKnown: 0,
+            ...(mode === "count" ? { totalMatches: 0 } : {}),
             cachedOutputPath: null,
           };
         }
@@ -315,14 +319,22 @@ export const createGrepTool = () => {
               : scopeMatches.filter((match) => includeMatch(match.file));
 
         const withoutZeroCounts =
-          mode === "count" ? filteredMatches.filter((match) => match.content !== "Count: 0") : filteredMatches;
+          mode === "count" ? filteredMatches.filter((match) => parseGrepCount(match.content) !== 0) : filteredMatches;
 
         // Drop any match with an invalid line number (NaN serializes to null in JSON).
         const validMatches = withoutZeroCounts.filter((m) => Number.isFinite(m.lineNumber));
         const actualMatches = grepMatchRows(validMatches);
         // Fewer than the fetch cap means the search saw EVERY match, so this is the true total; a
-        // capped search reports nothing and the summary must not invent a number.
-        const totalKnown = actualMatches.length < fetchCount ? actualMatches.length : undefined;
+        // capped search reports nothing and the summary must not invent a number. Count mode is not
+        // capped by the search engines (they emit every file row), so its filtered rows are complete;
+        // GNU `grep -rc` also emits zero-count files, so cap detection must not count them.
+        const totalKnown =
+          mode === "count"
+            ? actualMatches.length
+            : actualMatches.length < fetchCount
+              ? actualMatches.length
+              : undefined;
+        const totalMatches = mode === "count" ? sumGrepCounts(actualMatches) : undefined;
         const selectedMatches = actualMatches.slice(skip, skip + take);
         let paginatedMatches = selectedMatches;
         if (mode === "content" && contextLines > 0 && selectedMatches.length > 0) {
@@ -359,7 +371,7 @@ export const createGrepTool = () => {
           mode === "files_with_matches"
             ? paginatedMatches.map((m) => m.file).join("\n")
             : mode === "count"
-              ? paginatedMatches.map((m) => `${m.file}: ${m.content.slice("Count: ".length)}`).join("\n")
+              ? paginatedMatches.map((m) => `${m.file}: ${parseGrepCount(m.content) ?? m.content}`).join("\n")
               : paginatedMatches.map((m) => `${m.file}:${m.lineNumber}:${m.content}`).join("\n");
         const cached = await maybeCacheOutput(coreEnv, fullMatchText, `${toolCallId}-grep`, { pageOnly: true });
         const { cachedOutputPath } = cached;
@@ -372,7 +384,9 @@ export const createGrepTool = () => {
           content: cached.content,
           offset: skip,
           limit: take,
+          outputMode: mode,
           ...(totalKnown !== undefined ? { totalKnown } : {}),
+          ...(totalMatches !== undefined ? { totalMatches } : {}),
           cachedOutputPath,
         };
       });
@@ -381,7 +395,15 @@ export const createGrepTool = () => {
     // pagination/truncation/cache metadata is for the UI only.
     toModelOutput({ output }: { toolCallId: string; input: unknown; output: GrepOutput }) {
       if (isProjectedModelContent(output)) return output;
-      const lines = output.matches?.map?.((m) => `${m.file}:${m.lineNumber}: ${m.content}`) ?? [];
+      const rendered = output.matches ?? [];
+      const mode = grepOutputDisplayMode(output.outputMode, rendered);
+      const lines = rendered.map((m) =>
+        mode === "files"
+          ? m.file
+          : mode === "count"
+            ? `${m.file}: ${parseGrepCount(m.content) ?? m.content}`
+            : `${m.file}:${m.lineNumber}: ${m.content}`
+      );
       // A stopped search says so. Without this the model reads the (necessarily partial) matches
       // below as the complete answer to its query.
       if (output.cancelled === true) {
@@ -400,13 +422,13 @@ export const createGrepTool = () => {
       const matches = output.matches ?? [];
       // Context rows are additional display lines; `limit`/`offset` count only real matches.
       const actualMatches = grepMatchRows(matches);
-      const isFilesMode =
-        actualMatches.length > 0 && actualMatches.every((m) => m.lineNumber === 0 && m.content === "");
       const body = output.content
         ? output.content
-        : isFilesMode
+        : mode === "files"
           ? `${actualMatches.length} files:\n${actualMatches.map((m) => m.file).join("\n")}`
-          : `${actualMatches.length} matches:\n${lines.join("\n")}`;
+          : mode === "count"
+            ? `${sumGrepCounts(actualMatches)} matches in ${actualMatches.length} files:\n${lines.join("\n")}`
+            : `${actualMatches.length} matches:\n${lines.join("\n")}`;
       return [
         {
           type: "text" as const,

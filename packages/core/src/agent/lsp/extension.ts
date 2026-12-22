@@ -17,6 +17,7 @@
 import { DISCOVERY_TOOL_NAME } from "@tanstack/ai";
 
 import { defaultPath } from "../../env";
+import { errorMessage } from "../../utils/errors.js";
 import { truncateText } from "../../utils/text-truncation.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
@@ -275,8 +276,8 @@ async function activateLsp(
   // handlers so the summary survives the `onConfig` / tool-compact rewrite.
   const AUTO_DIAG_TOOLS = [BUILTIN_TOOL_NAMES.writeFile, BUILTIN_TOOL_NAMES.editFile] as const;
   for (const toolName of AUTO_DIAG_TOOLS) {
-    // `followIncumbent`: the diagnostics belong to the built-in write/edit row, so the decorator must
-    // keep applying when a user extension shadows the name at startup, and again once it is removed.
+    // `followIncumbent`: the diagnostics belong to the built-in write/edit row. It does not wrap a
+    // live user shadow, and applies again automatically once that shadow is removed.
     ctx.registerToolOutputDecorator(
       toolName,
       async (ctx, next) => {
@@ -440,7 +441,9 @@ async function activateLsp(
     fileSync,
     getProjectConfig: () => projectConfig,
     onFileChanged: (path) => {
-      void workspaceIndex.indexFile(path).catch(() => {});
+      void workspaceIndex.indexFile(path).catch((error: unknown) => {
+        ctx.logger.warn(`lsp: workspace index update failed for ${path}: ${errorMessage(error)}`);
+      });
     },
   });
 

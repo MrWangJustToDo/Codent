@@ -40,7 +40,13 @@ export function beginPlanExecution(host: PlanApiHost, options: { sendSteer?: boo
   const queued = options.sendSteer !== false && host.getChatController() != null && isActiveStatus(host.getStatus());
 
   if (options.sendSteer !== false && host.getChatController()) {
-    void host.getChatController()!.sendMessage(result.steerMessage);
+    // Never leave an unhandled rejection: `sendMessage` runs the async `prompt:submit` gate, and a
+    // rejection from a retired controller would hit the host's unhandledRejection guard. The receipt
+    // below is necessarily the pre-send state; a real refusal is reported through `promptRefusal`.
+    void host
+      .getChatController()!
+      .sendMessage(result.steerMessage)
+      .catch(() => undefined);
   }
 
   return { ...result, queued };

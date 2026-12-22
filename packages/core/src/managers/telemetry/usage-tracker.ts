@@ -88,6 +88,8 @@ export class UsageTracker {
 
   /** Unified event bus for the owning agent (session `usage` projection). */
   private eventBus?: AgentEventBus;
+  /** Disposer for the bus-retained `session:usage` provider. */
+  private retainDisposer?: () => void;
   /**
    * Extra notification for the owning agent, run after every change.
    *
@@ -99,8 +101,16 @@ export class UsageTracker {
 
   /** @internal Attach the agent's scoped unified event bus. */
   setEventBus(bus: AgentEventBus): void {
+    this.detachEventBus();
     this.eventBus = bus;
-    bus.retain("session:usage", () => this.getChangeSnapshot());
+    this.retainDisposer = bus.retain("session:usage", () => this.getChangeSnapshot());
+  }
+
+  /** @internal Release the bus-retained provider and drop the bus reference. */
+  detachEventBus(): void {
+    this.retainDisposer?.();
+    this.retainDisposer = undefined;
+    this.eventBus = undefined;
   }
 
   /** @internal Hook for projections derived from usage (see {@link changeListener}). */

@@ -254,15 +254,19 @@ function makeRunCoordinatorStub() {
   // not settle an attempt the run continues. Cleared when the next attempt starts.
   let recoveringMarks = 0;
   let recoveringClears = 0;
+  let recovering = false;
   return {
     markAttemptRecovering() {
+      recovering = true;
       recoveringMarks += 1;
     },
     clearAttemptRecovering() {
+      recovering = false;
       recoveringClears += 1;
     },
     getRecoveringMarks: () => recoveringMarks,
     getRecoveringClears: () => recoveringClears,
+    isRecovering: () => recovering,
     // Same contract as `RunCoordinator`: the attempt-scoped clear leaves the TURN's multimodal drop
     // set alone (the pump clears that at its own boundary). Clearing `drop` here would resurrect the
     // per-phase re-send the split fixed.
@@ -761,6 +765,11 @@ assert.ok(abortElapsed < 1000, `abort returns promptly, took ${abortElapsed}ms`)
     yield { type: "RUN_FINISHED", finishReason: "length" };
   }
 
+  // 1 escalation + MAX_TRUNCATION_CONTINUATIONS continuations each record a retry,
+  // then one final stream reveals the budget is exhausted (that one arms nothing).
+  // The loop can only learn the budget is exhausted by running the next stream, so
+  // exactly one more model call happens than "useful" budget units.
+  const truncationChunks = [];
   for await (const chunk of runStreamWithRecovery({
     managed: truncationManaged,
     manager: {},
@@ -768,16 +777,21 @@ assert.ok(abortElapsed < 1000, `abort returns promptly, took ${abortElapsed}ms`)
     run: () => alwaysTruncated(),
     runner: {},
   })) {
-    void chunk;
+    truncationChunks.push(chunk);
   }
 
-  // 1 escalation + MAX_TRUNCATION_CONTINUATIONS continuations each record a retry,
-  // then one final stream reveals the budget is exhausted (that one arms nothing).
-  // The loop can only learn the budget is exhausted by running the next stream, so
-  // exactly one more model call happens than "useful" budget units.
-  assert.ok(
-    truncationRun.getRecoveringMarks() >= 1,
-    "a length stop is marked too: the continuation must not settle the run as aborted"
+  // Only the four attempts that will be REPLACED are marked recovering; the final exhausted
+  // truncation is the real terminal response and must settle normally (onFinish / llm:response).
+  assert.equal(
+    truncationRun.getRecoveringMarks(),
+    4,
+    "only the replaced truncation attempts are marked recovering, not the exhausted final one"
+  );
+  assert.equal(truncationRun.isRecovering(), false, "the exhausted final attempt leaves terminal hooks live");
+  assert.equal(
+    truncationChunks.filter((chunk) => chunk.type === "RUN_FINISHED" && chunk.finishReason === "length").length,
+    1,
+    "the exhausted truncation yields its terminal RUN_FINISHED chunk once"
   );
   assert.equal(escalations.length, 1, "max_tokens is escalated exactly once");
   assert.equal(truncationAttempts, 5, "1 escalation + 3 continuations + 1 exhaust probe");

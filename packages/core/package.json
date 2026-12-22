@@ -59,6 +59,7 @@
     "validate:approval-mode-bypass": "pnpm run build && node scripts/validate-approval-mode-bypass.mjs",
     "validate:extension-disable-errors": "pnpm run build && node scripts/validate-extension-disable-errors.mjs",
     "validate:approval-descriptor": "node scripts/validate-approval-descriptor.mjs",
+    "validate:core-fix-regressions": "pnpm run build && node scripts/validate-core-fix-regressions.mjs",
     "validate:tool-before-hook": "node scripts/validate-tool-before-hook.mjs",
     "validate:log-redaction": "node scripts/validate-log-redaction.mjs",
     "validate:state-transition-matrix": "node scripts/validate-state-transition-matrix.mjs",

@@ -81,10 +81,14 @@ function collectDeclarations() {
   for (const file of walk(SRC)) {
     if (file === TABLE_FILE) continue;
     const src = readFileSync(file, "utf8");
-    const re = /\bname(?::\s*"([a-z_]+)"|),\s*\n\s*present:\s*\{([^}]*)\}/g;
-    for (const [, literalName, body] of src.matchAll(re)) {
+    const re = /\bname(?::\s*(?:"([a-z_]+)"|BUILTIN_TOOL_NAMES\.([A-Za-z0-9_]+))|),\s*\n\s*present:\s*\{([^}]*)\}/g;
+    for (const [, literalName, constantKey, body] of src.matchAll(re)) {
+      if (constantKey && !BUILTIN_TOOL_NAMES[constantKey]) {
+        throw new Error(`unknown BUILTIN_TOOL_NAMES.${constantKey} in ${file}`);
+      }
       const entry = parseEntries(body);
-      const names = literalName ? [literalName] : FACTORY_NAMES;
+      const resolvedName = literalName ?? (constantKey ? BUILTIN_TOOL_NAMES[constantKey] : undefined);
+      const names = resolvedName ? [resolvedName] : FACTORY_NAMES;
       for (const name of names) declared.set(name, { ...entry, file });
     }
   }

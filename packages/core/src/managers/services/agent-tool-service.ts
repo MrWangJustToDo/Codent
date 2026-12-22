@@ -53,6 +53,8 @@ export class AgentToolService {
       liveTool: ResolvedAgentTool["tool"];
       /** Explicit incumbent intent: wrap the seeded implementation, not whichever tool was live. */
       followIncumbent: boolean;
+      /** Match by tool NAME (the hook-note decorator targets whichever implementation runs). */
+      followName: boolean;
     }>
   >();
 
@@ -136,7 +138,9 @@ export class AgentToolService {
     const decorators = this.decorators.get(name);
     if (!decorators || decorators.length === 0) return entry;
     // Metadata belongs to the LIVE tool — the same rule `ToolRegistry.resolve` applies to `present`
-    // and `toModelOutput`. Three ways to match:
+    // and `toModelOutput`. Four ways to match:
+    //   - name follow (`followName`, used by hook-note decorators): the name is configuration-owned,
+    //     so wrap whatever implementation currently runs under it;
     //   - identity: the tool this decorator was registered against is still live;
     //   - same owner: `ctx.registerTool` is replace-by-owner, so a re-registration builds a new
     //     object while the decorator keeps describing that owner's entry;
@@ -150,16 +154,15 @@ export class AgentToolService {
     // owner. For `followIncumbent`, `liveTool !== undefined` keeps "registered before anything
     // existed" meaning "wraps nothing".
     const incumbentLive = this.registry.isIncumbent(name);
-    const applicable = decorators.filter(
-      (decorator) =>
-        decorator.liveTool === entry.tool ||
-        // Same owner: `ctx.registerTool` is replace-by-owner, so a re-registration builds a NEW
-        // tool object and the identity above goes permanently stale — the decorator silently
-        // stopped applying (no log, no error). One owner's decorator belongs to that owner's live
-        // entry, whichever object currently implements it.
-        decorator.ownerId === entry.ownerId ||
-        (decorator.followIncumbent && incumbentLive && decorator.liveTool !== undefined)
-    );
+    const applicable = decorators.filter((decorator) => {
+      if (decorator.followName) return true;
+      // A followIncumbent decorator targets the SEEDED built-in only. Matching its captured
+      // `liveTool` by identity let a decorator registered while a user extension was shadowing the
+      // name (LSP/hooks activate after user extensions) bind to the SHADOW object — the decorator
+      // then applied to the wrong implementation and was order-dependent.
+      if (decorator.followIncumbent) return incumbentLive && decorator.liveTool !== undefined;
+      return decorator.liveTool === entry.tool || decorator.ownerId === entry.ownerId;
+    });
     if (applicable.length === 0) return entry;
     // A tool with no handler of its own still runs the decorator chain: the base is the identity
     // (the same JSON normalization the framework applies), not "skip the decorator". Without this,
@@ -177,13 +180,19 @@ export class AgentToolService {
     toolName: string,
     fn: ToModelOutputDecorator,
     ownerId: string,
-    options: { followIncumbent?: boolean } = {}
+    options: { followIncumbent?: boolean; followName?: boolean } = {}
   ): () => void {
     // Capture the live tool this decorator was written for. `undefined` (registered before the tool
     // exists) applies once the SAME owner registers it — the `ownerId` match in `resolve` covers
     // that case — but never to whatever another owner later puts under the name.
     const liveTool = this.registry.resolve(toolName)?.tool;
-    const entry = { ownerId, fn, liveTool, followIncumbent: options.followIncumbent === true };
+    const entry = {
+      ownerId,
+      fn,
+      liveTool,
+      followIncumbent: options.followIncumbent === true,
+      followName: options.followName === true,
+    };
     const list = this.decorators.get(toolName) ?? [];
     list.push(entry);
     this.decorators.set(toolName, list);

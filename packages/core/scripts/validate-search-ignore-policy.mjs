@@ -27,7 +27,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { clearCoreEnv, createGlobTool, createGrepTool, registerCoreEnv } from "../dist/dev.mjs";
+import {
+  clearCoreEnv,
+  createGlobTool,
+  createGrepTool,
+  isWindowsRootPath,
+  isWithinSearchPath,
+  normalizeSearchPath,
+  registerCoreEnv,
+  searchPathSegments,
+  searchWorkspaceRelativePath,
+} from "../dist/dev.mjs";
 
 import { TEMP_RM_OPTIONS } from "./helpers/temp-cleanup.mjs";
 
@@ -307,6 +317,85 @@ registerCoreEnv(makeEnv());
     !seen.includes("grep"),
     `grep -r must not be reached while a repository can answer (engines: ${JSON.stringify([...new Set(seen)])})`
   );
+}
+
+// ============================================================================
+// 6b. grep empty / count results keep their mode and totals
+// ============================================================================
+
+{
+  const noFiles = await runGrep({ pattern: "not-present-anywhere", outputMode: "files_with_matches" });
+  assert.equal(noFiles.outputMode, "files_with_matches", "an empty files-mode search stays in files mode");
+  assert.equal(noFiles.matches.length, 0);
+
+  const noCount = await runGrep({ pattern: "not-present-anywhere", outputMode: "count" });
+  assert.equal(noCount.outputMode, "count", "an empty count search stays in count mode");
+  assert.equal(noCount.totalKnown, 0);
+  assert.equal(noCount.totalMatches, 0);
+
+  const counted = await runGrep({ pattern: "needle", outputMode: "count" });
+  assert.equal(counted.outputMode, "count");
+  assert.equal(counted.totalKnown, 2, "count mode reports the complete file set");
+  assert.equal(counted.totalMatches, 2, "count mode sums only non-zero file rows");
+}
+
+// GNU grep -c emits a zero-count row for every scanned file. With more zero rows than fetchCount,
+// cap detection must use the post-filter rows (source is uncapped in count mode), or totalKnown is
+// falsely dropped as unknown.
+{
+  const baseEnv = makeEnv();
+  clearCoreEnv();
+  registerCoreEnv({
+    ...baseEnv,
+    execFile: async (file, args, options) => {
+      if (file === "rg") return { stdout: "", stderr: "spawn rg ENOENT", code: null, missing: true };
+      if (file === "git" && args.includes("grep")) {
+        return {
+          stdout: "a.ts:0\nb.ts:0\nc.ts:0\nd.ts:2\ne.ts:0\nf.ts:0\ng.ts:0\n",
+          stderr: "",
+          code: 0,
+        };
+      }
+      return baseEnv.execFile(file, args, options);
+    },
+  });
+  const zeroHeavy = await runGrep({ pattern: "needle", outputMode: "count", limit: 2 });
+  assert.equal(zeroHeavy.totalKnown, 1, "zero-count rows do not trip the fetch-cap heuristic");
+  assert.equal(zeroHeavy.totalMatches, 2, "the count total ignores zero rows");
+  assert.deepEqual(
+    zeroHeavy.matches.map((match) => match.file),
+    ["d.ts"]
+  );
+  clearCoreEnv();
+  registerCoreEnv(makeEnv());
+}
+
+// ============================================================================
+// 7. Workspace-relative normalization: ancestor dirs, "/" root, Windows drive paths
+// ============================================================================
+
+{
+  const repo = "/home/user/build/repo";
+  assert.deepEqual(
+    searchPathSegments(`${repo}/src`, repo),
+    ["src"],
+    "ancestor directories named like exclusions are stripped with the workspace root"
+  );
+  assert.deepEqual(searchPathSegments(repo, repo), [], "the workspace root itself has no segments");
+  assert.equal(searchWorkspaceRelativePath(`${repo}/src/a.ts`, repo), "src/a.ts");
+  assert.equal(isWithinSearchPath(`${repo}/src/a.ts`, `${repo}/src`, repo), true);
+
+  assert.equal(searchWorkspaceRelativePath("/x/src/a.ts", "/"), "x/src/a.ts", "root '/' strips the slash");
+  assert.deepEqual(searchPathSegments("/x/src", "/"), ["x", "src"]);
+  assert.equal(normalizeSearchPath("/x/src/a.ts", { rootPath: "/" }), "x/src/a.ts");
+
+  assert.equal(isWindowsRootPath("C:/Repo"), true, "drive-letter forward-slash root is Windows");
+  assert.equal(isWindowsRootPath("C:\\Repo"), true, "backslash root is Windows");
+  assert.equal(isWindowsRootPath("/home/repo"), false);
+  assert.equal(searchWorkspaceRelativePath("c:/repo/SRC/a.ts", "C:/Repo"), "SRC/a.ts");
+  assert.equal(normalizeSearchPath("c:/repo/SRC/a.ts", { rootPath: "C:/Repo" }), "SRC/a.ts");
+  assert.deepEqual(searchPathSegments("c:/repo/src", "C:/Repo"), ["src"]);
+  assert.equal(isWithinSearchPath("c:/repo/src/a.ts", "C:/REPO/SRC", "C:/Repo"), true);
 }
 
 // ============================================================================

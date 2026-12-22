@@ -35,27 +35,28 @@ async function applyPersistedName(
   name: string,
   previousName: string | undefined,
   epoch: EpochLike | undefined,
-  options: { saveFailedError: string }
+  options: { saveFailedError: string; runId?: string | null }
 ): Promise<{ ok: true; name: string } | { ok: false; error: string }> {
   const service = managed.session;
   if (service.getSessionData() !== session) {
     return { ok: false, error: options.saveFailedError };
   }
+  const eventOptions = options.runId !== undefined ? { runId: options.runId } : undefined;
   const outcome = await service.writeSessionName({
     name,
     ...(previousName !== undefined ? { previousName } : {}),
     ...(epoch ? { epoch } : {}),
     isStable: () => managed.isDestroyed?.() !== true,
-    persist: () => managed.persistSessionNow(),
+    persist: () => managed.persistSessionNow(options.runId),
     onDisplayName: (next) => managed.setDisplayName(next),
   });
   if (!outcome.ok) {
     if (outcome.stable) {
-      managed.emitEvent("session:title", { ok: false, error: "the session could not be saved" });
+      managed.emitEvent("session:title", { ok: false, error: "the session could not be saved" }, eventOptions);
     }
     return { ok: false, error: options.saveFailedError };
   }
-  if (outcome.stable) managed.emitEvent("session:title", { ok: true, name });
+  if (outcome.stable) managed.emitEvent("session:title", { ok: true, name }, eventOptions);
   return { ok: true, name };
 }
 
@@ -69,6 +70,9 @@ export async function generateAndApplySessionTitle(
   // The side query below is an await; a `/new` or `/resume` during it replaces the live session.
   // The spend belongs to the session that asked (the same guard the display-name write uses).
   const epoch = managed.captureEpoch();
+  // Capture the run too, INCLUDING "none" (null): a title started while idle must not be stamped
+  // with a new run that starts before the side query finishes.
+  const titleRunId = managed.getCurrentRunId?.() ?? null;
   if (managed.isDestroyed?.() === true) return { ok: false, error: "Agent has been destroyed" };
 
   const textAdapter = resolveTextAdapterForManaged(managed);
@@ -100,10 +104,11 @@ export async function generateAndApplySessionTitle(
       purpose: "title",
       onEvent: (event) => {
         // A side query outlives a switch: its completion row belongs to the session that asked,
-        // and a stale one must not be filed under the target (or spend its usage there).
+        // and a stale one must not be filed under the target (or spend its usage there). Pin the
+        // RUN too: a new run in the same session must not claim this side query's rows.
         if (!epochIsStable(epoch) || managed.isDestroyed?.() === true) return;
         const { type, ...payload } = event;
-        managed.emitEvent(type, payload, { sessionId: session.id });
+        managed.emitEvent(type, payload, { sessionId: session.id, runId: titleRunId });
       },
     });
     // Booked only while the asking session is still live (stable): `managed.usage` is the tracker
@@ -114,7 +119,11 @@ export async function generateAndApplySessionTitle(
     const generated = text.trim().slice(0, 80);
     if (!generated) {
       if (epochIsStable(epoch) && managed.isDestroyed?.() !== true) {
-        managed.emitEvent("session:title", { ok: false, error: "model returned an empty title" });
+        managed.emitEvent(
+          "session:title",
+          { ok: false, error: "model returned an empty title" },
+          { runId: titleRunId }
+        );
       }
       return { ok: false, error: "Failed to generate title" };
     }
@@ -124,11 +133,12 @@ export async function generateAndApplySessionTitle(
     const previousName = session.name;
     return await applyPersistedName(managed, session, generated, previousName, epoch, {
       saveFailedError: "Title generated but the session could not be saved",
+      runId: titleRunId,
     });
   } catch (error) {
     const err = toError(error);
     if (epochIsStable(epoch) && managed.isDestroyed?.() !== true) {
-      managed.emitEvent("session:title", { ok: false, error: err.message });
+      managed.emitEvent("session:title", { ok: false, error: err.message }, { runId: titleRunId });
     }
     return { ok: false, error: `Title generation failed: ${err.message}` };
   }
@@ -150,12 +160,14 @@ export async function applySessionRename(
   // display-name write and the event belong to whatever session is CURRENT — the same split the
   // auto-title path already applies.
   const epoch = managed.captureEpoch();
+  const runId = managed.getCurrentRunId?.() ?? null;
   const session = managed.getSessionData();
   if (!session) {
     return { ok: false, error: "No active session" };
   }
   return applyPersistedName(managed, session, trimmed, session.name, epoch, {
     saveFailedError: "Rename could not be saved",
+    runId,
   });
 }
 

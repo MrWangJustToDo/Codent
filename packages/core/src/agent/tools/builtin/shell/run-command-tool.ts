@@ -15,6 +15,7 @@ import { OutputAccumulator } from "./jobs/output-accumulator.js";
 import { analyzeCommand, createAnalysisContext } from "./safety/command-analyzer.js";
 import { evaluateCommandApproval } from "./safety/command-approval-policy.js";
 
+import type { RestoredCommandSettlement } from "../../../../runtime-types/session-host.js";
 import type { AgentToolContext } from "../../runtime/tool-context.js";
 import type { RunCommandOutput } from "../../shared/schemas.js";
 import type { UIMessage } from "@tanstack/ai";
@@ -62,13 +63,43 @@ export function cancelInterruptedBackgroundCommands(
    * pointer must be dropped when the file is gone — telling the model to `read_file` a deleted path
    * is worse than admitting the partial output is unavailable.
    */
-  isLogReadable: (path: string) => boolean = () => true
+  isLogReadable: (path: string) => boolean = () => true,
+  /**
+   * Live job ids that are still running in this agent (same-session reload).
+   *
+   * A `/resume` onto the session already open keeps its background registry alive, so a part whose
+   * job is still running must NOT be rewritten to "session ended" — the running ledger and the
+   * transcript would contradict each other.
+   */
+  liveJobIds?: ReadonlySet<string>,
+  /**
+   * Terminal command snapshots still held by this agent (same-session reload). A command that
+   * finished during unload/read is no longer running, so it must replay its real result instead of
+   * being rewritten to the session-ended marker while the notification reports the real outcome.
+   */
+  settledCommands?: ReadonlyMap<string, RestoredCommandSettlement>
 ): UIMessage[] {
   return settleToolCallsAs(
     messages,
-    (part) => part.name === BUILTIN_TOOL_NAMES.runCommand && isRunningBackgroundCommand(part.output),
+    (part) =>
+      part.name === BUILTIN_TOOL_NAMES.runCommand &&
+      isRunningBackgroundCommand(part.output) &&
+      !(
+        typeof part.output === "object" &&
+        part.output !== null &&
+        liveJobIds?.has(String((part.output as { jobId?: unknown }).jobId ?? "")) === true
+      ),
     reason,
-    (part, message) => interruptedBackgroundCommandOutput(part.output, message, isLogReadable)
+    (part, message) => {
+      const jobId =
+        typeof part.output === "object" && part.output !== null
+          ? String((part.output as { jobId?: unknown }).jobId ?? "")
+          : "";
+      const settled = jobId ? settledCommands?.get(jobId) : undefined;
+      return settled
+        ? settledBackgroundCommandOutput(part.output, settled, isLogReadable)
+        : interruptedBackgroundCommandOutput(part.output, message, isLogReadable);
+    }
   );
 }
 
@@ -76,6 +107,29 @@ function isRunningBackgroundCommand(output: unknown): boolean {
   if (typeof output !== "object" || output === null) return false;
   const candidate = output as { runInBackground?: unknown; status?: unknown };
   return candidate.runInBackground === true && candidate.status === "running";
+}
+
+/** Replay a command's real terminal result onto its still-running restore handle. */
+function settledBackgroundCommandOutput(
+  output: unknown,
+  settled: RestoredCommandSettlement,
+  isLogReadable: (path: string) => boolean
+): RunCommandOutput {
+  const handle = (typeof output === "object" && output !== null ? output : {}) as Partial<RunCommandOutput>;
+  const priorPath = handle.cachedOutputPath && isLogReadable(handle.cachedOutputPath) ? handle.cachedOutputPath : null;
+  const logPath = settled.logPath && isLogReadable(settled.logPath) ? settled.logPath : priorPath;
+  return {
+    command: handle.command ?? "",
+    stdout: settled.stdout || handle.stdout || "",
+    stderr: settled.stderr || handle.stderr || "",
+    exitCode: settled.exitCode ?? -1,
+    durationMs: 0,
+    success: settled.status === "exited" && settled.exitCode === 0,
+    status: settled.status,
+    runInBackground: true,
+    ...(handle.jobId ? { jobId: handle.jobId } : {}),
+    cachedOutputPath: logPath,
+  };
 }
 
 /**

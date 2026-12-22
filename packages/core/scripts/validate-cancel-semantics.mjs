@@ -615,8 +615,15 @@ function walk(dir) {
   );
   const planSrc = readFileSync(join(SRC, "agent/plan/create-plan-tool.ts"), "utf8");
   assert.ok(
-    /createPlanAuthoringTool\(name: "create_plan" \| "update_plan"/.test(planSrc),
+    /createPlanAuthoringTool\(\s*name:\s*typeof BUILTIN_TOOL_NAMES\.createPlan\s*\|\s*typeof BUILTIN_TOOL_NAMES\.updatePlan/.test(
+      planSrc
+    ),
     "create_plan / update_plan are still one parameterized authoring tool"
+  );
+  assert.ok(
+    /createPlanAuthoringTool\(BUILTIN_TOOL_NAMES\.createPlan/.test(planSrc) &&
+      /createPlanAuthoringTool\(BUILTIN_TOOL_NAMES\.updatePlan/.test(planSrc),
+    "the authoring tool factories pass their names from BUILTIN_TOOL_NAMES"
   );
   assert.ok(!/\bcancelled: true\b|\baborted: true\b/.test(planSrc), "plan authoring writes no cancel marker");
   const beginSummarySrc = readFileSync(join(SRC, "agent/subagent/begin-summary-tool.ts"), "utf8");

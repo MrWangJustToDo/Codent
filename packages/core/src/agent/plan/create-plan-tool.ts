@@ -54,7 +54,10 @@ export type CreatePlanToolDeps = {
   completePlan?: () => { ok: boolean; error?: string };
 };
 
-function createPlanAuthoringTool(name: "create_plan" | "update_plan", deps: CreatePlanToolDeps) {
+function createPlanAuthoringTool(
+  name: typeof BUILTIN_TOOL_NAMES.createPlan | typeof BUILTIN_TOOL_NAMES.updatePlan,
+  deps: CreatePlanToolDeps
+) {
   const isUpdate = name === BUILTIN_TOOL_NAMES.updatePlan;
   return defineServerTool({
     name,
@@ -120,9 +123,11 @@ function createPlanAuthoringTool(name: "create_plan" | "update_plan", deps: Crea
   });
 }
 
-export const createCreatePlanTool = (deps: CreatePlanToolDeps) => createPlanAuthoringTool("create_plan", deps);
+export const createCreatePlanTool = (deps: CreatePlanToolDeps) =>
+  createPlanAuthoringTool(BUILTIN_TOOL_NAMES.createPlan, deps);
 
-export const createUpdatePlanTool = (deps: CreatePlanToolDeps) => createPlanAuthoringTool("update_plan", deps);
+export const createUpdatePlanTool = (deps: CreatePlanToolDeps) =>
+  createPlanAuthoringTool(BUILTIN_TOOL_NAMES.updatePlan, deps);
 
 const verificationResultSchema = z.object({
   // `min(1)` alone accepts whitespace; a blank item normalizes to "" and `includes("")` is always
@@ -150,7 +155,7 @@ const completePlanOutputSchema = z.object({
 /** End plan mode after forced retrospective. */
 export const createCompletePlanTool = (deps: CreatePlanToolDeps) => {
   return defineServerTool({
-    name: "complete_plan",
+    name: BUILTIN_TOOL_NAMES.completePlan,
     present: {
       category: "other",
       keepRow: true,

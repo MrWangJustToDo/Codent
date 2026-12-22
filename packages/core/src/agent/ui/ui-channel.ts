@@ -136,21 +136,22 @@ export class AgentUIChannel {
   private readonly processor: StreamProcessor;
   /** Unified event bus for the owning agent (session `messages` projection). */
   private eventBus?: AgentEventBus;
+  private retainDisposer?: () => void;
   private toolPresentationResolver: (name: string) => ToolPresentation | undefined = getBuiltinToolPresentation;
   private builtinToolResolver?: (name: string) => boolean;
 
   /** @internal Attach the agent's scoped unified event bus. */
   setEventBus(bus: AgentEventBus): void {
-    // Idempotent for the same bus. A channel is bound once when it is attached (`setUIChannel`) and
-    // again when its controller receives the bus — both happen during `initChat`, and the second
-    // bind replaced the retained `session:messages` provider with an equivalent closure.
-    if (this.eventBus === bus) return;
+    if (this.eventBus === bus && this.retainDisposer) return;
+    this.retainDisposer?.();
+    this.retainDisposer = undefined;
     this.eventBus = bus;
-    // A copy, matching `getSnapshot()` and the live frames (`emitMessagesChange` copies too). The
-    // retained provider used to hand out the channel's live array to every new subscriber, so one
-    // host that sorted/patched its first `messages` payload edited the transcript and the next
-    // persist wrote it to disk.
-    bus.retain("session:messages", () => [...(this.getMessages() ?? [])] as never);
+    this.retainDisposer = bus.retain("session:messages", () => [...(this.getMessages() ?? [])] as never);
+  }
+  detachEventBus(): void {
+    this.retainDisposer?.();
+    this.retainDisposer = undefined;
+    this.eventBus = undefined;
   }
 
   /** @internal Bind this channel to its owning agent's tool presentations. */

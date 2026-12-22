@@ -36,10 +36,21 @@ export interface ExtensionCompletionHost {
   emitDiagnostic?(
     area: "extension",
     message: string,
-    options?: { level?: "debug" | "info" | "warn"; data?: Record<string, unknown>; error?: string }
+    options?: {
+      level?: "debug" | "info" | "warn";
+      data?: Record<string, unknown>;
+      error?: string;
+      runId?: string | null;
+    }
   ): void;
   /** Publishes the side query's own facts (`side-query:mode` / `side-query:error`). */
-  emitSideQuery?(type: "side-query:mode" | "side-query:error", payload: Record<string, unknown>): void;
+  emitSideQuery?(
+    type: "side-query:mode" | "side-query:error",
+    payload: Record<string, unknown>,
+    options?: { runId?: string | null }
+  ): void;
+  /** Capture the run identity before the first await so async rows cannot inherit a later run. */
+  getCurrentRunId?(): string | null | undefined;
   resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   /** The session's current connection, used to decide whether a catalog model is reachable. */
   getExtensionConnection(): { style?: ModelStyle; baseURL?: string; apiKey?: string };
@@ -58,7 +69,7 @@ export interface ExtensionCompletionHost {
    * Returns the run the slot was charged to (null when there is no run: an idle command is bounded
    * by the output cap instead), so a refund can be tied to the same run.
    */
-  consumeExtensionBudget(extensionId: string): string | null;
+  consumeExtensionBudget(extensionId: string, runId?: string | null): string | null;
   /**
    * Give one slot back after an attempt that was neither billed nor completed (a transport failure
    * before the provider answered). Without it, transient 502s exhaust the run's budget and the real
@@ -238,24 +249,23 @@ export async function completeExtensionQuery(
   // Capture BEFORE the first await: a completion can outlive its turn (and its session), and a
   // `/new` or `/resume` that lands during adapter resolution must not receive its usage.
   const epoch = host.captureEpoch?.();
-  const stillCurrent = (): boolean => !epoch || epoch.isCurrent();
-  const adapter = await resolveAdapter(host, request.model?.trim() || undefined);
-
-  // A ceiling, not a default: a caller may ask for less, never for more than the host allows.
+  const runId = host.getCurrentRunId?.() ?? null;
+  // Capture signal + caps BEFORE the first await too: a run that starts/finishes during adapter
+  // resolution must not attach a different run's cancellation signal or output cap to this call.
+  const signal = mergeAbortSignals(request.signal, host.getExtensionSignal());
   const cap = host.getExtensionMaxOutputTokens?.() ?? DEFAULT_EXTENSION_MAX_OUTPUT_TOKENS;
   const maxOutputTokens = Math.min(request.maxOutputTokens ?? cap, cap);
-  // Two independent owners may cancel one request — the run (Esc / session switch) and the
-  // extension incarnation that asked (a disable aborts it). `??` honoured only the first, so a
-  // request that carried its own signal ignored the run's; merge both instead.
-  const signal = mergeAbortSignals(request.signal, host.getExtensionSignal());
-
+  const stillCurrent = (): boolean => !epoch || epoch.isCurrent();
   // A signal that is already aborted must not start a request at all: the run may have been cancelled
   // between the handler deciding to call and the call landing, and the adapter would otherwise issue
   // (and bill) a request nobody wants. Checked BEFORE consuming the budget — charging a slot for a
   // request that is never issued exhausts a run's allowance across repeated cancels.
   if (signal?.aborted) throw abortReason(signal);
+  const adapter = await resolveAdapter(host, request.model?.trim() || undefined);
+  if (signal?.aborted) throw abortReason(signal);
 
-  const budgetRun = host.consumeExtensionBudget(extensionId);
+  // Charge the STARTING run (null when idle), not whichever run is live after adapter resolution.
+  const budgetRun = host.consumeExtensionBudget(extensionId, runId);
 
   try {
     const result = await runSideTextQuery(adapter, {
@@ -271,7 +281,7 @@ export async function completeExtensionQuery(
       onEvent: (event) => {
         if (!stillCurrent()) return;
         const { type, ...payload } = event;
-        host.emitSideQuery?.(type, payload);
+        host.emitSideQuery?.(type, payload, { runId });
       },
     });
 
@@ -288,6 +298,7 @@ export async function completeExtensionQuery(
           maxOutputTokens,
           ...("usage" in result && result.usage ? { usage: result.usage } : {}),
         },
+        runId,
       });
     }
 
@@ -302,6 +313,7 @@ export async function completeExtensionQuery(
       host.emitDiagnostic?.("extension", `LLM completion failed after billing (${extensionId})`, {
         level: "warn",
         data: { model: request.model?.trim() || host.getExtensionModel(), usage: billed },
+        runId,
       });
     } else if (!billed && stillCurrent()) {
       // Nothing was billed, so the slot goes back: a burst of transient failures must not spend the

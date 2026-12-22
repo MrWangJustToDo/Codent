@@ -33,7 +33,7 @@ import { STATIC_INTERCEPTOR_HOOKS } from "../extension/interceptor-hooks.js";
 import { hooksFor, loadHooksConfig } from "./config.js";
 import { createContextSink, registerNotes, withHookNote } from "./hook-notes.js";
 import { registerEventBacked } from "./observer-points.js";
-import { formatHookNote, hookApplies } from "./payload.js";
+import { abortedHookResult, formatHookNote, hookApplies } from "./payload.js";
 import { executeHook, gateReason, logFailure } from "./run-hook.js";
 import { HookRunStats } from "./run-stats.js";
 import { registerHooksCommand } from "./status-command.js";
@@ -96,6 +96,9 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
       // A re-enable is a NEW incarnation: the previous controller was aborted by its deactivate,
       // and reusing it would make every later hook fail instantly.
       lifecycle = new AbortController();
+      // Capture THIS incarnation's signal: the closure below outlives a later re-enable, so reading
+      // the mutable `lifecycle.signal` after an await would observe the next activation's signal.
+      const signal = lifecycle.signal;
       inFlight = new Set();
       const env = ctx.coreEnv;
       const config = await loadHooksConfig(env, {
@@ -106,13 +109,14 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
       // One warning per problem, on purpose: a config that silently drops an entry is the failure
       // mode this whole surface exists to avoid.
       for (const problem of config.problems) ctx.logger.warn(`hooks: ${problem}`);
+      // Every point goes through this one wrapper, so `/hooks` sees gates, tool observers and
+      // event-backed points without each of them remembering to record. Created BEFORE the
+      // empty-config early return so `/hooks` still registers and can show the problems/starter
+      // file (returning `inactive` here tore the command down — the one time users need it most).
+      const stats = new HookRunStats();
       if (config.hooks.length === 0) {
-        return {
-          inactive:
-            config.problems.length > 0
-              ? "hooks: no usable entry in .agents/hooks.json (see the warnings above)"
-              : "hooks: no .agents/hooks.json entry configured",
-        };
+        registerHooksCommand(ctx, { config, stats });
+        return;
       }
       // One line at LOAD, not only on failure: "did my file load at all?" is the first question, and
       // a workspace where the file was silently ignored (wrong directory, project vs ~/.codent) used
@@ -129,10 +133,10 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
       const cwd = await resolveCwd(env);
       const runCommand = options.runCommand ?? ((command, runOptions) => env.runCommand(command, runOptions));
 
-      // Every point goes through this one wrapper, so `/hooks` sees gates, tool observers and
-      // event-backed points without each of them remembering to record.
-      const stats = new HookRunStats();
       const runHook = async (hook: ResolvedHook, context: HookEventContext) => {
+        // A disabled/destroyed activation must not start new hook commands (they would write
+        // payload files into the workspace after teardown).
+        if (signal.aborted) return abortedHookResult(hook);
         const run = executeHook({
           hook,
           context,
@@ -140,13 +144,15 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
           path,
           cwd,
           runCommand,
-          signal: lifecycle.signal,
+          signal,
           logger: ctx.logger,
         });
         inFlight.add(run);
         try {
           const result = await run;
-          stats.record(hook, result);
+          // Do not relabel a completed real result as aborted just because deactivate raced the
+          // continuation: executeHook already classified a cancelled command as `aborted`.
+          if (!result.aborted) stats.record(hook, result);
           return result;
         } finally {
           inFlight.delete(run);
@@ -157,9 +163,9 @@ export function createHooksExtension(options: HooksExtensionOptions = {}): Exten
       // a synthesised message (or a rewrite of an existing one) can.
       const context = createContextSink(ctx, config);
 
-      registerGates(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger });
-      registerObservers(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger });
-      registerEventBacked(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger });
+      registerGates(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger, signal });
+      registerObservers(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger, signal });
+      registerEventBacked(ctx, config, { env, path, cwd, runHook, context, logger: ctx.logger, signal });
       registerNotes(ctx, config);
       // Diagnostics for the user, not just the log: a config that loads 8 entries where 3 never
       // match (or one that always exits 1) looks identical to a working setup from the outside.
@@ -208,6 +214,7 @@ function registerPromptGate(
     runHook: (hook: ResolvedHook, context: HookEventContext) => Promise<HookRunResult>;
     context: ContextSink;
     logger: ExtensionContext["logger"];
+    signal: AbortSignal;
   }
 ): void {
   const hooks = hooksFor(config, "prompt:submit");
@@ -220,6 +227,7 @@ function registerPromptGate(
       reason?: string;
     };
     for (const hook of hooks) {
+      if (deps.signal.aborted) return;
       const result = await deps.runHook(hook, {
         event: "prompt:submit",
         cwd: deps.cwd,
@@ -227,6 +235,13 @@ function registerPromptGate(
         prompt: payload.payload.prompt,
         ...(payload.payload.sessionId ? { sessionId: payload.payload.sessionId } : {}),
       });
+      if (result.aborted) return;
+      if (deps.signal.aborted) {
+        // A real failure that landed in the same tick as deactivation still gets its log row; the
+        // gate must not refuse/allow anything once disabled.
+        if (result.exitCode !== 2) logFailure(deps.logger, result);
+        return;
+      }
       if (hookInjection(hook.entry) === "context") {
         const note = formatHookNote([result]);
         if (note !== undefined) deps.context.push(note);
@@ -276,6 +291,7 @@ function registerGates(
     runHook: (hook: ResolvedHook, context: HookEventContext) => Promise<HookRunResult>;
     context: ContextSink;
     logger: ExtensionContext["logger"];
+    signal: AbortSignal;
   }
 ): void {
   registerPromptGate(ctx, config, deps);
@@ -296,6 +312,7 @@ function registerGates(
     // instead of a bus timeout that marks `handlerError` and denies a call no hook refused.
     const startedAt = Date.now();
     for (const hook of gates) {
+      if (deps.signal.aborted) return;
       if (!hookApplies(hook, matchInput)) continue;
       if (Date.now() - startedAt >= HOOK_GATE_BUDGET_MS) {
         before.skip = true;
@@ -310,6 +327,13 @@ function registerGates(
         toolName,
         args,
       });
+      // Disabling/tearing down the extension aborts the hook command. That is NOT a gate failure:
+      // the user turned the hooks off while a tool was running, so the call must not be denied for it.
+      if (result.aborted) return;
+      if (deps.signal.aborted) {
+        if (result.exitCode !== 2) logFailure(deps.logger, result);
+        return;
+      }
       // `inject: context` is honored on every point; only `tool:after` has a result to annotate.
       if (hookInjection(hook.entry) === "context") {
         const contextNote = formatHookNote([result]);
@@ -322,12 +346,10 @@ function registerGates(
         return;
       }
       if (result.exitCode === 0 && !result.timedOut) continue;
+      // Log every failing gate, whatever its onError policy: a broken guard must leave a trace.
+      logFailure(ctx.logger, result);
       const policy = hookFailurePolicy(hook.entry);
-      if (policy === "allow") continue;
-      if (policy === "warn") {
-        ctx.logger.warn(`hooks: ${errorMessage(result.stderr || "gate command failed")} (${hook.entry.command})`);
-        continue;
-      }
+      if (policy === "allow" || policy === "warn") continue;
       before.skip = true;
       before.reason = gateReason(result);
       return;
@@ -346,6 +368,7 @@ function registerObservers(
     runHook: (hook: ResolvedHook, context: HookEventContext) => Promise<HookRunResult>;
     context: ContextSink;
     logger: ExtensionContext["logger"];
+    signal: AbortSignal;
   }
 ): void {
   const after = hooksFor(config, "tool:after");
@@ -365,6 +388,7 @@ function registerObservers(
 
       const results: HookRunResult[] = [];
       for (const hook of applicable) {
+        if (deps.signal.aborted) return;
         const context: HookEventContext = {
           event: "tool:after",
           cwd: deps.cwd,
@@ -381,16 +405,23 @@ function registerObservers(
           void deps
             .runHook(hook, context)
             .then((result) => {
+              if (result.aborted) return;
               logFailure(deps.logger, result);
+              if (deps.signal.aborted) return;
               if (hookInjection(hook.entry) !== "context") return;
               const note = formatHookNote([result]);
               if (note !== undefined) deps.context.push(note);
             })
-            .catch((error: unknown) => deps.logger.warn(`hooks: async hook failed (${errorMessage(error)})`));
+            .catch((error: unknown) => {
+              if (deps.signal.aborted) return;
+              deps.logger.warn(`hooks: async hook failed (${errorMessage(error)})`);
+            });
           continue;
         }
         const result = await deps.runHook(hook, context);
+        if (result.aborted) return;
         logFailure(deps.logger, result);
+        if (deps.signal.aborted) return;
         results.push(result);
       }
 
@@ -423,6 +454,7 @@ function registerObservers(
         path: deps.path,
       };
       for (const hook of errors) {
+        if (deps.signal.aborted) return;
         if (!hookApplies(hook, matchInput)) continue;
         const run = () =>
           deps
@@ -436,7 +468,9 @@ function registerObservers(
               error: payload.error,
             })
             .then((result) => {
+              if (result.aborted) return;
               logFailure(deps.logger, result);
+              if (deps.signal.aborted) return;
               // `inject: context` is honored here too; `result` is rejected for non-tool:after points.
               if (hookInjection(hook.entry) === "context") {
                 const note = formatHookNote([result]);
@@ -444,7 +478,9 @@ function registerObservers(
               }
             });
         if (hook.entry.async === true) {
-          void run().catch((error: unknown) => deps.logger.warn(`hooks: async hook failed (${errorMessage(error)})`));
+          void run().catch((error: unknown) => {
+            if (!deps.signal.aborted) deps.logger.warn(`hooks: async hook failed (${errorMessage(error)})`);
+          });
           continue;
         }
         await run();
@@ -458,6 +494,7 @@ function registerObservers(
     ctx.registerInterceptor(point, async (event) => {
       const staticPayload = readStaticPayload((event as { payload?: unknown }).payload);
       for (const hook of hooks) {
+        if (deps.signal.aborted) return;
         const context: HookEventContext = {
           event: point,
           cwd: deps.cwd,
@@ -467,7 +504,9 @@ function registerObservers(
         };
         const run = () =>
           deps.runHook(hook, context).then((result) => {
+            if (result.aborted) return;
             logFailure(deps.logger, result);
+            if (deps.signal.aborted) return;
             if (hookInjection(hook.entry) === "context") {
               const note = formatHookNote([result]);
               if (note !== undefined) deps.context.push(note);
@@ -476,7 +515,9 @@ function registerObservers(
         // `before_agent_start` is observe-only, so it may leave the path. `session:bootstrap` /
         // `session:shutdown` stay awaited (initialization and teardown must complete).
         if (hook.entry.async === true && point === "before_agent_start") {
-          void run().catch((error: unknown) => deps.logger.warn(`hooks: async hook failed (${errorMessage(error)})`));
+          void run().catch((error: unknown) => {
+            if (!deps.signal.aborted) deps.logger.warn(`hooks: async hook failed (${errorMessage(error)})`);
+          });
           continue;
         }
         await run();

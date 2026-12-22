@@ -106,10 +106,19 @@ async function resolveMissingCommandLogs(messages: TanStackUIMessage[], env: Res
 export function getSessionPersistInput(
   host: SessionHost,
   uiMessages?: TanStackUIMessage[],
-  epochOverride?: Epoch | null
+  epochOverride?: Epoch | null,
+  /**
+   * `undefined` keeps the late `getCurrentRunId()` read; `null` pins "no run" (suppresses the
+   * telemetry fallback for an async operation started while idle).
+   */
+  runIdOverride?: string | null
 ): SessionPersistInput {
   const mode = host.getModeState().snapshot();
-  const runId = host.getCurrentRunId?.() ?? undefined;
+  const runId = runIdOverride === undefined ? (host.getCurrentRunId?.() ?? undefined) : runIdOverride;
+  const scope = (sessionId: string | undefined) =>
+    sessionId !== undefined || runId !== undefined
+      ? { ...(sessionId !== undefined ? { sessionId } : {}), ...(runId !== undefined ? { runId } : {}) }
+      : undefined;
   return {
     usage: host.usage,
     todoManager: host.getTodoManager(),
@@ -120,11 +129,10 @@ export function getSessionPersistInput(
     // `null` means the caller captured the identity at dispatch and the host has no epoch (do not
     // capture a late one here); `undefined` keeps the direct helper's own-time capture.
     epoch: epochOverride === null ? undefined : (epochOverride ?? host.captureEpoch?.()),
-    ...(runId ? { runId } : {}),
+    ...(runId !== undefined ? { runId } : {}),
     resolveTextAdapter: host.resolveTextAdapter,
     emitEvent: (type, ...args) => host.emitEvent(type, ...args),
-    emitSessionTitle: (payload, sessionId) =>
-      host.emitEvent("session:title", payload, sessionId !== undefined ? { sessionId } : undefined),
+    emitSessionTitle: (payload, sessionId) => host.emitEvent("session:title", payload, scope(sessionId)),
     // The auto-title path writes `SessionData.name`; mirror it onto the agent so
     // live UI / snapshots pick it up (previously only manual rename broadcast).
     onTitleResolved: (name) => host.setDisplayName?.(name),
@@ -139,6 +147,8 @@ export async function saveSessionUIMessages(
   options: {
     sessionId?: string;
     epoch?: Epoch;
+    /** Run identity captured at dispatch (`null` = no run, pinned so a later run cannot claim it). */
+    runId?: string | null;
     allowDuringSwitch?: SessionPersistAllowance;
   } = {}
 ): Promise<boolean> {
@@ -154,7 +164,7 @@ export async function saveSessionUIMessages(
   // write is refused while a switch is unstable.
   const persisted = await host.session.persistSession(
     () => ({
-      ...getSessionPersistInput(host, uiMessages, epoch ?? null),
+      ...getSessionPersistInput(host, uiMessages, epoch ?? null, options.runId),
       ...(sessionId ? { sessionId } : {}),
     }),
     {
@@ -174,6 +184,8 @@ export async function restoreManagedSession(
   options: {
     repairRuntime?: boolean;
     silent?: boolean;
+    /** Same-session reload: keep background work that is still live in the running agent. */
+    preserveLiveBackground?: boolean;
     isStale?: () => boolean;
     /** Fired synchronously right after the target is adopted (the switch commit point). */
     onAdopted?: () => void;
@@ -231,13 +243,27 @@ export async function restoreManagedSession(
     const missingCommandLogs = restoreEnv
       ? await resolveMissingCommandLogs(restored.uiMessages, restoreEnv)
       : new Set<string>();
+    // The remote exists/read above may have outlived the switch timeout; do not touch the live
+    // background ledger (getRunning.../getSettled... may mutate ownership) after that point.
+    assertNotStale();
+    // A same-session reload keeps its background registries alive: parts belonging to a still
+    // RUNNING job/task must not be rewritten to "session ended" while the ledger can still settle
+    // them (the disk record and the jobs channel would contradict each other).
+    const liveBackground =
+      options.repairRuntime !== false && options.preserveLiveBackground
+        ? host.getRunningBackgroundWork?.(session.id)
+        : undefined;
+    const settledCommands =
+      options.repairRuntime === false ? undefined : host.getSettledBackgroundCommands?.(session.id);
     const restoredMessages =
       options.repairRuntime === false
         ? restored.uiMessages
         : cancelInterruptedBackgroundCommands(
             restored.uiMessages,
             SESSION_END_CANCELLED_MESSAGE,
-            (path) => !missingCommandLogs.has(path)
+            (path) => !missingCommandLogs.has(path),
+            liveBackground?.commandJobIds,
+            settledCommands
           );
     // A `run_in_background` task that already SETTLED keeps its real result: the ledger still holds it
     // on a same-session resume, and writing the "session ended" marker there was permanent (the repair
@@ -247,7 +273,12 @@ export async function restoreManagedSession(
     const taskMessages =
       options.repairRuntime === false
         ? restoredMessages
-        : cancelInterruptedBackgroundTasks(restoredMessages, SESSION_END_CANCELLED_MESSAGE, settledTasks);
+        : cancelInterruptedBackgroundTasks(
+            restoredMessages,
+            SESSION_END_CANCELLED_MESSAGE,
+            settledTasks,
+            liveBackground?.taskToolCalls
+          );
     // The same classification the live boundary uses, so an `{}` call for a required-args tool reads
     // as "arguments never arrived" after a resume too — not as a user cancellation.
     //
@@ -269,7 +300,12 @@ export async function restoreManagedSession(
     // ever exist in memory (the tracker would consider it persisted and every later save a no-op),
     // while the file kept a `running` handle that `session_read` and other processes still report.
     // The helpers are copy-on-write, so reference equality means "nothing to repair".
+    //
+    // If the repair write does NOT land, the tracker baseline stays on the ORIGINAL restored array
+    // so the next real save still sees the difference and retries the repair.
+    let repairedPersisted = true;
     if (uiMessages !== restored.uiMessages) {
+      repairedPersisted = false;
       assertNotStale();
       // Bound, not passed bare: `host.emitEvent` is a prototype method, so a detached reference is
       // called with `this === undefined` and throws. That throw would land in `saveToStore`'s failure
@@ -278,6 +314,9 @@ export async function restoreManagedSession(
       const emit: typeof host.emitEvent = (type, ...args) => host.emitEvent(type, ...args);
       const outcome = await host.session.saveRestoredMessages(session, uiMessages, emit, {
         ...(options.isStale ? { isStale: options.isStale } : {}),
+        // A restore has no turn/run; pin the envelope so a same-session save error cannot be
+        // stamped with a run that starts before dispatch.
+        runId: null,
       });
       if (outcome === "stale") {
         // The switch timed out/superseded while the repair write was in flight. Nothing may be
@@ -285,6 +324,7 @@ export async function restoreManagedSession(
         // recovered the departure.
         throw new Error("Session restore was superseded before it could be adopted");
       }
+      if (outcome === "written") repairedPersisted = true;
       if (outcome !== "written") {
         // A late stale transition must not emit a save-error against a recovered target either.
         assertNotStale();
@@ -294,14 +334,19 @@ export async function restoreManagedSession(
         // emitted its own `session:save-error` inside `saveToStore`, and reporting it twice would
         // make one failure look like two.
         if (outcome === "refused" || outcome === "canonicalize-failed") {
-          host.emitEvent("session:save-error", {
-            target: "session",
-            error:
-              (outcome === "refused"
-                ? "The repaired transcript from this restore was not written (the write gate refused it)"
-                : "The repaired transcript from this restore could not be dehydrated") +
-              "; the file may still describe an unfinished tool call until the next save.",
-          });
+          host.emitEvent(
+            "session:save-error",
+            {
+              target: "session",
+              error:
+                (outcome === "refused"
+                  ? "The repaired transcript from this restore was not written (the write gate refused it)"
+                  : "The repaired transcript from this restore could not be dehydrated") +
+                "; the file may still describe an unfinished tool call until the next save.",
+            },
+            // Target session, not the departure, and pin "no run" for the async restore write.
+            { sessionId: session.id, runId: null }
+          );
         }
       }
     }
@@ -449,7 +494,7 @@ export async function restoreManagedSession(
       // (bootstrap already committed the claim, so it must not depend on a second generation bump).
       // Inside the post-commit block: a throwing sink/baseline must not prevent `lease.commit()` in
       // the caller after the data was already swapped.
-      host.onSessionAdopted?.(uiMessages);
+      host.onSessionAdopted?.(repairedPersisted ? uiMessages : restored.uiMessages);
       // `mode.restore` ran before the adoption (the commit must be last), so `restoreTodos` overwrote
       // the plan-bound repair with the persisted value. Re-assert it now that the target's list is in
       // place; otherwise an `executing` session with `todoPlanBound: false` can never reach `retro`
@@ -511,7 +556,7 @@ export async function restoreManagedSession(
             // settled, the setter's persist landed normally and no second write is needed.
             const epoch = host.captureEpoch?.();
             if (!epoch || !epoch.isStable()) {
-              host.persistSession?.({ allowDuringSwitch: "session-restore" });
+              host.persistSession?.({ allowDuringSwitch: "session-restore", runId: null });
             }
           }
         } catch {
@@ -536,7 +581,7 @@ export async function restoreManagedSession(
       // without a write the next resume reads the old id again. The switch transaction is still
       // settling, so this named write is explicitly whitelisted as `session-restore`.
       if (modelChanged || modelRecordCorrected) {
-        host.persistSession?.({ allowDuringSwitch: "session-restore" });
+        host.persistSession?.({ allowDuringSwitch: "session-restore", runId: null });
       }
       // Resumed sessions may carry a different display name than the previously viewed one — mirror it
       // (and broadcast) so the header/snapshot stay in sync.
@@ -552,17 +597,22 @@ export async function restoreManagedSession(
         // metadata fetch missed the switch budget the correction has not run yet, so omit the field
         // rather than report a value that is about to change (the later `mode:change` carries it).
         const effectiveEffort = effortCorrectionPending ? undefined : host.getReasoningEffort();
-        host.emitEvent("session:restore", {
-          sessionId,
-          messageCount: uiMessages.length,
-          tokenEstimate: session.contextTokens ?? host.usage.getContextFillTokens() ?? 0,
-          planPhase: mode.planPhase,
-          autoMode: mode.auto,
-          model: session.model,
-          ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
-          ...(modelFallback ? { modelFallback: true } : {}),
-          ...(mediaMissing > 0 ? { mediaMissing } : {}),
-        });
+        host.emitEvent(
+          "session:restore",
+          {
+            sessionId,
+            messageCount: uiMessages.length,
+            tokenEstimate: session.contextTokens ?? host.usage.getContextFillTokens() ?? 0,
+            planPhase: mode.planPhase,
+            autoMode: mode.auto,
+            model: session.model,
+            ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+            ...(modelFallback ? { modelFallback: true } : {}),
+            ...(mediaMissing > 0 ? { mediaMissing } : {}),
+          },
+          // A parked leaving run can still carry its old run id; restore is a session operation.
+          { sessionId: session.id, runId: null }
+        );
       }
       // A miss is not only a diagnostic: the transcript still holds a `media://` ref no provider can
       // fetch, so the wire seam must substitute a placeholder from the next run on. `0` clears it.
@@ -571,13 +621,17 @@ export async function restoreManagedSession(
       // identity — re-emit state so live subscribers see the switch.
       host.refreshState?.();
     } catch (error) {
-      host.emitEvent("session:diagnostic", {
-        area: "session",
-        level: "warn",
-        message: "post-restore step failed",
-        details: { sessionId },
-        error: errorMessage(error),
-      });
+      host.emitEvent(
+        "session:diagnostic",
+        {
+          area: "session",
+          level: "warn",
+          message: "post-restore step failed",
+          details: { sessionId },
+          error: errorMessage(error),
+        },
+        { sessionId, runId: null }
+      );
     }
 
     return { ...session, uiMessages };
