@@ -156,6 +156,7 @@ assert.equal(typeof env.imageToText, "function", "the Node host MUST expose imag
   assert.ok(half, "a window renders");
   assert.equal(half.imageWidth, 64, "the source size is reported even for a window");
   assert.deepEqual(half.region, { x: 32, y: 0, width: 32, height: 32 }, "the requested window is echoed back");
+  assert.equal(visibleWidth(half.rows[0]), 32, "the character grid fills all 32 available columns");
   assert.ok(half.rows.length > 0 && half.rows.length <= 16, "the window obeys the row budget");
 
   // A window far smaller than the cell grid is the zoom case: it must be enlarged to fill, or
@@ -182,8 +183,8 @@ assert.equal(typeof env.imageToText, "function", "the Node host MUST expose imag
   assert.ok(result, "an impossible window still renders");
   assert.deepEqual(
     result.region,
-    { x: 0, y: 0, width: 64, height: 64 },
-    "the window is clamped into the image and the clamped value is reported"
+    { x: 60, y: 0, width: 4, height: 64 },
+    "the requested window is intersected with the image bounds and reported"
   );
 }
 
@@ -298,6 +299,52 @@ assert.equal(typeof env.imageToText, "function", "the Node host MUST expose imag
   // this is either a render or a clean `null`, never a rejection.
   const clamped = await env.imageToText(new Uint8Array(SPLIT_PNG), { maxCols: 0, maxRows: 0 });
   assert.ok(clamped === null || Array.isArray(clamped.rows), "zero dimensions degrade without throwing");
+}
+
+// ── native PNG preparation preserves source geometry ────────────────────────
+{
+  assert.equal(typeof env.imageToPng, "function", "the Node host MUST expose imageToPng");
+  const formats = ["png", "jpeg", "gif", "webp"];
+  for (const format of formats) {
+    const encoded = await sharp(SPLIT_PNG).toFormat(format).toBuffer();
+    const prepared = await env.imageToPng(new Uint8Array(encoded), { maxWidth: 16, maxHeight: 16 });
+    assert.ok(prepared, `${format} input must prepare a PNG`);
+    assert.deepEqual(
+      [...prepared.data.subarray(0, 8)],
+      [137, 80, 78, 71, 13, 10, 26, 10],
+      `${format} input must produce PNG bytes`
+    );
+    assert.equal(prepared.imageWidth, 8);
+    assert.equal(prepared.imageHeight, 2);
+    assert.deepEqual(prepared.region, { x: 0, y: 0, width: 8, height: 2 });
+  }
+
+  const cropped = await env.imageToPng(new Uint8Array(SPLIT_PNG), {
+    maxWidth: 3,
+    maxHeight: 2,
+    region: { x: 5, y: 0, width: 100, height: 2 },
+  });
+  assert.ok(cropped, "a clamped source region must prepare");
+  assert.deepEqual(cropped.region, { x: 5, y: 0, width: 3, height: 2 });
+  const cropMetadata = await sharp(cropped.data).metadata();
+  assert.equal(cropMetadata.width, 3);
+  assert.equal(cropMetadata.height, 2);
+
+  const orientedSource = await sharp({
+    create: { width: 8, height: 2, channels: 3, background: "red" },
+  })
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toBuffer();
+  const oriented = await env.imageToPng(new Uint8Array(orientedSource), { maxWidth: 16, maxHeight: 16 });
+  assert.ok(oriented, "an oriented JPEG must prepare");
+  assert.equal(oriented.imageWidth, 2, "EXIF orientation swaps the source width");
+  assert.equal(oriented.imageHeight, 8, "EXIF orientation swaps the source height");
+  const orientedMetadata = await sharp(oriented.data).metadata();
+  assert.equal(orientedMetadata.width, 2);
+  assert.equal(orientedMetadata.height, 8);
+
+  assert.equal(await env.imageToPng(new Uint8Array([0, 1, 2, 255]), { maxWidth: 16, maxHeight: 16 }), null);
 }
 
 console.log("validate:image-to-text — ok");

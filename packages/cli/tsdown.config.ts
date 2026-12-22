@@ -26,7 +26,13 @@ export default defineConfig({
   // pulling in @codent/server; `args.ts` is emitted for `scripts/validate-cli-args.mjs`
   // (the parser has no other owner-visible surface, and it is the seam that used to
   // drop `--sandbox=native` silently).
-  entry: ["src/index.tsx", "src/host.tsx", "src/args.ts"],
+  entry: [
+    "src/index.tsx",
+    "src/host.tsx",
+    "src/args.ts",
+    "src/terminal-image-protocol.ts",
+    "src/terminal-image-output.ts",
+  ],
   format: ["esm"],
   // `args.ts` is emitted for `validate:cli-args` only (it is not an exported subpath). Generating
   // its declaration makes the DTS pass inline `@codent/app` types, which drags in the unresolved

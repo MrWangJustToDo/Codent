@@ -30,13 +30,16 @@ export function imagePreviewBudget(width: number, height: number | undefined): {
   return { maxCols, maxRows };
 }
 
+export const TERMINAL_TEXT_CELL_PIXEL_ASPECT = 1 / 2;
+export const NATIVE_TERMINAL_CELL_PIXEL_ASPECT = 9 / 20;
+
 /**
  * The source window a zoom/pan state asks for, or `undefined` for "the whole image, fitted".
  *
- * `zoom` is a multiple of the fitted view: 2 means the cells cover half the image per axis. The
- * window is matched to the pane's aspect by cropping the longer side, so a zoomed-in view FILLS the
- * pane instead of sitting in blank margins — a margin is rows of nothing spent on a picture that is
- * already only partly visible.
+ * `zoom` is a multiple of the fitted view. `pixelAspect` is the source-image aspect represented by
+ * one terminal cell. Half-block text maps square pixels into one column by two samples, while native
+ * images map to the terminal's physical cell pixels. Cropping to the matching ratio makes either
+ * renderer fill its viewport without distorting the source.
  */
 export function imageViewRegion(input: {
   imageWidth: number;
@@ -46,12 +49,13 @@ export function imageViewRegion(input: {
   zoom: number;
   panX: number;
   panY: number;
+  pixelAspect?: number;
 }): CoreEnvImageRegion | undefined {
   const { imageWidth, imageHeight, maxCols, maxRows, zoom, panX, panY } = input;
   if (zoom <= 1 || imageWidth <= 0 || imageHeight <= 0) return undefined;
 
-  // Sample space is square: one cell is 1 sample wide and 2 tall.
-  const paneAspect = maxCols / Math.max(1, maxRows * 2);
+  const pixelAspect = input.pixelAspect ?? TERMINAL_TEXT_CELL_PIXEL_ASPECT;
+  const paneAspect = (maxCols * pixelAspect) / Math.max(1, maxRows);
   let width = imageWidth / zoom;
   let height = imageHeight / zoom;
   if (width / height > paneAspect) width = height * paneAspect;
@@ -66,6 +70,55 @@ export function imageViewRegion(input: {
   return { x, y, width, height };
 }
 
+export function imagePanForZoom(input: {
+  imageWidth: number;
+  imageHeight: number;
+  maxCols: number;
+  maxRows: number;
+  fromZoom: number;
+  toZoom: number;
+  panX: number;
+  panY: number;
+  pixelAspect?: number;
+}): { x: number; y: number } {
+  const { imageWidth, imageHeight, maxCols, maxRows, fromZoom, toZoom, panX, panY } = input;
+  if (toZoom <= 1 || imageWidth <= 0 || imageHeight <= 0) return { x: 0.5, y: 0.5 };
+
+  const pixelAspect = input.pixelAspect ?? TERMINAL_TEXT_CELL_PIXEL_ASPECT;
+  const from = imageViewRegion({
+    imageWidth,
+    imageHeight,
+    maxCols,
+    maxRows,
+    zoom: fromZoom,
+    panX,
+    panY,
+    pixelAspect,
+  });
+  const to = imageViewRegion({
+    imageWidth,
+    imageHeight,
+    maxCols,
+    maxRows,
+    zoom: toZoom,
+    panX: 0.5,
+    panY: 0.5,
+    pixelAspect,
+  });
+  if (!to) return { x: 0.5, y: 0.5 };
+
+  const fromCenterX = from ? from.x + from.width / 2 : imageWidth / 2;
+  const fromCenterY = from ? from.y + from.height / 2 : imageHeight / 2;
+  return {
+    x: normalizedPanForCenter(fromCenterX, to.x + to.width / 2, imageWidth - to.width),
+    y: normalizedPanForCenter(fromCenterY, to.y + to.height / 2, imageHeight - to.height),
+  };
+}
+
+function normalizedPanForCenter(center: number, fallbackCenter: number, range: number): number {
+  if (range <= 0) return 0.5;
+  return clamp01((center - fallbackCenter + range * 0.5) / range);
+}
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0.5;
   return Math.min(1, Math.max(0, value));
@@ -99,10 +152,21 @@ export function imagePanStep(input: {
   maxRows: number;
   zoom: number;
   fraction?: number;
+  pixelAspect?: number;
 }): { x: number; y: number } {
   const { imageWidth, imageHeight, maxCols, maxRows, zoom } = input;
   const fraction = input.fraction ?? IMAGE_PAN_VIEWPORT_FRACTION;
-  const window = imageViewRegion({ imageWidth, imageHeight, maxCols, maxRows, zoom, panX: 0, panY: 0 });
+  const pixelAspect = input.pixelAspect ?? TERMINAL_TEXT_CELL_PIXEL_ASPECT;
+  const window = imageViewRegion({
+    imageWidth,
+    imageHeight,
+    maxCols,
+    maxRows,
+    zoom,
+    panX: 0,
+    panY: 0,
+    pixelAspect,
+  });
   if (!window) return { x: 0, y: 0 };
 
   const rangeX = imageWidth - window.width;

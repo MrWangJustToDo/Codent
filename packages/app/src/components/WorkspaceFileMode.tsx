@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useOptionalAdapter } from "../context/adapter-context.js";
 import { useCoreEnv } from "../context/core-env-context.js";
+import { useNativeTerminalImageSnapshot } from "../context/native-terminal-image-context.js";
 import { useWorkspacePanelInput } from "../hooks/input";
 import { useEditorHandoff } from "../hooks/use-editor-handoff.js";
 import { useWorkspaceGit } from "../hooks/use-workspace-git.js";
@@ -23,10 +24,8 @@ import { FOOTER_LINES } from "../utils/workspace-layout.js";
 import { workspaceRelativePath } from "../utils/workspace-path.js";
 import { decideReveal } from "../utils/workspace-reveal.js";
 import {
-  createScrollPacer,
   createScrollStepper,
   createWheelGestureGuard,
-  CURSOR_SCROLL_BURST_MS,
   ensureIndexVisible,
   holdCursorIndex,
   PREVIEW_SCROLL_STEP,
@@ -57,6 +56,7 @@ import type { Key } from "ink";
 
 export const WorkspaceFileMode = () => {
   const env = useCoreEnv();
+  const nativeProtocol = useNativeTerminalImageSnapshot().protocol;
   const adapter = useOptionalAdapter();
   const { setOptions } = useApp();
   const editorNotice = useEditorHandoff((s) => s.notice);
@@ -93,23 +93,12 @@ export const WorkspaceFileMode = () => {
    *
    * 1007 hands the wheel to the app as plain arrow keys, so a trackpad's momentum tail arrives as
    * a stream of presses indistinguishable from a held key — that stream IS the inertia users
-   * feel. Only the timing separates them (see `createScrollStepper`), and the pane must not be able
-   * to tell: a fresh press on either side always moves.
-   *
-   * Two gates, because the two kinds of pane spend a step differently: content panes move *lines*
-   * (a bigger step and a faster admission are exactly the sensitivity the thumb asks for), while
-   * cursor panes move one *item* and would overshoot the list at that rate. See
-   * `CURSOR_SCROLL_BURST_MS`.
-   *
-   * The one gesture this gate cannot see is the one still in flight when the panel closes: the mode
-   * goes off, but the bytes already in the pipe land on the chat. That boundary is `wheel-settle.ts`.
+   * feel. Only the timing separates them (see `createScrollStepper`), and content scrolling must
+   * keep that pace. Zoomed image pans are handled separately and coalesced at preview frame cadence.
    */
   const contentStepper = useRef(createScrollStepper());
   /** Rows this event may move the preview / diff content (0 = momentum, drop it). */
   const contentRows = useCallback(() => contentStepper.current.rows(Date.now()), []);
-  const cursorPacer = useRef(createScrollPacer(CURSOR_SCROLL_BURST_MS));
-  /** Whether this event may move a cursor (file tree, image pan). A cursor move ignores magnitude. */
-  const cursorAdmits = useCallback(() => cursorPacer.current.admit(Date.now()), []);
   /**
    * Gate for ←/→, the only keys a trackpad's *horizontal* swipe can produce.
    *
@@ -143,7 +132,6 @@ export const WorkspaceFileMode = () => {
   // gesture, not about how long ago the user scrolled the other pane.
   useEffect(() => {
     contentStepper.current.reset();
-    cursorPacer.current.reset();
   }, [paneFocus]);
 
   const [rootPath, setRootPath] = useState("");
@@ -646,7 +634,7 @@ export const WorkspaceFileMode = () => {
     mode === "preview" &&
     selectedPath !== null &&
     isImagePath(selectedPath) &&
-    Boolean(env.imageToText) &&
+    Boolean(env.imageToText || (nativeProtocol && env.imageToPng)) &&
     !screenReader;
 
   /** Preview-pane navigation (scroll the file/diff, ← returns to the tree, `+`/`-`/`0` zoom images). */
@@ -661,26 +649,21 @@ export const WorkspaceFileMode = () => {
           // moves the same number of CELLS at 2× and at 8× (a constant step skipped a whole screen
           // at deep zoom, where the pannable range is large and the window is small).
           if (key.upArrow) {
-            if (cursorAdmits()) panImage(0, -1);
+            panImage(0, -1);
             return;
           }
           if (key.downArrow) {
-            if (cursorAdmits()) panImage(0, 1);
+            panImage(0, 1);
             return;
           }
-          // ←/→ deliberately skip `guardDiscreteKey`: panning is the one horizontal binding where a
-          // key press and a trackpad swipe mean the same thing (one step vs. a stream of steps, and
-          // a stream is exactly what panning wants). The guard exists to tell "one decision" from "a
-          // gesture it must not act on", and here there is no decision to protect — sending it
-          // through the guard is what made a swipe over a zoomed image pan NOTHING at all, because
-          // the burst was swallowed as a swipe. The pace gate still applies, so a fast swipe pans at
-          // the panel's scroll rate instead of one step per notch.
+          // At zoom > 1, horizontal keyboard and trackpad gestures pan freely. The preview coalesces
+          // closely-spaced changes with its 16 ms frame settle instead of dropping touchpad events.
           if (key.leftArrow) {
-            if (cursorAdmits()) panImage(-1, 0);
+            panImage(-1, 0);
             return;
           }
           if (key.rightArrow) {
-            if (cursorAdmits()) panImage(1, 0);
+            panImage(1, 0);
             return;
           }
         }
@@ -717,17 +700,7 @@ export const WorkspaceFileMode = () => {
         if (rows > 0) scrollActivePane("down", rows);
       }
     },
-    [
-      imageViewActive,
-      imageZoom,
-      panImage,
-      selectedPath,
-      scrollActivePane,
-      setPaneFocus,
-      contentRows,
-      cursorAdmits,
-      guardDiscreteKey,
-    ]
+    [imageViewActive, imageZoom, panImage, selectedPath, scrollActivePane, setPaneFocus, contentRows, guardDiscreteKey]
   );
 
   /** Zoom keys, only while an image preview is on screen. Returns whether the key was consumed. */
@@ -765,11 +738,13 @@ export const WorkspaceFileMode = () => {
         for (const one of report) {
           const direction = wheelDirection(one);
           const vertical = direction === "up" ? -1 : direction === "down" ? 1 : 0;
-          if (vertical === 0 || paneFocus !== "preview") continue;
-          // A zoomed image pans instead of scrolling, exactly as the arrow keys make it behave.
+          const horizontal = direction === "left" ? -1 : direction === "right" ? 1 : 0;
+          if (paneFocus !== "preview") continue;
           if (imageViewActive && imageZoom > 1) {
-            if (cursorAdmits()) panImage(0, vertical);
-          } else {
+            // A zoomed image owns both wheel axes: vertical and horizontal trackpad swipes pan it.
+            // Do not apply the cursor pacer here; the preview itself coalesces bursts on a short frame.
+            panImage(horizontal, vertical);
+          } else if (vertical !== 0) {
             const rows = contentRows();
             if (rows > 0) scrollActivePane(vertical === 1 ? "down" : "up", rows);
           }

@@ -21,6 +21,8 @@ export {
   type CoreEnvImageRegion,
   type CoreEnvImageTextResult,
   type CoreEnvImageToTextOptions,
+  type CoreEnvImagePngResult,
+  type CoreEnvImageToPngOptions,
   type CoreEnvComputer,
   type CoreEnvComputerDisplay,
   type CoreEnvComputerEnvironment,

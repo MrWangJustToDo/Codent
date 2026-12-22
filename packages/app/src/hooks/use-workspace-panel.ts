@@ -1,6 +1,6 @@
 import { createState } from "reactivity-store";
 
-import { imagePanStep } from "../utils/image-viewport.js";
+import { imagePanForZoom, imagePanStep } from "../utils/image-viewport.js";
 
 // ============================================================================
 // Types
@@ -47,6 +47,7 @@ export interface WorkspaceImageGeometry {
   imageHeight: number;
   maxCols: number;
   maxRows: number;
+  pixelAspect: number;
 }
 
 export const useWorkspacePanel = createState(
@@ -172,7 +173,8 @@ export const useWorkspacePanel = createState(
           previous.imageWidth === geometry.imageWidth &&
           previous.imageHeight === geometry.imageHeight &&
           previous.maxCols === geometry.maxCols &&
-          previous.maxRows === geometry.maxRows
+          previous.maxRows === geometry.maxRows &&
+          previous.pixelAspect === geometry.pixelAspect
         ) {
           // Same geometry, new object: assigning anyway would re-render the panel for nothing on
           // every keypress that re-decodes the same size.
@@ -185,13 +187,26 @@ export const useWorkspacePanel = createState(
         const current = IMAGE_ZOOM_STEPS.findIndex((step) => step >= state.imageZoom);
         const index = current === -1 ? IMAGE_ZOOM_STEPS.length - 1 : current;
         const next = Math.min(IMAGE_ZOOM_STEPS.length - 1, Math.max(0, index + direction));
-        state.imageZoom = IMAGE_ZOOM_STEPS[next]!;
-        // Zooming out to "fit" means the window IS the whole image, so an offset would be a position
-        // inside nothing.
-        if (state.imageZoom === 1) {
+        const currentZoom = state.imageZoom;
+        const nextZoom = IMAGE_ZOOM_STEPS[next]!;
+        const geometry = state.imageGeometry;
+        if (geometry && nextZoom > 1 && nextZoom !== currentZoom) {
+          const pan = imagePanForZoom({
+            ...geometry,
+            fromZoom: currentZoom,
+            toZoom: nextZoom,
+            panX: state.imagePanX,
+            panY: state.imagePanY,
+          });
+          state.imagePanX = pan.x;
+          state.imagePanY = pan.y;
+        } else if (nextZoom === 1) {
+          // Zooming out to "fit" means the window IS the whole image, so an offset would be a position
+          // inside nothing.
           state.imagePanX = 0.5;
           state.imagePanY = 0.5;
         }
+        state.imageZoom = nextZoom;
       },
       /**
        * Pan one visible-window's worth of the picture, in the given directions.

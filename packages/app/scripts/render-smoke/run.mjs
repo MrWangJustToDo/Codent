@@ -2149,10 +2149,11 @@ console.error = realConsoleError;
     Boolean(zoomCall?.region) && zoomCall.region.width < 800 && zoomCall.region.height < 600,
     { region: zoomCall?.region ?? null }
   );
+  const paneAspect = (paneWidth - 2) / ((paneHeight - 1) * 2);
   record(
     "the zoom window matches the pane's cell aspect",
-    Boolean(zoomCall?.region) && Math.abs(zoomCall.region.width / zoomCall.region.height - paneWidth / (20 * 2)) < 0.05,
-    { region: zoomCall?.region ?? null, paneAspect: paneWidth / 40 }
+    Boolean(zoomCall?.region) && Math.abs(zoomCall.region.width / zoomCall.region.height - paneAspect) < 0.05,
+    { region: zoomCall?.region ?? null, paneAspect }
   );
 
   // A file switch must not paint the previous picture under the new name, and must not compute a zoom

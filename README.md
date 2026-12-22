@@ -347,6 +347,10 @@ MODEL=deepseek-v4-flash
 # Optional MODEL_* metadata overrides (name, context window, pricing, capabilities, …)
 # See packages/cli/src/model-env.ts
 
+# Native workspace image previews are opt-in, and disabled inside tmux/screen.
+# Supported terminal apps: Ghostty, Kitty, iTerm2. Set to off to keep text previews.
+# CODENT_TERMINAL_IMAGES=on
+
 # Sandbox: native (no sandbox) | local (OS sandbox)
 # `codent --sandbox native` wins over this env var.
 SANDBOX_ENV=native

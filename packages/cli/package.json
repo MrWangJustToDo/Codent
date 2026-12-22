@@ -54,6 +54,8 @@
     "start": "node dist/index.mjs",
     "typecheck": "tsc --noEmit",
     "validate:cli-args": "pnpm run build && node scripts/validate-cli-args.mjs",
+    "validate:terminal-image-protocol": "pnpm run build && node scripts/validate-terminal-image-protocol.mjs",
+    "validate:terminal-image-output": "pnpm run build && node scripts/validate-terminal-image-output.mjs",
     "validate:all:cli": "node ../../scripts/run-all-validators.mjs --dir packages/cli"
   },
   "dependencies": {

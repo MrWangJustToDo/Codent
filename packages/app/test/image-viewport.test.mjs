@@ -15,7 +15,15 @@
  */
 import assert from "node:assert/strict";
 
-import { IMAGE_PAN_VIEWPORT_FRACTION, imagePanStep, imagePreviewBudget, imageViewRegion } from "../dist/index.mjs";
+import {
+  IMAGE_PAN_VIEWPORT_FRACTION,
+  NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+  TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+  imagePanForZoom,
+  imagePanStep,
+  imagePreviewBudget,
+  imageViewRegion,
+} from "../dist/index.mjs";
 
 const IMAGE = { imageWidth: 2172, imageHeight: 1282 };
 const PANE = { maxCols: 77, maxRows: 30 };
@@ -42,8 +50,7 @@ const PANE = { maxCols: 77, maxRows: 30 };
 {
   const region = imageViewRegion({ ...IMAGE, ...PANE, zoom: 3, panX: 0.5, panY: 0.5 });
   assert.ok(region);
-  // One cell is 1 sample wide and 2 tall.
-  const paneAspect = PANE.maxCols / (PANE.maxRows * 2);
+  const paneAspect = (PANE.maxCols * TERMINAL_TEXT_CELL_PIXEL_ASPECT) / PANE.maxRows;
   const regionAspect = region.width / region.height;
   assert.ok(
     Math.abs(regionAspect - paneAspect) < 0.01,
@@ -51,7 +58,27 @@ const PANE = { maxCols: 77, maxRows: 30 };
   );
 }
 
-// ── the window never leaves the image ───────────────────────────────────────
+// ── native and half-block text cells use different crop aspects ──────────────
+{
+  const textRegion = imageViewRegion({ ...IMAGE, ...PANE, zoom: 2, panX: 0.5, panY: 0.5 });
+  const nativeRegion = imageViewRegion({
+    ...IMAGE,
+    ...PANE,
+    zoom: 2,
+    panX: 0.5,
+    panY: 0.5,
+    pixelAspect: NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+  });
+  assert.ok(textRegion && nativeRegion);
+  const textAspect = textRegion.width / textRegion.height;
+  const nativeAspect = nativeRegion.width / nativeRegion.height;
+  const expectedTextAspect = (PANE.maxCols * TERMINAL_TEXT_CELL_PIXEL_ASPECT) / PANE.maxRows;
+  const expectedNativeAspect = (PANE.maxCols * NATIVE_TERMINAL_CELL_PIXEL_ASPECT) / PANE.maxRows;
+  assert.ok(Math.abs(textAspect - expectedTextAspect) < 0.02, "half-block text crop matches one column by two samples");
+  assert.ok(Math.abs(nativeAspect - expectedNativeAspect) < 0.02, "native crop matches terminal cell pixel aspect");
+  assert.ok(textAspect > nativeAspect, "text crop is wider than native crop for the same cell budget");
+}
+
 {
   for (const pan of [0, 0.5, 1, -5, 42, Number.NaN]) {
     for (const zoom of [1.5, 2, 4, 8]) {
@@ -64,6 +91,35 @@ const PANE = { maxCols: 77, maxRows: 30 };
       );
     }
   }
+}
+
+// ── zoom keeps the current source point under the viewport centre ─────────────
+{
+  const from = imageViewRegion({ ...IMAGE, ...PANE, zoom: 2, panX: 0.8, panY: 0.35 });
+  assert.ok(from);
+  const pan = imagePanForZoom({
+    ...IMAGE,
+    ...PANE,
+    fromZoom: 2,
+    toZoom: 4,
+    panX: 0.8,
+    panY: 0.35,
+  });
+  const to = imageViewRegion({ ...IMAGE, ...PANE, zoom: 4, panX: pan.x, panY: pan.y });
+  assert.ok(to);
+  assert.ok(
+    Math.abs(from.x + from.width / 2 - (to.x + to.width / 2)) <= 1,
+    "zoom preserves the horizontal source centre"
+  );
+  assert.ok(
+    Math.abs(from.y + from.height / 2 - (to.y + to.height / 2)) <= 1,
+    "zoom preserves the vertical source centre"
+  );
+  assert.deepEqual(
+    imagePanForZoom({ ...IMAGE, ...PANE, fromZoom: 4, toZoom: 1, panX: 0.8, panY: 0.35 }),
+    { x: 0.5, y: 0.5 },
+    "fit resets to the whole-image centre"
+  );
 }
 
 // ── pan moves the window, and only in a meaningful direction ────────────────

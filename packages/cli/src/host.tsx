@@ -24,6 +24,8 @@ import {
   App,
   ConfigEditor,
   CoreEnvProvider,
+  NativeTerminalImageSurface,
+  NativeTerminalImageSurfaceProvider,
   InputScopeProvider,
   initConfig,
   initHighlighter,
@@ -63,6 +65,12 @@ import { cliVersion, isHelpRequested, isVersionRequested, parseCliArgs, type Par
 import { readClipboardImage } from "./clipboard.js";
 import { launchEditor } from "./editor.js";
 import { LocalAgentAdapter } from "./local-adapter.js";
+import { encodeTerminalImageFrame, type TerminalImagePlacement } from "./terminal-image-output.js";
+import {
+  TerminalImageInputStream,
+  requiresTerminalImageInputFiltering,
+  negotiateTerminalImageProtocol,
+} from "./terminal-image-protocol.js";
 import { TerminalTitle } from "./terminal-title.js";
 
 import type { EditorTarget } from "@codent/app";
@@ -306,16 +314,74 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
    */
   let exitPaintWaiter: (() => void) | null = null;
 
-  /**
-   * `onRender` for every frame: keep the hardware cursor hidden, and hand the exit path its frame.
-   *
-   * Called after the renderer has computed and flushed a frame (`callOnRender` sits at the end of
-   * its render pass). A frame only counts for the exit summary once the tree carried it — the store
-   * write is a React render away, so the first frame after `exit()` can still belong to the pre-exit
-   * tree, and resolving on that one released an instance whose summary did not exist yet.
-   */
+  /** Clear the currently placed image. */
+  function clearTerminalImageOutput(): void {
+    if (!activeTerminalImage) return;
+    try {
+      const output = encodeTerminalImageFrame(null, activeTerminalImage);
+      if (output) process.stdout.write(output);
+    } catch {
+      // The terminal may already be closed; cleanup must remain best-effort.
+    }
+    activeTerminalImage = null;
+  }
+
+  function clearTerminalImage(): void {
+    clearTerminalImageOutput();
+    terminalImageSurface.clear();
+  }
+
   function framePainted(): void {
     hideNativeCursor();
+    if (!terminalImageProtocolResolved) {
+      terminalImageProtocolResolved = true;
+      terminalImageNegotiation = negotiateTerminalImageProtocol({
+        stream: terminalImageInput,
+        isTty: process.stdout.isTTY === true && process.stdin.isTTY === true,
+        screenReader: process.env.INK_SCREEN_READER === "true",
+        environment: process.env,
+      })
+        .then((protocol) => {
+          terminalImageSurface.setProtocol(protocol);
+        })
+        .catch(() => {
+          terminalImageSurface.setProtocol(null);
+        });
+    }
+    const imageSnapshot = terminalImageSurface.getSnapshot();
+    if (imageSnapshot.revision > terminalImageScheduledRevision) {
+      terminalImageScheduledRevision = imageSnapshot.revision;
+      const frame = imageSnapshot.frame;
+      const next =
+        frame && imageSnapshot.protocol
+          ? {
+              protocol: imageSnapshot.protocol,
+              imageId: 1,
+              version: frame.version,
+              data: frame.data,
+              x: frame.x,
+              y: frame.y,
+              columns: frame.width,
+              rows: frame.height,
+              aspectRatio: frame.aspectRatio,
+            }
+          : null;
+      const output = encodeTerminalImageFrame(next, activeTerminalImage);
+      if (output) {
+        try {
+          process.stdout.write(output, (error) => {
+            if (error && activeTerminalImage?.version === next?.version) {
+              activeTerminalImage = null;
+              terminalImageSurface.setProtocol(null);
+            }
+          });
+          activeTerminalImage = next;
+        } catch {
+          activeTerminalImage = null;
+          terminalImageSurface.setProtocol(null);
+        }
+      }
+    }
     const waiter = exitPaintWaiter;
     if (!waiter) return;
     if (!useAgent.getReadonlyState().exitSummaryCommitted) return;
@@ -473,6 +539,49 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
 
   configureEnv({ allowNonBrowserUpdates: true });
 
+  const terminalImageSurface = new NativeTerminalImageSurface();
+  const terminalImageInput = new TerminalImageInputStream(process.stdin, (data) => process.stdout.write(data));
+  const terminalImageInputFiltering =
+    process.stdout.isTTY === true &&
+    process.stdin.isTTY === true &&
+    process.env.INK_SCREEN_READER !== "true" &&
+    requiresTerminalImageInputFiltering(process.env);
+  let terminalImageInputConnected = false;
+  const connectTerminalImageInput = (): void => {
+    if (terminalImageInputFiltering && !terminalImageInputConnected) {
+      process.stdin.pipe(terminalImageInput);
+      terminalImageInputConnected = true;
+    }
+  };
+  const disconnectTerminalImageInput = (): void => {
+    if (terminalImageInputConnected) {
+      process.stdin.unpipe(terminalImageInput);
+      terminalImageInputConnected = false;
+    }
+  };
+  connectTerminalImageInput();
+  let terminalImageProtocolResolved = false;
+  let terminalImageNegotiation: Promise<void> = Promise.resolve();
+  let terminalImageScheduledRevision = 0;
+  let activeTerminalImage: TerminalImagePlacement | null = null;
+  terminalImageSurface.subscribe(() => {
+    const snapshot = terminalImageSurface.getSnapshot();
+    const current = activeTerminalImage;
+    if (!current) return;
+    if (
+      !snapshot.frame ||
+      snapshot.protocol !== current.protocol ||
+      snapshot.frame.version !== current.version ||
+      snapshot.frame.x !== current.x ||
+      snapshot.frame.y !== current.y ||
+      snapshot.frame.width !== current.columns ||
+      snapshot.frame.height !== current.rows
+    ) {
+      // Clear before the next React render so iTerm2 ECH cannot erase new text.
+      clearTerminalImageOutput();
+    }
+  });
+
   // First-run config detection: if no `.agents/config/models.json` exists, the
   // user passed no explicit model flags, and there is no remote provider/session
   // to supply MODEL, enter the config editor before initializing the session. The
@@ -499,16 +608,20 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
    */
   function renderApp(): Instance {
     return render(
-      <CoreEnvProvider value={coreEnv}>
-        <AdapterProvider value={adapter}>
-          <TerminalTitle />
-          <Bootstrap />
-        </AdapterProvider>
-      </CoreEnvProvider>,
+      <NativeTerminalImageSurfaceProvider surface={terminalImageSurface}>
+        <CoreEnvProvider value={coreEnv}>
+          <AdapterProvider value={adapter}>
+            <TerminalTitle />
+            <Bootstrap />
+          </AdapterProvider>
+        </CoreEnvProvider>
+      </NativeTerminalImageSurfaceProvider>,
       {
         maxFps: 30,
         exitOnCtrlC: false,
-        renderProcess: true,
+        terminalBuffer: true,
+        renderProcess: false,
+        stdin: terminalImageInputFiltering ? (terminalImageInput as unknown as NodeJS.ReadStream) : process.stdin,
         onRender: framePainted,
         standardReactLayoutTiming: true,
       }
@@ -524,11 +637,17 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
    */
   async function openInEditor(target: EditorTarget): Promise<void> {
     beginRuntimeSuspend();
+    await terminalImageNegotiation;
+    clearTerminalImage();
     try {
       inkInstance?.unmount();
     } catch {
       // already unmounted — nothing to release
     }
+    disconnectTerminalImageInput();
+    terminalImageInput.resetNegotiation();
+    terminalImageSurface.setProtocol(null);
+    terminalImageProtocolResolved = false;
     // Nothing may paint while the editor owns the terminal. Unmounting also leaves the alternate
     // screen and releases raw mode, which is exactly the handover the editor needs; the renderer is
     // re-created afterwards rather than asked to diff against a screen it no longer owns.
@@ -538,6 +657,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     } finally {
       // A failed handoff must still leave a UI behind: the terminal was handed over, so a throw here
       // would strand the user on a blank screen with no way back.
+      connectTerminalImageInput();
       inkInstance = renderApp();
     }
   }
@@ -589,10 +709,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
         // for after it never lands — the paint would still be pending when the instance is unmounted.
         const summaryPainted = lines ? await waitForExitPaint() : false;
 
-        // Let the worker write it before anything kills the worker. `onRender` fires when the main
-        // process hands the frame to the render worker (`renderProcess`), not when those bytes reach
-        // the terminal, and `destroy()` below kills that worker — a frame still queued in it is lost
-        // with it, which is how a full-height frame painted "nothing" while a short one arrived.
+        // In-process terminal buffer submission is complete before teardown.
         if (summaryPainted) {
           await new Promise<void>((resolve) => setTimeout(resolve, EXIT_REPORT_FLUSH_MS));
         }
@@ -613,6 +730,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
         // clears the flag) and leave the screen explicitly, so the order is leave → print rather
         // than "leave, whenever the renderer gets to it, around the report".
         const ownsAlternateScreen = isAlternateScreenActive();
+        clearTerminalImage();
         try {
           inkInstance?.unmount();
         } catch {
@@ -626,8 +744,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
           }
         }
         terminalRestored = true;
-        // One quiet beat: with `renderProcess` the final byte of the last frame is written by the
-        // renderer's worker, so a write issued in the same tick can be interleaved mid-row.
+        // One quiet beat after the in-process buffer has handed off the final frame.
         setTimeout(() => {
           // Two things have to hold once the renderer is gone, and neither is its job any more:
           // the cursor must sit BELOW the frame it released (otherwise the shell prompt is drawn

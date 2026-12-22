@@ -243,6 +243,18 @@ if (env.createMCPStdioTransport) {
   // A zoom window has to survive the wire: the decoded side owns the clamping, and the client's
   // pan bounds come from the echoed rectangle rather than from a second, possibly divergent clamp.
   if (preview) {
+    assert.equal(typeof env.imageToPng, "function", "the remote env exposes native PNG preparation");
+    const native = await env.imageToPng(png, {
+      maxWidth: 16,
+      maxHeight: 8,
+      region: { x: 4, y: 0, width: 100, height: 2 },
+    });
+    assert.ok(native, "native image preparation crosses the HTTP boundary");
+    assert.deepEqual(native.region, { x: 4, y: 0, width: 4, height: 2 });
+    assert.equal(native.imageWidth, 8);
+    assert.equal(native.imageHeight, 2);
+    assert.deepEqual([...native.data.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+
     const zoomed = await env.imageToText(png, {
       maxCols: 4,
       maxRows: 2,
@@ -259,7 +271,11 @@ if (env.createMCPStdioTransport) {
       region: { x: 99, y: 99, width: 99, height: 99 },
     });
     assert.ok(clamped, "an impossible window still renders");
-    assert.deepEqual(clamped.region, { x: 0, y: 0, width: 8, height: 2 }, "and comes back clamped");
+    assert.deepEqual(
+      clamped.region,
+      { x: 7, y: 1, width: 1, height: 1 },
+      "and comes back intersected with image bounds"
+    );
   }
 
   // The branch a Node-hosted server cannot reach: an env with no decoder at all (browser or
@@ -275,6 +291,13 @@ if (env.createMCPStdioTransport) {
     });
     assert.equal(response.status, 200, "a host without a decoder still answers");
     assert.deepEqual(await response.json(), { result: null }, "and reports 'no preview'");
+    const noNativeImage = await routes.request("/png", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ data: "AAAA", maxWidth: 8, maxHeight: 4 }),
+    });
+    assert.equal(noNativeImage.status, 200, "a host without native image preparation still answers");
+    assert.deepEqual(await noNativeImage.json(), { result: null });
   }
 
   // An oversized cell budget is CLAMPED, not rejected. The local host clamps (`@codent/node` floors

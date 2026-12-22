@@ -3,10 +3,12 @@ import { Box, Text, useIsScreenReaderEnabled } from "ink";
 import { forwardRef, useEffect, useMemo, useState } from "react";
 
 import { useCoreEnv } from "../context/core-env-context.js";
+import { useNativeTerminalImageSnapshot } from "../context/native-terminal-image-context.js";
 import { useDiffHighlighter } from "../hooks/use-diff-highlighter.js";
 import { COLORS } from "../theme/colors.js";
 import { isImagePath, isLikelyBinaryPath } from "../utils/file-icons.js";
 import { clearImagePreviewCache } from "../utils/image-preview-cache.js";
+import { clearNativeImagePreviewCache } from "../utils/native-image-preview-cache.js";
 
 import { PreviewHeader } from "./PreviewHeader.js";
 import { WorkspaceImagePreview } from "./WorkspaceImagePreview.js";
@@ -37,6 +39,7 @@ export function clearContentCache(): void {
   // The image previews are the same kind of cache and are invalidated by the same events (panel
   // close, workspace refresh); clearing one without the other would keep a stale picture.
   clearImagePreviewCache();
+  clearNativeImagePreviewCache();
 }
 
 const MAX_PREVIEW_CHARS = 120_000;
@@ -77,6 +80,7 @@ export const FileContent = forwardRef<CodeViewRef, FileContentProps>(function Fi
   ref
 ) {
   const env = useCoreEnv();
+  const nativeProtocol = useNativeTerminalImageSnapshot().protocol;
   const highlighter = useDiffHighlighter();
   const screenReader = useIsScreenReaderEnabled();
   const [state, setState] = useState<PreviewState>({ status: "loading" });
@@ -89,7 +93,8 @@ export const FileContent = forwardRef<CodeViewRef, FileContentProps>(function Fi
   const codeHeight = height ? Math.max(1, height - 1) : undefined;
   const color = colorEnabled();
   // Screen readers skip the raster: a block of colored half-cell glyphs reads as noise.
-  const isImagePreview = isImagePath(filePath) && Boolean(env.imageToText) && !screenReader;
+  const isImagePreview =
+    isImagePath(filePath) && !screenReader && Boolean(env.imageToText || (nativeProtocol && env.imageToPng));
 
   useEffect(() => {
     let cancelled = false;

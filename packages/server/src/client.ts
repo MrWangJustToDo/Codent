@@ -27,7 +27,9 @@ import type {
   CoreEnvExecResult,
   CoreEnvFs,
   CoreEnvFsStat,
+  CoreEnvImagePngResult,
   CoreEnvImageTextResult,
+  CoreEnvImageToPngOptions,
   CoreEnvPath,
   FileEntry,
   McpProcessHandle,
@@ -554,6 +556,50 @@ export async function createRemoteEnv(serverUrl: string): Promise<CoreEnv> {
         // `null` is this capability's whole failure story (see `CoreEnv.imageToText`): a rejected
         // promise here would read as a broken panel, and the local host already degrades every
         // failure — a remote body-limit rejection or a dropped connection is no different.
+        return null;
+      }
+    },
+
+    imageToPng: async (buffer, options: CoreEnvImageToPngOptions): Promise<CoreEnvImagePngResult | null> => {
+      try {
+        let binary = "";
+        for (let i = 0; i < buffer.length; i++) binary += String.fromCharCode(buffer[i]!);
+        const res = await client.image.png.$post({
+          json: {
+            data: btoa(binary),
+            maxWidth: options.maxWidth,
+            maxHeight: options.maxHeight,
+            ...(options.region === undefined ? {} : { region: options.region }),
+          },
+        });
+        const body = await unwrap<{ result: (Omit<CoreEnvImagePngResult, "data"> & { data: string }) | null }>(res);
+        if (!body.result || body.result.data.length > 22_369_624) return null;
+        const decoded = atob(body.result.data);
+        if (decoded.length < 8 || decoded.length > 16 * 1024 * 1024) return null;
+        const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        if (signature.some((byte, index) => decoded.charCodeAt(index) !== byte)) return null;
+        if (
+          !Number.isSafeInteger(body.result.imageWidth) ||
+          !Number.isSafeInteger(body.result.imageHeight) ||
+          body.result.imageWidth <= 0 ||
+          body.result.imageHeight <= 0 ||
+          !Number.isFinite(body.result.region.x) ||
+          !Number.isFinite(body.result.region.y) ||
+          !Number.isFinite(body.result.region.width) ||
+          !Number.isFinite(body.result.region.height) ||
+          body.result.region.x < 0 ||
+          body.result.region.y < 0 ||
+          body.result.region.width <= 0 ||
+          body.result.region.height <= 0 ||
+          body.result.region.x + body.result.region.width > body.result.imageWidth ||
+          body.result.region.y + body.result.region.height > body.result.imageHeight
+        ) {
+          return null;
+        }
+        const data = new Uint8Array(decoded.length);
+        for (let i = 0; i < decoded.length; i++) data[i] = decoded.charCodeAt(i);
+        return { ...body.result, data };
+      } catch {
         return null;
       }
     },

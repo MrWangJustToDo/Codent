@@ -13,16 +13,28 @@
  * megabytes of ANSI instead of one screenful.
  */
 
-import { Box, Text } from "ink";
+import { Box, getBoundingBox, Text } from "ink";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useCoreEnv } from "../context/core-env-context.js";
+import {
+  useNativeTerminalImageSnapshot,
+  useNativeTerminalImageSurface,
+} from "../context/native-terminal-image-context.js";
 import { useWorkspacePanel } from "../hooks/use-workspace-panel.js";
 import { COLORS } from "../theme/colors.js";
 import { loadImagePreview } from "../utils/image-preview-cache.js";
-import { imagePreviewBudget, imageViewRegion } from "../utils/image-viewport.js";
+import {
+  imagePreviewBudget,
+  imageViewRegion,
+  NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+  TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+} from "../utils/image-viewport.js";
+import { loadNativeImagePreview } from "../utils/native-image-preview-cache.js";
 
 import { PreviewHeader } from "./PreviewHeader.js";
+
+import type { DOMElement } from "ink";
 
 const IMAGE_PREVIEW_MESSAGE = "Image — preview not available for this file.";
 
@@ -41,7 +53,7 @@ type PreviewState =
  * key would otherwise queue one full decode per repeat. Zoom is deliberately NOT delayed: it is a
  * discrete action where the keypress IS the answer.
  */
-const PAN_SETTLE_MS = 80;
+const PAN_SETTLE_MS = 16;
 
 export interface WorkspaceImagePreviewProps {
   filePath: string;
@@ -55,6 +67,10 @@ export interface WorkspaceImagePreviewProps {
 
 export const WorkspaceImagePreview = ({ filePath, width, height, color }: WorkspaceImagePreviewProps) => {
   const env = useCoreEnv();
+  const imageSurface = useNativeTerminalImageSurface();
+  const nativeProtocol = useNativeTerminalImageSnapshot().protocol;
+  const imageRegionRef = useRef<DOMElement | null>(null);
+  const [nativeResult, setNativeResult] = useState<Awaited<ReturnType<NonNullable<typeof env.imageToPng>>>>(null);
   const zoom = useWorkspacePanel((state) => state.imageZoom);
   const panX = useWorkspacePanel((state) => state.imagePanX);
   const panY = useWorkspacePanel((state) => state.imagePanY);
@@ -74,66 +90,140 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
 
   useEffect(() => {
     let cancelled = false;
-    // Wait for a real width before sampling: the first paint reports 0 columns, and decoding at the
-    // 8-cell floor would cache a preview nobody sees.
     if (width <= 0) return;
+    setNativeResult(null);
 
-    // Keep the previous picture on screen while the next window decodes: zoom is a sequence of
-    // keypresses, and flashing back to "Loading" on each one makes the pane strobe. Only for the
-    // SAME file — a different picture is not "the previous window".
     setState((previous) =>
       previous.status === "ready" && previous.path === filePath ? previous : { status: "loading" }
     );
-
-    const region = imageViewRegion({ imageWidth, imageHeight, maxCols, maxRows, zoom, panX, panY });
+    const textRegion = imageViewRegion({
+      imageWidth,
+      imageHeight,
+      maxCols,
+      maxRows,
+      zoom,
+      panX,
+      panY,
+      pixelAspect: TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+    });
+    const nativeRegion = imageViewRegion({
+      imageWidth,
+      imageHeight,
+      maxCols,
+      maxRows,
+      zoom,
+      panX,
+      panY,
+      pixelAspect: NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+    });
     const zoomChanged = previousZoom.current !== zoom;
     previousZoom.current = zoom;
-    // Coalesce a held arrow key into one decode; a zoom step (or the first load of a file) runs now.
     const delay = imageWidth > 0 && !zoomChanged ? PAN_SETTLE_MS : 0;
-    const timer = setTimeout(() => {
-      loadImagePreview({
+    const timer = setTimeout(async () => {
+      const canRenderNative = Boolean(nativeProtocol && imageSurface && env.imageToPng);
+      if (canRenderNative && env.imageToPng) {
+        try {
+          const prepared = await loadNativeImagePreview({
+            env,
+            path: filePath,
+            maxWidth: maxCols * 9,
+            maxHeight: maxRows * 20,
+            ...(nativeRegion ? { region: nativeRegion } : {}),
+          });
+          if (cancelled) return;
+          if (prepared) {
+            setNativeResult(prepared);
+            setImageGeometry({
+              imageWidth: prepared.imageWidth,
+              imageHeight: prepared.imageHeight,
+              maxCols,
+              maxRows,
+              pixelAspect: NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+            });
+            setState({
+              status: "ready",
+              path: filePath,
+              rows: [],
+              imageWidth: prepared.imageWidth,
+              imageHeight: prepared.imageHeight,
+            });
+            return;
+          }
+        } catch {
+          // A failed native preparation uses the existing text preview path below.
+        }
+      }
+      setNativeResult(null);
+      const result = await loadImagePreview({
         env,
         path: filePath,
         maxCols,
         maxRows,
         color,
-        ...(region ? { region } : {}),
-      }).then((result) => {
-        if (cancelled) return;
-        // Publish what a pan step needs to be sized against. The image size only arrives with a
-        // result, so this is also the first moment panning could be made proportional to the window.
-        if (result) {
-          setImageGeometry({
-            imageWidth: result.imageWidth,
-            imageHeight: result.imageHeight,
-            maxCols,
-            maxRows,
-          });
-        }
-        // `loadImagePreview` never rejects — "no decoder", "unreadable bytes" and "gone since stat"
-        // all arrive as `null`, which is what the placeholder is for.
-        setState(
-          result && result.rows.length > 0
-            ? {
-                status: "ready",
-                path: filePath,
-                rows: result.rows,
-                imageWidth: result.imageWidth,
-                imageHeight: result.imageHeight,
-              }
-            : { status: "error" }
-        );
+        ...(textRegion ? { region: textRegion } : {}),
       });
+      if (cancelled) return;
+      if (result)
+        setImageGeometry({
+          imageWidth: result.imageWidth,
+          imageHeight: result.imageHeight,
+          maxCols,
+          maxRows,
+          pixelAspect: TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+        });
+      setState(
+        result && result.rows.length > 0
+          ? {
+              status: "ready",
+              path: filePath,
+              rows: result.rows,
+              imageWidth: result.imageWidth,
+              imageHeight: result.imageHeight,
+            }
+          : { status: "error" }
+      );
     }, delay);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-    // `imageWidth`/`imageHeight` arrive from a result, so they add exactly one re-run (the first
-    // one that learns the size) and then settle: the re-run requests the same window and hits the
-    // cache. Without them, a zoom request made before any render would carry no window at all.
-  }, [env, filePath, maxCols, maxRows, color, zoom, panX, panY, width, imageWidth, imageHeight, setImageGeometry]);
+  }, [
+    env,
+    filePath,
+    maxCols,
+    maxRows,
+    color,
+    nativeProtocol,
+    imageSurface,
+    zoom,
+    panX,
+    panY,
+    width,
+    imageWidth,
+    imageHeight,
+    setImageGeometry,
+  ]);
+
+  useEffect(() => {
+    if (!imageSurface) return;
+    if (!nativeProtocol || !nativeResult || state.status !== "ready" || state.path !== filePath) {
+      imageSurface.clear();
+      return;
+    }
+    const bounds = imageRegionRef.current ? getBoundingBox(imageRegionRef.current) : null;
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+    imageSurface.setFrame({
+      version: `${filePath}:${zoom}:${panX}:${panY}:${nativeResult.region.x}:${nativeResult.region.y}`,
+      data: nativeResult.data,
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      aspectRatio: nativeResult.region.width / nativeResult.region.height,
+    });
+    return () => imageSurface.clear();
+  }, [imageSurface, nativeProtocol, nativeResult, state, filePath, zoom, panX, panY, width, height]);
 
   if (state.status === "error") {
     return (
@@ -163,14 +253,21 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
         detail={`image${zoom > 1 ? ` ${formatZoom(zoom)}×` : ""} · +/- zoom · arrows pan · 0 fit`}
       />
 
-      <Box flexDirection="column" flexShrink={0}>
-        {shown.rows.map((line, index) => (
-          // Keyed by position: the rows are a rendered raster, they never reorder. Each row is one
-          // `Text` truncated (not wrapped) — a wrapped row would silently double the block's height.
-          <Text key={index} wrap="truncate-end">
-            {line || " "}
-          </Text>
-        ))}
+      <Box
+        ref={imageRegionRef}
+        flexDirection="column"
+        flexShrink={0}
+        width={maxCols}
+        height={nativeResult ? maxRows : undefined}
+      >
+        {!nativeResult &&
+          shown.rows.map((line, index) => (
+            // Keyed by position: the rows are a rendered raster, they never reorder. Each row is one
+            // `Text` truncated (not wrapped) — a wrapped row would silently double the block's height.
+            <Text key={index} wrap="truncate-end">
+              {line || " "}
+            </Text>
+          ))}
       </Box>
     </Box>
   );

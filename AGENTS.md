@@ -79,10 +79,8 @@ interface CoreEnv {
   // Optional, feature-gated (absent = the feature degrades, never throws):
   //   execFile (argv-shaped, no shell), startCommand, getShellInfo, commandExists,
   //   readFileRange, appendFile / rename / appendFileSync / mkdirSync / existsSync,
-  //   getMimeType, resizeImage, imageToText (image → terminal text rows, optionally a
-  //   source-pixel window for zoom/pan, for the workspace preview pane; absent = the panel keeps
-  //   its "binary file" placeholder),
-  //   locateTreeSitterGrammar,
+  //   getMimeType, resizeImage, imageToText (workspace image → terminal text rows),
+  //   imageToPng (bounded PNG data for native workspace preview), locateTreeSitterGrammar,
   //   createMCPStdioTransport, getMCPTransportProcess, createLspConnection,
   //   createIsolateDriver (code-mode TS sandbox backend),
   //   computer (native screen + input: screenshot/zoom/click/type/scroll; absent ⇒ the

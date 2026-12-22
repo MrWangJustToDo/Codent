@@ -266,6 +266,27 @@ export interface CoreEnvImageTextResult {
   region: CoreEnvImageRegion;
 }
 
+/** Pixel bounds for {@link CoreEnv.imageToPng}. */
+export interface CoreEnvImageToPngOptions {
+  /** Maximum output width in pixels. */
+  maxWidth: number;
+  /** Maximum output height in pixels. */
+  maxHeight: number;
+  /** Source-pixel window after EXIF orientation correction. */
+  region?: CoreEnvImageRegion;
+}
+
+/** A PNG preview and its source-coordinate geometry. */
+export interface CoreEnvImagePngResult {
+  /** PNG bytes for local terminal protocol encoding. */
+  data: Uint8Array;
+  /** Source image size after EXIF orientation. */
+  imageWidth: number;
+  imageHeight: number;
+  /** Source window actually rendered, after clamping. */
+  region: CoreEnvImageRegion;
+}
+
 // ============================================================================
 // Computer control (optional host capability)
 // ============================================================================
@@ -621,6 +642,9 @@ export interface CoreEnv {
    * downsamples, so every host renders the same image the same way.
    */
   imageToText?(buffer: Uint8Array, options: CoreEnvImageToTextOptions): Promise<CoreEnvImageTextResult | null>;
+
+  /** Prepare a bounded PNG image for a native terminal image protocol (optional). */
+  imageToPng?(buffer: Uint8Array, options: CoreEnvImageToPngOptions): Promise<CoreEnvImagePngResult | null>;
 
   /**
    * Extract the child process handle from an MCP stdio transport (optional).

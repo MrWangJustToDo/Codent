@@ -11,6 +11,17 @@ export {
 // Context
 export { AdapterProvider, useAdapter, useOptionalAdapter } from "./context/adapter-context.js";
 export { CoreEnvProvider, useCoreEnv } from "./context/core-env-context.js";
+export {
+  NativeTerminalImageSurfaceProvider,
+  useNativeTerminalImageSnapshot,
+  useNativeTerminalImageSurface,
+} from "./context/native-terminal-image-context.js";
+export { NativeTerminalImageSurface } from "./utils/native-terminal-image-surface.js";
+export type {
+  NativeTerminalImageFrame,
+  NativeTerminalImageProtocol,
+  NativeTerminalImageSnapshot,
+} from "./utils/native-terminal-image-surface.js";
 export { InputScopeProvider, type InputSurface } from "./context/input-scope-context.js";
 
 // App
@@ -80,12 +91,16 @@ export {
   loadImagePreview,
   type ImagePreviewRequest,
 } from "./utils/image-preview-cache.js";
+export { clearNativeImagePreviewCache, loadNativeImagePreview } from "./utils/native-image-preview-cache.js";
 // Zoom/pan geometry: pure functions, so the window a zoom level asks for can be pinned by tests.
 export {
   IMAGE_PAN_VIEWPORT_FRACTION,
+  imagePanForZoom,
   imagePanStep,
   imagePreviewBudget,
   imageViewRegion,
+  NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+  TERMINAL_TEXT_CELL_PIXEL_ASPECT,
 } from "./utils/image-viewport.js";
 export {
   getToolCallColor,

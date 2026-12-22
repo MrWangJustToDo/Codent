@@ -1,0 +1,65 @@
+export type NativeTerminalImageProtocol = "kitty" | "iterm2" | null;
+
+export interface NativeTerminalImageFrame {
+  version: string;
+  data: Uint8Array;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Source/crop aspect ratio (pixel width divided by pixel height). */
+  aspectRatio: number;
+}
+export interface NativeTerminalImageSnapshot {
+  protocol: NativeTerminalImageProtocol;
+  frame: NativeTerminalImageFrame | null;
+  revision: number;
+}
+
+/** Shared app-to-host surface for native image placement after a text frame is committed. */
+export class NativeTerminalImageSurface {
+  private snapshot: NativeTerminalImageSnapshot = { protocol: null, frame: null, revision: 0 };
+  private readonly listeners = new Set<() => void>();
+
+  getSnapshot = (): NativeTerminalImageSnapshot => this.snapshot;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  setProtocol(protocol: NativeTerminalImageProtocol): void {
+    if (this.snapshot.protocol === protocol) return;
+    this.snapshot = { ...this.snapshot, protocol, revision: this.snapshot.revision + 1 };
+    this.notify();
+  }
+
+  setFrame(frame: NativeTerminalImageFrame | null): void {
+    if (sameFrame(this.snapshot.frame, frame)) return;
+    this.snapshot = { ...this.snapshot, frame, revision: this.snapshot.revision + 1 };
+    this.notify();
+  }
+
+  clear(): void {
+    this.setFrame(null);
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) listener();
+  }
+}
+
+function sameFrame(previous: NativeTerminalImageFrame | null, next: NativeTerminalImageFrame | null): boolean {
+  return (
+    previous === next ||
+    (previous !== null &&
+      next !== null &&
+      previous.version === next.version &&
+      previous.data === next.data &&
+      previous.x === next.x &&
+      previous.y === next.y &&
+      previous.width === next.width &&
+      previous.height === next.height &&
+      previous.aspectRatio === next.aspectRatio)
+  );
+}

@@ -33,7 +33,7 @@ import { resolveCommandPath } from "./lsp/resolve-command.js";
 import { createLspConnection as createNodeLspConnection } from "./lsp/transport.js";
 
 import type { LocalEnvironmentConfig } from "./environment/local.js";
-import type { CoreEnv, CoreEnvExecResult, CoreEnvImageRegion } from "@codent/core";
+import type { CoreEnv, CoreEnvExecResult, CoreEnvImagePngResult, CoreEnvImageRegion } from "@codent/core";
 import type { ChildProcess } from "node:child_process";
 
 // Re-export environment implementations
@@ -194,10 +194,10 @@ function clampImageRegion(
   imageHeight: number
 ): CoreEnvImageRegion {
   if (!region) return { x: 0, y: 0, width: imageWidth, height: imageHeight };
-  const width = clampImageDimension(region.width, imageWidth);
-  const height = clampImageDimension(region.height, imageHeight);
-  const x = Math.min(imageWidth - width, Math.max(0, clampImageOrigin(region.x)));
-  const y = Math.min(imageHeight - height, Math.max(0, clampImageOrigin(region.y)));
+  const x = Math.min(imageWidth - 1, Math.max(0, clampImageOrigin(region.x)));
+  const y = Math.min(imageHeight - 1, Math.max(0, clampImageOrigin(region.y)));
+  const width = clampImageDimension(region.width, imageWidth - x);
+  const height = clampImageDimension(region.height, imageHeight - y);
   return { x, y, width, height };
 }
 
@@ -215,6 +215,10 @@ function clampImageOrigin(value: number): number {
 // ============================================================================
 // createNodeEnv
 // ============================================================================
+
+const MAX_NATIVE_IMAGE_DIMENSION = 4096;
+const MAX_NATIVE_IMAGE_BYTES = 16 * 1024 * 1024;
+let warnedImagePngUnavailable = false;
 
 export interface CreateNodeEnvOptions extends LocalEnvironmentConfig {
   /** Workspace root path for agent file operations */
@@ -463,6 +467,36 @@ export function createNodeEnv(options: CreateNodeEnvOptions): CoreEnv {
      * A `region` (zoom/pan) is extracted before the resize, so only that window is decoded into RGBA
      * and the payload stays one screenful however far the user zooms in.
      */
+    imageToPng: async (buffer: Uint8Array, { maxWidth, maxHeight, region }): Promise<CoreEnvImagePngResult | null> => {
+      try {
+        const sharp = (await import("sharp")).default;
+        const meta = await sharp(buffer).metadata();
+        const imageWidth = meta.autoOrient?.width ?? meta.width ?? 0;
+        const imageHeight = meta.autoOrient?.height ?? meta.height ?? 0;
+        if (!imageWidth || !imageHeight) return null;
+
+        const window = clampImageRegion(region, imageWidth, imageHeight);
+        const width = clampImageDimension(maxWidth, MAX_NATIVE_IMAGE_DIMENSION);
+        const height = clampImageDimension(maxHeight, MAX_NATIVE_IMAGE_DIMENSION);
+        const pipeline = sharp(buffer).rotate();
+        if (region !== undefined) {
+          pipeline.extract({ left: window.x, top: window.y, width: window.width, height: window.height });
+        }
+        const data = await pipeline
+          .resize({ width, height, fit: "inside", withoutEnlargement: region === undefined })
+          .png()
+          .toBuffer();
+        if (data.byteLength > MAX_NATIVE_IMAGE_BYTES) return null;
+
+        return { data: new Uint8Array(data), imageWidth, imageHeight, region: window };
+      } catch (err) {
+        if (!warnedImagePngUnavailable) {
+          warnedImagePngUnavailable = true;
+          console.warn(`[node] native image preparation unavailable (degrading): ${describeImageTextFailure(err)}`);
+        }
+        return null;
+      }
+    },
     imageToText: async (buffer, { maxCols, maxRows, color = true, region }) => {
       try {
         const sharp = (await import("sharp")).default;
