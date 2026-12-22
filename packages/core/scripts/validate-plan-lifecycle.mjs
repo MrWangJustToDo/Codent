@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 
 import {
+  extractAssistantText,
   isActivePlanPhase,
   PLAN_COMPLETION_TOOL_NAMES,
   PLAN_TODO_TITLE,
@@ -78,6 +79,33 @@ assert.equal(began.ok, true);
 assert.equal(controller.getPhase(), "executing");
 assert.ok(todoManager.getTitle() === PLAN_TODO_TITLE);
 assert.equal(todoManager.getItems().length, 3);
+
+// The root plan controller consumes the ordinary step text, not the summary-only phase filter.
+const commentary = "Verified the first step. [DONE:1]\n";
+const answer = "Moving on to the next step.";
+controller.onAssistantText(
+  extractAssistantText([
+    {
+      id: "plan-progress",
+      role: "assistant",
+      metadata: {
+        tanstack: {
+          responseItems: [
+            { phase: "commentary", textLength: commentary.length },
+            { phase: "final_answer", textLength: answer.length },
+          ],
+        },
+      },
+      parts: [{ type: "text", content: commentary + answer }],
+    },
+  ])
+);
+assert.equal(
+  todoManager.getItems()[0].status,
+  "completed",
+  "Responses commentary still carries plan completion markers"
+);
+assert.equal(controller.getPhase(), "executing");
 
 todoManager.update(
   todoManager.getItems().map((item) => ({

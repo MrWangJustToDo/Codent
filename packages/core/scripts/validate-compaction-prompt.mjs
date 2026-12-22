@@ -4,7 +4,9 @@
  * Guards the compaction prompt upgrade: every summarizer-facing prompt must
  * instruct the model to respond in the same language as the conversation, and
  * the core template structure (<previous-summary>, ## Goal, segment rules)
- * must survive future edits.
+ * must survive future edits. Also guards `stripCompactionSummaryPreamble`: a
+ * summarizer answer that narrates before the template (the Responses
+ * `commentary` item, or plain prose) must open the checkpoint at the template.
  *
  * Run: pnpm --filter @codent/core run validate:compaction-prompt
  */
@@ -15,6 +17,7 @@ import {
   buildCompactionPrompt,
   COMPACTION_PROMPT,
   COMPACTION_SYSTEM_PROMPT,
+  stripCompactionSummaryPreamble,
   TURN_PREFIX_INSTRUCTION,
   UPDATE_COMPACTION_PROMPT,
 } from "../dist/dev.mjs";
@@ -57,6 +60,49 @@ import {
   const stillInContext = buildCompactionPrompt({ hasStillInContext: true });
   assert.match(stillInContext, /<still_in_context>/);
   assert.match(stillInContext, /Do NOT restate/);
+}
+
+// A summarizer answer that narrates before the template (a Responses `commentary` item, or plain
+// prose) must open the checkpoint at the template instead of at the narration.
+{
+  const template = "---\n## Goal\n\n- 完成修复\n\n## Instructions\n\n- 使用中文\n";
+  assert.equal(stripCompactionSummaryPreamble(template), template);
+
+  const narrated = `我继续按审查结果处理，先确认刚才的改动已落盘。\nto=read_file  code:\n{"path":"a.ts"}\n${template}`;
+  const stripped = stripCompactionSummaryPreamble(narrated);
+  assert.equal(stripped, template);
+  assert.ok(!stripped.includes("to=read_file"));
+
+  // The template may open at `## Goal` without the `---` rule, or at `## Original Request`.
+  const headingOnly = "## Goal\n\n- 完成修复\n\n## Instructions\n\n- 使用中文\n";
+  assert.equal(stripCompactionSummaryPreamble(`preamble line\n${headingOnly}`), headingOnly);
+  const turnPrefix = "---\n## Original Request\n\n- 原请求\n\n## Early Progress\n\n- 已复现\n";
+  assert.equal(stripCompactionSummaryPreamble(`narration\n\n${turnPrefix}`), turnPrefix);
+
+  // Both fence types protect literal headings. A short fence or the other marker cannot close it.
+  for (const [open, inner, close] of [
+    ["```md", "", "```"],
+    ["~~~md", "```\n", "~~~"],
+    ["````md", "```\n", "````"],
+    ["~~~~md", "~~~\n", "~~~~"],
+    ["```md", "", "```  "],
+    ["~~~md", "", "~~~\t"],
+  ]) {
+    const quoted = `关键约束：保留旧接口。\n${open}\n${inner}${headingOnly}${close}\n`;
+    assert.equal(stripCompactionSummaryPreamble(quoted), quoted);
+    assert.equal(stripCompactionSummaryPreamble(`${quoted}\n${template}`), template);
+  }
+
+  // A lone heading or unrelated preceding section may be real summary content, not narration.
+  for (const ambiguous of [
+    "关键约束：保留旧接口。\n## Goal\n\n- 完成修复\n",
+    `## Constraints\n\n- 保留旧接口。\n\n${template}`,
+    "关键约束：保留旧接口。\n## Goal\n\n- 完成修复\n\n## Other\n\n## Instructions\n",
+    "关键约束：保留旧接口。\n    ## Goal\n    ## Instructions\n",
+    "plain summary without a heading",
+  ]) {
+    assert.equal(stripCompactionSummaryPreamble(ambiguous), ambiguous);
+  }
 }
 
 console.log("compaction-prompt validation passed");

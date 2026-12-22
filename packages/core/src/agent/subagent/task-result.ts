@@ -308,5 +308,5 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
 
 /** Extract the assistant summary from a child channel. */
 export function subagentPreviewOutput(messages: UIMessage[]): string {
-  return extractAssistantText(messages)?.trim() || EMPTY_SUMMARY;
+  return extractAssistantText(messages, { omitCommentary: true }) || EMPTY_SUMMARY;
 }

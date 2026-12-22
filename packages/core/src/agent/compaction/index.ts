@@ -87,6 +87,7 @@ export {
   assertNotCompactionSummaryInput,
   extractCompactionSummaryBody,
   hasOuterEndMarker,
+  stripCompactionSummaryPreamble,
 } from "./compaction-summary.js";
 
 // Wire projection cache (onConfig reuse)

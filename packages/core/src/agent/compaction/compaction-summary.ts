@@ -180,3 +180,49 @@ ${CONVERSATION_SUMMARY_END}
 
 Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.`;
 }
+
+// The first two headings of COMPACTION_PROMPT / TURN_PREFIX_INSTRUCTION. A lone heading is
+// not enough to distinguish an actual template from an example or a section of a free-form summary.
+const SUMMARY_TEMPLATE_HEADINGS = new Map([
+  ["## Goal", "## Instructions"],
+  ["## Original Request", "## Early Progress"],
+]);
+const MARKDOWN_HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const FENCE_MARKER = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+/** Drop narration before a recognizable summary template; preserve ambiguous output verbatim. */
+export function stripCompactionSummaryPreamble(text: string): string {
+  const lines = text.split("\n");
+  let fence: string | undefined;
+  let nextHeading: string | undefined;
+  let start = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trimEnd();
+    const marker = FENCE_MARKER.exec(line);
+    if (fence) {
+      if (marker && marker[1]![0] === fence[0] && marker[1]!.length >= fence.length && !marker[2]) fence = undefined;
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    if (!MARKDOWN_HEADING.test(line)) continue;
+    if (nextHeading) {
+      return line === nextHeading ? lines.slice(start).join("\n") : text;
+    }
+    nextHeading = SUMMARY_TEMPLATE_HEADINGS.get(line);
+    // A preceding Markdown section may itself be summary content. Never discard it to reach a
+    // later template-looking heading, or infer a template from an indented heading.
+    if (!nextHeading) return text;
+    start = i;
+    for (let j = i - 1; j >= 0; j--) {
+      const previous = lines[j]!.trimEnd();
+      if (!previous) continue;
+      if (previous === "---") start = j;
+      break;
+    }
+    if (lines.slice(0, start).every((prefix) => !prefix.trim())) return text;
+  }
+  return text;
+}

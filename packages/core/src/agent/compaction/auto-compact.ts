@@ -25,7 +25,11 @@ import { isContextModelMessage } from "../turn-context/turn-context-message.js";
 
 import { compactionAbortError, isCompactionCancel } from "./abort-classification.js";
 import { buildCompactionPrompt, COMPACTION_SYSTEM_PROMPT, TURN_PREFIX_INSTRUCTION } from "./compaction-prompt.js";
-import { formatCompactionSummaryContent, isCompactionSummaryModelMessage } from "./compaction-summary.js";
+import {
+  formatCompactionSummaryContent,
+  isCompactionSummaryModelMessage,
+  stripCompactionSummaryPreamble,
+} from "./compaction-summary.js";
 import { extractExistingSummary, findCutPointByBudget } from "./cut-point.js";
 import { extractFileOpsFromMessages, formatFileOperations } from "./file-ops-tracker.js";
 import { resolveAutoCompactTrigger, resolveKeepPolicy } from "./keep-policy.js";
@@ -363,7 +367,7 @@ async function summarizeConversationBatch(
   const unfit = unusableSummaryReason(result);
   if (unfit) throw new Error(`Compaction subagent returned an unfit summary (${unfit})`);
 
-  const output = result.output?.trim() ?? "";
+  const output = stripCompactionSummaryPreamble(result.output?.trim() ?? "");
   if (!output || output === EMPTY_SUMMARY) {
     throw new Error(
       `Compaction subagent returned no summary (tokens=${result.usage.totalTokens}, ` +

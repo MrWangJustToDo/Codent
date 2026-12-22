@@ -172,6 +172,7 @@ export {
   serializeConversation,
   TEXT_BLOCK_MAX_CHARS,
   STILL_IN_CONTEXT_RULES,
+  stripCompactionSummaryPreamble,
   TURN_PREFIX_INSTRUCTION,
   UPDATE_COMPACTION_PROMPT,
   WireProjectionCache,
