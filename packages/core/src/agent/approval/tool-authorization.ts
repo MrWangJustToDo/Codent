@@ -26,6 +26,7 @@ import {
 import type { ApprovalRequirement } from "./approval-requirement.js";
 import type { ResolvedCoreEnv } from "../../env";
 import type { ToolApprovalSource } from "../../runtime-types/agent-event-payloads.js";
+import type { Epoch } from "../../runtime-types/epoch.js";
 import type { AgentPolicyFacts } from "../mode/policy-facts.js";
 import type { ToolCallPart, UIMessage } from "@tanstack/ai";
 
@@ -58,6 +59,15 @@ export interface ToolAuthorizationDeps {
   /** Whether the live tool under this name is still the seeded built-in. */
   isIncumbentTool?: (name: string) => boolean;
   isSessionSwitching: () => boolean;
+  /**
+   * Capture the session/lifecycle/run identity before an await.
+   *
+   * A switch can start AND complete while an analyzer or extension hook is awaited, so the
+   * instantaneous `isSessionSwitching()` check after the await is not enough: the stale decision
+   * would land on the target session's transcript. When supplied, the captured epoch guards every
+   * resume/deny write.
+   */
+  captureEpoch?: () => Epoch;
   getCoreEnv: () => ResolvedCoreEnv;
   /** Test/alternate-host seam; defaults to the tree-sitter command policy. */
   evaluateCommandSafety?: (input: RunCommandApprovalInput) => Promise<CommandApprovalDecision | undefined>;
@@ -85,184 +95,181 @@ export class ToolAuthorizationService {
   async authorizePendingApprovals(): Promise<boolean> {
     // Nothing read before the switch is safe to write after it.
     if (this.deps.isSessionSwitching()) return false;
+    // Capture once for the whole pass: a switch that STARTS and COMPLETES during an awaited
+    // analyzer/hook leaves `isSessionSwitching()` false again, while the epoch stays stale through
+    // the session generation (and the lifecycle/run generation for a superseded turn).
+    const epoch = this.deps.captureEpoch?.();
+    // Approval answering is session-scoped, not run-scoped: a parked turn's pump exits and
+    // invalidates its token when it waits, yet auto-mode toggled in that window must still answer
+    // the pending call and schedule the resume. The lifecycle/session generation still fences a
+    // switch/clear/destroy; the run token would reject the valid parked case.
+    const isStale = (): boolean => (epoch ? !epoch.isScopeCurrent() : this.deps.isSessionSwitching());
 
     const facts = this.deps.getPolicyFacts?.();
     if (!facts) return false;
     let handled = false;
-    for (const part of this.deps.getMessages().flatMap((message) => message.parts)) {
-      if (part.type !== "tool-call") continue;
-      const toolCall = part as ToolCallPart;
-      const approval = toolCall.approval;
-      // Only a gated, unresolved call has a decision to make. A denied call is terminal; an
-      // executed one can no longer be protected.
-      if (!approval?.id || approval.needsApproval !== true) continue;
-      if (approval.approved === false) continue;
-      if (toolCall.state === "complete" || toolCall.output !== undefined) continue;
+    const messages = this.deps.getMessages();
+    for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
+      const message = messages[messageIndex]!;
+      const parts = message.parts ?? [];
+      for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+        const part = parts[partIndex]!;
+        if (part.type !== "tool-call") continue;
+        const toolCall = part as ToolCallPart;
+        const approval = toolCall.approval;
+        // Only a gated, unresolved call has a decision to make. A denied call is terminal; an
+        // executed one can no longer be protected.
+        if (!approval?.id || approval.needsApproval !== true) continue;
+        if (approval.approved === false) continue;
+        if (toolCall.state === "complete" || toolCall.output !== undefined) continue;
+        // Only the LAST live occurrence is the call a decision is about. Processing an earlier
+        // part that reuses the same message/toolCall/approval id would re-read the later occurrence
+        // and write its verdict there from different arguments.
+        const initialLive = findLiveApprovalPart(messages, approval.id);
+        if (!initialLive || initialLive.messageIndex !== messageIndex || initialLive.partIndex !== partIndex) {
+          continue;
+        }
+        // Identity of the call this pass started from; the live re-read below must be the same
+        // message AND the same exact part occurrence, not merely the same reused id pair.
+        const originalMessageId = message.id;
+        const originalToolCallId = toolCall.id;
+        const originalPartIndex = partIndex;
 
-      const input = parseRunCommandApprovalInput(toolCall);
-      // The hook sees the WHOLE call. `input` above is the command-analysis projection
-      // (`{command,cwd,env}`), and handing that to `tool:before:*` gave every non-command gated
-      // tool (`write_file`, `edit_file`, MCP tools, …) an empty object — and because the ledger
-      // caches this outcome for the execution seam, the extension never got a second chance with
-      // the real arguments.
-      const hookArgs = parseToolInput(toolCall);
-      // The name check is already the left conjunct; without a registry the honest default is
-      // "this is the built-in command" (the documented fallback), not "skip command safety".
-      const isCommand =
-        toolCall.name === BUILTIN_TOOL_NAMES.runCommand && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
-      // Workspace-mutation policy is keyed on the seeded built-ins too: a shadowing extension tool
-      // with the same name must keep its own declarative gate. It resolves symlinks through
-      // CoreEnv (the real target decides sensitivity), so it is awaited below with the rest of the
-      // authorization pipeline.
-      const isMutation =
-        isWorkspaceMutationToolName(toolCall.name) && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
-      const mutationInput = isMutation ? parseMutationApprovalInput(toolCall.name, hookArgs) : undefined;
-      // An answered call is not re-decided, but a DENY may still replace it: the analyzer can
-      // resolve after the user answered (it awaits CoreEnv while the request is on screen), and
-      // execution cannot happen in that window.
-      const persisted = approval.approved === true ? "approved" : "pending";
-      // Fail closed: the call was gated when it was requested (`approval.needsApproval`), so a
-      // missing requirement now (extension disabled, tool swapped) must still ask, not become
-      // free. Name alone is not an identity — the approval was granted for the old tool.
-      const requirement = this.deps.getApprovalRequirement?.(toolCall.name);
-      // Auto and plan mode bypass approval prompts, so skip prompt-only command/mutation analysis here.
-      // Besides matching the mode contract, this keeps an analyzer or realpath failure from leaving
-      // an auto-approved call parked before its approval decision can be persisted.
-      const autoApprove = facts.auto || facts.planAutoApprove;
-      const analyzed =
-        !autoApprove && isCommand && input?.command
-          ? await this.evaluateCommand({ ...input, command: input.command }, facts)
-          : undefined;
-      if (this.deps.isSessionSwitching()) return false;
-      const mutationDecision =
-        !autoApprove && mutationInput
-          ? await evaluateMutationApproval({ ...mutationInput, coreEnv: this.deps.getCoreEnv() })
-          : undefined;
-      if (this.deps.isSessionSwitching()) return false;
-      const hardPolicy =
-        analyzed?.action === "deny"
-          ? {
-              action: "deny" as const,
-              source: "policy" as const,
-              ...(analyzed.reason ? { reason: analyzed.reason } : {}),
-            }
-          : analyzed?.action === "ask" && analyzed.hard
+        const input = parseRunCommandApprovalInput(toolCall);
+        // The hook sees the WHOLE call. `input` above is the command-analysis projection
+        // (`{command,cwd,env}`), and handing that to `tool:before:*` gave every non-command gated
+        // tool (`write_file`, `edit_file`, MCP tools, …) an empty object — and because the ledger
+        // caches this outcome for the execution seam, the extension never got a second chance with
+        // the real arguments.
+        const hookArgs = parseToolInput(toolCall);
+        // The name check is already the left conjunct; without a registry the honest default is
+        // "this is the built-in command" (the documented fallback), not "skip command safety".
+        const isCommand =
+          toolCall.name === BUILTIN_TOOL_NAMES.runCommand && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
+        // Workspace-mutation policy is keyed on the seeded built-ins too: a shadowing extension tool
+        // with the same name must keep its own declarative gate. It resolves symlinks through
+        // CoreEnv (the real target decides sensitivity), so it is awaited below with the rest of the
+        // authorization pipeline.
+        const isMutation =
+          isWorkspaceMutationToolName(toolCall.name) && (this.deps.isIncumbentTool?.(toolCall.name) ?? true);
+        const mutationInput = isMutation ? parseMutationApprovalInput(toolCall.name, hookArgs) : undefined;
+        // An answered call is not re-decided, but a DENY may still replace it: the analyzer can
+        // resolve after the user answered (it awaits CoreEnv while the request is on screen), and
+        // execution cannot happen in that window.
+        const persisted = approval.approved === true ? "approved" : "pending";
+        // Fail closed: the call was gated when it was requested (`approval.needsApproval`), so a
+        // missing requirement now (extension disabled, tool swapped) must still ask, not become
+        // free. Name alone is not an identity — the approval was granted for the old tool.
+        const requirement = this.deps.getApprovalRequirement?.(toolCall.name);
+        // Auto and plan mode bypass approval prompts, so skip prompt-only command/mutation analysis here.
+        // Besides matching the mode contract, this keeps an analyzer or realpath failure from leaving
+        // an auto-approved call parked before its approval decision can be persisted.
+        const autoApprove = facts.auto || facts.planAutoApprove;
+        const analyzed =
+          !autoApprove && isCommand && input?.command
+            ? await this.evaluateCommand({ ...input, command: input.command }, facts)
+            : undefined;
+        if (isStale()) return false;
+        const mutationDecision =
+          !autoApprove && mutationInput
+            ? await evaluateMutationApproval({ ...mutationInput, coreEnv: this.deps.getCoreEnv() })
+            : undefined;
+        if (isStale()) return false;
+        const hardPolicy =
+          analyzed?.action === "deny"
             ? {
-                action: "ask" as const,
+                action: "deny" as const,
                 source: "policy" as const,
                 ...(analyzed.reason ? { reason: analyzed.reason } : {}),
               }
-            : // In normal mode, an env override without an analyzable command must be inspected by the
-              // user rather than treated as safe.
-              !analyzed && isCommand && input?.env && Object.keys(input.env).length > 0
+            : analyzed?.action === "ask" && analyzed.hard
               ? {
                   action: "ask" as const,
                   source: "policy" as const,
-                  reason: envOverrideApprovalReason(Object.keys(input.env)),
+                  ...(analyzed.reason ? { reason: analyzed.reason } : {}),
                 }
-              : undefined;
-      const decision = await authorizeToolCall({
-        toolName: toolCall.name,
-        facts,
-        approval: requirement ?? {
-          requiresApproval: true,
-          source: "declared",
-          reason: "approval was requested and the tool's requirement is no longer resolvable",
-        },
-        ...(hardPolicy ? { hardPolicy } : {}),
-        persisted,
-        ...(this.deps.runToolBeforeHook
-          ? {
-              extensionHooks: async () => {
-                const hooked = await this.deps.runToolBeforeHook!(toolCall.id, toolCall.name, hookArgs ?? {});
-                return hooked.skip
-                  ? {
-                      action: "deny" as const,
-                      source: "extension" as const,
-                      reason: hooked.reason ?? "Tool denied by extension",
-                    }
-                  : undefined;
-              },
-            }
-          : {}),
-        ...(analyzed
-          ? {
-              analyzeCommand: async () => ({
-                action: analyzed.action,
-                source: "command-analysis" as const,
-                ...(analyzed.reason ? { reason: analyzed.reason } : {}),
-              }),
-            }
-          : {}),
-        ...(mutationDecision ? { analyzeMutation: async () => mutationDecision } : {}),
-      });
-      if (this.deps.isSessionSwitching()) return false;
-
-      // Re-read after the await: the user may have answered while the analyzer was running.
-      const live = findApprovalPart(this.deps.getMessages(), approval.id);
-      if (!live) continue;
-
-      if (persisted === "approved") {
-        if (decision.action !== "deny") continue;
-        if (live.approval?.approved === false) continue;
-        const recorded = this.deps.recordDecision({
-          approvalId: approval.id,
-          toolCallId: live.id,
-          toolName: live.name,
-          approved: false,
-          reason: decision.reason,
-          source: decision.source === "extension" ? "extension" : "policy",
-          overwrite: "deny",
+              : // In normal mode, an env override without an analyzable command must be inspected by the
+                // user rather than treated as safe.
+                !analyzed && isCommand && input?.env && Object.keys(input.env).length > 0
+                ? {
+                    action: "ask" as const,
+                    source: "policy" as const,
+                    reason: envOverrideApprovalReason(Object.keys(input.env)),
+                  }
+                : undefined;
+        const decision = await authorizeToolCall({
+          toolName: toolCall.name,
+          facts,
+          approval: requirement ?? {
+            requiresApproval: true,
+            source: "declared",
+            reason: "approval was requested and the tool's requirement is no longer resolvable",
+          },
+          ...(hardPolicy ? { hardPolicy } : {}),
+          persisted,
+          ...(this.deps.runToolBeforeHook
+            ? {
+                extensionHooks: async () => {
+                  const hooked = await this.deps.runToolBeforeHook!(toolCall.id, toolCall.name, hookArgs ?? {});
+                  return hooked.skip
+                    ? {
+                        action: "deny" as const,
+                        source: "extension" as const,
+                        reason: hooked.reason ?? "Tool denied by extension",
+                      }
+                    : undefined;
+                },
+              }
+            : {}),
+          ...(analyzed
+            ? {
+                analyzeCommand: async () => ({
+                  action: analyzed.action,
+                  source: "command-analysis" as const,
+                  ...(analyzed.reason ? { reason: analyzed.reason } : {}),
+                }),
+              }
+            : {}),
+          ...(mutationDecision ? { analyzeMutation: async () => mutationDecision } : {}),
         });
-        // Only report a replacement that actually happened: a refused write leaves the approval in
-        // place, and a diagnostic claiming otherwise sends the reader after a gate that never ran.
-        if (recorded) {
-          this.deps.reportDiagnostic?.(
-            `${decision.source === "extension" ? "An extension hook" : "The command safety policy"} denied ` +
-              `"${live.name}" after it was approved; the approval was overridden.`,
-            {
-              approvalId: approval.id,
-              toolCallId: live.id,
-              ...(decision.reason ? { reason: decision.reason } : {}),
-            }
-          );
-          handled = true;
-        }
-        continue;
-      }
+        if (isStale()) return false;
 
-      if (decision.action === "allow") {
-        // Never turn an answered call into an approval: that verdict belongs to the user.
-        if (live.approval?.approved !== undefined) continue;
+        // Re-read after the await: the user may have answered while the analyzer was running, and a
+        // reuse of the provider-scoped approval id belongs to a DIFFERENT turn/message. Keep only the
+        // live part that is still the exact call this pass started from.
+        const liveMessages = this.deps.getMessages();
+        const at = findLiveApprovalPart(liveMessages, approval.id);
+        const liveMessage = at ? liveMessages[at.messageIndex] : undefined;
+        const livePart = at ? liveMessage?.parts?.[at.partIndex] : undefined;
         if (
-          this.deps.recordDecision({
+          !at ||
+          !liveMessage ||
+          originalMessageId === undefined ||
+          liveMessage.id !== originalMessageId ||
+          at.partIndex !== originalPartIndex ||
+          !livePart ||
+          !isToolCallPart(livePart) ||
+          livePart.id !== originalToolCallId
+        ) {
+          continue;
+        }
+        const live = livePart;
+
+        if (persisted === "approved") {
+          if (decision.action !== "deny") continue;
+          if (live.approval?.approved === false) continue;
+          const recorded = this.deps.recordDecision({
             approvalId: approval.id,
             toolCallId: live.id,
             toolName: live.name,
-            approved: true,
-            source: decision.source === "auto" ? "auto" : "policy",
-          })
-        ) {
-          handled = true;
-        }
-      } else if (decision.action === "deny") {
-        // The user may have approved WHILE the analyzer/extension hook was awaiting: `persisted`
-        // was snapshotted before it, so this branch is reached with a `pending` snapshot and an
-        // already-approved transcript. A plain deny is then discarded by first-decision-wins and
-        // the destructive command runs unchecked. The denial is strictly stricter than the approval
-        // it replaces, so it takes the same narrow overwrite the approved-snapshot branch uses.
-        const approvedSinceSnapshot = live.approval?.approved === true;
-        const recorded = this.deps.recordDecision({
-          approvalId: approval.id,
-          toolCallId: live.id,
-          toolName: live.name,
-          approved: false,
-          reason: decision.reason ?? `Denied by ${decision.source}`,
-          source: decision.source === "extension" ? "extension" : "policy",
-          ...(approvedSinceSnapshot ? { overwrite: "deny" as const } : {}),
-        });
-        if (recorded) {
-          if (approvedSinceSnapshot) {
+            approved: false,
+            reason: decision.reason,
+            source: decision.source === "extension" ? "extension" : "policy",
+            overwrite: "deny",
+          });
+          // Only report a replacement that actually happened: a refused write leaves the approval in
+          // place, and a diagnostic claiming otherwise sends the reader after a gate that never ran.
+          if (recorded) {
             this.deps.reportDiagnostic?.(
               `${decision.source === "extension" ? "An extension hook" : "The command safety policy"} denied ` +
                 `"${live.name}" after it was approved; the approval was overridden.`,
@@ -272,11 +279,58 @@ export class ToolAuthorizationService {
                 ...(decision.reason ? { reason: decision.reason } : {}),
               }
             );
+            handled = true;
           }
-          handled = true;
+          continue;
         }
+
+        if (decision.action === "allow") {
+          // Never turn an answered call into an approval: that verdict belongs to the user.
+          if (live.approval?.approved !== undefined) continue;
+          if (
+            this.deps.recordDecision({
+              approvalId: approval.id,
+              toolCallId: live.id,
+              toolName: live.name,
+              approved: true,
+              source: decision.source === "auto" ? "auto" : "policy",
+            })
+          ) {
+            handled = true;
+          }
+        } else if (decision.action === "deny") {
+          // The user may have approved WHILE the analyzer/extension hook was awaiting: `persisted`
+          // was snapshotted before it, so this branch is reached with a `pending` snapshot and an
+          // already-approved transcript. A plain deny is then discarded by first-decision-wins and
+          // the destructive command runs unchecked. The denial is strictly stricter than the approval
+          // it replaces, so it takes the same narrow overwrite the approved-snapshot branch uses.
+          const approvedSinceSnapshot = live.approval?.approved === true;
+          const recorded = this.deps.recordDecision({
+            approvalId: approval.id,
+            toolCallId: live.id,
+            toolName: live.name,
+            approved: false,
+            reason: decision.reason ?? `Denied by ${decision.source}`,
+            source: decision.source === "extension" ? "extension" : "policy",
+            ...(approvedSinceSnapshot ? { overwrite: "deny" as const } : {}),
+          });
+          if (recorded) {
+            if (approvedSinceSnapshot) {
+              this.deps.reportDiagnostic?.(
+                `${decision.source === "extension" ? "An extension hook" : "The command safety policy"} denied ` +
+                  `"${live.name}" after it was approved; the approval was overridden.`,
+                {
+                  approvalId: approval.id,
+                  toolCallId: live.id,
+                  ...(decision.reason ? { reason: decision.reason } : {}),
+                }
+              );
+            }
+            handled = true;
+          }
+        }
+        // ask → keep pending so the user can approve/deny (y/n).
       }
-      // ask → keep pending so the user can approve/deny (y/n).
     }
 
     if (handled) this.deps.settle();
@@ -306,20 +360,6 @@ export class ToolAuthorizationService {
       envOverrides: input.env,
     });
   }
-}
-
-/**
- * The live tool-call part carrying `approvalId`, re-read after an awaited analysis.
- *
- * The part object captured before the await can be stale (the user's answer rewrites it), so the
- * policy re-reads the current decision instead of acting on the snapshot it started from. "Live" is
- * positional — see {@link findLiveApprovalPart}: a reused provider id makes the approval id
- * non-unique, and the first match is a previous turn's already-answered call.
- */
-export function findApprovalPart(messages: UIMessage[], approvalId: string): ToolCallPart | undefined {
-  const at = findLiveApprovalPart(messages, approvalId);
-  const part = at ? messages[at.messageIndex]?.parts[at.partIndex] : undefined;
-  return part && isToolCallPart(part) ? part : undefined;
 }
 
 /**

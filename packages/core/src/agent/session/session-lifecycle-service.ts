@@ -50,6 +50,9 @@ export const SESSION_SWITCH_TIMEOUT_MS = 60_000;
  */
 const SWITCH_BACKSTOP_MULTIPLIER = 10;
 
+/** Outer backstop for a whole switch transaction; teardown must wait at least this long. */
+export const SESSION_SWITCH_BACKSTOP_TIMEOUT_MS = SESSION_SWITCH_TIMEOUT_MS * SWITCH_BACKSTOP_MULTIPLIER;
+
 export interface SessionLifecycleOptions {
   /** Override the per-IO budget (validators use a small value to prove the bound). */
   switchTimeoutMs?: number;
@@ -147,6 +150,11 @@ export class SessionLifecycleService {
       }
     );
     return run;
+  }
+
+  /** Actual outer backstop for one switch (honours a configured per-IO timeout). */
+  getSwitchBackstopTimeoutMs(): number {
+    return this.switchTimeoutMs * SWITCH_BACKSTOP_MULTIPLIER;
   }
 
   /**
@@ -275,6 +283,10 @@ export class SessionLifecycleService {
       this.rt.run.run.resetRunState();
       this.rt.run.run.resetTurnLifecycle();
       this.rt.sidecars.getCompaction().resetReactiveCompactRetries();
+      // A committed switch to a DIFFERENT conversation (or `/new`) starts with a clean compaction
+      // retry floor. A same-session reload keeps the conversation, so its floor survives — and a
+      // FAILED `/resume` never reaches this reset at all, so the departure's floor is preserved.
+      if (!options.sameSession) this.rt.sidecars.clearCompactionRetryFloor?.();
       this.rt.run.clearErrorAndRetry();
       // Derived from the transcript; reset for both scopes so a failed reconcile can never carry
       // the departure's badge count into the target session. Resume recomputes it from messages.
@@ -537,6 +549,10 @@ export class SessionLifecycleService {
     try {
       return await this.serializeSwitch(() => this.runTransition(() => this.newSessionInner(reason)));
     } finally {
+      // Same post-transaction lifecycle as `resume`: the reset drops the background-work facade,
+      // and `wakeForBackgroundCompletion` refuses while `isSessionSwitching()` is true. Rebuild it
+      // on success AND failure, or a completion during the `/new` window is never woken.
+      this.rt.sidecars.resumeBackgroundWork?.();
       this.releaseRestoredQueueIfNeeded();
     }
   }
@@ -951,6 +967,7 @@ export class SessionLifecycleService {
       } else {
         session = await restoreTargetSession(this.rt.transcript, sessionId, this.rt.lease, {
           timeoutMs: this.switchTimeoutMs,
+          preserveLiveBackground: leavingId === sessionId,
           onAdopted: () => {
             targetAdopted = true;
           },

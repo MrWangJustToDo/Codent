@@ -46,7 +46,7 @@ export interface RunLifecycleHost {
   beginTurnFinalize: () => boolean;
   getStreamStartedAt: () => number;
   setStreamStartedAt: (value: number) => void;
-  persistSession: () => void;
+  persistSession: (options?: { runId?: string | null }) => void;
   getSessionData: () => { id?: string } | null;
   clearTurnContext: () => void;
   getMessagesForLLM: (canon?: ModelMessage[]) => ModelMessage[];

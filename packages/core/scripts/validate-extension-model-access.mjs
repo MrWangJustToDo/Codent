@@ -110,6 +110,7 @@ function makeHost(overrides = {}) {
     getExtensionSignal: () => undefined,
     getExtensionModel: () => "session-model",
     getExtensionMaxOutputTokens: () => undefined,
+    getCurrentRunId: () => null,
     consumeExtensionBudget() {
       state.budgetUsed += 1;
       if (state.budgetUsed > state.budgetLimit) {
@@ -348,6 +349,86 @@ function makeHost(overrides = {}) {
     typeof seenMaxTokens === "number" && seenMaxTokens < 5000,
     `a request larger than the host cap is clamped (saw ${String(seenMaxTokens)})`
   );
+}
+
+// ── 11b. async completion diagnostics/side-query rows pin the starting run ──
+{
+  let liveRunId = null;
+  const diagnostics = [];
+  const sideEvents = [];
+  const budgetRuns = [];
+  const { host } = makeHost({
+    getCurrentRunId: () => liveRunId,
+    emitDiagnostic: (_area, _message, options) => diagnostics.push(options),
+    emitSideQuery: (type, _payload, options) => sideEvents.push({ type, options }),
+    consumeExtensionBudget: (_extensionId, runId) => {
+      budgetRuns.push(runId);
+      return runId ?? null;
+    },
+    resolveTextAdapter: async () => {
+      liveRunId = "run-started-later";
+      return adapter(textStream);
+    },
+  });
+  await completeExtensionQuery(host, "ext-a", { prompt: "idle completion" });
+  assert.equal(budgetRuns.at(-1), null, "an idle completion does not charge the later run's budget");
+  assert.equal(
+    diagnostics.at(-1)?.runId,
+    null,
+    "a completion started while idle pins runId null instead of inheriting a later run"
+  );
+
+  const failingAdapter = {
+    ...adapter(textStream),
+    adapter: {
+      ...adapter(textStream).adapter,
+      chatStream: () =>
+        (async function* () {
+          yield { type: "RUN_ERROR", message: "provider failure" };
+        })(),
+    },
+  };
+  const failureEvents = [];
+  const failureSide = [];
+  const { host: failureHost } = makeHost({
+    getCurrentRunId: () => liveRunId,
+    emitDiagnostic: (_area, _message, options) => failureEvents.push(options),
+    emitSideQuery: (type, _payload, options) => failureSide.push({ type, options }),
+    resolveTextAdapter: async () => {
+      liveRunId = "run-even-later";
+      return failingAdapter;
+    },
+  });
+  liveRunId = "run-before-failure";
+  await assert.rejects(() => completeExtensionQuery(failureHost, "ext-a", { prompt: "fail" }));
+  for (const entry of failureSide) {
+    assert.equal(entry.options?.runId, "run-before-failure", "side-query error stays on the starting run");
+  }
+  assert.ok(failureSide.length > 0, "the failing side query emitted its side-query event");
+
+  // A run's signal captured at start aborts the completion even when the run changes during resolve.
+  const startedController = new AbortController();
+  let activeSignal = startedController.signal;
+  let budgetAfterAbort = 0;
+  const { host: abortHost } = makeHost({
+    getCurrentRunId: () => "run-a",
+    getExtensionSignal: () => activeSignal,
+    consumeExtensionBudget: () => {
+      budgetAfterAbort += 1;
+      return "run-a";
+    },
+    resolveTextAdapter: async () => {
+      activeSignal = new AbortController().signal; // a new run replaced the old signal
+      startedController.abort(new Error("run-a cancelled"));
+      return adapter(textStream);
+    },
+  });
+  await assert.rejects(
+    () => completeExtensionQuery(abortHost, "ext-a", { prompt: "cancelled during resolve" }),
+    /cancel/i,
+    "the starting run's signal still aborts after the live run changed"
+  );
+  assert.equal(budgetAfterAbort, 0, "an aborted completion does not consume budget");
 }
 
 // ── 12. repeated completions do not leak abort listeners ──────────────────

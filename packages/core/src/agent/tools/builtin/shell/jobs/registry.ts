@@ -153,7 +153,7 @@ const MAX_FINISHED_JOBS = 50;
  * its own 60s budget, and this must leave room for the bookkeeping that follows, so the bound is
  * per job rather than for the batch.
  */
-const KILL_TIMEOUT_MS = 10_000;
+export const KILL_TIMEOUT_MS = 10_000;
 
 export interface CompletedCommandJob {
   id: string;
@@ -531,6 +531,41 @@ export class CommandJobRegistry {
     return out;
   }
 
+  /**
+   * Terminal job snapshots for the current owning session, keyed for same-session restore replay.
+   * Non-creating and session-filtered, like `list()`; running jobs are excluded (they are not
+   * settled yet and stay protected through the live set).
+   */
+  settledSnapshot(): Array<{
+    jobId: string;
+    status: "exited" | "failed" | "killed";
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    logPath: string | null;
+  }> {
+    const out: Array<{
+      jobId: string;
+      status: "exited" | "failed" | "killed";
+      exitCode: number | null;
+      stdout: string;
+      stderr: string;
+      logPath: string | null;
+    }> = [];
+    for (const job of this.jobs.values()) {
+      if (!this.isCurrentOwner(job) || job.status === "running") continue;
+      out.push({
+        jobId: job.id,
+        status: job.status,
+        exitCode: job.exitCode,
+        stdout: job.stdout,
+        stderr: job.stderr,
+        logPath: job.logPath,
+      });
+    }
+    return out;
+  }
+
   /** Broadcast the current status list. No-op without a listener. */
   private notifyChange(finished: readonly string[] = []): void {
     // A job that belongs to another session must not wake/notify the current one; only report ids
@@ -699,8 +734,11 @@ export class CommandJobRegistry {
       job.exitCode = job.exitCode ?? 1;
     }
     job.endedAt = Date.now();
-    this.afterFinished(job);
+    // Finalize the log BEFORE `afterFinished` can evict this job from `logs`: the eviction of an
+    // un-notified row deletes its writer entry, so finalizing afterwards found no writer and the
+    // log never received the terminal footer (and its exit-flush disposer never released).
     this.finalizeLog(job);
+    this.afterFinished(job);
     void this.persist(job);
     // The one transition that is NEWS rather than bookkeeping: a job just ended. Every other
     // notifyChange() (create / restore / evict / clear) reports membership only.

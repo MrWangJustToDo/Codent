@@ -135,8 +135,13 @@ const fakeEnv = (root) => ({
   };
 
   const agent = await CodentAgent.create({ env, manager });
+  let hostCloseAllCalls = 0;
+  agent.host.closeAll = async () => {
+    hostCloseAllCalls += 1;
+  };
   await agent.dispose();
   assert.equal(managerDisposals, 0, "dispose must not tear down a manager it did not build");
+  assert.equal(hostCloseAllCalls, 1, "dispose still closes the local host it created itself");
   assert.equal(providerDisposals, 0, "a borrowed runtime's provider is not destroyed");
   assert.equal(envDisposals, 0, "nor its env (ownsEnv belongs to the injector)");
 

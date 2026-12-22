@@ -73,11 +73,21 @@ export class TodoManager {
 
   /** Unified event bus for the owning agent (session `todos` projection). */
   private eventBus?: AgentEventBus;
+  /** Disposer for the bus-retained `session:todos` provider. */
+  private retainDisposer?: () => void;
 
   /** @internal Attach the agent's scoped unified event bus. */
   setEventBus(bus: AgentEventBus): void {
+    this.detachEventBus();
     this.eventBus = bus;
-    bus.retain("session:todos", () => ({ items: this.getItems(), title: this.title }));
+    this.retainDisposer = bus.retain("session:todos", () => ({ items: this.getItems(), title: this.title }));
+  }
+
+  /** @internal Release the bus-retained provider and drop the bus reference. */
+  detachEventBus(): void {
+    this.retainDisposer?.();
+    this.retainDisposer = undefined;
+    this.eventBus = undefined;
   }
 
   /** Auto-clear timer (when all todos completed) */

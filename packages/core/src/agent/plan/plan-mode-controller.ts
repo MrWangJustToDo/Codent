@@ -138,13 +138,27 @@ export class PlanModeController {
 
   /** Unified event bus for the owning agent (session `plan` projection + telemetry). */
   private eventBus?: AgentEventBus;
+  /** Disposer for the bus-retained `session:plan` provider. */
+  private retainDisposer?: () => void;
 
   constructor(private readonly deps: PlanModeControllerDeps) {}
 
   /** @internal Attach the agent's scoped unified event bus. */
   setEventBus(bus: AgentEventBus): void {
+    this.detachEventBus();
     this.eventBus = bus;
-    bus.retain("session:plan", () => this.getState());
+    this.retainDisposer = bus.retain("session:plan", () => this.getState());
+    // A phase already executing expects todo completions to trigger `retro`; re-subscribe after a
+    // forced bus rebind (or the session owns a listener on the old bus and none on the new one).
+    if (this.phase === "executing") this.attachTodoListener();
+  }
+
+  /** @internal Release bus-retained providers/listeners and drop the bus reference. */
+  detachEventBus(): void {
+    this.detachTodoListener();
+    this.retainDisposer?.();
+    this.retainDisposer = undefined;
+    this.eventBus = undefined;
   }
 
   private notifyChange(): void {

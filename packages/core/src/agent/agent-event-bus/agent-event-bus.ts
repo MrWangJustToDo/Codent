@@ -748,8 +748,10 @@ export class DefaultAgentEventBus implements AgentEventBus {
     // (see `resolveOwnMeta`). Resolution is a host callback, so a throwing resolver must not abort
     // the emitter (the pump/tool path): degrade to an unstamped envelope and report it as the
     // observer failure it is.
+    // Explicit `null` pins "no run": it is NOT "unspecified", so never resolve the live run over it.
+    const runIdPinned = meta !== undefined && "runId" in meta && meta.runId === null;
     let resolved: { runId?: string; sessionId?: string } | undefined;
-    if (meta?.sessionId === undefined || meta?.runId === undefined) {
+    if (meta?.sessionId === undefined || (meta?.runId === undefined && !runIdPinned)) {
       try {
         resolved = this.resolveMeta?.(agentId);
       } catch (error) {
@@ -760,13 +762,14 @@ export class DefaultAgentEventBus implements AgentEventBus {
     // `sessionId` and `runId` are one identity: an explicit session that is not the resolved one
     // (a late save for the session a `/resume` just left) must not inherit the CURRENT run. The
     // telemetry funnel already suppresses it; resolving it again here put it back.
-    const runId =
-      meta?.runId ??
-      (!resolveOwnMeta
-        ? undefined
-        : meta?.sessionId !== undefined && resolved?.sessionId !== undefined && meta.sessionId !== resolved.sessionId
+    const runId = runIdPinned
+      ? undefined
+      : (meta?.runId ??
+        (!resolveOwnMeta
           ? undefined
-          : resolved?.runId);
+          : meta?.sessionId !== undefined && resolved?.sessionId !== undefined && meta.sessionId !== resolved.sessionId
+            ? undefined
+            : resolved?.runId));
     return {
       type,
       ts: meta?.ts ?? Date.now(),

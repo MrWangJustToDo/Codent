@@ -17,6 +17,7 @@ import type { ApprovalRequirement } from "./approval-requirement.js";
 import type { UpsertToolApprovalInput } from "./tool-approval-table.js";
 import type { RunCommandApprovalInput, ToolAuthorizationRecord } from "./tool-authorization.js";
 import type { ResolvedCoreEnv } from "../../env";
+import type { Epoch } from "../../runtime-types/epoch.js";
 import type { AgentPolicyFacts } from "../mode/policy-facts.js";
 import type { ToolApprovalRecord, ToolApprovalStatus } from "../persistence/types.js";
 import type { CommandApprovalDecision } from "../tools/builtin/shell/safety/command-approval-policy.js";
@@ -65,6 +66,11 @@ export interface ApprovalDecisionCoordinatorDeps {
    * the approval table and channel they would mutate are about to be replaced.
    */
   isSessionSwitching: () => boolean;
+  /**
+   * Capture the session/lifecycle/run identity before an await. Optional for structural hosts;
+   * when present, a stale authorization pass cannot write a decision after a switch.
+   */
+  captureEpoch?: () => Epoch;
   getCoreEnv: () => ResolvedCoreEnv;
   /**
    * Whether the live tool under this name is still the seeded built-in.
@@ -107,6 +113,7 @@ export class ApprovalDecisionCoordinator {
       ...(deps.getApprovalRequirement ? { getApprovalRequirement: deps.getApprovalRequirement } : {}),
       ...(deps.isIncumbentTool ? { isIncumbentTool: deps.isIncumbentTool } : {}),
       isSessionSwitching: deps.isSessionSwitching,
+      ...(deps.captureEpoch ? { captureEpoch: deps.captureEpoch } : {}),
       getCoreEnv: deps.getCoreEnv,
       ...(deps.evaluateCommandSafety ? { evaluateCommandSafety: deps.evaluateCommandSafety } : {}),
       ...(deps.reportDiagnostic ? { reportDiagnostic: deps.reportDiagnostic } : {}),
@@ -154,10 +161,14 @@ export class ApprovalDecisionCoordinator {
    * still win. This is not a blanket override of a denied or unavailable tool.
    */
   async authorizeAndResume(): Promise<void> {
+    const epoch = this.deps.captureEpoch?.();
     const handled = await this.authorization.authorizePendingApprovals();
     if (!handled) return;
     // The decisions are durable now; the caller (auto-mode, plan execution, a remote command) must
-    // not block for the rest of the pump.
+    // not block for the rest of the pump. Re-check the epoch before scheduling: a switch/clear may
+    // have committed after the last decision write. The parked pump's own token invalidation is
+    // NOT supersession — approval answering is session-scoped, so use the scope predicate.
+    if (epoch && !epoch.isScopeCurrent()) return;
     void this.deps.enqueueRun().catch(() => undefined);
   }
 

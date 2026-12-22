@@ -8,11 +8,12 @@
  */
 
 import { resolveCoreEnv } from "../../env";
+import { isAbortError } from "../../runtime-types/abort.js";
 import { errorMessage } from "../../utils/errors.js";
 import { HOOK_PAYLOAD_CACHE_DIR } from "../../utils/workspace-paths.js";
 import { sweepWorkspaceCache } from "../tools/shared/cache/workspace-cache.js";
 
-import { buildHookEnv, buildHookPayload, serializeHookPayload } from "./payload.js";
+import { abortedHookResult, buildHookEnv, buildHookPayload, serializeHookPayload } from "./payload.js";
 import { hookTimeoutMs } from "./types.js";
 
 import type { HookEventContext, HookRunResult, ResolvedHook } from "./payload.js";
@@ -49,6 +50,7 @@ export async function executeHook(
   deps: HookRunDeps & { hook: ResolvedHook; context: HookEventContext }
 ): Promise<HookRunResult> {
   const { hook, context, env, path, cwd, runCommand, signal, logger } = deps;
+  if (signal?.aborted) return abortedHookResult(hook);
   const payload = buildHookPayload(context);
   const payloadDir = path.join(env.rootPath, HOOK_PAYLOAD_CACHE_DIR);
   const payloadPath = path.join(
@@ -80,12 +82,19 @@ export async function executeHook(
   };
 
   try {
+    // Aborted while the payload file was being written: the command never started, so return the
+    // aborted result and let `finally` clean the payload up.
+    if (signal?.aborted) return abortedHookResult(hook);
     const result = await runCommand(hook.entry.command, {
       cwd,
       env: hookEnv,
       timeout,
       ...(signal ? { signal } : {}),
     });
+    // A host may resolve (rather than reject) an abort-shaped command result when the signal fired.
+    // Classify it as aborted so `/hooks` stats and the gate/observer consumers agree with the
+    // rejected-abort path; a real non-abort result still records normally.
+    if (signal?.aborted && isAbortError({ message: result.stderr })) return abortedHookResult(hook);
     return {
       hook,
       exitCode: result.exitCode,
@@ -95,6 +104,10 @@ export async function executeHook(
       durationMs: result.durationMs,
     };
   } catch (error) {
+    // A command cancelled by deactivation/teardown is an abort, not a hook failure. Require the
+    // error itself to be abort-shaped: teardown may abort in the same tick a REAL failure rejects,
+    // and the signal flag alone would swallow that failure (no logFailure / stats row).
+    if (signal?.aborted && isAbortError(error)) return abortedHookResult(hook);
     return { hook, exitCode: -1, stdout: "", stderr: errorMessage(error), timedOut: isTimeout(error), durationMs: 0 };
   } finally {
     if (wrote) {
@@ -120,6 +133,7 @@ export function gateReason(result: HookRunResult): string {
 
 /** `tool:before` — the only point that can refuse a call. */
 export function logFailure(logger: ExtensionContext["logger"], result: HookRunResult): void {
+  if (result.aborted) return;
   if (result.timedOut) {
     logger.warn(`hooks: ${result.hook.entry.command} timed out`);
     return;

@@ -61,8 +61,11 @@ export interface SessionPersistInput {
    * and name write without comparing session ids (see `runtime-types/epoch.ts`).
    */
   epoch?: Epoch;
-  /** The run that requested this write (see `generateSessionTitle`'s side-query rows). */
-  runId?: string;
+  /**
+   * The run that requested this write (see `generateSessionTitle`'s side-query rows). Explicit
+   * `null` pins "no run" so an async title started while idle is not stamped with a newer run.
+   */
+  runId?: string | null;
   resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   emitEvent?: EmitAgentTelemetryFn;
   /**
@@ -112,6 +115,27 @@ export interface RestoredTaskSettlement {
    * transcript; the occurrence keeps a settled older invocation from overwriting a newer part.
    */
   partOccurrence?: number;
+}
+
+/** One live background task invocation (`partOccurrence` disambiguates reused tool-call ids). */
+export interface LiveBackgroundTask {
+  toolCallId: string;
+  partOccurrence?: number;
+}
+
+/** One terminal background-command snapshot, keyed by jobId for same-session restore replay. */
+export interface RestoredCommandSettlement {
+  status: "exited" | "failed" | "killed";
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  logPath: string | null;
+}
+
+/** Background work still running in the live agent, used to protect same-session restore repairs. */
+export interface RunningBackgroundWork {
+  commandJobIds: ReadonlySet<string>;
+  taskToolCalls: readonly LiveBackgroundTask[];
 }
 
 export interface SessionHost {
@@ -167,6 +191,21 @@ export interface SessionHost {
    * Optional for structural hosts; absent ⇒ the cancel marker is written (the previous behaviour).
    */
   getSettledBackgroundTasks?: (sessionId: string) => ReadonlyMap<string, readonly RestoredTaskSettlement[]>;
+  /**
+   * Terminal background-command snapshots this agent still holds for `sessionId`.
+   *
+   * A command that finished during the unload/read window is no longer "running", so the live set
+   * cannot protect it; replaying its real terminal state here avoids overwriting its part with the
+   * session-ended marker while the notification reports the real outcome.
+   */
+  getSettledBackgroundCommands?: (sessionId: string) => ReadonlyMap<string, RestoredCommandSettlement>;
+  /**
+   * Background command jobs / tasks still RUNNING for `sessionId`.
+   *
+   * A same-session reload keeps the registries alive, so the restore repair pass must leave those
+   * running tool parts untouched instead of marking them "session ended".
+   */
+  getRunningBackgroundWork?: (sessionId: string) => RunningBackgroundWork;
   resolveTextAdapter?: () => TextAdapterConfig | null | Promise<TextAdapterConfig | null>;
   emitEvent: EmitAgentTelemetryFn;
   /** Update the agent's display name (broadcast via the state channel). */
@@ -174,7 +213,7 @@ export interface SessionHost {
   /** Re-emit the L1 state snapshot (after swapping the on-disk session id). */
   refreshState?: () => void;
   /** Persist current state only (no transcript) — used when a restore corrects the model. */
-  persistSession?: (options?: { allowDuringSwitch?: SessionPersistAllowance }) => void;
+  persistSession?: (options?: { allowDuringSwitch?: SessionPersistAllowance; runId?: string | null }) => void;
   /** Adopt the model a resumed session was saved with (no-op under remote-provider). */
   applyPersistedModel?: (next: { model: string; modelStyle?: ModelStyle }) => AppliedPersistedModel;
   /** Re-resolve capabilities / context window / pricing for the configured model. */

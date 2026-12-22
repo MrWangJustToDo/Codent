@@ -2,6 +2,7 @@ import { createMCPClient } from "@tanstack/ai-mcp";
 
 import { getEnv } from "../../env";
 import { toError } from "../../utils/errors.js";
+import { MCP_TOOL_PREFIX } from "../tools/catalog/tool-names.js";
 
 import { wrapMcpToolForMultimodalContent } from "./prefer-multimodal-content.js";
 import { resolveServerPolicy } from "./types.js";
@@ -144,7 +145,7 @@ export function mcpClientOptions(
   return {
     transport,
     name: `codent-mcp-${server}`,
-    prefix: `mcp__${server}_`,
+    prefix: `${MCP_TOOL_PREFIX}${server}_`,
     // Approval is derived per tool from the server's own annotations, with the config override
     // applied first. See `deriveNeedsApproval` for the ordering.
     needsApproval: (tool: AnnotatedTool) => deriveNeedsApproval(tool, policy.approval),

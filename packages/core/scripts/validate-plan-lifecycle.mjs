@@ -187,4 +187,38 @@ assert.equal(c3.getPhase(), "retro", "title drift must not block executing -> re
   assert.deepEqual(c.getState().steps, [{ step: 1, text: "A" }], "malformed steps are dropped, valid ones kept");
 }
 
+// ---------------------------------------------------------------------------
+// detachEventBus releases the todo listener; a forced rebind re-subscribes it.
+// ---------------------------------------------------------------------------
+{
+  const todo4 = new TodoManager();
+  const oldBus = createAgentEventBus();
+  todo4.setEventBus(oldBus);
+  const c4 = new PlanModeController({ getTodoManager: () => todo4 });
+  c4.setEventBus(oldBus);
+  c4.enable();
+  await c4.applyStructuredPlan({
+    goal: "Bus rebind",
+    steps: ["One", "Two"],
+    keyFiles: ["src/index.ts"],
+  });
+  c4.beginExecution();
+
+  c4.detachEventBus();
+  todo4.update(
+    todo4.getItems().map((item) => ({ content: item.content, status: "completed", priority: item.priority })),
+    PLAN_TODO_TITLE
+  );
+  assert.equal(c4.getPhase(), "executing", "after detach the old bus no longer advances the phase");
+
+  const newBus = createAgentEventBus();
+  todo4.setEventBus(newBus);
+  c4.setEventBus(newBus);
+  todo4.update(
+    todo4.getItems().map((item) => ({ content: item.content, status: "completed", priority: item.priority })),
+    PLAN_TODO_TITLE
+  );
+  assert.equal(c4.getPhase(), "retro", "setEventBus re-subscribes an executing controller to the new bus");
+}
+
 console.log("validate:plan-lifecycle OK");

@@ -11,6 +11,8 @@
  * rather than beside any one consumer.
  */
 
+import { sliceAtCodePoint } from "./text-truncation.js";
+
 /** Byte-bounded truncation options. */
 export interface TruncateToUtf8BytesOptions {
   /**
@@ -80,7 +82,7 @@ export function truncateToUtf8Bytes(
   let high = Math.min(maxBytes, text.length);
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
-    if (byteLength(text.slice(0, mid)) <= maxBytes) {
+    if (byteLength(sliceAtCodePoint(text, mid)) <= maxBytes) {
       low = mid;
     } else {
       high = mid - 1;
@@ -91,5 +93,5 @@ export function truncateToUtf8Bytes(
     const lineBreak = text.lastIndexOf("\n", low);
     if (lineBreak > 0) return { text: text.slice(0, lineBreak), truncated: true };
   }
-  return { text: text.slice(0, low), truncated: true };
+  return { text: sliceAtCodePoint(text, low), truncated: true };
 }

@@ -182,14 +182,14 @@ export function finalizeManagedAgentRun(
       emitEvent: (type, payload) =>
         host.emitEvent(type, payload as never, {
           ...(sideSessionId ? { sessionId: sideSessionId } : {}),
-          ...(sideRunId ? { runId: sideRunId } : {}),
+          runId: sideRunId ?? null,
         }),
       onSideQuery: (event) => {
         if (sideEpoch && !sideEpoch.isCurrent()) return;
         const { type, ...payload } = event;
         host.emitEvent(type, payload as never, {
           ...(sideSessionId ? { sessionId: sideSessionId } : {}),
-          ...(sideRunId ? { runId: sideRunId } : {}),
+          runId: sideRunId ?? null,
         });
       },
       // Extraction and consolidation are real LLM spend; the tracker is what makes it
@@ -200,7 +200,7 @@ export function finalizeManagedAgentRun(
       epoch: host.captureEpoch?.(),
       // The turn's persist already ran (above); extraction books its own spend afterwards, so the
       // session needs one more state-only write once the queries settle.
-      persist: () => host.persistSession(),
+      persist: () => host.persistSession({ runId: sideRunId ?? null }),
       resolveTextAdapter: host.resolveTextAdapter,
       // Best-effort pass-through of the run's controller. Note the limit: this
       // runs from `finalize`, which only happens once the turn has settled (and

@@ -14,6 +14,8 @@ import {
   ManagedAgent,
   registerCoreEnv,
   restoreManagedSession,
+  runningTaskOutput,
+  SESSION_END_CANCELLED_MESSAGE,
   SessionService,
 } from "../dist/dev.mjs";
 
@@ -483,8 +485,10 @@ assert.deepEqual(released, ["ses_B"]);
       "the delayed effort correction runs exactly once after the switch commit"
     );
     assert.ok(
-      first.calls.persist.some((options) => options?.allowDuringSwitch === "session-restore"),
-      "the delayed correction's post-switch persist carries the explicit restore allowance"
+      first.calls.persist.some(
+        (options) => options?.allowDuringSwitch === "session-restore" && options?.runId === null
+      ),
+      "the delayed correction's post-switch persist carries the explicit restore allowance and no run"
     );
 
     const second = buildHost({ switchAway: true });
@@ -527,7 +531,7 @@ assert.deepEqual(released, ["ses_B"]);
 }
 
 {
-  const makeRepairHost = (outcome, events) => {
+  const makeRepairHost = (outcome, events, captured = {}) => {
     const repairedInput = [
       {
         id: "a1",
@@ -548,8 +552,14 @@ assert.deepEqual(released, ["ses_B"]);
       getToolCompactCache: () => ({ clear: () => {} }),
       session: {
         readSessionForRestore: async () => ({ session: restored, uiMessages: repairedInput }),
-        saveRestoredMessages: async () => outcome,
+        saveRestoredMessages: async (_session, _messages, _emit, options) => {
+          captured.saveOptions = options;
+          return outcome;
+        },
         adoptRestoredSession: () => {},
+      },
+      onSessionAdopted: (messages) => {
+        captured.adoptedMessages = messages;
       },
       usage: {
         reset: () => {},
@@ -571,27 +581,203 @@ assert.deepEqual(released, ["ses_B"]);
       getUI: () => ({ setMessages: () => {} }),
       clearQueuedMessages: () => {},
       syncInteractionStateFromUIMessages: () => {},
-      emitEvent: (type, payload) => events.push({ type, payload }),
+      emitEvent: (type, payload, options) => events.push({ type, payload, options }),
       getReasoningEffort: () => undefined,
       setDisplayName: () => {},
     };
   };
 
   const failedEvents = [];
-  await restoreManagedSession(makeRepairHost("failed", failedEvents), "ses_repair");
+  const failedCapture = {};
+  await restoreManagedSession(makeRepairHost("failed", failedEvents, failedCapture), "ses_repair");
   assert.equal(
     failedEvents.filter((entry) => entry.type === "session:save-error").length,
     0,
     "a failed repair write is not reported a second time by the restore"
   );
+  assert.equal(failedCapture.saveOptions?.runId, null, "restore repair write pins no-run");
+  assert.ok(Array.isArray(failedCapture.adoptedMessages), "adoption baseline is captured");
+  assert.equal(
+    failedCapture.adoptedMessages[0]?.parts?.[0]?.output,
+    undefined,
+    "a failed repair write keeps the ORIGINAL restored array as the tracker baseline"
+  );
 
   const refusedEvents = [];
-  await restoreManagedSession(makeRepairHost("refused", refusedEvents), "ses_repair");
-  assert.equal(
-    refusedEvents.filter((entry) => entry.type === "session:save-error").length,
-    1,
-    "a refused repair write is reported once by the restore"
+  const refusedCapture = {};
+  await restoreManagedSession(makeRepairHost("refused", refusedEvents, refusedCapture), "ses_repair");
+  const refusedErrors = refusedEvents.filter((entry) => entry.type === "session:save-error");
+  assert.equal(refusedErrors.length, 1, "a refused repair write is reported once by the restore");
+  assert.deepEqual(
+    refusedErrors[0].options,
+    { sessionId: "ses_repair", runId: null },
+    "the restore error event is attributed to the target session with no run"
   );
+  assert.equal(refusedCapture.saveOptions?.runId, null);
+  assert.equal(
+    refusedCapture.adoptedMessages[0]?.parts?.[0]?.output,
+    undefined,
+    "a refused repair write also keeps the ORIGINAL baseline"
+  );
+
+  const writtenCapture = {};
+  const writtenEvents = [];
+  await restoreManagedSession(makeRepairHost("written", writtenEvents, writtenCapture), "ses_repair");
+  assert.ok(
+    writtenCapture.adoptedMessages[0]?.parts?.[0]?.output !== undefined,
+    "a written repair adopts the repaired array (the tracker baseline moves forward)"
+  );
+  const restoreEvent = writtenEvents.find((entry) => entry.type === "session:restore");
+  assert.deepEqual(
+    restoreEvent?.options,
+    { sessionId: "ses_repair", runId: null },
+    "session:restore is pinned to the target session with no inherit of a parked old run"
+  );
+}
+
+// Same-session /resume: live background work stays untouched, settled commands replay their
+// real terminal result, and a cross-session restore (preserveLiveBackground false / scoped host)
+// settles as "session ended".
+{
+  const commandPart = (id, jobId) => ({
+    id,
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-call",
+        id,
+        name: "run_command",
+        arguments: '{"command":"sleep 60","run_in_background":true}',
+        state: "input-complete",
+        output: {
+          command: "sleep 60",
+          stdout: "",
+          stderr: "",
+          exitCode: null,
+          durationMs: 0,
+          success: false,
+          status: "running",
+          runInBackground: true,
+          jobId,
+          cachedOutputPath: null,
+        },
+      },
+    ],
+  });
+  const taskPart = {
+    id: "m-task-live",
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-call",
+        id: "call_task_live",
+        name: "task",
+        arguments: '{"prompt":"explore","description":"explore"}',
+        state: "input-complete",
+        output: runningTaskOutput("child_live"),
+      },
+    ],
+  };
+  const restoredMessages = [
+    commandPart("m-cmd-live", "job_live"),
+    commandPart("m-cmd-settled", "job_settled"),
+    taskPart,
+  ];
+  const makeBackgroundHost = ({ sameSession }) => {
+    const captured = { ui: undefined, runningCalls: 0 };
+    const restored = { ...target, id: "ses_bg", name: "bg", uiMessages: [] };
+    return {
+      captured,
+      host: {
+        getToolCompactCache: () => ({ clear: () => {} }),
+        getRunningBackgroundWork: (sessionId) => {
+          captured.runningCalls += 1;
+          if (!sameSession || sessionId !== "ses_bg") return { commandJobIds: new Set(), taskToolCalls: [] };
+          return {
+            commandJobIds: new Set(["job_live"]),
+            taskToolCalls: [{ toolCallId: "call_task_live" }],
+          };
+        },
+        getSettledBackgroundCommands: (sessionId) =>
+          sameSession && sessionId === "ses_bg"
+            ? new Map([
+                [
+                  "job_settled",
+                  {
+                    status: "exited",
+                    exitCode: 0,
+                    stdout: "done\n",
+                    stderr: "",
+                    logPath: ".agents/cache/command-jobs/job_settled.log",
+                  },
+                ],
+              ])
+            : new Map(),
+        getSettledBackgroundTasks: () => new Map(),
+        session: {
+          readSessionForRestore: async () => ({ session: restored, uiMessages: restoredMessages }),
+          saveRestoredMessages: async () => "written",
+          adoptRestoredSession: () => {},
+        },
+        usage: {
+          reset: () => {},
+          restoreTotals: () => {},
+          setWindowUsage: () => {},
+          setTotalCostUsd: () => {},
+          getContextFillTokens: () => 0,
+        },
+        getTodoManager: () => null,
+        planMode: {
+          restoreState: () => {},
+          reapplyTodoBinding: () => {},
+          getPhase: () => "off",
+          getState: () => fakeModeState().snapshot().plan,
+        },
+        getModeState: () => fakeModeState(),
+        setAutoModeEnabled: () => {},
+        getApprovals: () => ({ restore: () => {} }),
+        getUI: () => ({ setMessages: (messages) => (captured.ui = messages) }),
+        clearQueuedMessages: () => {},
+        syncInteractionStateFromUIMessages: () => {},
+        emitEvent: () => {},
+        getReasoningEffort: () => undefined,
+        setDisplayName: () => {},
+      },
+    };
+  };
+
+  const same = makeBackgroundHost({ sameSession: true });
+  await restoreManagedSession(same.host, "ses_bg", { preserveLiveBackground: true });
+  const partOf = (ui, messageId) =>
+    ui.find((message) => message.id === messageId)?.parts?.find((part) => part.type === "tool-call");
+  assert.equal(
+    partOf(same.captured.ui, "m-cmd-live")?.output?.status,
+    "running",
+    "same-session restore preserves a still-running command part"
+  );
+  assert.equal(
+    partOf(same.captured.ui, "m-cmd-settled")?.output?.status,
+    "exited",
+    "a command settled during restore replays its real terminal result"
+  );
+  assert.equal(partOf(same.captured.ui, "m-cmd-settled")?.output?.exitCode, 0);
+  assert.equal(partOf(same.captured.ui, "m-cmd-settled")?.output?.stdout, "done\n");
+  assert.equal(
+    partOf(same.captured.ui, "m-task-live")?.output?.status,
+    "running",
+    "same-session restore preserves a still-running task part"
+  );
+
+  const cross = makeBackgroundHost({ sameSession: false });
+  await restoreManagedSession(cross.host, "ses_bg", { preserveLiveBackground: false });
+  assert.equal(
+    partOf(cross.captured.ui, "m-cmd-live")?.output?.status,
+    "killed",
+    "a cross-session restore settles a running command as session-ended"
+  );
+  assert.equal(partOf(cross.captured.ui, "m-cmd-live")?.output?.stderr, SESSION_END_CANCELLED_MESSAGE);
+  assert.equal(partOf(cross.captured.ui, "m-task-live")?.output?.aborted, true);
+  assert.equal(cross.captured.runningCalls, 0, "preserveLiveBackground false never asks for live work");
 }
 
 clearCoreEnv();

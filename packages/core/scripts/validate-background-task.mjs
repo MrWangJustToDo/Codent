@@ -2235,6 +2235,50 @@ const runs = subagentRuns(managed);
 }
 
 // ============================================================================
+// Real ManagedAgent glue: getRunningBackgroundWork / getSettledBackgroundCommands
+// ============================================================================
+{
+  const owner = await manager.createManagedAgent({ name: "background-glue", model: "test-model" });
+  owner.ensureSessionData();
+  const sessionId = owner.getSessionData()?.id;
+  assert.ok(sessionId);
+  const service = owner.getCommandService();
+  let finishJob;
+  const startEnv = {
+    ...owner.getCoreEnv(),
+    startCommand: async (_command, options) => {
+      finishJob = options.onExit;
+      return { kill: async () => true, pid: 9191 };
+    },
+  };
+  const started = await service.startBackground({
+    command: "echo glue",
+    toolCallId: "call_glue",
+    coreEnv: startEnv,
+  });
+  const running = owner.getRunningBackgroundWork(sessionId);
+  assert.equal(running.commandJobIds.has(started.jobId), true, "a live command job is reported for its session");
+  assert.equal(
+    owner.getRunningBackgroundWork("another-session").commandJobIds.size,
+    0,
+    "live command jobs do not leak to another session"
+  );
+  const runningSettled = owner.getSettledBackgroundCommands(sessionId);
+  assert.equal(runningSettled.has(started.jobId), false, "a running job is not a settled settlement");
+  finishJob(0);
+  for (let i = 0; i < 50; i += 1) {
+    if (service.list().find((job) => job.jobId === started.jobId)?.status === "exited") break;
+    await sleep(10);
+  }
+  assert.equal(service.list().find((job) => job.jobId === started.jobId)?.status, "exited");
+  const settled = owner.getSettledBackgroundCommands(sessionId);
+  assert.equal(settled.get(started.jobId)?.status, "exited");
+  assert.equal(settled.get(started.jobId)?.exitCode, 0);
+  assert.equal(owner.getSettledBackgroundCommands("another-session").size, 0, "settlements are session-scoped");
+  manager.destroyAgent(owner.id);
+}
+
+// ============================================================================
 // Cleanup
 // ============================================================================
 

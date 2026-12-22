@@ -116,6 +116,7 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
   // Same rule for the session identity: a background child can settle after the parent switched,
   // and its usage must not be booked to (or its part written into) the target session.
   const parentEpoch = parentManaged.captureEpoch();
+  const parentRunId = parentManaged.getCurrentRunId();
   if (abortSignal?.aborted) {
     return abortedBeforeStartResult(subagentId, effectiveProfileId, maxIterations, abortSignal.reason);
   }
@@ -383,6 +384,7 @@ async function executeSubagentRun(config: SubagentConfig, manager: AgentManager)
       subagentManaged,
       parentManaged,
       parentEpoch,
+      ...(parentRunId !== null ? { parentRunId } : { parentRunId: null }),
       manager,
       aggregateUsageToParent,
       customTools: customTools !== undefined,

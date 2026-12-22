@@ -146,6 +146,12 @@ export class CodentAgent {
   private readonly manager?: AgentManager;
   /** Whether {@link dispose} destroys {@link manager}. An injected manager stays its owner's. */
   private readonly ownsManager: boolean;
+  /**
+   * Whether {@link dispose} closes the cached session handles on {@link host}. Independent of
+   * manager ownership: an injected manager with an internally created local host still needs its
+   * runtime-created handles released, while a host supplied by the caller stays the caller's.
+   */
+  private readonly ownsHost: boolean;
   /** Whether {@link dispose} destroys the runtime's provider/env. A borrowed runtime's stay. */
   private readonly ownsRuntime: boolean;
   /**
@@ -184,6 +190,7 @@ export class CodentAgent {
     manager: AgentManager | undefined,
     models: ModelCatalogRead | undefined,
     ownsManager: boolean,
+    ownsHost: boolean,
     ownsRuntime: boolean,
     ownsProvider: boolean
   ) {
@@ -192,6 +199,7 @@ export class CodentAgent {
     this.manager = manager;
     this.models = models;
     this.ownsManager = ownsManager;
+    this.ownsHost = ownsHost;
     this.ownsRuntime = ownsRuntime;
     this.ownsProvider = ownsProvider;
   }
@@ -254,6 +262,7 @@ export class CodentAgent {
     // A manager we build is ours to tear down if a later step here throws; an injected one belongs
     // to the injector (disposing it here would destroy every root agent another runtime is using).
     const ownsManager = options.ownsManager ?? options.manager === undefined;
+    const ownsHost = options.host === undefined;
     // The RUNTIME is a different question: an injected `new AgentManager()` has no runtime, so this
     // call built one and owns its env; only an injected runtime (and its plane) is borrowed.
     // The provider is a THIRD question (`ownsProvider`) — passing one keeps it the caller's.
@@ -263,7 +272,7 @@ export class CodentAgent {
       options.manager?.bindRuntime(runtime);
       manager = options.manager ?? (options.host ? undefined : new AgentManager(runtime));
       const host = options.host ?? createLocalAgentSessionHost({ manager: manager! });
-      return new CodentAgent(runtime, host, manager, options.models, ownsManager, ownsRuntime, ownsProvider);
+      return new CodentAgent(runtime, host, manager, options.models, ownsManager, ownsHost, ownsRuntime, ownsProvider);
     } catch (error) {
       // `new AgentManager` starts the log extension and registers a PROCESS-EXIT hook; the runtime may
       // own a provider/env. A throw after either point used to leak both — the same failure the
@@ -425,6 +434,14 @@ export class CodentAgent {
       }
     }
 
+    if (this.ownsHost) {
+      try {
+        // Release cached session handles before the agents/manager they observe are disposed.
+        await this.host.closeAll?.();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
     if (this.ownsManager) {
       try {
         // A local runtime owns the manager it built (sessions, log extension and its sinks).

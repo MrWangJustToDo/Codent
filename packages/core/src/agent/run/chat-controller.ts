@@ -48,6 +48,7 @@ import type { AgentEventBus } from "../agent-event-bus";
 import type { RunToken } from "./run-coordinator.js";
 import type { ToolCallRef } from "../../runtime-types/agent-event-payloads.js";
 import type { AgentChatHost } from "../../runtime-types/chat-host.js";
+import type { Epoch } from "../../runtime-types/epoch.js";
 import type { AgentManager } from "../../runtime-types/hosts.js";
 import type { QueuedMessageContent, QueuedMessagesSnapshot } from "../../runtime-types/session-payloads.js";
 import type { PromptSubmitVerdict } from "../extension/prompt-submit-hook.js";
@@ -327,6 +328,7 @@ export class AgentChatController {
       // The coordinator only ever resumes a parked prompt: one intent, no flags to thread.
       enqueueRun: () => this.admitRun({ source: "approval", turn: "continue" }),
       isSessionSwitching: () => this.managed.isSessionSwitching(),
+      captureEpoch: () => this.managed.captureEpoch(),
       getCoreEnv: () => this.managed.getCoreEnv(),
       isIncumbentTool: (name) => this.managed.toolService.isIncumbent(name),
       reportDiagnostic: (message, details) =>
@@ -857,12 +859,15 @@ export class AgentChatController {
     // reached from the pump's continuation phase and from finalize), so it cannot await a hook, and
     // "queued" is not "written to the transcript" anyway. Gating here is what makes the veto cover
     // every path into the transcript with one rule instead of three.
+    const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return false;
     // The gate awaited a shell command; a switch OR teardown that started in that window owns the
-    // state now. A destroyed agent must not enqueue input for a queue nothing can drain.
+    // state now. A destroyed agent must not enqueue input for a queue nothing can drain. The
+    // captured epoch — not the instantaneous switch flag — also covers a switch that started AND
+    // completed while the hook ran.
     if (this.managed.isDestroyed()) return false;
-    if (this.dropIfSwitching("steer")) return false;
+    if (this.dropIfStale(epoch, "steer")) return false;
     this.steeringQueue.enqueue(content);
     this.notifyQueueListeners();
     // The gate may have outlived the reason we deferred (a compaction that ended while the hook ran).
@@ -896,10 +901,11 @@ export class AgentChatController {
     }
     // Same admission rule as `steer` (see the note there): the queue is not the transcript, and the
     // drain that releases it cannot await a hook.
+    const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return false;
     if (this.managed.isDestroyed()) return false;
-    if (this.dropIfSwitching("follow-up")) return false;
+    if (this.dropIfStale(epoch, "follow-up")) return false;
     this.enqueueFollowUp(content);
     // Same handover as `steer`: the awaited gate can outlive the compaction it was queued during.
     this.releaseQueuedInputIfIdle();
@@ -958,15 +964,16 @@ export class AgentChatController {
     // Gate the NEW message before the interrupt: a refusal must not also abort the run the user is
     // watching (and the app restores the text). The degrade path above gates too — it awaits
     // `followUp`, which admits before queueing.
+    const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return false;
-    // The gate awaits a shell command; a switch that started in that window owns the transcript now.
-    // Same rule as the pre-await `dropIfSwitching` the check below already enforced, plus the two
-    // states that can have changed while waiting: a manual `/compact` may now own the agent, or the
-    // agent may have been destroyed. Queueing the already-admitted message keeps it from starting a
-    // pump beside the summarizer and avoids running the hook twice.
+    // The gate awaits a shell command; a switch that started (or completed) in that window owns
+    // the transcript now. Same rule as the pre-await `dropIfSwitching` the check below already
+    // enforced, plus the two states that can have changed while waiting: a manual `/compact` may
+    // now own the agent, or the agent may have been destroyed. Queueing the already-admitted message
+    // keeps it from starting a pump beside the summarizer and avoids running the hook twice.
     if (this.managed.isDestroyed()) return false;
-    if (this.dropIfSwitching("force-submit")) return false;
+    if (this.dropIfStale(epoch, "force-submit")) return false;
     if (this.managed.compactions.ownsManual()) {
       this.enqueueFollowUp(content);
       return true;
@@ -1037,11 +1044,13 @@ export class AgentChatController {
     }
     // Gate the incoming message BEFORE draining the older queue: a refusal must not leave those
     // already-accepted messages in the transcript with no pump to answer them.
+    const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
     if (refusal !== null) return "dropped";
-    // The gate awaits a shell command; a switch that started in that window owns the transcript now.
+    // The gate awaits a shell command; a switch that started (or completed) in that window owns
+    // the transcript now.
     if (this.managed.isDestroyed()) return "dropped";
-    if (this.dropIfSwitching("send")) return "dropped";
+    if (this.dropIfStale(epoch, "send")) return "dropped";
     // A background completion / compaction can become active while the hook ran. The message was
     // already admitted, so queue it directly as a follow-up for that owner to release instead of
     // starting a pump beside it (which could drop the message after a wake reply or write a
@@ -1128,10 +1137,10 @@ export class AgentChatController {
    * these from its `/mode` command — a host-side workaround that the protocol hosts (ACP, remote
    * sessions) never had, which is why switching to auto mid-approval did nothing there.
    *
-   * The decision still goes through `authorizeToolCall`: a hard-policy ask is NOT auto-approved,
-   * so it stays pending (fail closed) and the enqueue only happens when something was recorded.
-   * One channel write per decision with the approval table kept in step, then ONE pump enqueue:
-   * `admitRun` joins, so N decisions do not schedule N pumps.
+   * The decision still goes through `authorizeToolCall`: explicit denials (including a hard-policy
+   * deny) still win; prompt-only asks are bypassed in auto / plan-execution mode. The enqueue only
+   * happens when something was recorded. One channel write per decision with the approval table
+   * kept in step, then ONE pump enqueue: `admitRun` joins, so N decisions do not schedule N pumps.
    */
   async authorizeAndResume(): Promise<void> {
     // Same policy as a single answer: the pending set belongs to the turn being unloaded.
@@ -1224,13 +1233,26 @@ export class AgentChatController {
    * replaced, and the target has not been shown to the user. Returns `true` when the caller must
    * stop. Logged once per operation so a silently missing message is diagnosable.
    */
-  private dropIfSwitching(operation: string): boolean {
-    if (!this.managed.isSessionSwitching()) return false;
+  private reportDropDuringSwitch(operation: string): boolean {
     this.managed.emitDiagnostic("session", "Dropped interaction during session switch", {
       level: "debug",
       data: { operation },
     });
     return true;
+  }
+
+  private dropIfSwitching(operation: string): boolean {
+    if (!this.managed.isSessionSwitching()) return false;
+    return this.reportDropDuringSwitch(operation);
+  }
+
+  /**
+   * The post-await form of {@link dropIfSwitching}: a switch that started AND completed while an
+   * awaited hook ran leaves the instantaneous flag false, so the captured epoch is the verdict.
+   */
+  private dropIfStale(epoch: Epoch, operation: string): boolean {
+    if (epoch.isStable()) return false;
+    return this.reportDropDuringSwitch(operation);
   }
 
   private shouldDeferQueue(): boolean {

@@ -159,25 +159,16 @@ assert.deepEqual(
     assert.ok(report, "root bootstrap returns a report");
     // The built-ins with no resource gate (Jobs, commit attribution) still load: every other
     // built-in above is switched off deliberately, so this count is the small, stable number.
-    // `codent-hooks` is attempted too but reports itself inactive — this workspace has no
-    // `.agents/hooks.json`, and "configured nothing" is not "loaded and idle".
+    // `codent-hooks` stays active with no entries too: it registers `/hooks` as the diagnostics
+    // entry point even in a workspace without `.agents/hooks.json`.
     assert.equal(
       report.extensions.attempted,
       4,
-      "Jobs + commit attribution (active) + codent-hooks (inactive) + config factory (failed)"
+      "Jobs + commit attribution + codent-hooks (active) + config factory (failed)"
     );
-    assert.equal(report.extensions.active, 2);
-    assert.equal(report.extensions.disabled, 1, "codent-hooks is inactive without a config file");
-    assert.deepEqual(
-      report.extensions.disabledExtensions.map((entry) => entry.id),
-      ["codent-hooks"],
-      "the report names the disabled extension, not only its count"
-    );
-    assert.match(
-      report.extensions.disabledExtensions[0]?.reason ?? "",
-      /hooks\.json/,
-      "…and carries the reason it reported itself inactive"
-    );
+    assert.equal(report.extensions.active, 3);
+    assert.equal(report.extensions.disabled, 0, "codent-hooks stays active so /hooks is reachable");
+    assert.deepEqual(report.extensions.disabledExtensions, [], "no built-in reports itself disabled");
     assert.equal(report.extensions.failed, 1);
     assert.equal(report.extensions.failures[0].id, "config");
     assert.match(report.extensions.failures[0].error, /factory boom/);

@@ -533,7 +533,7 @@ function createHarness() {
     "a reused id starts over"
   );
 
-  // A unit first seen outside any run has no attribution; the caller's fallback then applies.
+  // A unit first seen outside any run has no attribution; the caller pins `{ runId: null }`.
   const orphan = tracker.diff([row("orphan", "running")], null);
   assert.deepEqual(
     orphan.map((t) => t.startedIn),

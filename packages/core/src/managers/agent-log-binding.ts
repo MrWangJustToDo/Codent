@@ -11,11 +11,33 @@
  */
 
 import { registerActiveAgentLog, unregisterActiveAgentLog } from "../agent/agent-log";
+import { withCallbackTimeout } from "../agent/extension/callback-timeout.js";
 import { AGENT_LOG_DIR } from "../agent/persistence/types.js";
 
 import type { AgentLog } from "../agent/agent-log";
 import type { AgentLogDropInfo, AgentLogFileSinkOptions } from "../agent/agent-log/types.js";
 import type { ResolvedCoreEnv } from "../env";
+
+/** Upper bound on one final log flush (matches the teardown step budget). */
+const LOG_FLUSH_TIMEOUT_MS = 60_000;
+
+/** Flush one log with a bound, so a hung remote fs cannot hang `dispose()` / process exit. */
+async function flushLogBounded(log: AgentLog): Promise<void> {
+  try {
+    await withCallbackTimeout(log.flush(), "log flush", LOG_FLUSH_TIMEOUT_MS);
+  } catch {
+    // Non-fatal: keep flushing the remaining logs.
+  }
+}
+
+/** Bound the shared-sink final detach (a remote write) for the same reason. */
+async function detachLogBounded(detach: Promise<void>): Promise<void> {
+  try {
+    await withCallbackTimeout(detach, "log detach", LOG_FLUSH_TIMEOUT_MS);
+  } catch {
+    // Non-fatal: release the guard even when the remote sink never settles.
+  }
+}
 
 /** Logs whose never-bound buffer was reported+delivered; the report is one-shot across every path. */
 const reportedUnboundDrops = new WeakSet<AgentLog>();
@@ -93,11 +115,7 @@ export async function disposeRetainedAgentLogs(
     } catch {
       // Non-fatal: keep flushing the remaining logs.
     }
-    try {
-      await log.flush();
-    } catch {
-      // Non-fatal: keep flushing the remaining logs.
-    }
+    await flushLogBounded(log);
   }
   for (const log of pending) {
     let reportFailed = false;
@@ -128,8 +146,15 @@ export async function disposeRetainedAgentLogs(
 export interface AgentLogBindingDeps {
   getLog: () => AgentLog;
   getCoreEnv: () => ResolvedCoreEnv;
-  /** Bind through the built-in log extension (which shares one sink per workspace). */
-  attachViaManager?: (log: AgentLog, options: AgentLogFileSinkOptions) => (() => void) | null | undefined;
+  /**
+   * Bind through the built-in log extension (which shares one sink per workspace).
+   *
+   * The handle's detach may be async (it lands the shared sink's final batch on a remote CoreEnv).
+   */
+  attachViaManager?: (
+    log: AgentLog,
+    options: AgentLogFileSinkOptions
+  ) => (() => void | Promise<void>) | null | undefined;
   /**
    * Report a buffered batch that never reached a sink (a build that failed before `bind`).
    *
@@ -142,7 +167,7 @@ export interface AgentLogBindingDeps {
 }
 
 export class AgentLogBinding {
-  private detachHandle: (() => void) | null = null;
+  private detachHandle: (() => void | Promise<void>) | null = null;
   /** Whether a sink was ever attached (distinguishes "never bound" from "bound, then detached"). */
   private everBound = false;
 
@@ -154,6 +179,8 @@ export class AgentLogBinding {
    */
   bind(): void {
     if (this.detachHandle) return;
+    // A re-bind after a previous detach starts a fresh handle/teardown pair.
+    this.detachPromise = undefined;
     const log = this.deps.getLog();
     const sinkOptions = { dir: AGENT_LOG_DIR, env: this.deps.getCoreEnv() };
     this.detachHandle = this.deps.attachViaManager?.(log, sinkOptions) ?? log.attachFileSink(sinkOptions);
@@ -164,11 +191,22 @@ export class AgentLogBinding {
     registerActiveAgentLog(log);
   }
 
-  /** Release this agent's reference. Idempotent. */
-  detach(): void {
+  /** Release this agent's reference. Idempotent; awaitable so the sink's final batch can land. */
+  private detachPromise?: Promise<void>;
+
+  detach(): Promise<void> {
+    if (this.detachPromise) return this.detachPromise;
     const detach = this.detachHandle;
     this.detachHandle = null;
-    detach?.();
+    const attempt = (async () => {
+      try {
+        await detach?.();
+      } catch {
+        // A failed detach must not block releasing the guard.
+      }
+    })();
+    this.detachPromise = attempt;
+    return attempt;
   }
 
   /**
@@ -180,11 +218,7 @@ export class AgentLogBinding {
   async flushOnDestroy(): Promise<void> {
     const log = this.deps.getLog();
     log.flushSync();
-    try {
-      await log.flush();
-    } catch {
-      // A failed final write must not block releasing the sink.
-    }
+    await flushLogBounded(log);
     // Report AFTER the async flush await so entries emitted while it was in flight are included in
     // the pending count instead of being registered too early and missed.
     //
@@ -205,12 +239,11 @@ export class AgentLogBinding {
       reportFailed = true;
     }
     // A failed callback delivery keeps the buffer for a retry; do not close it away on this pass.
-    if (!reportFailed) {
-      // Close BEFORE detaching: from here on the seam has no sink, and anything emitted in the rest
-      // of teardown would otherwise be buffered for a drain that never comes.
-      log.close();
-    }
-    this.detach();
+    if (!reportFailed) log.close();
+    // AWAIT detach: on a remote CoreEnv the shared sink lands its final batch asynchronously, and
+    // firing detach without awaiting lost that tail on process exit. Bounded so a hung remote fs
+    // cannot hold dispose() open forever.
+    await detachLogBounded(this.detach());
     unregisterActiveAgentLog(log);
   }
 }

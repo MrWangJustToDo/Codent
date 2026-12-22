@@ -81,10 +81,12 @@ export function createDiagnosticsTool(deps: DiagnosticsToolDeps) {
         if (deps.fallback) {
           const fallbackText = await deps.fallback(filePath);
           if (fallbackText != null) {
-            return { text: fallbackText, count: 0, errors: 0, warnings: 0, source: "fallback" };
+            // Omit the counts: a tree-sitter fallback report is NOT a clean diagnostics result, and
+            // returning `count: 0` made the inline summary say "clean" beside a syntax error.
+            return { text: fallbackText, source: "fallback" };
           }
         }
-        return { text: deps.manager.getUnavailableReason(filePath), count: 0, errors: 0, warnings: 0 };
+        return { text: deps.manager.getUnavailableReason(filePath) };
       }
 
       const client = await deps.manager.waitForClient(languageId, AUTO_DIAG_SERVER_WAIT_MS);
@@ -127,11 +129,11 @@ export function createDiagnosticsTool(deps: DiagnosticsToolDeps) {
       if (deps.fallback) {
         const fallbackText = await deps.fallback(filePath);
         if (fallbackText != null) {
-          return { text: fallbackText, count: 0, errors: 0, warnings: 0, source: "fallback" };
+          return { text: fallbackText, source: "fallback" };
         }
       }
 
-      return { text: deps.manager.getUnavailableReason(filePath), count: 0, errors: 0, warnings: 0 };
+      return { text: deps.manager.getUnavailableReason(filePath) };
     },
   };
 }
@@ -144,7 +146,6 @@ function workspaceDiagnostics(manager: LspManager) {
   if (running.length === 0) {
     return {
       text: "No LSP servers are running. Use lsp_diagnostics with a file path to start a server and check that file.",
-      count: 0,
     };
   }
 

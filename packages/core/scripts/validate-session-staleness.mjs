@@ -182,8 +182,17 @@ const userRow = () => [{ id: "u1", role: "user", parts: [{ type: "text", content
     /const epoch = this\.managed\.captureEpoch\(\);[\s\S]{0,160}const isStaleSession = \(\): boolean => !epoch\.isCurrent\(\);/,
     "the abort fallback captures the session generation (via Epoch) before the stream starts"
   );
+  // Only the abort-fallback guard region is checked: `dropIfStale` elsewhere in the controller
+  // legitimately uses `epoch.isStable()` for post-await admission checks.
+  const abortGuardStart = controller.indexOf("const isStaleSession = ");
+  assert.notEqual(abortGuardStart, -1);
+  // Slice the actual function region (through the runManagedSpan call) instead of a fixed character
+  // window: a later guard after an arbitrary offset would slip past the check.
+  const abortGuardEnd = controller.indexOf("const result = await runManagedSpan", abortGuardStart);
+  assert.ok(abortGuardEnd > abortGuardStart, "the abort-fallback region is bounded by the stream call");
+  const abortGuardRegion = controller.slice(abortGuardStart, abortGuardEnd);
   assert.ok(
-    !/isStable\(\)/.test(controller),
+    !/isStable\(\)/.test(abortGuardRegion),
     "an admitted switch is not staleness: the run is still live while the switch drains persists"
   );
   assert.match(controller, /onAbort: applyAbortFallback/, "onAbort must go through the guarded fallback");

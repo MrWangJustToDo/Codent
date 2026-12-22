@@ -79,7 +79,7 @@ export interface ExtensionRunnerOptions {
     toolName: string,
     decorator: ToModelOutputDecorator,
     ownerId: string,
-    options?: { followIncumbent?: boolean }
+    options?: { followIncumbent?: boolean; followName?: boolean }
   ) => (() => void) | void;
   /** Fallback cleanup for a host whose registration callback returns no disposer. */
   onRemoveToolOutputDecoratorOwner?: (ownerId: string) => void;
@@ -178,6 +178,7 @@ export class ExtensionRunner {
    * wrapper that was actually registered, not the caller's original function.
    */
   private interceptorWrappers = new WeakMap<object, Map<string, EventInterceptor<InterceptableEvent>>>();
+  private destroyAllPromise?: Promise<void>;
   /** Per-extension model-message transform. The registry owns the map and ordering. */
   private readonly messageTransformers: MessageTransformerRegistry;
   private readonly eventBus: BusExtensionEventBus;
@@ -577,20 +578,19 @@ export class ExtensionRunner {
   }
 
   async destroyAll(): Promise<void> {
-    if (this.lifecycle.isDestroyed()) return;
-    try {
-      await this.lifecycle.destroyAll(() => {
-        this.stacks.clear();
-        this.turnContextSections.clear();
-        this.messageTransformers.clearAll();
-        this.uiBridge.clearAll();
-        this.warnedInvalidObservable.clear();
-        this.refusedRegistrationWarnings = new WeakSet();
-        this.interceptorWrappers = new WeakMap();
-      });
-    } finally {
-      this.uiBridge.dispose();
-    }
+    if (this.destroyAllPromise) return this.destroyAllPromise;
+    const clear = () => {
+      this.stacks.clear();
+      this.turnContextSections.clear();
+      this.messageTransformers.clearAll();
+      this.uiBridge.clearAll();
+      this.warnedInvalidObservable.clear();
+      this.refusedRegistrationWarnings = new WeakSet();
+      this.interceptorWrappers = new WeakMap();
+    };
+    const attempt = Promise.resolve(this.lifecycle.destroyAll(clear)).finally(() => this.uiBridge.dispose());
+    this.destroyAllPromise = attempt;
+    return attempt;
   }
 
   /** Read-only snapshot of loaded extensions for management commands, in dispatch order. */

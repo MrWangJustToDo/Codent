@@ -211,12 +211,13 @@ export interface AgentEventMetaInput {
    */
   ts?: number;
   /**
-   * Agent run the event belongs to (absent outside a run).
+   * Agent run the event belongs to (absent outside a run). Explicit `null` pins "no run" so the
+   * bus does not resolve the live run for an async producer that started while idle.
    *
    * It travels on the envelope so every consumer records the same run identity instead of each
    * keeping its own `setRun`-style state.
    */
-  runId?: string;
+  runId?: string | null;
 }
 
 export type AgentEvent<T extends AgentEventType = AgentEventType> = {

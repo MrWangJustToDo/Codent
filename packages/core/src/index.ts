@@ -551,9 +551,9 @@ export type {
 } from "./agent/extension";
 
 /**
- * Every observable extension event, as a runtime value — the single source of
- * truth the `ObservableExtensionEvent` union is derived from. Enumerate this
- * instead of keeping a second list.
+ * Every observable extension event, as a runtime value, DERIVED from `AGENT_EVENT_META`
+ * (`agent/agent-event-bus/meta.ts`, the single source of truth for visibility). Enumerate this
+ * instead of keeping a second list; `ObservableExtensionEvent` is derived from it.
  */
 export { EXTENSION_EVENT_VISIBILITY, observableExtensionEvents } from "./agent/extension/types.js";
 

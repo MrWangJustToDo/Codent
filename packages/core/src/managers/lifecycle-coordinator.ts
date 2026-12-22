@@ -13,6 +13,7 @@ import {
   isCallbackTimeoutError,
   withCallbackTimeout,
 } from "../agent/extension/callback-timeout.js";
+import { SESSION_SWITCH_BACKSTOP_TIMEOUT_MS } from "../agent/session/session-lifecycle-service.js";
 import { clearTaskRuns } from "../agent/subagent/subagent-runs.js";
 import { SUBAGENT_ABORT_REASONS } from "../agent/subagent/subagent-stop-reason.js";
 import { isActiveStatus } from "../runtime-types/agent-status.js";
@@ -196,9 +197,15 @@ export class LifecycleCoordinator {
       // A switch can still be between its awaits. Let it finish before closing persistence,
       // flushing the sink, and releasing the disk-session claim; otherwise it can adopt a new
       // session and re-bind writers after teardown has already run.
+      const switchWaitTimeout =
+        managedAgent.sessionLifecycle?.getSwitchBackstopTimeoutMs?.() ?? SESSION_SWITCH_BACKSTOP_TIMEOUT_MS;
       await settleStep(
         "session switch settlement",
-        () => sessionSwitchSettlement ?? managedAgent.sessionLifecycle?.settle?.()
+        () => sessionSwitchSettlement ?? managedAgent.sessionLifecycle?.settle?.(),
+        // The switch itself is bounded by its own backstop (per-IO 60s × backstop multiplier). Waiting
+        // only 60s here let teardown release ownership/persistence while a slow-IO switch was still
+        // between awaits and could still commit/adopt afterwards.
+        switchWaitTimeout
       );
 
       // ORDER MATTERS: let the aborted run finish BEFORE removing what it writes through. The
@@ -221,15 +228,15 @@ export class LifecycleCoordinator {
           // `settleStep` could time out first and skip `destroyAll()` entirely — leaking every
           // extension's tools, interceptors and lease for the life of the process.
           await settleStep("extension shutdown", () => runner.emitSessionShutdown(id));
-          // `destroyAll` tears extensions down SEQUENTIALLY, each with its own bounded callbacks.
-          // A fixed 60s outer bound would cut off the 2nd..Nth deactivate and let the resource
-          // release below run while they are still shutting down; budget one callback per loaded
-          // extension (+1 for overhead). Structural fakes in validators may omit the accessor.
+          // `destroyAll` tears extensions down SEQUENTIALLY, each with TWO bounded callbacks (flush +
+          // deactivate). A fixed 60s outer bound would cut off the 2nd..Nth deactivate and let the
+          // resource release below run while they are still shutting down; budget two callbacks per
+          // loaded extension (+1 for overhead). Structural fakes may omit the accessor.
           const extensionCount = typeof runner.getExtensionInfos === "function" ? runner.getExtensionInfos().length : 0;
           await settleStep(
             "extension teardown",
             () => runner.destroyAll(),
-            Math.max(TEARDOWN_STEP_TIMEOUT_MS, (extensionCount + 1) * EXTENSION_CALLBACK_TIMEOUT_MS)
+            Math.max(TEARDOWN_STEP_TIMEOUT_MS, (extensionCount * 2 + 1) * EXTENSION_CALLBACK_TIMEOUT_MS)
           );
         }
       } catch {

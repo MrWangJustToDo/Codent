@@ -21,9 +21,10 @@
  * {@link searchTargetBypassesIgnore}. Ignoring is a default, not a cage.
  */
 
-import { toPosixPath } from "../../../../../utils/posix-path.js";
 import { AGENT_DATA_DIR } from "../../../../../utils/workspace-paths.js";
 import { execArgs } from "../../shell/exec-args.js";
+
+import { workspaceRelativePath } from "./glob-pattern.js";
 
 import type { CoreEnv } from "../../../../../env";
 
@@ -69,9 +70,15 @@ export function defaultSearchPolicy(): SearchPolicy {
   };
 }
 
-/** Path segments of a search root, POSIX-folded; `"."`, `""` and a bare root yield none. */
-export function searchPathSegments(searchPath: string): string[] {
-  return toPosixPath(searchPath)
+/**
+ * Path segments of a search root, POSIX-folded; `"."`, `""` and a bare root yield none.
+ *
+ * When `rootPath` is supplied, an absolute path inside the workspace is first made relative to it.
+ * Otherwise directory names in the workspace's ANCESTOR path (`/home/user/build/repo`) looked like
+ * explicit targets and removed `build` from the exclusion list / bypassed `.gitignore`.
+ */
+export function searchPathSegments(searchPath: string, rootPath?: string): string[] {
+  return workspaceRelativePath(searchPath, rootPath)
     .split("/")
     .filter((segment) => segment.length > 0 && segment !== ".");
 }
@@ -84,8 +91,12 @@ export function searchPathSegments(searchPath: string): string[] {
  * The rule is segment-based rather than basename-based for that reason: `path: ".agents/sessions"`
  * names a directory *inside* an excluded tree, and the old basename check could not see it.
  */
-export function activeExcludeDirs(searchPath: string, policy: SearchPolicy = defaultSearchPolicy()): string[] {
-  const segments = searchPathSegments(searchPath);
+export function activeExcludeDirs(
+  searchPath: string,
+  policy: SearchPolicy = defaultSearchPolicy(),
+  rootPath?: string
+): string[] {
+  const segments = searchPathSegments(searchPath, rootPath);
   return policy.excludeDirs.filter((dir) => !segments.includes(dir));
 }
 
@@ -214,7 +225,7 @@ export async function searchTargetBypassesIgnore(
   searchPath: string,
   options: { isFile: boolean; signal?: AbortSignal }
 ): Promise<boolean> {
-  const segments = searchPathSegments(searchPath);
+  const segments = searchPathSegments(searchPath, env.rootPath);
   if (segments.length === 0 || options.isFile) return false;
   if (segments.some((segment) => policy.excludeDirs.includes(segment))) return true;
   if (!policy.respectVcsIgnore) return false;

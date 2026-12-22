@@ -20,9 +20,14 @@
  *   across the switch window).
  * - `isRunCurrent()` — `isCurrent()`, the captured lifecycle generation is unchanged, and the
  *   captured run token (if any) is still current. For a writer that must not outlive its run.
+ * - `isScopeCurrent()` — `isStable()` plus an unchanged lifecycle generation, ignoring the run
+ *   token. For session-scoped work that must survive a parked turn's token invalidation (answering
+ *   a pending approval after its pump finished waiting).
  *
  * A token captured outside a run stays run-current when a later run starts: there was no run to
- * supersede, and a session-scoped operation must not be cancelled by an unrelated turn.
+ * supersede, and a session-scoped operation must not be cancelled by an unrelated turn. An
+ * already-invalidated token (a park-completed turn whose token was kept as a tombstone) counts as
+ * "outside a run" for the same reason.
  */
 
 /** Structural run-token identity; the concrete token lives in `RunCoordinator`. */
@@ -42,6 +47,11 @@ export interface Epoch {
   isStable(): boolean;
   /** `isCurrent()`, same lifecycle generation, and the captured run token (if any) is current. */
   isRunCurrent(): boolean;
+  /**
+   * `isStable()` and the captured lifecycle generation is unchanged, regardless of the run token.
+   * For work that belongs to the live session/agent rather than a specific run.
+   */
+  isScopeCurrent(): boolean;
 }
 
 /**
@@ -67,6 +77,11 @@ export function createEpoch(source: EpochGenerations): Epoch {
   const sessionGeneration = source.getSessionGeneration();
   const lifecycleGeneration = source.getLifecycleGeneration();
   const token = source.getRunToken();
+  // A stale tombstone left by a parked/finished turn is NOT an active run to supersede. Keeping it
+  // would make `isRunCurrent()` permanently false for session-scoped work captured after the turn
+  // ended (e.g. auto-mode answering a pending approval), while a valid token still flips stale when
+  // its run is superseded.
+  const activeToken = token?.isCurrent ? token : null;
 
   const isCurrent = (): boolean => source.getSessionGeneration() === sessionGeneration;
   const isLifecycleCurrent = (): boolean => source.getLifecycleGeneration() === lifecycleGeneration;
@@ -77,6 +92,7 @@ export function createEpoch(source: EpochGenerations): Epoch {
     runTokenId: token?.id ?? null,
     isCurrent,
     isStable: () => isCurrent() && source.isSessionSwitching?.() !== true,
-    isRunCurrent: () => isCurrent() && isLifecycleCurrent() && (token === null || token.isCurrent),
+    isRunCurrent: () => isCurrent() && isLifecycleCurrent() && (activeToken === null || activeToken.isCurrent),
+    isScopeCurrent: () => isCurrent() && source.isSessionSwitching?.() !== true && isLifecycleCurrent(),
   };
 }

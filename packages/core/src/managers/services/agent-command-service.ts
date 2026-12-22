@@ -17,8 +17,9 @@
  * disk session id; both the env and the owner id are getters for that reason.
  */
 
+import { withCallbackTimeout } from "../../agent/extension/callback-timeout.js";
 import { COMMAND_JOB_KIND, settledTerminalStatus } from "../../agent/jobs/background-work.js";
-import { CommandJobRegistry } from "../../agent/tools/builtin/shell/jobs/registry.js";
+import { CommandJobRegistry, KILL_TIMEOUT_MS } from "../../agent/tools/builtin/shell/jobs/registry.js";
 import { truncateToolOutput } from "../../agent/tools/shared/output-limits.js";
 import {
   collectRunCommandToolCallIds,
@@ -44,6 +45,7 @@ import type {
 } from "../../agent/tools/runtime/command-service.js";
 import type { TurnContextSection } from "../../agent/turn-context/turn-context-message.js";
 import type { ResolvedCoreEnv } from "../../env";
+import type { RestoredCommandSettlement } from "../../runtime-types/session-host.js";
 import type { SessionJobSummary } from "../../runtime-types/session-payloads.js";
 import type { ModelMessage } from "@tanstack/ai";
 
@@ -53,6 +55,10 @@ export interface AgentCommandServiceOptions {
   /** The disk session that owns the jobs; resolved lazily for the same reason. */
   ownerSessionId: () => string | undefined | null;
 }
+
+/** Bound on a kill performed in the background-start closing race (matches the registry's kill bound). */
+const killBounded = (kill: () => Promise<void>): Promise<void> =>
+  withCallbackTimeout(kill(), "background command kill", KILL_TIMEOUT_MS).catch(() => undefined);
 
 export class AgentCommandService implements AgentCommandPort, BackgroundWorkSource {
   readonly kind = "command" as const;
@@ -124,15 +130,16 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
       if (this.closing || registry.get(job.id) === undefined) {
         // The session was reset/destroyed while startCommand was awaiting. The
         // registry has already forgotten the job, so setKill would be a no-op and
-        // the real child process would survive as an orphan.
-        await handle.kill().catch(() => {});
+        // the real child process would survive as an orphan. Bounded: a host whose
+        // kill never settles must not hang the tool/pump forever.
+        await killBounded(handle.kill);
         handleKill = undefined;
         throw new Error("Background command was cancelled because its session closed.");
       }
       registry.setKill(job.id, handle.kill, handle.pid);
     } catch (err) {
       if (handleKill && (this.closing || registry.get(job.id) === undefined)) {
-        await handleKill().catch(() => {});
+        await killBounded(handleKill);
       } else {
         // Never expose a phantom failed job/completion for a jobId the caller never received.
         await registry.forget(job.id).catch(() => undefined);
@@ -176,6 +183,26 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
     if (!registry) return [];
     registry.claimUnownedJobs();
     return registry.list();
+  }
+
+  /**
+   * Terminal background-command snapshots for a same-session restore. Non-creating: an agent
+   * that never started a command returns an empty map.
+   */
+  settledForSession(sessionId: string): ReadonlyMap<string, RestoredCommandSettlement> {
+    const registry = this.registryInstance;
+    if (!registry || this.options.ownerSessionId() !== sessionId) return new Map();
+    const settled = new Map<string, RestoredCommandSettlement>();
+    for (const job of registry.settledSnapshot()) {
+      settled.set(job.jobId, {
+        status: job.status,
+        exitCode: job.exitCode,
+        stdout: job.stdout,
+        stderr: job.stderr,
+        logPath: job.logPath,
+      });
+    }
+    return settled;
   }
 
   /** Restore this session's durable job records once. */

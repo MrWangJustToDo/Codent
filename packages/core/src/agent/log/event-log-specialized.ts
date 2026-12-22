@@ -80,7 +80,7 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
   const configLoadedFrom = p(event).configLoadedFrom as string | undefined;
   const servers = (p(event).servers as McpServerStatus[] | undefined) ?? [];
 
-  const rows: Array<{ level: LogLevel; message: string }> = [];
+  const rows: Array<{ level: LogLevel; message: string; error?: string }> = [];
   // The source is the answer to "why did my mcp.json not apply?", so a session-options session
   // says so explicitly — without it the absence of a config path reads as "no config found".
   if (configSourceKind === "session-options") {
@@ -108,7 +108,13 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
         // failed" line in every session's agent.log for a server the user switched off on purpose.
         rows.push({ level: "debug", message: `MCP server disabled: ${server.name}` });
       } else {
-        rows.push({ level: "warn", message: `MCP server failed: ${server.name} — ${server.error ?? "unknown"}` });
+        rows.push({
+          level: "warn",
+          message: `MCP server failed: ${server.name} — ${server.error ?? "unknown"}`,
+          // A failed server is a fault row: carry the structured error so readers filtering on
+          // `entry.error` (quality reports, log queries) see it, not only the message text.
+          error: server.error ?? "unknown",
+        });
       }
     }
   }
@@ -123,7 +129,7 @@ function logSessionMcp(log: AgentLog, event: AgentEvent): void {
   for (const row of rows) {
     const key = mcpRowKey(row, event.sessionId);
     if (log.isLevelEnabled?.(row.level) === false || written.has(key)) continue;
-    entry(log, event, row.level, "system", row.message);
+    entry(log, event, row.level, "system", row.message, undefined, row.error ? eventError(row.error) : undefined);
     written.add(key);
   }
   lastMcpRows.set(log, written);
@@ -308,7 +314,7 @@ function logAgentStatus(log: AgentLog, event: AgentEvent): void {
       ...(stateEvent ? { event: stateEvent } : {}),
       ...(wait ? { wait } : {}),
     },
-    to === "error" && typeof d.error === "string" ? eventError(d.error) : undefined
+    to === "error" ? eventError(typeof d.error === "string" && d.error.length > 0 ? d.error : "unknown") : undefined
   );
 }
 

@@ -1,3 +1,4 @@
+import { errorMessage } from "../../utils/errors.js";
 import { extractToolPath } from "../../utils/parse-tool-arguments.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 
@@ -42,8 +43,9 @@ export function registerFileSyncInterceptors({
       // `code_overview` (and the LSP-fallback definition lookup) kept answering from the state
       // of the workspace at first use for the rest of the session.
       onFileChanged?.(filePath);
-    } catch {
-      // File-sync errors are non-fatal
+    } catch (error) {
+      // File-sync errors are non-fatal for the tool call, but must stay diagnosable.
+      ctx.logger.warn(`lsp: file sync failed for ${filePath}: ${errorMessage(error)}`);
     }
   };
 

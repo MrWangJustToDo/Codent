@@ -56,6 +56,8 @@ export interface FinalizeSubagentTaskInput {
   parentManaged: ManagedAgent;
   /** Session/run identity captured when this child was spawned; stale results are not booked. */
   parentEpoch: Epoch;
+  /** Parent run id captured at spawn (null when none) for post-turn persistence attribution. */
+  parentRunId?: string | null;
   manager: AgentManager;
   aggregateUsageToParent: boolean;
   customTools: boolean;
@@ -92,6 +94,7 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
     subagentManaged,
     parentManaged,
     parentEpoch,
+    parentRunId,
     manager,
     aggregateUsageToParent,
     customTools,
@@ -242,7 +245,7 @@ export async function finalizeSubagentTask(input: FinalizeSubagentTaskInput): Pr
     );
     // A background task can settle while no turn will persist it (wake is refused for aborted /
     // error / planning). Write the state now so the cost is not lost until the user types.
-    parentManaged.persistSession();
+    parentManaged.persistSession({ runId: parentRunId ?? null });
   }
 
   // Run facts every terminal branch carries: a failed or cancelled child spent the same tokens and

@@ -143,20 +143,49 @@ export function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${source}$`);
 }
 
+/** Whether a workspace root uses Windows path semantics (backslashes or a drive letter). */
+export function isWindowsRootPath(rootPath?: string): boolean {
+  if (!rootPath) return false;
+  return rootPath.includes("\\") || /^[A-Za-z]:[\\/]/.test(rootPath);
+}
+
+/** Fold path case only on a Windows workspace root. */
+function foldPathCase(rootPath: string | undefined, value: string): string {
+  return isWindowsRootPath(rootPath) ? value.toLowerCase() : value;
+}
+
 /** Normalize a command-output path to the part relative to the search root. */
 function relativeToSearchPath(file: string, searchPath: string, rootPath?: string): string {
-  let normalized = toPosixPath(file).replace(/\/+$/, "").replace(/^\.\//, "");
-  let root = toPosixPath(searchPath).replace(/\/+$/, "").replace(/^\.\//, "");
-  if (rootPath) {
-    const workspaceRoot = toPosixPath(rootPath).replace(/\/+$/, "").replace(/^\.\//, "");
-    if (normalized.startsWith(`${workspaceRoot}/`)) normalized = normalized.slice(workspaceRoot.length + 1);
-    else if (normalized === workspaceRoot) normalized = ".";
-    if (root.startsWith(`${workspaceRoot}/`)) root = root.slice(workspaceRoot.length + 1);
-    else if (root === workspaceRoot) root = ".";
-  }
+  let normalized = workspaceRelativePath(file, rootPath);
+  const root = workspaceRelativePath(searchPath, rootPath);
   if (root && root !== ".") {
-    if (normalized === root) return "";
-    if (normalized.startsWith(`${root}/`)) normalized = normalized.slice(root.length + 1);
+    const foldedFile = foldPathCase(rootPath, normalized);
+    const foldedRoot = foldPathCase(rootPath, root);
+    if (foldedFile === foldedRoot) return "";
+    if (foldedFile.startsWith(`${foldedRoot}/`)) normalized = normalized.slice(root.length + 1);
+  }
+  return normalized;
+}
+
+/**
+ * Strip the workspace root (and trailing/`./` noise) from a path, retaining Windows case folding.
+ *
+ * One helper for `relativeToSearchPath`, `isWithinSearchPath` and the search policy's segment
+ * calculation: each previously re-implemented the prefix strip and drifted on Windows/root edge cases.
+ */
+export function workspaceRelativePath(value: string, rootPath?: string): string {
+  const normalize = (v: string): string => toPosixPath(v).replace(/\/+$/, "").replace(/^\.\//, "");
+  let normalized = normalize(value);
+  if (!rootPath) return normalized;
+  const workspaceRoot = normalize(rootPath);
+  const fold = (v: string) => foldPathCase(rootPath, v);
+  if (workspaceRoot === "") {
+    // Root is "/" — every absolute path is workspace-relative.
+    return normalized.startsWith("/") ? normalized.slice(1) : normalized;
+  }
+  if (fold(normalized) === fold(workspaceRoot)) return ".";
+  if (fold(normalized).startsWith(`${fold(workspaceRoot)}/`)) {
+    normalized = normalized.slice(workspaceRoot.length + 1);
   }
   return normalized;
 }
@@ -171,22 +200,14 @@ function relativeToSearchPath(file: string, searchPath: string, rootPath?: strin
  * decides the scope, exactly like ripgrep's `--glob` + path pair.
  */
 export function isWithinSearchPath(file: string, searchPath: string, rootPath?: string): boolean {
-  const withoutTrailing = (value: string): string => toPosixPath(value).replace(/\/+$/, "").replace(/^\.\//, "");
-  let normalized = withoutTrailing(file);
-  let root = withoutTrailing(searchPath);
-  if (rootPath) {
-    const workspaceRoot = withoutTrailing(rootPath);
-    if (normalized.startsWith(`${workspaceRoot}/`)) normalized = normalized.slice(workspaceRoot.length + 1);
-    else if (normalized === workspaceRoot) normalized = ".";
-    if (root.startsWith(`${workspaceRoot}/`)) root = root.slice(workspaceRoot.length + 1);
-    else if (root === workspaceRoot) root = ".";
-  }
+  const normalized = workspaceRelativePath(file, rootPath);
+  const root = workspaceRelativePath(searchPath, rootPath);
   if (!root || root === ".") return true;
   // Windows compares paths case-insensitively. `resolveSearchPath` folds case for its traversal
   // guard but returns the caller's spelling, so an absolute `path` whose drive/segment case differs
   // from `rootPath` used to fail this prefix check and silently drop every result.
-  const fold = rootPath?.includes("\\") ? (value: string) => value.toLowerCase() : (value: string) => value;
-  const foldedRoot = fold(root);
+  const foldedRoot = foldPathCase(rootPath, root);
+  const fold = (value: string) => foldPathCase(rootPath, value);
   const foldedFile = fold(normalized);
   return foldedFile === foldedRoot || foldedFile.startsWith(`${foldedRoot}/`);
 }
@@ -238,11 +259,7 @@ export function matchesExcludePath(file: string, searchPath: string, exclude: st
  * on the search root; the model and UI should see one form.
  */
 export function normalizeSearchPath(file: string, env: CoreEnv): string {
-  let normalized = toPosixPath(file).replace(/\/+$/, "");
-  const root = toPosixPath(env.rootPath).replace(/\/+$/, "");
-  if (root && normalized.startsWith(`${root}/`)) normalized = normalized.slice(root.length + 1);
-  else if (root && normalized === root) normalized = ".";
-  return normalized.replace(/^\.\//, "");
+  return workspaceRelativePath(file, env.rootPath) || ".";
 }
 
 /** Filter command output down to the requested glob (and apply the output cap). */

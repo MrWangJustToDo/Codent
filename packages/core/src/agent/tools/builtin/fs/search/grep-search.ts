@@ -13,6 +13,7 @@
 
 import { ExecutionError } from "../../../../../env/types.js";
 import { toPosixPath } from "../../../../../utils/posix-path.js";
+import { formatGrepCount } from "../../../shared/grep-matches.js";
 import { canExecArgs, execArgs } from "../../shell/exec-args.js";
 
 import {
@@ -541,13 +542,13 @@ export function parseCountLine(
   const countMatch = line.match(/:(\d+)$/);
   const bareCount = defaultFile !== undefined ? line.match(/^(\d+)$/) : null;
   if (!countMatch && !bareCount) {
-    return { file: line, lineNumber: 0, content: "Count: 0" };
+    return { file: line, lineNumber: 0, content: formatGrepCount(0) };
   }
   const counted = countMatch ?? bareCount!;
   const count = parseLineNumber(counted[1]!) ?? 0;
   return {
     file: countMatch ? line.slice(0, -countMatch[0].length) : defaultFile!,
     lineNumber: 0,
-    content: `Count: ${count}`,
+    content: formatGrepCount(count),
   };
 }

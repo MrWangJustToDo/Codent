@@ -20,7 +20,8 @@ function makeLog({ hasSink = true, pending = 0, pendingDropped = 0 } = {}) {
       calls.push({ op: "attach", options });
       return () => calls.push({ op: "detach" });
     },
-    flushSync: () => calls.push({ op: "flush" }),
+    flushSync: () => calls.push({ op: "flushSync" }),
+    flush: async () => calls.push({ op: "flush" }),
     // The seam is closed AFTER the final flush: from then on it drops (and reports) instead of
     // buffering for a drain that will never come.
     close: () => calls.push({ op: "close" }),
@@ -93,14 +94,14 @@ function makeBinding({ log, attachViaManager, onEntriesDropped }) {
   await binding.flushOnDestroy();
   assert.deepEqual(
     log.calls.map((call) => call.op),
-    ["manager-attach", "flush", "close", "detach"],
-    "destroy flushes, closes the seam, then releases"
+    ["manager-attach", "flushSync", "flush", "close", "detach"],
+    "destroy flushes (sync + awaited async), closes the seam, then releases"
   );
 
   await binding.flushOnDestroy();
   assert.deepEqual(
     log.calls.map((call) => call.op),
-    ["manager-attach", "flush", "close", "detach", "flush", "close"],
+    ["manager-attach", "flushSync", "flush", "close", "detach", "flushSync", "flush", "close"],
     "detach is idempotent"
   );
 }

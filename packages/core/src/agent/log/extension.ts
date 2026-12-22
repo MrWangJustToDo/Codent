@@ -39,6 +39,7 @@
 import { createAgentEventBus } from "../agent-event-bus";
 import { registerExtensionExitFlush } from "../agent-log/lifecycle-guards.js";
 import { configuredLogLevel } from "../agent-log/log-level-env.js";
+import { withCallbackTimeout } from "../extension/callback-timeout.js";
 
 import { bridgeTelemetryToAgentLog } from "./event-log-bridge.js";
 import { createJsonlFileSink, DEFAULT_LOG_FILENAME, type LogFileSink } from "./jsonl-file-sink.js";
@@ -118,11 +119,10 @@ export interface LogExtension {
    * releases the registry entry, the sink, and the log's seam binding — all three, because a
    * half-release (registry dropped, seam still bound) silently swallows entries.
    *
-   * Bind every log the agent writes through — including subagent logs — because a subagent has no
-   * extension runner of its own and would otherwise lose its file. The caller owns the returned
-   * handle: `destroyAgent` releases the log it bound, so a subagent sink does not outlive its agent.
+   * Awaitable: when this was the last reference to the shared sink, its final batch is written
+   * before the returned promise resolves (a remote CoreEnv can only flush asynchronously).
    */
-  attachSink(log: AgentLog, options: AgentLogFileSinkOptions): () => void;
+  attachSink(log: AgentLog, options: AgentLogFileSinkOptions): () => Promise<void>;
   /**
    * How many logs currently hold a sink from this extension.
    *
@@ -134,7 +134,7 @@ export interface LogExtension {
   /** Start consuming bus events. Idempotent; a no-op when the policy disables logging. */
   start(): void;
   /** Stop consuming, release the exit-path registration, and detach every sink attached. */
-  dispose(): void;
+  dispose(): void | Promise<void>;
 }
 
 /**
@@ -158,7 +158,16 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
   // handle that releases a binding (registry entry + sink + seam), so storing a second, weaker
   // handle here is what would let the two diverge — `dispose()` detached the sink and forgot the
   // seam, and the log then wrote into a dead buffer while its entries were retained by nobody.
-  const sinks = new Map<AgentLog, () => void>();
+  const sinks = new Map<AgentLog, () => Promise<void>>();
+  /** In-flight final teardown; concurrent `dispose()` callers await the same completion. */
+  let disposePromise: Promise<void> | undefined;
+  /**
+   * Shared-sink final detaches currently awaiting their async batch. A detach leaves `sinks` before
+   * that await, so `dispose()` must await this set too or it can resolve while the last write is
+   * still in flight on a remote CoreEnv.
+   */
+  const inFlightDetaches = new Set<Promise<void>>();
+  const LOG_DETACH_TIMEOUT_MS = 60_000;
   /** Workspace key each live binding points at, so same-entry re-attach can keep its ref count. */
   const bindingKeys = new Map<AgentLog, string>();
   /**
@@ -217,7 +226,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
       // Check the unavailable cache BEFORE resolving/creating anything or releasing an existing
       // binding: a log bound to a writable workspace must keep that binding if a later attach
       // names a workspace this process already found unwritable.
-      if (unavailableSinks.has(key)) return () => {};
+      if (unavailableSinks.has(key)) return async () => {};
 
       let entry = workspaceSinks.get(key);
       let createdEntry = false;
@@ -275,7 +284,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
             dropped: 0,
             consecutiveFailures: 1,
           });
-          return () => {};
+          return async () => {};
         }
         candidate.sink = created;
         entry = candidate;
@@ -303,7 +312,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
       }
       const shared = entry;
 
-      const detach = (): void => {
+      const detach = async (): Promise<void> => {
         if (sinks.get(log) !== detach) return; // superseded — nothing of ours to release
         sinks.delete(log);
         bindingKeys.delete(log);
@@ -312,9 +321,17 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
         shared.refs -= 1;
         if (shared.refs <= 0) {
           workspaceSinks.delete(key);
-          // `detach` is async on purpose (a remote CoreEnv can only write asynchronously); the
-          // caller of this handle is synchronous, so at least never leave the rejection unhandled.
-          void shared.sink.detach().catch(() => undefined);
+          // Await the final batch: on a remote CoreEnv the flush can only finish asynchronously.
+          // Bounded so a hung remote fs cannot hang teardown; tracked so `dispose()` waits for it.
+          const finalize = withCallbackTimeout(shared.sink.detach(), "log sink detach", LOG_DETACH_TIMEOUT_MS).catch(
+            () => undefined
+          );
+          inFlightDetaches.add(finalize);
+          try {
+            await finalize;
+          } finally {
+            inFlightDetaches.delete(finalize);
+          }
         }
       };
       sinks.set(log, detach);
@@ -333,6 +350,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
     getAttachedSinkCount: () => sinks.size,
 
     dispose() {
+      if (disposePromise) return disposePromise;
       unsubscribe?.();
       unsubscribe = null;
       unregisterExitFlush?.();
@@ -340,9 +358,14 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
       started = false;
       // Release through the same handle `attachSink` returned: it detaches the sink *and* the
       // seam, so a disposed extension cannot leave a log bound to a dead sink (which would swallow
-      // entries without retaining or writing them).
-      for (const detach of [...sinks.values()]) detach();
+      // entries without retaining or writing them). Awaited so the shared sink's final batch lands.
+      const pending = [...new Set(sinks.values())].map((detach) => detach());
       sinks.clear();
+      // Include detaches that another path (agent teardown) already started: they have left `sinks`
+      // but their shared final batch may still be writing.
+      const waiting = [...pending, ...inFlightDetaches];
+      disposePromise = Promise.allSettled(waiting).then(() => undefined);
+      return disposePromise;
     },
   };
 }

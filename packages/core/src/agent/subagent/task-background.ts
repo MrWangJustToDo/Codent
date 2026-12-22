@@ -542,7 +542,13 @@ function emitBackgroundDiagnostic(managed: ManagedAgent, message: string, error:
 export function cancelInterruptedBackgroundTasks(
   messages: UIMessage[],
   reason: string = SESSION_END_CANCELLED_MESSAGE,
-  settled: ReadonlyMap<string, readonly RestoredTaskSettlement[]> = new Map()
+  settled: ReadonlyMap<string, readonly RestoredTaskSettlement[]> = new Map(),
+  /**
+   * Live background tasks still running in this agent (same-session reload). Each carries its
+   * `(toolCallId, partOccurrence)` so a reused provider id only protects the invocation that is
+   * actually live — an older running part with the same id is still settled.
+   */
+  liveTasks?: ReadonlyArray<{ toolCallId: string; partOccurrence?: number }>
 ): UIMessage[] {
   // Occurrence of each tool-call part (same counting rule the live settle used), so two invocations
   // reusing one provider id match their OWN settlement instead of whichever was latest.
@@ -571,9 +577,19 @@ export function cancelInterruptedBackgroundTasks(
     if (total === 1 && entries.length === 1 && entries[0]!.partOccurrence === undefined) return entries[0];
     return undefined;
   };
+  const isLiveTaskPart = (part: { id: string }): boolean => {
+    if (!liveTasks || liveTasks.length === 0) return false;
+    const occurrence = occurrenceByPart.get(part as object);
+    const total = totals.get(part.id) ?? 0;
+    return liveTasks.some(
+      (live) =>
+        live.toolCallId === part.id &&
+        (live.partOccurrence !== undefined ? live.partOccurrence === occurrence : total === 1)
+    );
+  };
   return settleToolCallsAs(
     messages,
-    (part) => part.name === BUILTIN_TOOL_NAMES.task && isRunningTaskOutput(part.output),
+    (part) => part.name === BUILTIN_TOOL_NAMES.task && isRunningTaskOutput(part.output) && !isLiveTaskPart(part),
     reason,
     // A row that already settled WINS over the marker: the task finished, we just never got its
     // result onto the part (a sibling batch's write-back can overwrite it). Only a genuinely

@@ -300,6 +300,19 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
     return session;
   }
 
+  /** Close and drop every cached AgentSession handle (runtime teardown). */
+  async closeAll(): Promise<void> {
+    const entries = [...this.sessions.values()];
+    this.sessions.clear();
+    for (const entry of entries) {
+      try {
+        await entry.close?.();
+      } catch {
+        // Best-effort: a failed close must not strand the remaining handles.
+      }
+    }
+  }
+
   async list(): Promise<AgentSessionListEntry[]> {
     this.pruneDanglingSessions();
     return this.manager.getAgents().map(toListEntry);
@@ -331,6 +344,12 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
     if (ownerId !== undefined && ownerId !== live?.id) {
       throw new Error(`Session "${sessionId}" is active in another live session and cannot be deleted here.`);
     }
+    if (live?.isSessionSwitching?.() === true) {
+      // Deleting a live session while a switch is in flight let the switch commit to the target
+      // AFTER the delete tore the agent down, deleting the wrong session id and releasing the
+      // target's lock. Refuse instead of racing.
+      throw new Error(`Session "${sessionId}" is currently switching and cannot be deleted.`);
+    }
     const catalog = SessionCatalog.fromEnv(this.storeEnv);
     if (live) {
       // Do NOT release the disk-session claim here. `destroy` below releases it at the END of
@@ -356,7 +375,14 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
         holdLock: () => {
           live.session?.holdLockAcrossClose?.();
         },
-        destroy: () => this.destroy(live.id),
+        destroy: async () => {
+          // Re-check right before teardown: a switch admitted after the entry guard (during the
+          // catalog awaits) must not be torn down / have its target deleted.
+          if (live.isSessionSwitching?.() === true || live.getSessionData?.()?.id !== sessionId) {
+            throw new Error(`Session "${sessionId}" is currently switching and cannot be deleted.`);
+          }
+          await this.destroy(live.id);
+        },
         releaseLock: async () => {
           await live.session?.releaseSessionLock?.();
         },

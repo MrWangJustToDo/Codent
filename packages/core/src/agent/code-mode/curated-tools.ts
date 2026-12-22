@@ -30,7 +30,6 @@ export const CODE_MODE_TOOL_NAMES = [
   BUILTIN_TOOL_NAMES.glob,
   BUILTIN_TOOL_NAMES.listFile,
   BUILTIN_TOOL_NAMES.tree,
-  BUILTIN_TOOL_NAMES.runCommand,
   BUILTIN_TOOL_NAMES.websearch,
 ] as const;
 
@@ -44,7 +43,4 @@ export type CodeModeToolName = (typeof CODE_MODE_TOOL_NAMES)[number];
  * {@link CODE_MODE_TOOL_NAMES} would be marked lazy on a tool the sandbox never receives, so the
  * prompt would advertise a catalog entry nothing can call.
  */
-export const CODE_MODE_LAZY_TOOL_NAMES = [
-  BUILTIN_TOOL_NAMES.runCommand,
-  BUILTIN_TOOL_NAMES.websearch,
-] as const satisfies readonly CodeModeToolName[];
+export const CODE_MODE_LAZY_TOOL_NAMES = [BUILTIN_TOOL_NAMES.websearch] as const satisfies readonly CodeModeToolName[];

@@ -97,8 +97,10 @@ export class RunnerWiring {
 
   /** Wire chat / subagent UI channel. Detaches the previous channel's approval subscription. */
   setUIChannel(ui: AgentUIChannel | undefined): void {
+    const previous = this.uiChannel;
     this.approvalRequestUnsub?.();
     this.approvalRequestUnsub = undefined;
+    if (previous && previous !== ui) previous.detachEventBus?.();
     this.uiChannel = ui;
     if (!ui) return;
     // The bus is attached here (not by the owner) because it is the *channel* that

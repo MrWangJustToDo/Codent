@@ -1,5 +1,13 @@
 import type { AgentEventPayloadMap } from "./agent-event-payloads.js";
 
+/**
+ * Non-enumerable marker attached to an `AgentEvent` drafted by `dispatchAgentTelemetry` when the
+ * caller explicitly pinned `runId: null` ("no run"). The public envelope cannot represent an
+ * explicit null (`runId?: string` omits it), so the transport MUST carry this out-of-band flag so
+ * `ManagedAgent.dispatchEvent` -> `AgentEventBus.buildEventAt` does not re-resolve the live run.
+ */
+export const AGENT_EVENT_RUN_ID_PINNED = Symbol("agentEventRunIdPinned");
+
 // ============================================================================
 // Event Types
 // ============================================================================
@@ -40,8 +48,12 @@ export interface EmitAgentTelemetryOptions {
   parentId?: string;
   /** Override sessionId (default: `getEventSessionId()` / `getSessionData()?.id`, omitted when unknown). */
   sessionId?: string;
-  /** Override the run id (default: `getCurrentRunId()`, omitted outside a run). */
-  runId?: string;
+  /**
+   * Override the run id (default: `getCurrentRunId()`, omitted outside a run). Explicit `null`
+   * pins "no run" and suppresses the live-run fallback, so an async record started while idle is
+   * not stamped with a run that began before it completed.
+   */
+  runId?: string | null;
 }
 
 /**

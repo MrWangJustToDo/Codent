@@ -33,6 +33,7 @@ import {
   registerCoreEnv,
   runningBackgroundCommandLogPaths,
   cancelInterruptedBackgroundCommands,
+  parseJobLogFooter,
   sweepStaleJobLogs,
 } from "../dist/dev.mjs";
 
@@ -1077,8 +1078,33 @@ console.log("teardown log deletion OK");
   assert.equal(killed.status, "exited");
   assert.equal(typeof killed.logPath, "string", "kill returns the durable log path");
 
+  const settled = service.settledForSession(owner);
+  assert.equal(settled.size, 1, "a finished job is exposed for same-session restore replay");
+  const snapshot = settled.get(started.jobId);
+  assert.equal(snapshot?.status, "exited");
+  assert.equal(snapshot?.exitCode, 0);
+  assert.match(snapshot?.stdout ?? "", /background output/);
+  assert.equal(service.settledForSession("another-session").size, 0, "settled snapshots are session-scoped");
+
   await service.destroy();
   assert.deepEqual(service.list(), [], "destroy tears the command service registry down");
+}
+
+// ---------------------------------------------------------------------------
+// Footer starts a line even when the last output was flushed by the timer first.
+// ---------------------------------------------------------------------------
+{
+  const owner = "ses_footer_flush_boundary";
+  const reg = new CommandJobRegistry(env, { ownerSessionId: () => owner });
+  const job = reg.create("printf partial");
+  reg.appendStdout("partial-no-newline");
+  const rel = `${COMMAND_JOB_CACHE_DIR}/${job.id}.log`;
+  await waitForLog(rel, "partial-no-newline");
+  reg.markExited(job.id, 0);
+  const content = await waitForFileContent(rel, "[exit 0 · exited");
+  assert.match(content, /\n\[exit 0 · exited · finished /, "footer starts at a line boundary");
+  assert.equal(parseJobLogFooter(content)?.status, "exited", "the footer parses after a timer flush");
+  await reg.destroyAll();
 }
 
 // ---------------------------------------------------------------------------

@@ -67,6 +67,64 @@ a.registerToolOutputDecorator("probe", async (_ctx, next) => `${await next(_ctx)
 a.removeToolOutputDecoratorOwner(decoratorOwner);
 assert.equal(await a.getToolModelOutput("probe")?.({ toolCallId: "a", input: {}, output: {} }), "A");
 
+// `followName` wraps whichever implementation currently runs under the name: re-registering an
+// extension tool as a fresh object/owner keeps the decorator, while `followIncumbent` targets the
+// seeded built-in only and must not wrap a shadow.
+{
+  const follow = makeAgent("agent-follow-name", toolA);
+  const disposeFollow = follow.registerToolOutputDecorator(
+    "probe",
+    async (_ctx, next) => `${await next(_ctx)}:follow`,
+    "hook-notes-owner",
+    { followName: true }
+  );
+  assert.equal(await follow.getToolModelOutput("probe")?.({ toolCallId: "f", input: {}, output: {} }), "A:follow");
+  follow.registerTool(
+    {
+      name: "probe",
+      description: "replacement",
+      inputSchema: { type: "object", properties: {} },
+      execute: async () => ({}),
+      toModelOutput: () => "B",
+    },
+    "extension-owner"
+  );
+  assert.equal(
+    await follow.getToolModelOutput("probe")?.({ toolCallId: "f2", input: {}, output: {} }),
+    "B:follow",
+    "followName keeps wrapping a re-registered implementation"
+  );
+  disposeFollow();
+
+  // The regression order: a shadow is live when the decorator registers; followIncumbent must not
+  // bind to that shadow (old code captured liveTool by identity), then applies after shadow removal.
+  const incumbent = makeAgent("agent-follow-incumbent-shadowed", toolA);
+  incumbent.registerTool(
+    {
+      name: "probe",
+      description: "shadow",
+      inputSchema: { type: "object", properties: {} },
+      execute: async () => ({}),
+      toModelOutput: () => "SHADOW",
+    },
+    "shadow-owner"
+  );
+  incumbent.registerToolOutputDecorator("probe", async (_ctx, next) => `${await next(_ctx)}:builtin`, "lsp-owner", {
+    followIncumbent: true,
+  });
+  assert.equal(
+    await incumbent.getToolModelOutput("probe")?.({ toolCallId: "i2", input: {}, output: {} }),
+    "SHADOW",
+    "followIncumbent registered while a shadow is live does not wrap the shadow"
+  );
+  incumbent.unregisterExtensionTool("probe", "shadow-owner");
+  assert.equal(
+    await incumbent.getToolModelOutput("probe")?.({ toolCallId: "i3", input: {}, output: {} }),
+    "A:builtin",
+    "followIncumbent applies once the seeded built-in is live again"
+  );
+}
+
 // A shadowing tool owns its metadata, and it does NOT inherit the shadowed built-in's presentation:
 // the descriptor describes an output shape, and dispatch is by name, so handing the built-in's
 // category to a foreign implementation both mislabels the row and (plan mode) classifies a write

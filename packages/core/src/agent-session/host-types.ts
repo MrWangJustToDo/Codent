@@ -183,6 +183,14 @@ export interface AgentSessionHost {
   /** Destroy an agent (cascades to children) and drop its session handle. */
   destroy(agentId: string): Promise<void>;
   /**
+   * Close every cached session handle without destroying agents.
+   *
+   * Optional cleanup for hosts that cache `AgentSession` handles; a local runtime's host
+   * implements it so `CodentAgent.dispose()` / `manager.dispose()` does not leave handles (and
+   * their bus subscriptions) alive after the agents are gone.
+   */
+  closeAll?(): Promise<void>;
+  /**
    * Enumerate the workspace's PERSISTED sessions (disk catalog), ordered `updatedAt` desc.
    *
    * Distinct from {@link list}, which reports the live agents this host owns: a session created

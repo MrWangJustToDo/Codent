@@ -26,9 +26,11 @@ function cleanDuckDuckGoUrl(url: string): string {
   if (url.startsWith("https://duckduckgo.com/l/?uddg=")) {
     try {
       const parsedUrl = new URL(url);
+      // `searchParams.get` already percent-decodes once; decoding again corrupted URLs that carry
+      // their own `%XX` sequences and threw on a literal `%` (a bare `100%` in a search query).
       const actualUrl = parsedUrl.searchParams.get("uddg");
       if (actualUrl) {
-        return decodeURIComponent(actualUrl);
+        return actualUrl;
       }
     } catch {
       // Fall through to return original

@@ -697,4 +697,50 @@ await fs.promises.rm(rootPath, TEMP_RM_OPTIONS);
   }
 }
 
+// ----------------------------------------------------------------------------
+// 7. dispose() waits for a shared-sink final detach already in flight
+// ----------------------------------------------------------------------------
+{
+  const delayRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agent-log-dispose-detach-"));
+  const delayEnv = createEnv(delayRoot, { withAppendFile: false });
+  let appendStarted;
+  const started = new Promise((resolve) => {
+    appendStarted = resolve;
+  });
+  let releaseAppend;
+  const gate = new Promise((resolve) => {
+    releaseAppend = resolve;
+  });
+  delayEnv.fs.appendFile = async (p, content) => {
+    appendStarted();
+    await gate;
+    return fs.promises.appendFile(p, content, "utf8");
+  };
+  const extension = createLogExtension({ resolveLog: () => null });
+  const sinkLog = new AgentLog();
+  const detach = extension.attachSink(sinkLog, {
+    dir: path.join(delayRoot, ".agents/logs/delayed"),
+    env: delayEnv,
+    flushIntervalMs: 100_000,
+  });
+  try {
+    sinkLog.info("system", "final-batch");
+    const priorDetach = detach();
+    await started;
+    let disposed = false;
+    const disposing = extension.dispose().then(() => {
+      disposed = true;
+    });
+    await sleep(5);
+    assert.equal(disposed, false, "dispose waits for the in-flight shared-sink detach's final batch");
+    releaseAppend();
+    await Promise.all([priorDetach, disposing]);
+    assert.equal(disposed, true, "dispose resolves once that final batch lands");
+  } finally {
+    releaseAppend();
+    await fs.promises.rm(delayRoot, TEMP_RM_OPTIONS);
+    clearCoreEnv();
+  }
+}
+
 console.log("agent-log-file-sink validation passed");
