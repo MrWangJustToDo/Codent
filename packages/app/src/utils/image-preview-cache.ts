@@ -14,16 +14,21 @@
  *    rectangle it is given, so the same path at 1× and at 2× are different pictures, not different
  *    draws of one picture.
  *
- * The cache is bounded because the panel is browsed and zoomed: ↑/↓ over a folder of screenshots, or
- * pressing `+` eight times, would otherwise pin every decoded grid in memory for the session.
+ * The cache is bounded (entries + approximate bytes) and the shared pool limits concurrent decodes
+ * and aborts obsolete requests, because the panel is browsed and zoomed: ↑/↓ over a folder of
+ * screenshots, or holding a pan key, must not pin every decoded grid or stack full-file uploads.
  */
 
 import { sanitizeAnsi } from "./ansi.js";
+import { createImagePreviewPool } from "./image-preview-pool.js";
 
 import type { CoreEnv, CoreEnvImageRegion, CoreEnvImageTextResult } from "@codent/core";
 
 /** Rows kept in memory. One preview is a few KB of text, so this covers a folder plus a zoom range. */
 const MAX_CACHED_PREVIEWS = 32;
+const MAX_CACHED_BYTES = 16 * 1024 * 1024;
+const MAX_CONCURRENT_PREVIEWS = 2;
+const MAX_PENDING_PREVIEWS = 8;
 
 export interface ImagePreviewRequest {
   env: CoreEnv;
@@ -36,6 +41,8 @@ export interface ImagePreviewRequest {
   color: boolean;
   /** Source-pixel window (zoom/pan). Omitted = the whole image, fitted into the cell box. */
   region?: CoreEnvImageRegion;
+  /** Cancels this waiter and, when no other caller shares the request, the host decode/upload. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -77,59 +84,35 @@ function roundedRegion(region: CoreEnvImageRegion): CoreEnvImageRegion {
   };
 }
 
-/** Settled results, in LRU order (Map insertion order). */
-const cache = new Map<string, CoreEnvImageTextResult | null>();
-
-/** In-flight requests, so two renders of the same file share one decode. */
-const pending = new Map<string, Promise<CoreEnvImageTextResult | null>>();
-
-/**
- * Bumped by {@link clearImagePreviewCache}.
- *
- * Clearing `pending` does not cancel a decode already running, and that task would otherwise write
- * its result into the cache AFTER the clear — resurrecting exactly the entry the clear removed.
- */
-let cacheGeneration = 0;
-
-function readCache(key: string): { hit: true; result: CoreEnvImageTextResult | null } | { hit: false } {
-  if (!cache.has(key)) return { hit: false };
-  const result = cache.get(key) ?? null;
-  // Re-insert: Map iteration order is the eviction order, so a hit has to move to the end.
-  cache.delete(key);
-  cache.set(key, result);
-  return { hit: true, result };
-}
-
-function writeCache(key: string, result: CoreEnvImageTextResult | null): void {
-  cache.delete(key);
-  cache.set(key, result);
-  while (cache.size > MAX_CACHED_PREVIEWS) {
-    const oldest = cache.keys().next();
-    if (oldest.done) break;
-    cache.delete(oldest.value);
-  }
-}
+const pool = createImagePreviewPool<CoreEnvImageTextResult>({
+  maxEntries: MAX_CACHED_PREVIEWS,
+  maxBytes: MAX_CACHED_BYTES,
+  maxConcurrent: MAX_CONCURRENT_PREVIEWS,
+  maxPending: MAX_PENDING_PREVIEWS,
+  sizeOf: (result) => (result ? result.rows.reduce((total, row) => total + row.length * 2 + 16, 0) : 0),
+});
 
 /** Drop every entry. Wired into the panel's existing cache-clearing path (`clearContentCache`). */
 export function clearImagePreviewCache(): void {
-  cacheGeneration++;
-  cache.clear();
-  pending.clear();
+  pool.clear();
 }
 
 /**
  * Resolve the preview for a file, or `null` when it cannot be shown.
  *
  * `null` covers every "no preview" case on purpose — no decoder on this host, unreadable bytes, a
- * file that vanished between `stat` and `read` — because the panel's response is the same for all
- * of them (keep the binary placeholder), and a thrown error there would blank the pane.
+ * file that vanished between `stat` and `read`, or a cancelled request — because the panel's
+ * response is the same for all of them (keep the binary placeholder), and a thrown error there
+ * would blank the pane. Cancelled requests are never cached as failures.
  */
 export async function loadImagePreview(request: ImagePreviewRequest): Promise<CoreEnvImageTextResult | null> {
-  const { env, path, maxCols, maxRows, color, region } = request;
+  const { env, path, maxCols, maxRows, color, region, signal } = request;
+  if (signal?.aborted) return null;
 
   // Feature-detect before touching the filesystem: a browser host has no decoder, and reading the
   // bytes only to find that out would be work with a known answer.
   if (!env.imageToText) return null;
+  const requestGeneration = pool.generation();
 
   let stat;
   try {
@@ -137,6 +120,10 @@ export async function loadImagePreview(request: ImagePreviewRequest): Promise<Co
   } catch {
     return null;
   }
+  if (signal?.aborted) return null;
+  // A clear during the async stat must invalidate this request too; otherwise it starts after the
+  // clear, captures the new generation and repopulates the cache with pre-clear data.
+  if (pool.generation() !== requestGeneration) return null;
   if (!stat.isFile) return null;
 
   const key = imagePreviewCacheKey({
@@ -149,14 +136,7 @@ export async function loadImagePreview(request: ImagePreviewRequest): Promise<Co
     ...(region ? { region } : {}),
   });
 
-  const cached = readCache(key);
-  if (cached.hit) return cached.result;
-
-  const inFlight = pending.get(key);
-  if (inFlight) return inFlight;
-
-  const generation = cacheGeneration;
-  const task = (async () => {
+  return pool.load(key, signal, async (requestSignal) => {
     try {
       // Deliberately NOT pre-shrunk with `env.resizeImage`. Two reasons, both correctness: the host
       // reports `imageWidth`/`imageHeight` of the bytes it was given, so a shrunken copy makes every
@@ -164,11 +144,13 @@ export async function loadImagePreview(request: ImagePreviewRequest): Promise<Co
       // → zoom crops a 250px box out of the original); and `resizeImage` has no EXIF rotation, so the
       // fitted view would disagree with every zoomed view of the same photo.
       const bytes = await env.fs.readFile(path, "buffer");
+      if (requestSignal.aborted) return null;
       const result = await env.imageToText!(bytes, {
         maxCols,
         maxRows,
         color,
         ...(region ? { region: roundedRegion(region) } : {}),
+        signal: requestSignal,
       });
       if (!result) return null;
       // Sanitize at the boundary, not at paint time: these rows can come from a remote env, and
@@ -176,14 +158,6 @@ export async function loadImagePreview(request: ImagePreviewRequest): Promise<Co
       return { ...result, rows: result.rows.map((line) => sanitizeAnsi(line)) };
     } catch {
       return null;
-    } finally {
-      pending.delete(key);
     }
-  })();
-
-  pending.set(key, task);
-  const result = await task;
-  // A clear that landed while this ran wins: its whole point is that nothing cached survives it.
-  if (generation === cacheGeneration) writeCache(key, result);
-  return result;
+  });
 }

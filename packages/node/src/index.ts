@@ -17,6 +17,7 @@ import { AGENT_DATA_DIR, renderRgbaAsTerminalText, errorMessage } from "@codent/
 import { stdioTransport } from "@tanstack/ai-mcp/stdio";
 import mime from "mime-types";
 import { exec, execFile } from "node:child_process";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -38,7 +39,7 @@ import type { ChildProcess } from "node:child_process";
 
 // Re-export environment implementations
 export * from "./environment";
-export { resolveStartupEnvModelInfo } from "./environment/model-env.js";
+export { parseModelEnvConfig, resolveStartupEnvModelInfo } from "./environment/model-env.js";
 
 /**
  * Build the reported result for a `child_process` callback's error branch.
@@ -226,6 +227,30 @@ export interface CreateNodeEnvOptions extends LocalEnvironmentConfig {
   rootPath: string;
 }
 
+let nodeSharpDecoderAvailable: boolean | undefined;
+
+/**
+ * Whether the optional `sharp` decoder can actually load. `imageToText` / `imageToPng` are only
+ * exposed when it can, so capability detection (and the server's `/api/env/info`) reflects the real
+ * ability to decode instead of advertising a function that always answers `null`.
+ */
+function hasNodeSharpDecoder(): boolean {
+  if (nodeSharpDecoderAvailable !== undefined) return nodeSharpDecoderAvailable;
+  try {
+    const loaded = createRequire(import.meta.url)("sharp") as unknown;
+    const sharp =
+      typeof loaded === "function"
+        ? loaded
+        : loaded && typeof loaded === "object" && "default" in loaded
+          ? (loaded as { default?: unknown }).default
+          : undefined;
+    nodeSharpDecoderAvailable = typeof sharp === "function";
+  } catch {
+    nodeSharpDecoderAvailable = false;
+  }
+  return nodeSharpDecoderAvailable;
+}
+
 /**
  * Create a {@link CoreEnv} implementation backed by Node.js built-in APIs.
  *
@@ -260,7 +285,7 @@ export function createNodeEnv(options: CreateNodeEnvOptions): CoreEnv {
   // env entirely, which is what makes the computer-use extension register nothing.
   const computer = createNodeComputer();
 
-  return {
+  const env: CoreEnv = {
     rootPath,
 
     path: {
@@ -551,4 +576,9 @@ export function createNodeEnv(options: CreateNodeEnvOptions): CoreEnv {
       }
     },
   };
+  if (!hasNodeSharpDecoder()) {
+    delete env.imageToPng;
+    delete env.imageToText;
+  }
+  return env;
 }

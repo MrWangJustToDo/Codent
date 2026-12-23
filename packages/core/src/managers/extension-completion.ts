@@ -11,13 +11,18 @@ import { ExtensionLlmError } from "../agent/extension/extension-llm-error.js";
 import { createTextAdapter } from "../models/adapter/adapter-factory.js";
 import { runSideTextQuery } from "../models/adapter/side-text-query.js";
 import { DEFAULT_BASE_URLS, trimBaseURL } from "../models/config/model-connection.js";
-import { resolveModelInfoFromModelsDev } from "../models/config/models-config.js";
+import {
+  modelInfoOverrideFor,
+  resolveModelInfoFromModelsDev,
+  supportsComputerUseForModel,
+} from "../models/config/models-config.js";
 import { abortError, mergeAbortSignals } from "../runtime-types/abort.js";
 import { errorMessage } from "../utils/errors.js";
 
 import type { UsageTracker } from "./telemetry/usage-tracker.js";
 import type { ExtensionLlmRequest, ExtensionLlmResult } from "../agent/extension/context-access.js";
 import type { TextAdapterConfig } from "../models/adapter/adapter-factory.js";
+import type { ResolveModelConfigInput } from "../models/config/model-connection.js";
 import type { LoadedModelEntry } from "../models/config/models-config.js";
 import type { ModelInfo, ModelStyle } from "../models/types.js";
 import type { Epoch } from "../runtime-types/epoch.js";
@@ -56,6 +61,8 @@ export interface ExtensionCompletionHost {
   getExtensionConnection(): { style?: ModelStyle; baseURL?: string; apiKey?: string };
   /** The model catalog this runtime was created with, when a host read one. */
   getExtensionCatalog(): readonly LoadedModelEntry[] | undefined;
+  /** Host-supplied MODEL_* metadata fallback for a direct connection. */
+  resolveEnvModelInfo?: (model: string, style: ModelStyle) => ResolveModelConfigInput["modelInfo"];
   /** The active run's signal (undefined when idle). */
   getExtensionSignal(): AbortSignal | undefined;
   /**
@@ -157,7 +164,13 @@ async function resolveAdapter(
   // Capability metadata (structured output, reasoning, pricing) is per model, not per connection: a
   // named model built without it silently loses the structured-output gate and is priced at the
   // session model's rate in one surface and its own in the other.
-  const modelInfo = await resolveModelInfoFromModelsDev(requestedModel, entry.style).catch(() => undefined);
+  const modelInfo = await resolveModelInfoFromModelsDev(
+    requestedModel,
+    entry.style,
+    supportsComputerUseForModel(entry, requestedModel),
+    modelInfoOverrideFor(entry, requestedModel),
+    entry.type === "direct" ? host.resolveEnvModelInfo?.(requestedModel, entry.style) : undefined
+  ).catch(() => undefined);
 
   return build({
     style: entry.style,

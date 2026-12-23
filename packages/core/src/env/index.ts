@@ -245,6 +245,12 @@ export interface CoreEnvImageToTextOptions {
    * and are clamped to its bounds rather than rejected.
    */
   region?: CoreEnvImageRegion;
+  /**
+   * Cancels an in-flight render. Remote hosts forward this to the HTTP request (closing the
+   * connection); local hosts may ignore it and let the short decode finish. Cancellation is not a
+   * cached failure.
+   */
+  signal?: AbortSignal;
 }
 
 /** A source-pixel rectangle of an image. */
@@ -274,6 +280,8 @@ export interface CoreEnvImageToPngOptions {
   maxHeight: number;
   /** Source-pixel window after EXIF orientation correction. */
   region?: CoreEnvImageRegion;
+  /** Cancels an in-flight preparation/upload (see {@link CoreEnvImageToTextOptions.signal}). */
+  signal?: AbortSignal;
 }
 
 /** A PNG preview and its source-coordinate geometry. */

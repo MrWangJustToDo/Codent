@@ -106,7 +106,42 @@ function createInput(timeoutMs = 30) {
   const pending = stream.requestIterm2();
   assert.equal(await pending, false, "iTerm2 timeout falls back");
   stream.write(ESC);
-  assert.equal(output(), ESC, "an Esc key is not held after a timed-out capability query");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(output(), ESC, "an Esc key is flushed once the reply grace window expires");
+  stream.end();
+}
+
+{
+  const { stream } = createInput(10);
+  const output = collectOutput(stream);
+  const pending = stream.requestIterm2();
+  stream.write(`${ESC}]1337;Capab`);
+  assert.equal(output(), "", "a half-received capability reply is held across the probe timeout");
+  assert.equal(await pending, false, "iTerm2 timeout still falls back with a partial reply buffered");
+  stream.write(`ilities = F${ST}`);
+  assert.equal(output(), "", "a reply completed after the timeout is consumed during the grace window");
+  stream.end();
+}
+
+{
+  const { stream } = createInput(10);
+  const output = collectOutput(stream);
+  const pending = stream.requestIterm2();
+  assert.equal(await pending, false);
+  stream.write(`key${ESC}]1337;Capabilities = F${ST}more`);
+  assert.equal(output(), "keymore", "a late complete reply and adjacent user input in one chunk are separated");
+  stream.end();
+}
+
+{
+  const { stream } = createInput(10);
+  const output = collectOutput(stream);
+  const pending = stream.requestIterm2();
+  assert.equal(await pending, false);
+  stream.write(`${ESC}]1337;Cap`);
+  assert.equal(output(), "", "a late partial reply arriving after timeout is retained");
+  stream.write(`abilities = F\u0007tail`);
+  assert.equal(output(), "tail", "a late split reply with a BEL terminator is consumed without losing input");
   stream.end();
 }
 

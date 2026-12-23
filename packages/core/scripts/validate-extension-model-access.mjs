@@ -263,6 +263,37 @@ function makeHost(overrides = {}) {
   assert.equal(result.text, "hello", "a trailing slash is the same connection");
 }
 
+// ── 6b. named-model metadata comes from the entry override and host env fallback ──
+{
+  let adapterInput = null;
+  const { host } = makeHost({
+    getExtensionCatalog: () => [
+      {
+        type: "direct",
+        style: "openai",
+        baseURL: "https://api.example/v1",
+        apiKey: "k",
+        models: ["cheap-model"],
+        supportsComputerUse: true,
+        modelInfoOverrides: {
+          "cheap-model": { apiModel: "deployment-cheap", contextWindow: 12345, capabilities: ["tool_call"] },
+        },
+      },
+    ],
+    resolveEnvModelInfo: () => ({ id: "cheap-model", pricing: { inputPerM: 0.5, outputPerM: 1 } }),
+    createExtensionAdapter: (input) => {
+      adapterInput = input;
+      return { ...adapter(textStream), model: input.model };
+    },
+  });
+  const result = await completeExtensionQuery(host, "ext-a", { prompt: "hi", model: "cheap-model" });
+  assert.equal(result.text, "hello");
+  assert.equal(adapterInput?.modelInfo?.apiModel, "deployment-cheap", "per-model override reaches the adapter");
+  assert.equal(adapterInput?.modelInfo?.contextWindow, 12345);
+  assert.deepEqual(adapterInput?.modelInfo?.pricing, { inputPerM: 0.5, outputPerM: 1 }, "host env pricing fills");
+  assert.equal(adapterInput?.modelInfo?.supportsComputerUse, true, "entry computer-use flag survives lookup");
+}
+
 // ── 7. no adapter is a typed error, not a crash ─────────────────────────────
 {
   const { host } = makeHost({ resolveTextAdapter: async () => null });

@@ -2,7 +2,7 @@
 // Model Metadata from Environment Variables
 // ============================================================================
 
-import { MODEL_CAPABILITIES, MODEL_STYLES, parseModelStyle } from "@codent/core";
+import { MODEL_CAPABILITIES } from "@codent/core";
 import { z } from "zod";
 
 import type {
@@ -50,13 +50,6 @@ const pricingSchema = z.object({
 export const ModelEnvConfigSchema = z.object({
   /** Display name shown in the UI. Falls back to the model id. */
   name: z.string().min(1).optional(),
-  /**
-   * API style override for metadata. Falls back to connection style when unset.
-   *
-   * Trimmed + lowercased before the enum, like the shared connection parser: `MODEL_STYLE=Anthropic`
-   * used to throw here while the ACP entry silently resolved it to `openai`.
-   */
-  style: z.string().trim().toLowerCase().pipe(z.enum(MODEL_STYLES)).optional(),
   /** Model string sent to the API (defaults to MODEL env value). */
   apiModel: z.string().optional(),
   /** Max input context window in tokens. */
@@ -166,17 +159,20 @@ export function parseModelEnvConfig(env: Record<string, string | undefined>): Mo
   const capabilitiesRaw = env.MODEL_CAPABILITIES;
   const capabilities = capabilitiesRaw ? parseCapabilitiesList(capabilitiesRaw) : undefined;
 
+  const inputPerM = parseNumber(env.MODEL_PRICE_INPUT);
+  const outputPerM = parseNumber(env.MODEL_PRICE_OUTPUT);
+  const cacheWritePerM = parseNumber(env.MODEL_PRICE_CACHE_WRITE);
+  const cacheReadPerM = parseNumber(env.MODEL_PRICE_CACHE_READ);
   const rates = {
-    inputPerM: parseNumber(env.MODEL_PRICE_INPUT),
-    outputPerM: parseNumber(env.MODEL_PRICE_OUTPUT),
-    cacheWritePerM: parseNumber(env.MODEL_PRICE_CACHE_WRITE),
-    cacheReadPerM: parseNumber(env.MODEL_PRICE_CACHE_READ),
+    ...(inputPerM !== undefined ? { inputPerM } : {}),
+    ...(outputPerM !== undefined ? { outputPerM } : {}),
+    ...(cacheWritePerM !== undefined ? { cacheWritePerM } : {}),
+    ...(cacheReadPerM !== undefined ? { cacheReadPerM } : {}),
   };
-  const pricing = Object.values(rates).some((rate) => rate !== undefined) ? rates : undefined;
+  const pricing = Object.keys(rates).length > 0 ? rates : undefined;
 
   const raw = {
     ...(env.MODEL_NAME ? { name: env.MODEL_NAME } : {}),
-    ...(env.MODEL_STYLE ? { style: parseModelStyle(env.MODEL_STYLE) } : {}),
     ...(env.MODEL_API_NAME ? { apiModel: env.MODEL_API_NAME } : {}),
     ...(parseNumber(env.MODEL_CONTEXT_WINDOW) !== undefined
       ? { contextWindow: parseNumber(env.MODEL_CONTEXT_WINDOW) }

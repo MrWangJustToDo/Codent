@@ -392,9 +392,9 @@ Use `.agents/config/models.json` or `/settings config` to set metadata for indiv
 }
 ```
 
-Give `entryId` a unique, non-secret value to keep a saved selection stable through connection edits. Without one, the identity is derived from the entry name, style, and address (or proxy URL), never its API key or model list. Entries with identical identities need distinct `entryId` values for unambiguous remote selection and restore.
+Give `entryId` a unique, non-secret value to keep a saved selection stable through connection edits. Without one, the identity is derived from the connection fields (style, address or proxy URL, and a hashed credential), never the display name or model list. Entries that share a connection but carry different metadata need distinct `entryId` values for unambiguous remote selection and restore.
 
-`apiModel` changes the model name sent to a direct endpoint, not the catalog ID used by `/models` and saved sessions. Overrides cannot set `id`, `style`, or `baseURL`. Omitted fields fall through; `capabilities: []` explicitly declares no capabilities and `false` is kept. Partial reasoning and pricing objects fill in missing subfields from lower-priority sources; pricing requires both input and output rates before it is used.
+`apiModel` changes the model name sent to a direct endpoint, not the catalog ID used by `/models` and saved sessions. Overrides cannot set `id`, `style`, or `baseURL`. Omitted fields fall through; `capabilities: []` explicitly declares no capabilities and `false` is kept. Partial reasoning and pricing objects fill in missing subfields from lower-priority sources; pricing requires both input and output rates before it is used, so setting only one `MODEL_PRICE_*` side leaves the other to models.dev or omits pricing when no lower source provides it.
 
 With `--remote-provider`, the server supplies the startup model, catalog, and connection; local model flags, file entries, and `MODEL_*` metadata do not override them. `/models` can pick from the server's catalog, and models.dev only fills gaps in server metadata. `--remote-session` is separate: the agent server resolves the model unless the client supplies a usable direct connection.
 

@@ -222,7 +222,7 @@ export interface SessionHost {
     modelStyle?: ModelStyle;
     modelEntryIndex?: number;
     modelEntryId?: string;
-  }) => AppliedPersistedModel;
+  }) => AppliedPersistedModel & { preservePersistedRecord?: boolean };
   /** Re-resolve capabilities / context window / pricing for the configured model. */
   refreshModelMetadata?: () => Promise<void>;
   /** Record how many `media://` refs the restore could not hydrate (`0` clears it). */

@@ -31,7 +31,57 @@ export function imagePreviewBudget(width: number, height: number | undefined): {
 }
 
 export const TERMINAL_TEXT_CELL_PIXEL_ASPECT = 1 / 2;
-export const NATIVE_TERMINAL_CELL_PIXEL_ASPECT = 9 / 20;
+
+/**
+ * Fallback terminal cell pixel size when the host did not report one.
+ *
+ * The spec's fallback aspect is 1:2, so the pixel budget uses the same ratio for cropping and
+ * decoding. A host that knows the real cell pixels publishes them on the native image surface and
+ * these helpers use that report instead.
+ */
+export const DEFAULT_TERMINAL_CELL_PIXEL_WIDTH = 9;
+export const DEFAULT_TERMINAL_CELL_PIXEL_HEIGHT = 18;
+export const NATIVE_TERMINAL_CELL_PIXEL_ASPECT = DEFAULT_TERMINAL_CELL_PIXEL_WIDTH / DEFAULT_TERMINAL_CELL_PIXEL_HEIGHT;
+
+export function terminalCellPixelSize(
+  width?: number | null,
+  height?: number | null
+): { width: number; height: number } {
+  if (isPositiveFinite(width) && isPositiveFinite(height)) return { width, height };
+  return { width: DEFAULT_TERMINAL_CELL_PIXEL_WIDTH, height: DEFAULT_TERMINAL_CELL_PIXEL_HEIGHT };
+}
+
+export function terminalCellPixelAspect(width?: number | null, height?: number | null): number {
+  const cell = terminalCellPixelSize(width, height);
+  return cell.width / cell.height;
+}
+
+/** Pixel budget for `imageToPng` from a terminal cell box, capped at the host's pixel ceiling. */
+export function nativeImagePixelBudget(input: {
+  maxCols: number;
+  maxRows: number;
+  cellPixelWidth?: number | null;
+  cellPixelHeight?: number | null;
+  maxPixelDimension?: number;
+}): { maxWidth: number; maxHeight: number } {
+  const cell = terminalCellPixelSize(input.cellPixelWidth, input.cellPixelHeight);
+  const maxDimension = input.maxPixelDimension ?? 4096;
+  const clamp = (value: number): number => Math.min(maxDimension, Math.max(1, Math.floor(value)));
+  return {
+    maxWidth: clamp(Math.floor(input.maxCols) * cell.width),
+    maxHeight: clamp(Math.floor(input.maxRows) * cell.height),
+  };
+}
+
+/**
+ * Treats a non-positive/non-finite cell dimension as "not reported".
+ *
+ * Callers pass `number | null | undefined`; null means no terminal report and selects the 1:2
+ * fallback rather than producing a NaN aspect ratio or zero-sized pixel budget.
+ */
+export function isPositiveFinite(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
 
 /**
  * The source window a zoom/pan state asks for, or `undefined` for "the whole image, fitted".
@@ -119,9 +169,34 @@ function normalizedPanForCenter(center: number, fallbackCenter: number, range: n
   if (range <= 0) return 0.5;
   return clamp01((center - fallbackCenter + range * 0.5) / range);
 }
+/** Clamp a value into [0, 1], treating a non-finite pan as centred. */
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0.5;
   return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * Identity for one native image request.
+ *
+ * Used to pair an async result with the exact request that produced it, and as the terminal frame
+ * placement version. It includes the file path, complete cell geometry (budget + reported cell
+ * pixel size) and the rounded source window — the exact inputs the cache and host see. Raw pan/zoom
+ * values are deliberately excluded: a clamped pan or a sub-pixel move that lands on the same window
+ * is the same picture and must not clear/redraw the frame.
+ */
+export function nativeImageRequestKey(input: {
+  path: string;
+  maxCols: number;
+  maxRows: number;
+  cellPixelWidth?: number | null;
+  cellPixelHeight?: number | null;
+  region?: CoreEnvImageRegion;
+}): string {
+  const cell = terminalCellPixelSize(input.cellPixelWidth, input.cellPixelHeight);
+  const region = input.region
+    ? `${Math.round(input.region.x)},${Math.round(input.region.y)},${Math.round(input.region.width)},${Math.round(input.region.height)}`
+    : "fit";
+  return [input.path, `${input.maxCols}x${input.maxRows}`, `${cell.width}x${cell.height}`, region].join("|");
 }
 
 /**

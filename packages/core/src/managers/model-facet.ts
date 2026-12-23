@@ -9,6 +9,7 @@
 import { withSupportsComputerUse } from "../models/config/model-connection.js";
 import { selectModel } from "../models/config/model-selection.js";
 import {
+  modelEntryMatchesId,
   modelInfoOverrideFor,
   resolveModelInfoFromModelsDev,
   selectableModelIds,
@@ -81,27 +82,40 @@ export class ModelFacet {
     modelStyle?: ModelStyle;
     modelEntryIndex?: number;
     modelEntryId?: string;
+    /** True when the live connection was kept as-is; the persisted record must not be rewritten. */
+    preservePersistedRecord?: boolean;
   } {
     const current = this.host.config;
     const remote = current.providerMode === "remote";
     const catalog = this.host.runtime?.readModels();
     const entries = catalog?.entries ?? [];
     const serverOwned = catalog?.restoreDefault !== undefined;
-    // A remote-session client supplying its own connection never adopts server credentials.
+    // A remote-session client supplying its own connection never adopts server credentials. Keep
+    // the target's persisted model/entry record too: a later resume with the server catalog must
+    // still be able to read what that session actually saved.
     if (serverOwned && current.modelEntryIndex === undefined && current.modelEntryId === undefined) {
-      return this.effectivePersistedModel(false);
+      return { ...this.effectivePersistedModel(false), preservePersistedRecord: true };
     }
     const eligible = (entry: LoadedModelEntry) =>
       entry.type !== "session" &&
       (this.host.runtime?.restoreModelAcrossProviders ||
         (remote ? entry.type === "remote" && entry.baseURL === current.modelBaseURL : entry.type === "direct"));
+    const equivalentConnection = (a: LoadedModelEntry, b: LoadedModelEntry) =>
+      a.type === b.type && a.style === b.style && a.baseURL === b.baseURL && (a.apiKey ?? "") === (b.apiKey ?? "");
     const findEntry = (id: string | undefined, index: number | undefined, model: string) => {
       const candidates = entries.flatMap((entry, i) =>
-        eligible(entry) && (id !== undefined ? entry.entryId === id : index === i && entry.entryId === undefined)
+        eligible(entry) &&
+        (id !== undefined ? modelEntryMatchesId(entry, id) : index === i && entry.entryId === undefined) &&
+        entry.models.includes(model)
           ? [i]
           : []
       );
-      return candidates.length === 1 && entries[candidates[0]].models.includes(model) ? candidates[0] : undefined;
+      if (candidates.length === 0) return undefined;
+      const first = entries[candidates[0]];
+      // Auto-derived IDs can collide for entries with identical connection fields; they may still
+      // carry different metadata, so prefer the recorded positional hint among the candidates.
+      if (!candidates.every((i) => equivalentConnection(entries[i], first))) return undefined;
+      return index !== undefined && candidates.includes(index) ? index : candidates[0];
     };
     const savedIndex = findEntry(next.modelEntryId, next.modelEntryIndex, next.model);
     const currentIndex = findEntry(current.modelEntryId, current.modelEntryIndex, current.model);

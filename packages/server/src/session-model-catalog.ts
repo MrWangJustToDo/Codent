@@ -4,8 +4,13 @@ import type { CoreEnv, LoadedModelEntry, ModelConnection, ResolvedModelConfig } 
 
 export async function readSessionModelCatalog(env: CoreEnv, options?: { envOnly: boolean }) {
   const modelEnv = { ...process.env };
-  const { loadModelsConfigFromFile, readModelEnvFields, resolveDirectStartupModel, resolveModelEntryId } =
-    await import("@codent/core");
+  const {
+    loadModelsConfigFromFile,
+    readModelEnvFields,
+    resolveDirectStartupModel,
+    resolveLegacyModelEntryId,
+    resolveModelEntryId,
+  } = await import("@codent/core");
   const config = options?.envOnly ? null : await loadModelsConfigFromFile(undefined, env);
   const envFields = readModelEnvFields(modelEnv);
   const envConnection = resolveDirectStartupModel({}, undefined, undefined, envFields);
@@ -23,7 +28,16 @@ export async function readSessionModelCatalog(env: CoreEnv, options?: { envOnly:
           ? [envConnection.model]
           : [];
       const { style, baseURL, apiKey } = resolveDirectStartupModel({}, { ...entry, models }, undefined, envFields);
-      return { ...entry, entryId: await resolveModelEntryId(entry), style, baseURL, apiKey, models };
+      const legacyEntryId = await resolveLegacyModelEntryId(entry);
+      return {
+        ...entry,
+        entryId: await resolveModelEntryId(entry),
+        ...(legacyEntryId ? { legacyEntryIds: [legacyEntryId] } : {}),
+        style,
+        baseURL,
+        apiKey,
+        models,
+      };
     })
   );
   if (
@@ -65,17 +79,29 @@ export async function resolveSessionModel(
   entryIndex?: number,
   entryId?: string
 ): Promise<(ResolvedModelConfig & { modelEntryIndex?: number; modelEntryId?: string }) | undefined> {
-  const { modelInfoOverrideFor, resolveModelConfig } = await import("@codent/core");
+  const { modelEntryMatchesId, modelInfoOverrideFor, resolveModelConfig } = await import("@codent/core");
   const model = requestedModel ?? catalog.restoreDefault.model;
   const matches = (entry: LoadedModelEntry | undefined) => entry?.type === "direct" && entry.models.includes(model);
   const candidates = catalog.entries.flatMap((entry, index) => (matches(entry) ? [index] : []));
   const identified =
-    entryId === undefined ? [] : catalog.entries.flatMap((entry, index) => (entry.entryId === entryId ? [index] : []));
+    entryId === undefined
+      ? []
+      : catalog.entries.flatMap((entry, index) =>
+          modelEntryMatchesId(entry, entryId) && matches(entry) ? [index] : []
+        );
+  const equivalentConnection = (a: LoadedModelEntry, b: LoadedModelEntry) =>
+    a.type === b.type && a.style === b.style && a.baseURL === b.baseURL && (a.apiKey ?? "") === (b.apiKey ?? "");
+  const identifiedIndex =
+    identified.length === 0
+      ? -1
+      : identified.every((i) => equivalentConnection(catalog.entries[i], catalog.entries[identified[0]]))
+        ? entryIndex !== undefined && identified.includes(entryIndex)
+          ? entryIndex
+          : identified[0]
+        : -1;
   const selectedIndex =
     entryId !== undefined
-      ? identified.length === 1
-        ? identified[0]
-        : -1
+      ? identifiedIndex
       : (entryIndex ??
         (candidates.includes(catalog.restoreDefault.entryIndex) ? catalog.restoreDefault.entryIndex : candidates[0]));
   const entry = catalog.entries[selectedIndex];

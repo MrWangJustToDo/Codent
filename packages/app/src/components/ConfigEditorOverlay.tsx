@@ -30,7 +30,35 @@ export const ConfigEditorOverlay = () => {
   const env = useCoreEnv();
 
   const mode = useConfigEditor((s) => s.mode);
-  const configEntries = useConfig((s) => s.modelsConfig?.config.models ?? []);
+  const configEntries = useConfig((s) => {
+    const loaded = s.modelsConfig;
+    if (!loaded) return [];
+    return loaded.entries.flatMap((entry, index) => {
+      const raw = loaded.config.models[index];
+      if (
+        raw &&
+        ((raw.type === "direct" && entry.type === "direct") ||
+          (raw.type === "remote-provider" && entry.type === "remote"))
+      ) {
+        return [raw];
+      }
+      if (entry.type === "direct") {
+        return [
+          {
+            type: "direct" as const,
+            ...(entry.entryId ? { entryId: entry.entryId } : {}),
+            style: entry.style,
+            baseURL: entry.baseURL,
+            ...(entry.apiKey !== undefined ? { apiKey: entry.apiKey } : {}),
+            models: entry.models,
+            ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
+            ...(entry.modelInfoOverrides ? { modelInfoOverrides: entry.modelInfoOverrides } : {}),
+          },
+        ];
+      }
+      return raw ? [raw] : [];
+    });
+  });
   const activeEntryIndex = useConfig((s) => s.modelsConfig?.active.entryIndex ?? 0);
   const command = "/settings config";
 

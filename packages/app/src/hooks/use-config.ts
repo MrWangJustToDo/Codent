@@ -4,6 +4,7 @@ import {
   buildDefaultSystemPrompt,
   loadModels,
   mergeModelsConfigToolConfig,
+  modelEntryMatchesId,
   modelInfoOverrideFor,
   registerModelProviderForEntry,
   resolveDirectStartupModel,
@@ -69,6 +70,15 @@ export const useConfig = createState(
         state.config.resumeSession = config.resumeSession || "";
         state.config.serverModel = "";
         applyOptionalAppConfig(state.config, config);
+        // Keep the host-level fallback even for hosts that did not supply `modelEnvFallback`:
+        // mid-session `/settings config` reloads must use the same merge context as init.
+        const modelEnvFallback = config.modelEnvFallback ?? {
+          ...(config.model ? { model: config.model } : {}),
+          ...(config.style ? { style: config.style } : {}),
+          ...(config.baseURL ? { baseURL: config.baseURL } : {}),
+          ...(config.apiKey !== undefined ? { apiKey: config.apiKey } : {}),
+        };
+        state.config.modelEnvFallback = modelEnvFallback;
 
         // Unified model-config pipeline: resolve the config source — the agent
         // server for remote-session hosts (GET /api/agent/models, sanitized);
@@ -83,7 +93,7 @@ export const useConfig = createState(
           ? { kind: "session" as const, serverUrl: config.remoteSession }
           : config.remoteProvider
             ? { kind: "provider" as const, serverUrl: config.remoteProvider }
-            : { kind: "file" as const, modelEnv: config.modelEnvFallback ?? config, modelFlags: config.modelOverrides };
+            : { kind: "file" as const, modelEnv: modelEnvFallback, modelFlags: config.modelOverrides };
         state.modelsConfig = null;
         let loaded = await loadModels(env ? { ...source, env } : source).catch((error: unknown) => {
           if (source.kind === "provider") throw error;
@@ -173,20 +183,74 @@ export const useConfig = createState(
         const loaded = state.modelsConfig;
         state.config.serverModel = model;
         if (!loaded) return;
-        const candidates = loaded.entries.flatMap((entry, index) => {
-          const sourceIndex = entry.type === "session" ? entry.sourceEntryIndex : index;
-          return entry.models.includes(model) &&
-            (modelEntryId !== undefined
-              ? entry.entryId === modelEntryId
-              : !entry.entryId && sourceIndex === modelEntryIndex)
-            ? [index]
-            : [];
-        });
-        const index = candidates.length === 1 ? candidates[0] : -1;
-        if (loaded.active.entryIndex === index && loaded.active.model === model) return;
-        // Only project the selection. A catalog edit can change an entry's credentials without
-        // changing the running session, so a state event must not copy its connection fields.
-        state.modelsConfig = { ...loaded, active: { entryIndex: index, model } };
+        const equivalentConnection = (a: LoadedModelEntry, b: LoadedModelEntry) =>
+          a.type === b.type && a.style === b.style && a.baseURL === b.baseURL && (a.apiKey ?? "") === (b.apiKey ?? "");
+        const matchingModel = loaded.entries.flatMap((entry, index) => (entry.models.includes(model) ? [index] : []));
+        const matchesRecordedIndex = (entry: LoadedModelEntry, candidateIndex: number) =>
+          (entry.type === "session" ? entry.sourceEntryIndex : candidateIndex) === modelEntryIndex;
+        const byId =
+          modelEntryId === undefined
+            ? []
+            : matchingModel.filter((index) => modelEntryMatchesId(loaded.entries[index], modelEntryId));
+        let index = -1;
+        if (byId.length > 0) {
+          const first = loaded.entries[byId[0]];
+          if (byId.every((candidate) => equivalentConnection(loaded.entries[candidate], first))) {
+            const recorded =
+              modelEntryIndex === undefined
+                ? -1
+                : (byId.find((candidate) => matchesRecordedIndex(loaded.entries[candidate], candidate)) ?? -1);
+            index = recorded >= 0 ? recorded : byId[0];
+          }
+        }
+        // A catalog edit (rename/connection change) can change the derived entryId; fall back to the
+        // recorded index when it still serves the model, then to the current active/model match.
+        if (index < 0 && modelEntryIndex !== undefined) {
+          const sourceIndex = loaded.entries.findIndex(
+            (entry, i) => (entry.type === "session" ? entry.sourceEntryIndex : i) === modelEntryIndex
+          );
+          if (sourceIndex >= 0 && loaded.entries[sourceIndex]?.models.includes(model)) index = sourceIndex;
+        }
+        if (index < 0) {
+          const active = loaded.entries[loaded.active.entryIndex];
+          if (active?.models.includes(model)) index = loaded.active.entryIndex;
+          else if (matchingModel.length === 1) index = matchingModel[0];
+          else if (matchingModel.length > 1) {
+            const connection = state.config;
+            index =
+              matchingModel.find((candidate) => {
+                const entry = loaded.entries[candidate];
+                return (
+                  entry.type === "direct" &&
+                  entry.style === connection.style &&
+                  entry.baseURL === connection.baseURL &&
+                  (entry.apiKey ?? "") === connection.apiKey
+                );
+              }) ?? matchingModel[0];
+          }
+        }
+        if (index < 0 || !loaded.entries[index]) {
+          // No catalog entry serves this model (e.g. a server-owned/session entry or a removed
+          // entry). Keep a valid non-negative active index rather than violating the schema.
+          return;
+        }
+        const entry = loaded.entries[index];
+        const activeChanged = loaded.active.entryIndex !== index || loaded.active.model !== model;
+        if (activeChanged) state.modelsConfig = { ...loaded, active: { entryIndex: index, model } };
+        // Resume can adopt a different entry in core; mirror that entry's display/next-creation
+        // connection when the session selection actually changed. A mere catalog edit with the same
+        // active selection deliberately keeps the running session's connection fields.
+        if (entry.type !== "session" && (activeChanged || state.config.model !== model)) {
+          state.config.model = model;
+          state.config.style = entry.style;
+          state.config.baseURL = entry.baseURL;
+          state.config.apiKey = entry.apiKey ?? "";
+          state.config.providerMode = entry.type === "remote" ? "remote" : "direct";
+          state.config.supportsComputerUse = supportsComputerUseForModel(entry, model);
+          state.config.modelInfoOverride = modelInfoOverrideFor(entry, model);
+          state.config.modelInfo =
+            entry.type === "direct" ? state.config.resolveEnvModelInfo?.(model, entry.style) : undefined;
+        }
       },
 
       setConfig: <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {

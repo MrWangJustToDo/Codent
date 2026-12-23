@@ -92,15 +92,22 @@ export {
   type ImagePreviewRequest,
 } from "./utils/image-preview-cache.js";
 export { clearNativeImagePreviewCache, loadNativeImagePreview } from "./utils/native-image-preview-cache.js";
+export type { NativeImagePreviewRequest } from "./utils/native-image-preview-cache.js";
 // Zoom/pan geometry: pure functions, so the window a zoom level asks for can be pinned by tests.
 export {
+  DEFAULT_TERMINAL_CELL_PIXEL_HEIGHT,
+  DEFAULT_TERMINAL_CELL_PIXEL_WIDTH,
   IMAGE_PAN_VIEWPORT_FRACTION,
   imagePanForZoom,
   imagePanStep,
   imagePreviewBudget,
   imageViewRegion,
   NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+  nativeImagePixelBudget,
+  nativeImageRequestKey,
   TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+  terminalCellPixelAspect,
+  terminalCellPixelSize,
 } from "./utils/image-viewport.js";
 export {
   getToolCallColor,

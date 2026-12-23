@@ -30,6 +30,7 @@ import type {
   CoreEnvImagePngResult,
   CoreEnvImageTextResult,
   CoreEnvImageToPngOptions,
+  CoreEnvImageToTextOptions,
   CoreEnvPath,
   FileEntry,
   McpProcessHandle,
@@ -284,9 +285,19 @@ export async function createRemoteEnv(serverUrl: string): Promise<CoreEnv> {
   const client = hc<AppType>(`${baseUrl}/api`);
 
   const infoRes = await client.env.info.$get();
-  const info = await unwrap<{ rootPath: string; platform: string; arch: string; homedir: string; sep?: string }>(
-    infoRes
-  );
+  const info = await unwrap<{
+    rootPath: string;
+    platform: string;
+    arch: string;
+    homedir: string;
+    sep?: string;
+    capabilities?: { imageToText?: boolean; imageToPng?: boolean };
+  }>(infoRes);
+  // Older servers predate the image routes and omit `capabilities`; treat missing flags as absent
+  // capabilities so the client keeps the binary placeholder and does not upload whole files to a
+  // route that does not exist. The same applies to a server whose env has no image decoder.
+  const supportsImageToText = info.capabilities?.imageToText === true;
+  const supportsImageToPng = info.capabilities?.imageToPng === true;
 
   const serverSep = info.sep || "/";
 
@@ -530,79 +541,99 @@ export async function createRemoteEnv(serverUrl: string): Promise<CoreEnv> {
       return data.mimeType;
     },
 
-    /**
-     * Image preview, rendered by the SERVER's decoder.
-     *
-     * The bytes travel up because the client holds them (the panel has already read the file) and
-     * the server owns the codec. `null` is a first-class answer: this host may have no decoder, or
-     * the bytes may not be an image — the client shows its placeholder either way.
-     */
-    imageToText: async (buffer, options) => {
-      try {
-        let binary = "";
-        for (let i = 0; i < buffer.length; i++) binary += String.fromCharCode(buffer[i]!);
-        const res = await client.image.text.$post({
-          json: {
-            data: btoa(binary),
-            maxCols: options.maxCols,
-            maxRows: options.maxRows,
-            ...(options.color === undefined ? {} : { color: options.color }),
-            ...(options.region === undefined ? {} : { region: options.region }),
+    ...(supportsImageToText
+      ? {
+          /**
+           * Image preview, rendered by the SERVER's decoder.
+           *
+           * The bytes travel up because the client holds them (the panel has already read the file) and
+           * the server owns the codec. `null` is a first-class answer: the bytes may not be an image —
+           * the client shows its placeholder either way. Exposed only when `/api/env/info` advertised
+           * the capability (old servers and decoder-less hosts omit it).
+           */
+          imageToText: async (
+            buffer: Uint8Array,
+            options: CoreEnvImageToTextOptions
+          ): Promise<CoreEnvImageTextResult | null> => {
+            try {
+              let binary = "";
+              for (let i = 0; i < buffer.length; i++) binary += String.fromCharCode(buffer[i]!);
+              const res = await client.image.text.$post(
+                {
+                  json: {
+                    data: btoa(binary),
+                    maxCols: options.maxCols,
+                    maxRows: options.maxRows,
+                    ...(options.color === undefined ? {} : { color: options.color }),
+                    ...(options.region === undefined ? {} : { region: options.region }),
+                  },
+                },
+                { init: { signal: options.signal } }
+              );
+              const data = await unwrap<{ result: CoreEnvImageTextResult | null }>(res);
+              return data.result;
+            } catch {
+              // `null` is this capability's whole failure story (see `CoreEnv.imageToText`): a rejected
+              // promise here would read as a broken panel, and the local host already degrades every
+              // failure — a remote body-limit rejection or a dropped connection is no different.
+              return null;
+            }
           },
-        });
-        const data = await unwrap<{ result: CoreEnvImageTextResult | null }>(res);
-        return data.result;
-      } catch {
-        // `null` is this capability's whole failure story (see `CoreEnv.imageToText`): a rejected
-        // promise here would read as a broken panel, and the local host already degrades every
-        // failure — a remote body-limit rejection or a dropped connection is no different.
-        return null;
-      }
-    },
-
-    imageToPng: async (buffer, options: CoreEnvImageToPngOptions): Promise<CoreEnvImagePngResult | null> => {
-      try {
-        let binary = "";
-        for (let i = 0; i < buffer.length; i++) binary += String.fromCharCode(buffer[i]!);
-        const res = await client.image.png.$post({
-          json: {
-            data: btoa(binary),
-            maxWidth: options.maxWidth,
-            maxHeight: options.maxHeight,
-            ...(options.region === undefined ? {} : { region: options.region }),
-          },
-        });
-        const body = await unwrap<{ result: (Omit<CoreEnvImagePngResult, "data"> & { data: string }) | null }>(res);
-        if (!body.result || body.result.data.length > 22_369_624) return null;
-        const decoded = atob(body.result.data);
-        if (decoded.length < 8 || decoded.length > 16 * 1024 * 1024) return null;
-        const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-        if (signature.some((byte, index) => decoded.charCodeAt(index) !== byte)) return null;
-        if (
-          !Number.isSafeInteger(body.result.imageWidth) ||
-          !Number.isSafeInteger(body.result.imageHeight) ||
-          body.result.imageWidth <= 0 ||
-          body.result.imageHeight <= 0 ||
-          !Number.isFinite(body.result.region.x) ||
-          !Number.isFinite(body.result.region.y) ||
-          !Number.isFinite(body.result.region.width) ||
-          !Number.isFinite(body.result.region.height) ||
-          body.result.region.x < 0 ||
-          body.result.region.y < 0 ||
-          body.result.region.width <= 0 ||
-          body.result.region.height <= 0 ||
-          body.result.region.x + body.result.region.width > body.result.imageWidth ||
-          body.result.region.y + body.result.region.height > body.result.imageHeight
-        ) {
-          return null;
         }
-        const data = new Uint8Array(decoded.length);
-        for (let i = 0; i < decoded.length; i++) data[i] = decoded.charCodeAt(i);
-        return { ...body.result, data };
-      } catch {
-        return null;
-      }
-    },
+      : {}),
+
+    ...(supportsImageToPng
+      ? {
+          imageToPng: async (buffer, options: CoreEnvImageToPngOptions): Promise<CoreEnvImagePngResult | null> => {
+            try {
+              let binary = "";
+              for (let i = 0; i < buffer.length; i++) binary += String.fromCharCode(buffer[i]!);
+              const res = await client.image.png.$post(
+                {
+                  json: {
+                    data: btoa(binary),
+                    maxWidth: options.maxWidth,
+                    maxHeight: options.maxHeight,
+                    ...(options.region === undefined ? {} : { region: options.region }),
+                  },
+                },
+                { init: { signal: options.signal } }
+              );
+              const body = await unwrap<{ result: (Omit<CoreEnvImagePngResult, "data"> & { data: string }) | null }>(
+                res
+              );
+              if (!body.result || body.result.data.length > 22_369_624) return null;
+              const decoded = atob(body.result.data);
+              if (decoded.length < 8 || decoded.length > 16 * 1024 * 1024) return null;
+              const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+              if (signature.some((byte, index) => decoded.charCodeAt(index) !== byte)) return null;
+              if (
+                !Number.isSafeInteger(body.result.imageWidth) ||
+                !Number.isSafeInteger(body.result.imageHeight) ||
+                body.result.imageWidth <= 0 ||
+                body.result.imageHeight <= 0 ||
+                !Number.isFinite(body.result.region.x) ||
+                !Number.isFinite(body.result.region.y) ||
+                !Number.isFinite(body.result.region.width) ||
+                !Number.isFinite(body.result.region.height) ||
+                body.result.region.x < 0 ||
+                body.result.region.y < 0 ||
+                body.result.region.width <= 0 ||
+                body.result.region.height <= 0 ||
+                body.result.region.x + body.result.region.width > body.result.imageWidth ||
+                body.result.region.y + body.result.region.height > body.result.imageHeight
+              ) {
+                return null;
+              }
+              const data = new Uint8Array(decoded.length);
+              for (let i = 0; i < decoded.length; i++) data[i] = decoded.charCodeAt(i);
+              return { ...body.result, data };
+            } catch {
+              return null;
+            }
+          },
+        }
+      : {}),
 
     destroy: async () => {
       try {

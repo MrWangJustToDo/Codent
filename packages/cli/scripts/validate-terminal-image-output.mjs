@@ -19,14 +19,40 @@ const kitty = {
 };
 const kittyOutput = encodeTerminalImageFrame(kitty, null);
 assert.ok(kittyOutput.includes(`${ESC}[5;4H`));
-assert.ok(kittyOutput.includes("a=T,f=100,i=42,C=1,q=2,c=20,m=0;iVBORw=="));
-assert.ok(!kittyOutput.includes("r=8"), "wide images specify one Kitty cell dimension to preserve their ratio");
+assert.ok(
+  kittyOutput.includes("a=T,f=100,i=42,C=1,q=2,c=20,r=4,m=0;iVBORw=="),
+  "wide images constrain both columns and rows using the cell pixel aspect"
+);
 assert.ok(kittyOutput.endsWith(`${ESC}[u`));
 assert.ok(encodeTerminalImageFrame(null, kitty).includes("d=I,i=42,q=2"));
 
 const portraitOutput = encodeTerminalImageFrame({ ...kitty, aspectRatio: 0.5 }, null);
-assert.ok(portraitOutput.includes("a=T,f=100,i=42,C=1,q=2,r=8,m=0;iVBORw=="));
-assert.ok(!portraitOutput.includes("c=20"), "tall images use row sizing and let Kitty compute columns");
+assert.ok(
+  portraitOutput.includes("a=T,f=100,i=42,C=1,q=2,c=8,r=8,m=0;iVBORw=="),
+  "tall images constrain both dimensions inside the cell box"
+);
+assert.ok(!portraitOutput.includes("c=20"));
+
+// Reported 9×20 cells produce a different fit from the 1:2 fallback; neither may exceed the box.
+const reportedCells = encodeTerminalImageFrame(
+  { ...kitty, columns: 50, rows: 20, aspectRatio: 2.5, cellPixelWidth: 9, cellPixelHeight: 20 },
+  null
+);
+assert.ok(reportedCells.includes("c=50,r=9,"), "reported cell pixels drive the Kitty cell fit");
+
+for (const aspectRatio of [0.05, 0.5, 1, 2.5, 20]) {
+  for (const cell of [
+    { cellPixelWidth: undefined, cellPixelHeight: undefined },
+    { cellPixelWidth: 9, cellPixelHeight: 20 },
+    { cellPixelWidth: 12, cellPixelHeight: 24 },
+  ]) {
+    const output = encodeTerminalImageFrame({ ...kitty, columns: 20, rows: 8, aspectRatio, ...cell }, null);
+    const match = output.match(/c=(\d+),r=(\d+)/);
+    assert.ok(match, "Kitty placement always specifies both cell dimensions");
+    assert.ok(Number(match[1]) >= 1 && Number(match[1]) <= 20, `columns stay within the box for ${aspectRatio}`);
+    assert.ok(Number(match[2]) >= 1 && Number(match[2]) <= 8, `rows stay within the box for ${aspectRatio}`);
+  }
+}
 
 const iterm = { ...kitty, protocol: "iterm2" };
 const itermOutput = encodeTerminalImageFrame(iterm, null);

@@ -5,17 +5,21 @@
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
-import { createTextAdapter, maxTokensOption, resolveTextAdapterForManaged } from "../dist/dev.mjs";
+import { createTextAdapter, defaultPath, maxTokensOption, resolveTextAdapterForManaged } from "../dist/dev.mjs";
 import {
   createDirectModelProvider,
   DEFAULT_BASE_URLS,
   DEFAULT_LOCAL_OPENAI_BASE_URL,
   parseModelStyle,
   parseModelsConfig,
+  loadModels,
   readModelEnvFields,
   resolveDirectStartupModel,
+  resolveLegacyModelEntryId,
   resolveModelConfig,
+  resolveModelEntryId,
   resolveModelConfigFromProvider,
   resolveModelConnection,
   resolveModelConnectionFromEnv,
@@ -339,6 +343,134 @@ assert.equal(noV1.baseURL, "https://gateway.example.com/api");
   });
   assert.equal(different.modelInfo.contextWindow, 64000);
   assert.equal(different.connection.baseURL, DEFAULT_BASE_URLS.openai);
+}
+
+// --- Entry identity is stable across display renames and distinguishes credentials/models ---
+{
+  const base = parseModelsConfig(
+    JSON.stringify({
+      models: [
+        {
+          type: "direct",
+          name: "First",
+          style: "openai",
+          baseURL: "https://gw.example/v1",
+          apiKey: "key-a",
+          models: ["m"],
+        },
+      ],
+    })
+  ).models[0];
+  const renamed = { ...base, name: "Renamed" };
+  const otherKey = { ...base, apiKey: "key-b" };
+  const otherModels = { ...base, models: ["m", "m2"] };
+  assert.equal(
+    await resolveModelEntryId(base),
+    await resolveModelEntryId(renamed),
+    "display name is not part of the automatic entry identity"
+  );
+  assert.notEqual(await resolveModelEntryId(base), await resolveModelEntryId(otherKey), "keys distinguish entries");
+  assert.equal(
+    await resolveModelEntryId(base),
+    await resolveModelEntryId(otherModels),
+    "editing the advertised model list keeps the connection identity"
+  );
+  assert.equal(await resolveModelEntryId({ ...base, entryId: "stable" }), "named:stable");
+  const legacy = await resolveLegacyModelEntryId(base);
+  const expectedLegacy = `config:${createHash("sha256")
+    .update(JSON.stringify(["direct", base.name, base.style, base.baseURL]))
+    .digest("hex")}`;
+  assert.equal(legacy, expectedLegacy, "the previous auto-derived id shape stays matchable");
+  assert.notEqual(legacy, await resolveModelEntryId(base));
+  assert.equal(await resolveLegacyModelEntryId({ ...base, entryId: "stable" }), undefined);
+
+  assert.throws(
+    () =>
+      parseModelsConfig(
+        JSON.stringify({
+          models: [
+            { type: "direct", entryId: "dup", style: "openai", baseURL: "https://a/v1", models: ["m"] },
+            { type: "direct", entryId: "dup", style: "openai", baseURL: "https://b/v1", models: ["m"] },
+          ],
+        })
+      ),
+    /duplicate explicit entryId/,
+    "explicit duplicate entry ids are rejected at validation"
+  );
+
+  const fileConfig = JSON.stringify({
+    models: [
+      {
+        type: "direct",
+        style: "openai",
+        baseURL: "https://file.example/v1",
+        apiKey: "file-key",
+        models: ["m"],
+        supportsComputerUse: true,
+        modelInfoOverrides: { m: { apiModel: "deployment-file" } },
+      },
+    ],
+    active: { entryIndex: 0, model: "m" },
+  });
+  const fakeEnv = {
+    rootPath: "/repo",
+    path: defaultPath,
+    fs: {
+      readFile: async (p) => {
+        if (String(p).endsWith("models.json")) return fileConfig;
+        throw new Error("not found");
+      },
+      exists: async () => false,
+      mkdir: async () => {},
+      writeFile: async () => {},
+      appendFile: async () => {},
+      readdir: async () => [],
+      stat: async () => ({ isDirectory: false, isFile: true, size: 1, mtime: new Date() }),
+      remove: async () => {},
+    },
+  };
+  const flags = { model: "flag-model", style: "openai", baseURL: "https://flag.example/v1", apiKey: "flag-key" };
+  const firstLoad = await loadModels({ kind: "file", env: fakeEnv, modelFlags: flags });
+  const secondLoad = await loadModels({ kind: "file", env: fakeEnv, modelFlags: flags });
+  assert.equal(
+    firstLoad?.entries[0]?.entryId,
+    secondLoad?.entries[0]?.entryId,
+    "flag-overridden direct entry keeps a stable id across loads"
+  );
+  assert.ok(firstLoad.entries[0].entryId?.startsWith("flags:"));
+  assert.notEqual(firstLoad.entries[0].entryId, (await loadModels({ kind: "file", env: fakeEnv })).entries[0].entryId);
+  assert.equal(firstLoad.entries[0].baseURL, flags.baseURL);
+  assert.equal(firstLoad.entries[0].apiKey, flags.apiKey);
+  assert.equal(
+    firstLoad.entries[0].supportsComputerUse,
+    undefined,
+    "connection-bound computer-use flag is dropped on override"
+  );
+  assert.equal(firstLoad.entries[0].modelInfoOverrides, undefined, "connection-bound metadata is dropped on override");
+
+  const sameConnection = await loadModels({ kind: "file", env: fakeEnv, modelFlags: { model: "flag-model" } });
+  assert.equal(sameConnection.entries[0].supportsComputerUse, true, "unchanged connection keeps entry metadata");
+  assert.deepEqual(sameConnection.entries[0].modelInfoOverrides, { m: { apiModel: "deployment-file" } });
+
+  const proxyFile = JSON.stringify({
+    models: [{ type: "remote-provider", url: "https://offline.example" }],
+    active: { entryIndex: 0 },
+  });
+  const proxyEnv = {
+    ...fakeEnv,
+    fetch: async () => {
+      throw new Error("offline");
+    },
+    fs: { ...fakeEnv.fs, readFile: async () => proxyFile },
+  };
+  const flagProxyA = await loadModels({ kind: "file", env: proxyEnv, modelFlags: flags });
+  const flagProxyB = await loadModels({ kind: "file", env: proxyEnv, modelFlags: flags });
+  const proxyActiveA = flagProxyA.entries[flagProxyA.active.entryIndex];
+  const proxyActiveB = flagProxyB.entries[flagProxyB.active.entryIndex];
+  assert.ok(proxyActiveA.entryId?.startsWith("flags:"), "a flag override of a proxy entry gets a stable derived id");
+  assert.equal(proxyActiveA.entryId, proxyActiveB.entryId);
+  assert.equal(proxyActiveA.baseURL, flags.baseURL);
+  assert.equal(proxyActiveA.apiKey, flags.apiKey);
 }
 
 console.log("model-config validation passed");

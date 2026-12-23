@@ -216,6 +216,39 @@ const file = (size = 100, mtime = 1_700_000_000_000) => ({ size, mtime });
   assert.equal(state.decoded, 2, "a decode that finishes after a clear is not cached");
 }
 
+// ── clearing while stat is pending invalidates the pre-clear request ────────
+{
+  clearImagePreviewCache();
+  let releaseStat;
+  const statGate = new Promise((resolve) => (releaseStat = resolve));
+  const { env, state } = makeEnv({ files: { "/w/stat-race.png": file() } });
+  const stat = env.fs.stat;
+  env.fs.stat = async (path) => {
+    await statGate;
+    return stat(path);
+  };
+  const early = loadImagePreview({
+    env,
+    path: "/w/stat-race.png",
+    maxCols: 48,
+    maxRows: 16,
+    color: true,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  clearImagePreviewCache();
+  releaseStat();
+  assert.equal(await early, null, "a request whose stat straddled a clear is discarded");
+  const retried = await loadImagePreview({
+    env,
+    path: "/w/stat-race.png",
+    maxCols: 48,
+    maxRows: 16,
+    color: true,
+  });
+  assert.ok(retried, "a later request can decode normally");
+  assert.equal(state.decoded, 1, "the discarded request did not populate the cache");
+}
+
 // ── the cache is bounded (LRU) ──────────────────────────────────────────────
 {
   clearImagePreviewCache();
@@ -236,6 +269,72 @@ const file = (size = 100, mtime = 1_700_000_000_000) => ({ size, mtime });
   // …while the most recent one is still cached.
   await load(32);
   assert.equal(state.decoded, afterFill + 1, "the newest entry survives");
+}
+
+// ── abort cancels the host decode and is not cached ─────────────────────────
+{
+  clearImagePreviewCache();
+  let calls = 0;
+  let decodeSignal;
+  const { env } = makeEnv({ files: { "/w/abort.png": file() } });
+  env.imageToText = (_bytes, options) => {
+    calls++;
+    if (calls === 1) {
+      decodeSignal = options.signal;
+      return new Promise((resolve) => options.signal?.addEventListener("abort", () => resolve(null)));
+    }
+    return Promise.resolve(RESULT);
+  };
+
+  const controller = new AbortController();
+  const pending = loadImagePreview({
+    env,
+    path: "/w/abort.png",
+    maxCols: 48,
+    maxRows: 16,
+    color: true,
+    signal: controller.signal,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  assert.equal(await pending, null, "an aborted text preview resolves to null");
+  assert.equal(decodeSignal?.aborted, true, "the host decoder receives the shared abort signal");
+  const again = await loadImagePreview({ env, path: "/w/abort.png", maxCols: 48, maxRows: 16, color: true });
+  assert.equal(again?.imageWidth, RESULT.imageWidth);
+  assert.equal(calls, 2, "the aborted request was not cached as a failure");
+}
+
+// ── concurrent distinct decodes are bounded ─────────────────────────────────
+{
+  clearImagePreviewCache();
+  const files = {};
+  for (let i = 0; i < 5; i++) files[`/w/c${i}.png`] = file();
+  const { env } = makeEnv({ files });
+  let active = 0;
+  let maxActive = 0;
+  const gates = [];
+  env.imageToText = () =>
+    new Promise((resolve) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      gates.push(() => {
+        active--;
+        resolve(RESULT);
+      });
+    });
+  const loads = Array.from({ length: 5 }, (_, i) =>
+    loadImagePreview({ env, path: `/w/c${i}.png`, maxCols: 8, maxRows: 4, color: true })
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(active, 2, "text previews share a concurrency cap");
+  for (let i = 0; i < 5; i++) {
+    const release = gates.shift();
+    assert.ok(release);
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await Promise.all(loads);
+  assert.equal(maxActive, 2, "no more than two decodes ran at once");
 }
 
 console.log("image-preview-cache — ok");

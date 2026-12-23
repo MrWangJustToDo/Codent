@@ -84,9 +84,10 @@ ACP has **no `session/set_model`** — model selection is a `configOptions` entr
 are therefore one contract, and they live together in `src/session/session-config-options.ts`:
 
 - the option is advertised whenever a model catalog is readable. A `.agents/config/models.json`
-  catalog (or a multi-model remote provider) yields a **switchable** list; the explicit-flags and
-  `.env` planes yield a single-entry catalog, so the same option is advertised with one fixed value —
-  information, not a fake choice, and not an absent selector.
+  catalog (or a multi-model remote provider) yields a **switchable** list; explicit flags and `.env`
+  overlay fields on the active local entry, so the file's catalog stays switchable. Only a host with
+  no file catalog falls back to a single-entry env/flags catalog (one fixed value, not an absent
+  selector).
 - a value encodes the config **entry**, not just the model: `"<entryIndex>:<model>"`. A model id is
   only unique *within* an entry, and switching a model may also switch the connection (`style` /
   `baseURL` / `apiKey` of that entry). It is the same encoding the TUI's `/models` uses, so the two
@@ -451,7 +452,8 @@ There is no Codent-specific IM bridge; the integration is configuration plus thi
   sessions — not one live session.
 - `.env` is loaded by the release host (`codent acp`), not by the standalone `codent-acp` bin.
 - A **switchable** model list needs `.agents/config/models.json` (or a multi-model remote provider);
-  the flags / `.env` planes advertise a single fixed value.
+  flags / `.env` overlay the active local entry, and only a host without a file catalog advertises a
+  single fixed value.
 
 Full recipe and verification checklist:
 [docs/acp-im.md](https://github.com/MrWangJustToDo/Codent/blob/main/docs/acp-im.md).

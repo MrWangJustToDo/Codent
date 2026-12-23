@@ -3,6 +3,13 @@ const ST = `${ESC}\\`;
 const BEL = "\u0007";
 const KITTY_CHUNK_SIZE = 4096;
 const ITERM_MULTIPART_CHUNK_SIZE = 700_000;
+/**
+ * Fallback cell pixel size when the host did not report one. The aspect is 1:2, matching the
+ * text-path half-block assumption; a reported cell size overrides it for both cropping and the
+ * Kitty placement bounds.
+ */
+const DEFAULT_CELL_PIXEL_WIDTH = 9;
+const DEFAULT_CELL_PIXEL_HEIGHT = 18;
 
 export interface TerminalImagePlacement {
   protocol: "kitty" | "iterm2";
@@ -14,6 +21,10 @@ export interface TerminalImagePlacement {
   columns: number;
   rows: number;
   aspectRatio: number;
+  /** Reported terminal cell width in pixels; omitted uses the 1:2 fallback. */
+  cellPixelWidth?: number;
+  /** Reported terminal cell height in pixels; omitted uses the 1:2 fallback. */
+  cellPixelHeight?: number;
 }
 
 export function encodeTerminalImageFrame(
@@ -49,14 +60,43 @@ function clearIterm(placement: TerminalImagePlacement | null): string {
 function drawKitty(placement: TerminalImagePlacement): string {
   const base64 = encodeBase64(placement.data);
   const chunks = splitKittyChunks(base64);
+  const size = kittyCellSize(placement);
   const frames = chunks.map((chunk, index) => {
-    const viewportAspect = (placement.columns * 9) / (placement.rows * 20);
-    const size = placement.aspectRatio >= viewportAspect ? `c=${placement.columns}` : `r=${placement.rows}`;
     const action = index === 0 ? `a=T,f=100,i=${placement.imageId},C=1,q=2,${size}` : "q=2";
     const more = index < chunks.length - 1 ? 1 : 0;
     return `${ESC}_G${action},m=${more};${chunk}${ST}`;
   });
   return `${ESC}[s${ESC}[${placement.y + 1};${placement.x + 1}H${frames.join("")}${ESC}[u`;
+}
+
+/**
+ * Kitty placement size constrained to BOTH the column and row budget.
+ *
+ * The choice of `c` / `r` is computed from the terminal cell's physical pixels so the fitted image
+ * keeps its source aspect inside the measured cell box. Specifying both (the protocol's `c=…,r=…`)
+ * caps each dimension explicitly: a wide image used to send only `c=columns` and let Kitty derive
+ * the rows, which overflowed the pane whenever the real cell aspect disagreed with the old
+ * hardcoded 9:20. Both values are clamped into `[1, columns] × [1, rows]`.
+ */
+function kittyCellSize(placement: TerminalImagePlacement): string {
+  const maxCols = Math.max(1, Math.floor(placement.columns));
+  const maxRows = Math.max(1, Math.floor(placement.rows));
+  const cellWidth = positiveFinite(placement.cellPixelWidth) ?? DEFAULT_CELL_PIXEL_WIDTH;
+  const cellHeight = positiveFinite(placement.cellPixelHeight) ?? DEFAULT_CELL_PIXEL_HEIGHT;
+  const imageAspect = positiveFinite(placement.aspectRatio) ?? maxCols / maxRows;
+  const viewportAspect = (maxCols * cellWidth) / (maxRows * cellHeight);
+  let cols = maxCols;
+  let rows = maxRows;
+  if (imageAspect >= viewportAspect) {
+    rows = Math.min(maxRows, Math.max(1, Math.round((maxCols * cellWidth) / (cellHeight * imageAspect))));
+  } else {
+    cols = Math.min(maxCols, Math.max(1, Math.round((maxRows * cellHeight * imageAspect) / cellWidth)));
+  }
+  return `c=${cols},r=${rows}`;
+}
+
+function positiveFinite(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 function drawIterm(placement: TerminalImagePlacement): string {

@@ -59,6 +59,8 @@ export class TerminalImageInputStream extends Transform {
   private itermQuery: PendingQuery | null = null;
   private itermQuerySent = false;
   private itermResponseExpected = false;
+  private itermReplyGraceUntil = 0;
+  private itermReplyGraceTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly source: TerminalInputSource,
@@ -87,6 +89,7 @@ export class TerminalImageInputStream extends Transform {
     }
     this.itermQuerySent = false;
     this.itermResponseExpected = false;
+    this.clearItermGrace();
     this.bufferedInput = "";
     this.decoder.end();
     this.decoder = new StringDecoder("utf8");
@@ -124,8 +127,15 @@ export class TerminalImageInputStream extends Transform {
       },
       () => {
         this.itermQuery = null;
-        this.itermResponseExpected = false;
-        this.flushAllBufferedInput();
+        const deadline = Date.now() + this.timeoutMs * 2;
+        this.itermReplyGraceUntil = deadline;
+        const graceTimer = setTimeout(() => {
+          this.itermReplyGraceTimer = null;
+          this.itermReplyGraceUntil = 0;
+          this.itermResponseExpected = false;
+          this.flushAllBufferedInput();
+        }, this.timeoutMs * 2);
+        this.itermReplyGraceTimer = graceTimer;
       }
     );
     this.writeTerminal(`${ESC}]1337;Capabilities${ST}`);
@@ -207,13 +217,24 @@ export class TerminalImageInputStream extends Transform {
     // eslint-disable-next-line no-control-regex -- iTerm2 capability replies are OSC sequences terminated by BEL or ST.
     const itermReply = /\u001b\]1337;Capabilities\s*=\s*([^\u0007\u001b]*)(?:\u0007|\u001b\\)/g;
     this.bufferedInput = this.bufferedInput.replace(itermReply, (reply, features: string) => {
-      if (!this.itermResponseExpected) return reply;
-      this.itermResponseExpected = false;
+      if (!this.itermReplyExpected()) return reply;
       const pending = this.itermQuery;
+      this.itermResponseExpected = false;
       this.itermQuery = null;
+      this.clearItermGrace();
       pending?.resolve(features);
       return "";
     });
+  }
+
+  private itermReplyExpected(): boolean {
+    return this.itermResponseExpected && (this.itermQuery !== null || this.itermReplyGraceUntil > Date.now());
+  }
+
+  private clearItermGrace(): void {
+    if (this.itermReplyGraceTimer) clearTimeout(this.itermReplyGraceTimer);
+    this.itermReplyGraceTimer = null;
+    this.itermReplyGraceUntil = 0;
   }
 
   private safeInputLength(): number {
@@ -228,12 +249,12 @@ export class TerminalImageInputStream extends Transform {
       this.knownKittyQueryIds.has(Number(kittyIdText)) &&
       (this.kittyQueries.has(Number(kittyIdText)) ||
         (this.kittyReplyGraceUntil.get(Number(kittyIdText)) ?? 0) > Date.now());
-    const itermPending = this.itermResponseExpected && itermStart >= 0;
+    const itermPending = this.itermReplyExpected() && itermStart >= 0;
     const pendingStart = Math.max(kittyPending ? kittyStart : -1, itermPending ? itermStart : -1);
     const terminator = pendingStart >= 0 ? this.bufferedInput.indexOf(ST, pendingStart) : -1;
     const bell = pendingStart >= 0 ? this.bufferedInput.indexOf("\u0007", pendingStart) : -1;
     if (pendingStart >= 0 && terminator < 0 && bell < 0) return pendingStart;
-    if (this.itermResponseExpected || this.knownKittyQueryIds.size > 0) {
+    if (this.itermReplyExpected() || this.knownKittyQueryIds.size > 0) {
       const partialStart = findPartialControlPrefix(this.bufferedInput, [KITTY_RESPONSE_PREFIX, ITERM_RESPONSE_PREFIX]);
       if (partialStart >= 0) return partialStart;
     }

@@ -359,6 +359,8 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
               columns: frame.width,
               rows: frame.height,
               aspectRatio: frame.aspectRatio,
+              cellPixelWidth: imageSnapshot.cellPixelWidth ?? undefined,
+              cellPixelHeight: imageSnapshot.cellPixelHeight ?? undefined,
             }
           : null;
       const output = encodeTerminalImageFrame(next, activeTerminalImage);
@@ -550,7 +552,9 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
       snapshot.frame.x !== current.x ||
       snapshot.frame.y !== current.y ||
       snapshot.frame.width !== current.columns ||
-      snapshot.frame.height !== current.rows
+      snapshot.frame.height !== current.rows ||
+      snapshot.cellPixelWidth !== (current.cellPixelWidth ?? null) ||
+      snapshot.cellPixelHeight !== (current.cellPixelHeight ?? null)
     ) {
       // Clear before the next React render so iTerm2 ECH cannot erase new text.
       clearTerminalImageOutput();

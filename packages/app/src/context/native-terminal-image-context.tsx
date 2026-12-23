@@ -29,7 +29,13 @@ export function useNativeTerminalImageSnapshot() {
   );
 }
 
-const emptySnapshot = Object.freeze({ protocol: null, frame: null, revision: 0 });
+const emptySnapshot = Object.freeze({
+  protocol: null,
+  frame: null,
+  cellPixelWidth: null,
+  cellPixelHeight: null,
+  revision: 0,
+});
 
 function subscribeNothing(): () => void {
   return () => {};

@@ -2,7 +2,13 @@ import { getModelProvider } from "@codent/core";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyModelsConfigEdit, createAgentSessionFromConfig, initConfig, useConfig } from "../dist/index.mjs";
+import {
+  applyModelsConfigEdit,
+  bindAgentSession,
+  createAgentSessionFromConfig,
+  initConfig,
+  useConfig,
+} from "../dist/index.mjs";
 
 function fixture(document, proxyResponse = () => new Response(null, { status: 503 })) {
   let disk = document === undefined ? undefined : JSON.stringify(document);
@@ -83,6 +89,119 @@ await test("explicit flags merge field-by-field even when an inactive proxy is o
   );
   assert.equal(saved.ok, true, saved.error);
   assert.equal(state.read().models[0].apiKey, "", "an explicitly empty key stays explicit on disk");
+  const reloaded = useConfig.getReadonlyState().modelsConfig;
+  assert.equal(reloaded.entries[0].baseURL, flags.baseURL, "reload still applies the explicit flag connection");
+  assert.equal(reloaded.entries[0].apiKey, "", "reload still applies the flag's endpoint/key boundary");
+  assert.ok(reloaded.active.entryIndex >= 0, "reload keeps a valid non-negative active index");
+});
+
+await test("edit reload keeps explicit flags and host fallback context", async () => {
+  const fileDirect = {
+    type: "direct",
+    name: "File",
+    style: "openai",
+    baseURL: "https://file.example/v1",
+    apiKey: "file-key",
+    models: ["file-model"],
+  };
+  const state = fixture({ models: [fileDirect], active: { entryIndex: 0, model: "file-model" } });
+  await initConfig(
+    {
+      ...flags,
+      model: "flag-model",
+      modelOverrides: { model: "flag-model", baseURL: flags.baseURL, apiKey: "flag-key" },
+      modelEnvFallback: {
+        model: "env-model",
+        style: "openai",
+        baseURL: "https://env.example/v1",
+        apiKey: "env-key",
+      },
+    },
+    state.env
+  );
+  const saved = await applyModelsConfigEdit(
+    { models: [{ ...fileDirect, models: ["file-model", "added"] }] },
+    { env: state.env, entryIndex: 0 }
+  );
+  assert.equal(saved.ok, true, saved.error);
+  const reloaded = useConfig.getReadonlyState().modelsConfig;
+  assert.equal(reloaded.entries[0]?.baseURL, flags.baseURL, "saved reload applies explicit flags again");
+  assert.equal(reloaded.entries[0]?.apiKey, "flag-key", "saved reload keeps the explicit flag credential");
+  assert.ok(reloaded.entries[0]?.models.includes("flag-model"), "saved reload keeps the flag model selectable");
+
+  const hostState = fixture({ models: [{ type: "direct", models: ["host-model"] }] });
+  await initConfig(
+    {
+      ...flags,
+      model: "host-model",
+      style: "anthropic",
+      baseURL: "https://host.example/v1",
+      apiKey: "host-key",
+      modelOverrides: undefined,
+      modelEnvFallback: undefined,
+    },
+    hostState.env
+  );
+  const hostSaved = await applyModelsConfigEdit(
+    { models: [{ type: "direct", models: ["host-model", "added"] }] },
+    { env: hostState.env, entryIndex: 0 }
+  );
+  assert.equal(hostSaved.ok, true, hostSaved.error);
+  const hostReloaded = useConfig.getReadonlyState().modelsConfig;
+  assert.equal(hostReloaded.entries[0]?.baseURL, "https://host.example/v1", "host fallback survives reload");
+  assert.equal(hostReloaded.entries[0]?.apiKey, "host-key", "host credential fallback survives reload");
+  assert.equal(hostReloaded.entries[0]?.style, "anthropic");
+});
+
+await test("session model sync falls back safely after entry identity changes", async () => {
+  const state = fixture({
+    models: [
+      { type: "direct", style: "openai", baseURL: "https://a.example/v1", apiKey: "a-key", models: ["a-model"] },
+      { type: "direct", style: "anthropic", baseURL: "https://b.example/v1", apiKey: "b-key", models: ["b-model"] },
+    ],
+    active: { entryIndex: 0, model: "a-model" },
+  });
+  await initConfig(
+    { ...flags, model: "a-model", style: "openai", baseURL: "https://a.example/v1", apiKey: "a-key" },
+    state.env
+  );
+  const initial = useConfig.getReadonlyState().modelsConfig;
+  const oldAId = initial.entries[0].entryId;
+  bindAgentSession({
+    getSnapshot: () => ({ model: "a-model", modelEntryIndex: 0, modelEntryId: oldAId }),
+  });
+  const saved = await applyModelsConfigEdit(
+    {
+      models: [
+        {
+          type: "direct",
+          name: "Renamed A",
+          style: "openai",
+          baseURL: "https://new-a.example/v1",
+          models: ["a-model"],
+        },
+      ],
+    },
+    { env: state.env, entryIndex: 0 }
+  );
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(
+    useConfig.getReadonlyState().modelsConfig.active.entryIndex,
+    0,
+    "sync keeps a non-negative active index"
+  );
+  assert.equal(useConfig.getReadonlyState().modelsConfig.active.model, "a-model");
+
+  // A resumed session selecting entry B updates the display/next-creation connection fields.
+  const loaded = useConfig.getReadonlyState().modelsConfig;
+  useConfig.getActions().syncSessionModel("b-model", 1, loaded.entries[1]?.entryId);
+  const after = useConfig.getReadonlyState();
+  assert.equal(after.modelsConfig.active.entryIndex, 1);
+  assert.equal(after.config.model, "b-model");
+  assert.equal(after.config.style, "anthropic");
+  assert.equal(after.config.baseURL, "https://b.example/v1");
+  assert.equal(after.config.apiKey, "b-key");
+  bindAgentSession(null);
 });
 
 await test("explicit remote-provider owns the startup session and fetches its catalog once", async () => {

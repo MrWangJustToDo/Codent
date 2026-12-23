@@ -10,9 +10,10 @@ import type { ResolvedCoreEnv } from "@codent/core";
 /**
  * Ceiling on the encoded request body.
  *
- * The client downscales anything over 2 MB before asking, so a legitimate preview is a few KB to a
- * few hundred KB. This bound exists for callers that are not our client: the route decodes and hands
- * bytes to `sharp`, and an unbounded body is unbounded memory in the server.
+ * The client sends the ORIGINAL file bytes (no client-side pre-shrink: the host reports the source
+ * coordinate system used for zoom/pan, and resizing first would make those coordinates disagree),
+ * base64-encoded. This bound exists for callers that are not our client too: the route decodes and
+ * hands bytes to `sharp`, and an unbounded body is unbounded memory in the server.
  */
 const MAX_ENCODED_BYTES = 24_000_000;
 const MAX_REQUEST_BODY_BYTES = 25_000_000;

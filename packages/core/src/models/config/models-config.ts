@@ -31,7 +31,6 @@ import {
   serverAdvertisedModels,
 } from "../../provider/remote-model-provider.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
-import { generateId } from "../../utils/generate-id.js";
 import { sha256Stable } from "../../utils/sha256.js";
 import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
 import { MODEL_CAPABILITIES, MODEL_STYLES, REASONING_EFFORT_VALUES } from "../types.js";
@@ -252,6 +251,12 @@ export interface LoadedModelEntry {
   /** Server catalog identity, when public rows omit entries. */
   sourceEntryIndex?: number;
   entryId?: string;
+  /**
+   * Auto-derived IDs written by older versions (display name included, credential excluded).
+   * Restore matching accepts them so upgrading does not orphan a persisted selection; the next
+   * save writes the current {@link entryId}.
+   */
+  legacyEntryIds?: readonly string[];
   style: ModelStyle;
   baseURL: string;
   apiKey?: string;
@@ -330,6 +335,14 @@ function validateModelsConfig(data: unknown): ModelsConfig {
   const parsed = modelsConfigSchema.safeParse(data);
   if (!parsed.success) {
     throw new Error(`Invalid models.json: ${z.prettifyError(parsed.error)}`);
+  }
+  const explicitIds = new Set<string>();
+  for (const entry of parsed.data.models) {
+    if (!entry.entryId) continue;
+    if (explicitIds.has(entry.entryId)) {
+      throw new Error(`Invalid models.json: duplicate explicit entryId "${entry.entryId}".`);
+    }
+    explicitIds.add(entry.entryId);
   }
   return parsed.data as ModelsConfig;
 }
@@ -499,9 +512,12 @@ export async function loadModelEntries(
   for (const [index, entry] of config.models.entries()) {
     if (entry.type === "direct") {
       const models = entry.models ?? [];
+      const entryId = await resolveModelEntryId(entry);
+      const legacyEntryId = await resolveLegacyModelEntryId(entry);
       entries.push({
         type: "direct",
-        entryId: await resolveModelEntryId(entry),
+        entryId,
+        ...(legacyEntryId ? { legacyEntryIds: [legacyEntryId] } : {}),
         ...resolveDirectStartupModel({}, { ...entry, models }, undefined, modelEnv),
         models,
         ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
@@ -522,14 +538,17 @@ export async function loadModelEntries(
       return undefined;
     });
     const entryId = await resolveModelEntryId(entry);
+    const legacyEntryId = await resolveLegacyModelEntryId(entry);
+    const legacyEntry = legacyEntryId ? { legacyEntryIds: [legacyEntryId] } : {};
     if (!info) {
-      entries.push({ type: "remote", entryId, style: "openai", baseURL: "", models: [] });
+      entries.push({ type: "remote", entryId, ...legacyEntry, style: "openai", baseURL: "", models: [] });
       continue;
     }
     const remoteModels = [...serverAdvertisedModels(info)];
     entries.push({
       type: "remote",
       entryId,
+      ...legacyEntry,
       style: info.style,
       baseURL: `${baseUrl}${info.basePath}`,
       apiKey: REMOTE_PROVIDER_API_KEY,
@@ -606,7 +625,7 @@ export async function loadModels(source: ModelsConfigSource): Promise<LoadedMode
     if (selection.model && selection.model !== active.model) active = { ...active, model: selection.model };
   }
   const loaded = { config, entries, active };
-  return source.kind === "file" ? applyLocalModelFlags(loaded, source.modelFlags, source.modelEnv ?? {}) : loaded;
+  return source.kind === "file" ? await applyLocalModelFlags(loaded, source.modelFlags, source.modelEnv ?? {}) : loaded;
 }
 
 /**
@@ -672,9 +691,32 @@ export function singleModelCatalog(connection: ModelConnection): LoadedModelsSta
   };
 }
 
-/** Stable, non-secret identity. Give otherwise identical entries distinct explicit IDs. */
+/**
+ * Stable, non-secret identity. Display `name` is intentionally excluded so renaming an entry does
+ * not orphan every session that recorded it; connection fields (including the credential) distinguish
+ * entries that share an endpoint, while editing the advertised model list keeps the connection's id.
+ * Give exact duplicates distinct explicit IDs.
+ */
 export async function resolveModelEntryId(entry: ModelsConfigEntry): Promise<string> {
   if (entry.entryId) return `named:${entry.entryId}`;
+  const identity =
+    entry.type === "direct"
+      ? {
+          type: entry.type,
+          style: entry.style ?? "openai",
+          baseURL: entry.baseURL?.replace(/\/+$/, "") ?? "",
+          apiKey: entry.apiKey ?? "",
+        }
+      : { type: entry.type, url: entry.url.replace(/\/+$/, "") };
+  return `config:${await sha256Stable(JSON.stringify(identity))}`;
+}
+
+/**
+ * The auto-derived ID an earlier version produced for this entry. Kept for restore matching only;
+ * new selections always use {@link resolveModelEntryId}. Explicit IDs never had a legacy shape.
+ */
+export async function resolveLegacyModelEntryId(entry: ModelsConfigEntry): Promise<string | undefined> {
+  if (entry.entryId) return undefined;
   const identity =
     entry.type === "direct"
       ? [entry.type, entry.name, entry.style, entry.baseURL]
@@ -682,12 +724,20 @@ export async function resolveModelEntryId(entry: ModelsConfigEntry): Promise<str
   return `config:${await sha256Stable(JSON.stringify(identity))}`;
 }
 
+/** Whether a loaded entry answers to a persisted catalog id (current or legacy auto-derived). */
+export function modelEntryMatchesId(
+  entry: Pick<LoadedModelEntry, "entryId" | "legacyEntryIds"> | undefined,
+  id: string | undefined
+): boolean {
+  return id !== undefined && (entry?.entryId === id || entry?.legacyEntryIds?.includes(id) === true);
+}
+
 /** Apply local flags to a loaded file without mutating its saved entries or default. */
-function applyLocalModelFlags(
+async function applyLocalModelFlags(
   state: LoadedModelsState,
   flags: ModelEnvOverrides | undefined,
   env: ModelEnvOverrides
-): LoadedModelsState {
+): Promise<LoadedModelsState> {
   const { active, entries } = state;
   const entry = entries[active.entryIndex];
   const raw = state.config.models[active.entryIndex];
@@ -703,12 +753,40 @@ function applyLocalModelFlags(
     env
   );
   const index = direct ? active.entryIndex : entries.length;
+  const connectionChanged =
+    connection.baseURL !== entry.baseURL || connection.style !== entry.style || connection.apiKey !== entry.apiKey;
   const updated = [...entries];
+  let baseEntry: LoadedModelEntry;
+  if (direct && !connectionChanged) {
+    baseEntry = entry;
+  } else if (direct) {
+    // Connection-bound metadata belongs to the file's endpoint, not the flag-overridden one, and a
+    // different credential/endpoint must not reuse the file entry's session identity. The derived
+    // id is deterministic so the same flags resolve the same identity across process restarts.
+    const { modelInfoOverrides: _overrides, supportsComputerUse: _computer, ...rest } = entry;
+    const entryId = `flags:${await sha256Stable(
+      JSON.stringify({
+        source: entry.entryId,
+        style: connection.style,
+        baseURL: connection.baseURL,
+        apiKey: connection.apiKey,
+      })
+    )}`;
+    baseEntry = { ...rest, entryId };
+  } else {
+    // A flag-overridden proxy becomes a direct entry with a deterministic id.
+    const entryId = `flags:${await sha256Stable(
+      JSON.stringify({
+        source: raw.entryId ?? raw.url.replace(/\/+$/, ""),
+        style: connection.style,
+        baseURL: connection.baseURL,
+        apiKey: connection.apiKey,
+      })
+    )}`;
+    baseEntry = { type: "direct" as const, entryId, style: connection.style, baseURL: connection.baseURL, models: [] };
+  }
   updated[index] = {
-    ...(direct ? entry : { type: "direct" as const }),
-    ...(connection.baseURL !== entry.baseURL || connection.style !== entry.style || connection.apiKey !== entry.apiKey
-      ? { entryId: generateId("temporary-model") }
-      : {}),
+    ...baseEntry,
     ...connection,
     models: [...new Set([...(direct ? entry.models : []), connection.model].filter(Boolean))],
   };

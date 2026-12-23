@@ -106,10 +106,12 @@ export async function applyModelsConfigEdit(
     // already durable, so a reload failure must NOT be reported as a failed edit
     // and must not be rolled back: it degrades to "restart to apply".
     try {
+      const config = useConfig.getReadonlyState().config;
       const loaded = await loadModels({
         kind: "file",
         env: options.env,
-        modelEnv: useConfig.getReadonlyState().config.modelEnvFallback,
+        modelEnv: config.modelEnvFallback ?? config,
+        modelFlags: config.modelOverrides,
       });
       if (loaded) {
         const snapshot = useAgent.getReadonlyState().session?.getSnapshot();

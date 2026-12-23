@@ -208,74 +208,89 @@ if (env.createMCPStdioTransport) {
 // undecodable buffer is `null`, not a 500 — the panel has no error state for it), and the request
 // is bounded, because `sharp` would otherwise decode whatever a caller uploads.
 {
-  assert.equal(typeof env.imageToText, "function", "the remote env exposes the image preview capability");
+  const info = await (await fetch(`${baseUrl}/api/env/info`)).json();
+  const hasTextDecoder = info.capabilities?.imageToText === true;
+  const hasNativeDecoder = info.capabilities?.imageToPng === true;
+  assert.equal(
+    typeof env.imageToText === "function",
+    hasTextDecoder,
+    "the client exposes imageToText only when the server advertises a working decoder"
+  );
+  assert.equal(
+    typeof env.imageToPng === "function",
+    hasNativeDecoder,
+    "the client exposes imageToPng only when the server advertises a working decoder"
+  );
+  assert.equal(hasTextDecoder, hasNativeDecoder, "both capabilities share the same sharp decoder");
 
-  // 8×2 PNG rendered by the server's own decoder. A Node server without `sharp` answers `null`
-  // instead, which is the same contract, so accept either and assert the shape.
+  // 8×2 PNG rendered by the server's own decoder. A Node host without `sharp` omits both members
+  // and advertises `false`, so the upload block only runs when the decoder is actually available.
   const png = new Uint8Array(
     Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAgAAAACCAIAAADq9gq6AAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWP4z8CAFTHgEP8PAI6xD/GRc0rlAAAAAElFTkSuQmCC",
       "base64"
     )
   );
-  const preview = await env.imageToText(png, { maxCols: 8, maxRows: 2, color: true });
-  assert.ok(preview === null || Array.isArray(preview?.rows), "a valid PNG renders or degrades to null");
-  if (preview) {
-    assert.ok(preview.rows.length > 0 && preview.rows.length <= 2, "row budget respected over the wire");
-    assert.equal(preview.imageWidth, 8, "the source geometry survives the wire");
-    assert.equal(preview.imageHeight, 2, "the source geometry survives the wire");
-    assert.deepEqual(preview.region, { x: 0, y: 0, width: 8, height: 2 }, "the fitted window is reported");
-    for (const line of preview.rows) {
-      // `new RegExp` from an interpolated ESC keeps the control character out of the source pattern
-      // literal (`no-control-regex` flags that shape, and the escape is deliberate here).
-      const ESC = "\u001b";
-      const visible = line.replace(new RegExp(`${ESC}\\[[0-9;]*m`, "g"), "");
-      assert.ok(visible.length <= 8, "column budget respected over the wire");
+  if (hasTextDecoder) {
+    const preview = await env.imageToText(png, { maxCols: 8, maxRows: 2, color: true });
+    assert.ok(preview === null || Array.isArray(preview?.rows), "a valid PNG renders or degrades to null");
+    if (preview) {
+      assert.ok(preview.rows.length > 0 && preview.rows.length <= 2, "row budget respected over the wire");
+      assert.equal(preview.imageWidth, 8, "the source geometry survives the wire");
+      assert.equal(preview.imageHeight, 2, "the source geometry survives the wire");
+      assert.deepEqual(preview.region, { x: 0, y: 0, width: 8, height: 2 }, "the fitted window is reported");
+      for (const line of preview.rows) {
+        // `new RegExp` from an interpolated ESC keeps the control character out of the source pattern
+        // literal (`no-control-regex` flags that shape, and the escape is deliberate here).
+        const ESC = "\u001b";
+        const visible = line.replace(new RegExp(`${ESC}\\[[0-9;]*m`, "g"), "");
+        assert.ok(visible.length <= 8, "column budget respected over the wire");
+      }
     }
-  }
 
-  assert.equal(
-    await env.imageToText(new Uint8Array([0, 1, 2, 3, 255]), { maxCols: 8, maxRows: 2 }),
-    null,
-    "undecodable bytes answer null instead of a failed request"
-  );
-
-  // A zoom window has to survive the wire: the decoded side owns the clamping, and the client's
-  // pan bounds come from the echoed rectangle rather than from a second, possibly divergent clamp.
-  if (preview) {
-    assert.equal(typeof env.imageToPng, "function", "the remote env exposes native PNG preparation");
-    const native = await env.imageToPng(png, {
-      maxWidth: 16,
-      maxHeight: 8,
-      region: { x: 4, y: 0, width: 100, height: 2 },
-    });
-    assert.ok(native, "native image preparation crosses the HTTP boundary");
-    assert.deepEqual(native.region, { x: 4, y: 0, width: 4, height: 2 });
-    assert.equal(native.imageWidth, 8);
-    assert.equal(native.imageHeight, 2);
-    assert.deepEqual([...native.data.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
-
-    const zoomed = await env.imageToText(png, {
-      maxCols: 4,
-      maxRows: 2,
-      color: true,
-      region: { x: 4, y: 0, width: 4, height: 2 },
-    });
-    assert.ok(zoomed, "a window renders over the wire");
-    assert.deepEqual(zoomed.region, { x: 4, y: 0, width: 4, height: 2 }, "the requested window round-trips");
-
-    const clamped = await env.imageToText(png, {
-      maxCols: 4,
-      maxRows: 2,
-      color: true,
-      region: { x: 99, y: 99, width: 99, height: 99 },
-    });
-    assert.ok(clamped, "an impossible window still renders");
-    assert.deepEqual(
-      clamped.region,
-      { x: 7, y: 1, width: 1, height: 1 },
-      "and comes back intersected with image bounds"
+    assert.equal(
+      await env.imageToText(new Uint8Array([0, 1, 2, 3, 255]), { maxCols: 8, maxRows: 2 }),
+      null,
+      "undecodable bytes answer null instead of a failed request"
     );
+
+    // A zoom window has to survive the wire: the decoded side owns the clamping, and the client's
+    // pan bounds come from the echoed rectangle rather than from a second, possibly divergent clamp.
+    if (preview) {
+      assert.equal(typeof env.imageToPng, "function", "the remote env exposes native PNG preparation");
+      const native = await env.imageToPng(png, {
+        maxWidth: 16,
+        maxHeight: 8,
+        region: { x: 4, y: 0, width: 100, height: 2 },
+      });
+      assert.ok(native, "native image preparation crosses the HTTP boundary");
+      assert.deepEqual(native.region, { x: 4, y: 0, width: 4, height: 2 });
+      assert.equal(native.imageWidth, 8);
+      assert.equal(native.imageHeight, 2);
+      assert.deepEqual([...native.data.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+
+      const zoomed = await env.imageToText(png, {
+        maxCols: 4,
+        maxRows: 2,
+        color: true,
+        region: { x: 4, y: 0, width: 4, height: 2 },
+      });
+      assert.ok(zoomed, "a window renders over the wire");
+      assert.deepEqual(zoomed.region, { x: 4, y: 0, width: 4, height: 2 }, "the requested window round-trips");
+
+      const clamped = await env.imageToText(png, {
+        maxCols: 4,
+        maxRows: 2,
+        color: true,
+        region: { x: 99, y: 99, width: 99, height: 99 },
+      });
+      assert.ok(clamped, "an impossible window still renders");
+      assert.deepEqual(
+        clamped.region,
+        { x: 7, y: 1, width: 1, height: 1 },
+        "and comes back intersected with image bounds"
+      );
+    }
   }
 
   // The branch a Node-hosted server cannot reach: an env with no decoder at all (browser or
@@ -332,7 +347,7 @@ if (env.createMCPStdioTransport) {
   // mode: a rejected promise here reads as a broken panel rather than "no preview". The failure is
   // induced by replacing `fetch` (the Hono RPC client uses the global) because `createRemoteEnv`
   // itself probes the server on construction, so an unreachable URL never gets this far.
-  {
+  if (hasTextDecoder) {
     const realFetch = globalThis.fetch;
     globalThis.fetch = async () => {
       throw new Error("induced transport failure");
@@ -343,6 +358,52 @@ if (env.createMCPStdioTransport) {
     } finally {
       globalThis.fetch = realFetch;
     }
+  }
+}
+
+// ── 12b. capability probing degrades for old/decoder-less servers ──
+//
+// A server that predates `capabilities` (or an env without a decoder) must not make the client
+// advertise `imageToText` / `imageToPng`: the UI would read and upload the whole file only for the
+// route to answer `null` (or 404). Missing capability means the binary placeholder stays.
+{
+  const legacyServer = createHttpServer((req, res) => {
+    const url = req.url ?? "";
+    if (req.method === "GET" && url === "/legacy/api/env/info") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ rootPath: "/legacy", platform: "linux", arch: "x64", homedir: "/home/legacy" }));
+      return;
+    }
+    if (req.method === "GET" && url === "/partial/api/env/info") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          rootPath: "/partial",
+          platform: "linux",
+          arch: "x64",
+          homedir: "/home/partial",
+          capabilities: { imageToText: false, imageToPng: true },
+        })
+      );
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("not found");
+  });
+  await new Promise((resolve) => legacyServer.listen(0, "127.0.0.1", resolve));
+  const legacyPort = legacyServer.address().port;
+  try {
+    const legacy = await createRemoteEnv(`http://127.0.0.1:${legacyPort}/legacy`);
+    assert.equal(legacy.rootPath, "/legacy");
+    assert.equal(legacy.imageToText, undefined, "an old server without capability flags advertises no text decoder");
+    assert.equal(legacy.imageToPng, undefined, "and no native image preparation");
+
+    const partial = await createRemoteEnv(`http://127.0.0.1:${legacyPort}/partial`);
+    assert.equal(partial.imageToText, undefined, "an explicitly unsupported capability stays absent");
+    assert.equal(typeof partial.imageToPng, "function", "a supported sibling capability is still exposed");
+  } finally {
+    legacyServer.closeAllConnections?.();
+    await new Promise((resolve) => legacyServer.close(resolve));
   }
 }
 

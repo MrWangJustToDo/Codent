@@ -99,14 +99,52 @@ clearNativeImagePreviewCache();
   assert.equal(secondState.decodes, 1);
 }
 
-clearNativeImagePreviewCache();
+// ── an oversized PNG is a cached failure, not retried every render ───────────
 {
+  clearNativeImagePreviewCache();
   const { env, state } = makeEnv({
     imageToPng: async () => ({ ...RESULT, data: new Uint8Array(16 * 1024 * 1024 + 1) }),
   });
   await loadNativeImagePreview(request(env));
   assert.equal(await loadNativeImagePreview(request(env)), null, "an oversized PNG is rejected, not only evicted");
-  assert.equal(state.decodes, 2, "an oversized PNG does not remain in the byte-bounded cache");
+  assert.equal(state.decodes, 1, "the oversized failure is cached instead of repeating the upload");
+}
+
+clearNativeImagePreviewCache();
+{
+  const { env, state } = makeEnv({ imageToPng: async () => null });
+  assert.equal(await loadNativeImagePreview(request(env)), null);
+  assert.equal(await loadNativeImagePreview(request(env, { region: { x: 0, y: 0, width: 100, height: 100 } })), null);
+  assert.equal(state.decodes, 1, "a decoder failure is remembered for the file across zoom windows");
+  clearNativeImagePreviewCache();
+  await loadNativeImagePreview(request(env));
+  assert.equal(state.decodes, 2, "clearing the cache allows the file to be retried");
+}
+
+clearNativeImagePreviewCache();
+{
+  let releaseStat;
+  const statGate = new Promise((resolve) => (releaseStat = resolve));
+  let decodes = 0;
+  const { env, state } = makeEnv({
+    imageToPng: () => {
+      decodes++;
+      return Promise.resolve(RESULT);
+    },
+  });
+  const stat = env.fs.stat;
+  env.fs.stat = async () => {
+    await statGate;
+    return stat();
+  };
+  const early = loadNativeImagePreview(request(env));
+  await new Promise((resolve) => setImmediate(resolve));
+  clearNativeImagePreviewCache();
+  releaseStat();
+  assert.equal(await early, null, "a request whose stat straddled a clear is discarded");
+  assert.ok(await loadNativeImagePreview(request(env)), "a later request prepares normally");
+  assert.equal(decodes, 1, "the discarded request did not populate the cache");
+  assert.equal(state.decodes >= 1, true);
 }
 
 clearNativeImagePreviewCache();
@@ -126,6 +164,93 @@ clearNativeImagePreviewCache();
   assert.equal(await late, null, "a result in flight during clear is discarded for its caller");
   await loadNativeImagePreview(request(env));
   assert.equal(state.decodes, 2, "the same key is prepared again after its generation is cleared");
+}
+
+// ── abort cancels the host request and is not cached as a failure ───────────
+{
+  clearNativeImagePreviewCache();
+  let firstSignal;
+  let calls = 0;
+  const { env } = makeEnv({
+    imageToPng: (_bytes, options) => {
+      calls++;
+      if (calls === 1) {
+        firstSignal = options.signal;
+        return new Promise((resolve) => options.signal?.addEventListener("abort", () => resolve(null)));
+      }
+      return Promise.resolve(RESULT);
+    },
+  });
+  const controller = new AbortController();
+  const pending = loadNativeImagePreview(request(env, { signal: controller.signal }));
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  assert.equal(await pending, null, "an aborted preview resolves its caller to null");
+  assert.equal(firstSignal?.aborted, true, "the host preparation receives the shared abort signal");
+  const retried = await loadNativeImagePreview(request(env));
+  assert.equal(retried, RESULT, "the next request still prepares after an aborted one");
+  assert.equal(calls, 2, "an aborted request is never cached as a failed preparation");
+}
+
+// ── concurrent distinct requests are limited, not stacked without bound ─────
+{
+  clearNativeImagePreviewCache();
+  let active = 0;
+  let maxActive = 0;
+  let started = 0;
+  const gates = [];
+  const { env } = makeEnv({
+    imageToPng: () =>
+      new Promise((resolve) => {
+        started++;
+        active++;
+        maxActive = Math.max(maxActive, active);
+        gates.push(() => {
+          active--;
+          resolve(RESULT);
+        });
+      }),
+  });
+  const loads = Array.from({ length: 6 }, (_, i) =>
+    loadNativeImagePreview(request(env, { path: `/workspace/concurrent-${i}.png` }))
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started, 2, "only the configured number of preparations starts at once");
+  for (let i = 0; i < 6; i++) {
+    const release = gates.shift();
+    assert.ok(release, `expected a queued preparation to release (${i})`);
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(await Promise.all(loads), Array(6).fill(RESULT));
+  assert.equal(maxActive, 2, "the concurrency cap held for every queued request");
+}
+
+// ── a queued request aborted by its caller never starts ─────────────────────
+{
+  clearNativeImagePreviewCache();
+  let started = 0;
+  const gates = [];
+  const { env } = makeEnv({
+    imageToPng: () =>
+      new Promise((resolve) => {
+        started++;
+        gates.push(() => resolve(RESULT));
+      }),
+  });
+  const first = loadNativeImagePreview(request(env, { path: "/workspace/q1.png" }));
+  const second = loadNativeImagePreview(request(env, { path: "/workspace/q2.png" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  const controller = new AbortController();
+  const third = loadNativeImagePreview(request(env, { path: "/workspace/q3.png", signal: controller.signal }));
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  assert.equal(await third, null, "an aborted queued request resolves promptly");
+  assert.equal(started, 2, "it never occupies a decode slot");
+  for (const release of gates) release();
+  await Promise.all([first, second]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started, 2, "the aborted queued request was dropped instead of starting later");
 }
 
 console.log("native-image-preview-cache — ok");

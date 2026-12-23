@@ -16,6 +16,8 @@
 import assert from "node:assert/strict";
 
 import {
+  DEFAULT_TERMINAL_CELL_PIXEL_HEIGHT,
+  DEFAULT_TERMINAL_CELL_PIXEL_WIDTH,
   IMAGE_PAN_VIEWPORT_FRACTION,
   NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
   TERMINAL_TEXT_CELL_PIXEL_ASPECT,
@@ -23,6 +25,9 @@ import {
   imagePanStep,
   imagePreviewBudget,
   imageViewRegion,
+  nativeImagePixelBudget,
+  nativeImageRequestKey,
+  terminalCellPixelAspect,
 } from "../dist/index.mjs";
 
 const IMAGE = { imageWidth: 2172, imageHeight: 1282 };
@@ -60,6 +65,7 @@ const PANE = { maxCols: 77, maxRows: 30 };
 
 // ── native and half-block text cells use different crop aspects ──────────────
 {
+  const reportedNativeAspect = terminalCellPixelAspect(9, 20);
   const textRegion = imageViewRegion({ ...IMAGE, ...PANE, zoom: 2, panX: 0.5, panY: 0.5 });
   const nativeRegion = imageViewRegion({
     ...IMAGE,
@@ -67,16 +73,66 @@ const PANE = { maxCols: 77, maxRows: 30 };
     zoom: 2,
     panX: 0.5,
     panY: 0.5,
-    pixelAspect: NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+    pixelAspect: reportedNativeAspect,
   });
   assert.ok(textRegion && nativeRegion);
   const textAspect = textRegion.width / textRegion.height;
   const nativeAspect = nativeRegion.width / nativeRegion.height;
   const expectedTextAspect = (PANE.maxCols * TERMINAL_TEXT_CELL_PIXEL_ASPECT) / PANE.maxRows;
-  const expectedNativeAspect = (PANE.maxCols * NATIVE_TERMINAL_CELL_PIXEL_ASPECT) / PANE.maxRows;
+  const expectedNativeAspect = (PANE.maxCols * reportedNativeAspect) / PANE.maxRows;
   assert.ok(Math.abs(textAspect - expectedTextAspect) < 0.02, "half-block text crop matches one column by two samples");
-  assert.ok(Math.abs(nativeAspect - expectedNativeAspect) < 0.02, "native crop matches terminal cell pixel aspect");
-  assert.ok(textAspect > nativeAspect, "text crop is wider than native crop for the same cell budget");
+  assert.ok(Math.abs(nativeAspect - expectedNativeAspect) < 0.02, "native crop matches reported terminal cell pixels");
+  assert.ok(textAspect > nativeAspect, "a 9×20 cell report is taller than the text half-block crop");
+  assert.equal(
+    NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+    DEFAULT_TERMINAL_CELL_PIXEL_WIDTH / DEFAULT_TERMINAL_CELL_PIXEL_HEIGHT,
+    "native fallback derives from the default cell size"
+  );
+  assert.equal(NATIVE_TERMINAL_CELL_PIXEL_ASPECT, 1 / 2, "the missing-report fallback is the spec's 1:2 aspect");
+  assert.equal(terminalCellPixelAspect(null, null), 1 / 2, "null reports use the 1:2 fallback");
+  assert.deepEqual(
+    nativeImagePixelBudget({ maxCols: 50, maxRows: 20, cellPixelWidth: 9, cellPixelHeight: 20 }),
+    { maxWidth: 450, maxHeight: 400 },
+    "a reported 9×20 cell size gives the 450×400 budget from the spec"
+  );
+  assert.deepEqual(
+    nativeImagePixelBudget({ maxCols: 50, maxRows: 20 }),
+    {
+      maxWidth: 50 * DEFAULT_TERMINAL_CELL_PIXEL_WIDTH,
+      maxHeight: 20 * DEFAULT_TERMINAL_CELL_PIXEL_HEIGHT,
+    },
+    "a missing report uses the 1:2 fallback cells"
+  );
+}
+
+// ── native frame version key covers the complete request geometry ────────────
+{
+  const base = {
+    path: "/w/a.png",
+    maxCols: 50,
+    maxRows: 20,
+    cellPixelWidth: 9,
+    cellPixelHeight: 20,
+    zoom: 2,
+    panX: 0.5,
+    panY: 0.5,
+    region: { x: 10, y: 20, width: 300, height: 200 },
+  };
+  assert.equal(nativeImageRequestKey(base), nativeImageRequestKey({ ...base, region: { ...base.region } }));
+  assert.notEqual(nativeImageRequestKey(base), nativeImageRequestKey({ ...base, path: "/w/b.png" }));
+  assert.notEqual(nativeImageRequestKey(base), nativeImageRequestKey({ ...base, maxCols: 51 }));
+  assert.notEqual(nativeImageRequestKey(base), nativeImageRequestKey({ ...base, cellPixelWidth: 10 }));
+  assert.equal(
+    nativeImageRequestKey(base),
+    nativeImageRequestKey({ ...base, zoom: 3, panX: 0.9, panY: 0.1 }),
+    "raw pan/zoom that resolves to the same source window does not redraw the frame"
+  );
+  assert.equal(
+    nativeImageRequestKey(base),
+    nativeImageRequestKey({ ...base, region: { ...base.region, x: 10.4, y: 19.6 } }),
+    "sub-pixel moves that round to the same window reuse the frame"
+  );
+  assert.notEqual(nativeImageRequestKey(base), nativeImageRequestKey({ ...base, region: { ...base.region, x: 11 } }));
 }
 
 {

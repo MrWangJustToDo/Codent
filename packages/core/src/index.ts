@@ -267,6 +267,8 @@ export {
   readModelsConfigFile,
   createModelProviderForEntry,
   registerModelProviderForEntry,
+  modelEntryMatchesId,
+  resolveLegacyModelEntryId,
   resolveModelInfoFromModelsDev,
   resolveModelEntryId,
   resolveModelsConfig,

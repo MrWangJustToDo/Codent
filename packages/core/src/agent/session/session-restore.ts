@@ -424,6 +424,7 @@ export async function restoreManagedSession(
     // names the retired id.
     const modelRecordCorrected =
       appliedModel !== undefined &&
+      appliedModel.preservePersistedRecord !== true &&
       (session.model !== appliedModel.model ||
         session.modelEntryIndex !== appliedModel.modelEntryIndex ||
         session.modelEntryId !== appliedModel.modelEntryId ||

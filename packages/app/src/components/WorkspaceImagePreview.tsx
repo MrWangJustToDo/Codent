@@ -27,13 +27,16 @@ import { loadImagePreview } from "../utils/image-preview-cache.js";
 import {
   imagePreviewBudget,
   imageViewRegion,
-  NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+  nativeImagePixelBudget,
+  nativeImageRequestKey,
   TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+  terminalCellPixelAspect,
 } from "../utils/image-viewport.js";
 import { loadNativeImagePreview } from "../utils/native-image-preview-cache.js";
 
 import { PreviewHeader } from "./PreviewHeader.js";
 
+import type { CoreEnvImagePngResult } from "@codent/core";
 import type { DOMElement } from "ink";
 
 const IMAGE_PREVIEW_MESSAGE = "Image — preview not available for this file.";
@@ -45,6 +48,12 @@ type PreviewState =
   // file switch kept the previous rows under the new name, and a zoom pressed before the new file
   // landed computed its window from the OLD image's dimensions.
   | { status: "ready"; path: string; rows: string[]; imageWidth: number; imageHeight: number };
+
+interface NativePreviewState {
+  /** The exact request geometry this result belongs to. */
+  requestKey: string;
+  result: CoreEnvImagePngResult;
+}
 
 /**
  * How long a pan waits for the next keypress before decoding.
@@ -68,9 +77,12 @@ export interface WorkspaceImagePreviewProps {
 export const WorkspaceImagePreview = ({ filePath, width, height, color }: WorkspaceImagePreviewProps) => {
   const env = useCoreEnv();
   const imageSurface = useNativeTerminalImageSurface();
-  const nativeProtocol = useNativeTerminalImageSnapshot().protocol;
+  const nativeSnapshot = useNativeTerminalImageSnapshot();
+  const nativeProtocol = nativeSnapshot.protocol;
+  const cellPixelWidth = nativeSnapshot.cellPixelWidth;
+  const cellPixelHeight = nativeSnapshot.cellPixelHeight;
   const imageRegionRef = useRef<DOMElement | null>(null);
-  const [nativeResult, setNativeResult] = useState<Awaited<ReturnType<NonNullable<typeof env.imageToPng>>>>(null);
+  const [nativePreview, setNativePreview] = useState<NativePreviewState | null>(null);
   const zoom = useWorkspacePanel((state) => state.imageZoom);
   const panX = useWorkspacePanel((state) => state.imagePanX);
   const panY = useWorkspacePanel((state) => state.imagePanY);
@@ -80,6 +92,17 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
   const previousZoom = useRef(zoom);
 
   const { maxCols, maxRows } = imagePreviewBudget(width, height);
+  const nativeCellPixelAspect = terminalCellPixelAspect(cellPixelWidth, cellPixelHeight);
+  const nativePixelBudget = useMemo(
+    () =>
+      nativeImagePixelBudget({
+        maxCols,
+        maxRows,
+        cellPixelWidth,
+        cellPixelHeight,
+      }),
+    [maxCols, maxRows, cellPixelWidth, cellPixelHeight]
+  );
   // The window is computed from the size a previous render reported: at 1× there is no window at all,
   // which is also what teaches us the size in the first place. Kept as two numbers (not the result
   // object) so the effect's dependency list is primitive — an object would be new on every render and
@@ -87,35 +110,56 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
   const shown = state.status === "ready" && state.path === filePath ? state : null;
   const imageWidth = shown?.imageWidth ?? 0;
   const imageHeight = shown?.imageHeight ?? 0;
+  const textRegion = useMemo(
+    () =>
+      imageViewRegion({
+        imageWidth,
+        imageHeight,
+        maxCols,
+        maxRows,
+        zoom,
+        panX,
+        panY,
+        pixelAspect: TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+      }),
+    [imageWidth, imageHeight, maxCols, maxRows, zoom, panX, panY]
+  );
+  const nativeRegion = useMemo(
+    () =>
+      imageViewRegion({
+        imageWidth,
+        imageHeight,
+        maxCols,
+        maxRows,
+        zoom,
+        panX,
+        panY,
+        pixelAspect: nativeCellPixelAspect,
+      }),
+    [imageWidth, imageHeight, maxCols, maxRows, zoom, panX, panY, nativeCellPixelAspect]
+  );
+  const nativeRequestKey = useMemo(
+    () =>
+      nativeImageRequestKey({
+        path: filePath,
+        maxCols,
+        maxRows,
+        cellPixelWidth,
+        cellPixelHeight,
+        ...(nativeRegion ? { region: nativeRegion } : {}),
+      }),
+    [filePath, maxCols, maxRows, cellPixelWidth, cellPixelHeight, nativeRegion]
+  );
 
   useEffect(() => {
-    let cancelled = false;
     if (width <= 0) return;
-    setNativeResult(null);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let cancelled = false;
 
     setState((previous) =>
       previous.status === "ready" && previous.path === filePath ? previous : { status: "loading" }
     );
-    const textRegion = imageViewRegion({
-      imageWidth,
-      imageHeight,
-      maxCols,
-      maxRows,
-      zoom,
-      panX,
-      panY,
-      pixelAspect: TERMINAL_TEXT_CELL_PIXEL_ASPECT,
-    });
-    const nativeRegion = imageViewRegion({
-      imageWidth,
-      imageHeight,
-      maxCols,
-      maxRows,
-      zoom,
-      panX,
-      panY,
-      pixelAspect: NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
-    });
     const zoomChanged = previousZoom.current !== zoom;
     previousZoom.current = zoom;
     const delay = imageWidth > 0 && !zoomChanged ? PAN_SETTLE_MS : 0;
@@ -126,19 +170,23 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
           const prepared = await loadNativeImagePreview({
             env,
             path: filePath,
-            maxWidth: maxCols * 9,
-            maxHeight: maxRows * 20,
+            maxWidth: nativePixelBudget.maxWidth,
+            maxHeight: nativePixelBudget.maxHeight,
             ...(nativeRegion ? { region: nativeRegion } : {}),
+            signal,
           });
-          if (cancelled) return;
+          if (cancelled || signal.aborted) return;
           if (prepared) {
-            setNativeResult(prepared);
+            // Keep the previous frame on screen until the result for THIS request arrives; the
+            // frame surface pairs this key with the result so an old result can never be stamped
+            // with a newer pan/zoom version.
+            setNativePreview({ requestKey: nativeRequestKey, result: prepared });
             setImageGeometry({
               imageWidth: prepared.imageWidth,
               imageHeight: prepared.imageHeight,
               maxCols,
               maxRows,
-              pixelAspect: NATIVE_TERMINAL_CELL_PIXEL_ASPECT,
+              pixelAspect: nativeCellPixelAspect,
             });
             setState({
               status: "ready",
@@ -150,43 +198,53 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
             return;
           }
         } catch {
+          if (cancelled || signal.aborted) return;
           // A failed native preparation uses the existing text preview path below.
         }
       }
-      setNativeResult(null);
-      const result = await loadImagePreview({
-        env,
-        path: filePath,
-        maxCols,
-        maxRows,
-        color,
-        ...(textRegion ? { region: textRegion } : {}),
-      });
-      if (cancelled) return;
-      if (result)
-        setImageGeometry({
-          imageWidth: result.imageWidth,
-          imageHeight: result.imageHeight,
+      if (cancelled || signal.aborted) return;
+      setNativePreview(null);
+      try {
+        const result = await loadImagePreview({
+          env,
+          path: filePath,
           maxCols,
           maxRows,
-          pixelAspect: TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+          color,
+          ...(textRegion ? { region: textRegion } : {}),
+          signal,
         });
-      setState(
-        result && result.rows.length > 0
-          ? {
-              status: "ready",
-              path: filePath,
-              rows: result.rows,
-              imageWidth: result.imageWidth,
-              imageHeight: result.imageHeight,
-            }
-          : { status: "error" }
-      );
+        if (cancelled || signal.aborted) return;
+        if (result)
+          setImageGeometry({
+            imageWidth: result.imageWidth,
+            imageHeight: result.imageHeight,
+            maxCols,
+            maxRows,
+            pixelAspect: TERMINAL_TEXT_CELL_PIXEL_ASPECT,
+          });
+        setState(
+          result && result.rows.length > 0
+            ? {
+                status: "ready",
+                path: filePath,
+                rows: result.rows,
+                imageWidth: result.imageWidth,
+                imageHeight: result.imageHeight,
+              }
+            : { status: "error" }
+        );
+      } catch {
+        if (cancelled || signal.aborted) return;
+        setState({ status: "error" });
+      }
     }, delay);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      // Cancel the in-flight upload/decode so a rapid pan/zoom keeps only the newest request.
+      controller.abort();
     };
   }, [
     env,
@@ -202,28 +260,66 @@ export const WorkspaceImagePreview = ({ filePath, width, height, color }: Worksp
     width,
     imageWidth,
     imageHeight,
+    nativeCellPixelAspect,
+    nativePixelBudget.maxWidth,
+    nativePixelBudget.maxHeight,
+    nativeRegion,
+    textRegion,
+    nativeRequestKey,
     setImageGeometry,
   ]);
 
+  // File switches release the previous picture's terminal placement. Pan/zoom must NOT clear it —
+  // the previous frame stays visible until the matching result for the new window arrives.
+  useEffect(() => {
+    imageSurface?.clear();
+  }, [imageSurface, filePath]);
+
   useEffect(() => {
     if (!imageSurface) return;
-    if (!nativeProtocol || !nativeResult || state.status !== "ready" || state.path !== filePath) {
+    return () => imageSurface.clear();
+  }, [imageSurface]);
+
+  const nativeResult = nativePreview?.result ?? null;
+  const nativeFrameReady =
+    nativePreview !== null && nativePreview.requestKey === nativeRequestKey && nativeProtocol !== null;
+  const previewPath = state.status === "ready" ? state.path : undefined;
+
+  useEffect(() => {
+    if (!imageSurface) return;
+    const ready = previewPath === filePath;
+    if (!nativeProtocol || !ready || !nativePreview) {
       imageSurface.clear();
+      return;
+    }
+    if (!nativeFrameReady) {
+      // Request in flight for a new window: leave the previous frame placed (no blank/collapse).
       return;
     }
     const bounds = imageRegionRef.current ? getBoundingBox(imageRegionRef.current) : null;
     if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+    const result = nativePreview.result;
+    const region = result.region;
     imageSurface.setFrame({
-      version: `${filePath}:${zoom}:${panX}:${panY}:${nativeResult.region.x}:${nativeResult.region.y}`,
-      data: nativeResult.data,
+      version: `${nativePreview.requestKey}|src=${result.imageWidth}x${result.imageHeight}|r=${region.x},${region.y},${region.width},${region.height}|b=${result.data.byteLength}`,
+      data: result.data,
       x: bounds.x,
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
-      aspectRatio: nativeResult.region.width / nativeResult.region.height,
+      aspectRatio: region.width / region.height,
     });
-    return () => imageSurface.clear();
-  }, [imageSurface, nativeProtocol, nativeResult, state, filePath, zoom, panX, panY, width, height]);
+  }, [
+    imageSurface,
+    nativeProtocol,
+    nativeFrameReady,
+    nativePreview,
+    nativeRequestKey,
+    previewPath,
+    filePath,
+    width,
+    height,
+  ]);
 
   if (state.status === "error") {
     return (

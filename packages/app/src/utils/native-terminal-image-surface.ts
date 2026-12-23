@@ -13,12 +13,21 @@ export interface NativeTerminalImageFrame {
 export interface NativeTerminalImageSnapshot {
   protocol: NativeTerminalImageProtocol;
   frame: NativeTerminalImageFrame | null;
+  /** Reported cell pixel size; null means the UI uses the 1:2 fallback. */
+  cellPixelWidth: number | null;
+  cellPixelHeight: number | null;
   revision: number;
 }
 
 /** Shared app-to-host surface for native image placement after a text frame is committed. */
 export class NativeTerminalImageSurface {
-  private snapshot: NativeTerminalImageSnapshot = { protocol: null, frame: null, revision: 0 };
+  private snapshot: NativeTerminalImageSnapshot = {
+    protocol: null,
+    frame: null,
+    cellPixelWidth: null,
+    cellPixelHeight: null,
+    revision: 0,
+  };
   private readonly listeners = new Set<() => void>();
 
   getSnapshot = (): NativeTerminalImageSnapshot => this.snapshot;
@@ -31,6 +40,23 @@ export class NativeTerminalImageSurface {
   setProtocol(protocol: NativeTerminalImageProtocol): void {
     if (this.snapshot.protocol === protocol) return;
     this.snapshot = { ...this.snapshot, protocol, revision: this.snapshot.revision + 1 };
+    this.notify();
+  }
+
+  setCellPixelSize(width: number | null, height: number | null): void {
+    const nextWidth = positiveFinite(width);
+    const nextHeight = positiveFinite(height);
+    const normalizedWidth = nextWidth !== null && nextHeight !== null ? nextWidth : null;
+    const normalizedHeight = nextWidth !== null && nextHeight !== null ? nextHeight : null;
+    if (this.snapshot.cellPixelWidth === normalizedWidth && this.snapshot.cellPixelHeight === normalizedHeight) {
+      return;
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      cellPixelWidth: normalizedWidth,
+      cellPixelHeight: normalizedHeight,
+      revision: this.snapshot.revision + 1,
+    };
     this.notify();
   }
 
@@ -47,6 +73,10 @@ export class NativeTerminalImageSurface {
   private notify(): void {
     for (const listener of this.listeners) listener();
   }
+}
+
+function positiveFinite(value: number | null): number | null {
+  return value !== null && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function sameFrame(previous: NativeTerminalImageFrame | null, next: NativeTerminalImageFrame | null): boolean {

@@ -72,11 +72,10 @@ export interface LocalAcpBootstrap {
   /**
    * The runtime's model read (the ONE `loadModels` result) — the host projects it.
    *
-   * Present on every path that resolved a model, and every plane yields a read: `models.json` its
-   * entries, while the flags and `.env` planes yield a SINGLE-entry read (that connection is the
-   * only one reachable). The list is
-   * process-wide (one config file), while the *current* model is per-session — see
-   * `session/session-config-options.ts`.
+   * Present on every path that resolved a model: `models.json` provides its entries (with explicit
+   * flags and `.env` overlaid), while a host with no file catalog falls back to a SINGLE-entry
+   * env/flags read. The list is process-wide (one config file), while the *current* model is
+   * per-session — see `session/session-config-options.ts`.
    */
   models?: ModelCatalogRead;
   /** The entry the resolved default model came from — seeds a new session's recorded entry. */

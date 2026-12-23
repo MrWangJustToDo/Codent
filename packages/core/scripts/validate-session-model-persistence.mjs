@@ -422,6 +422,143 @@ await retired.dispose();
   }
 }
 
+// A legacy auto-derived entry id still selects the same entry on restore instead of falling back.
+{
+  const direct = {
+    type: "direct",
+    entryId: "config:new-identity",
+    legacyEntryIds: ["config:legacy-identity"],
+    style: "openai",
+    baseURL: "https://legacy.example/v1",
+    apiKey: "legacy-key",
+    models: ["legacy-model"],
+  };
+  const other = {
+    type: "direct",
+    entryId: "named:other",
+    style: "openai",
+    baseURL: "https://other.example/v1",
+    apiKey: "other-key",
+    models: ["other-model"],
+  };
+  const runtime = await CodentAgent.create({
+    env: mockEnv,
+    models: { entries: [direct, other], restoreDefault: { entryIndex: 1, model: "other-model" } },
+  });
+  const { session } = await runtime.host.create({
+    name: "legacy-entry-id",
+    model: "other-model",
+    modelStyle: other.style,
+    modelBaseURL: other.baseURL,
+    modelEntryId: other.entryId,
+    modelEntryIndex: 1,
+  });
+  try {
+    const agent = runtime.getManager().getAgent(session.id);
+    const restored = agent.applyPersistedModel({
+      model: "legacy-model",
+      modelStyle: direct.style,
+      modelBaseURL: direct.baseURL,
+      modelEntryIndex: 0,
+      modelEntryId: "config:legacy-identity",
+    });
+    assert.equal(restored.model, "legacy-model");
+    assert.equal(restored.modelEntryIndex, 0);
+    assert.equal(restored.modelEntryId, "config:new-identity");
+    assert.equal(agent.config.modelBaseURL, direct.baseURL);
+  } finally {
+    await runtime.dispose();
+  }
+}
+
+// Identical connections sharing an auto id use the recorded index to keep the right metadata.
+{
+  const shared = {
+    type: "direct",
+    entryId: "config:same-connection",
+    style: "openai",
+    baseURL: "https://shared.example/v1",
+    apiKey: "shared-key",
+    models: ["shared-model"],
+  };
+  const first = { ...shared, modelInfoOverrides: { "shared-model": { apiModel: "first-deployment" } } };
+  const second = {
+    ...shared,
+    supportsComputerUse: true,
+    modelInfoOverrides: { "shared-model": { apiModel: "second-deployment" } },
+  };
+  const runtime = await CodentAgent.create({
+    env: mockEnv,
+    models: { entries: [first, second], restoreDefault: { entryIndex: 0, model: "shared-model" } },
+  });
+  const { session } = await runtime.host.create({
+    name: "duplicate-connection-index",
+    model: "shared-model",
+    modelStyle: shared.style,
+    modelBaseURL: shared.baseURL,
+    modelEntryId: shared.entryId,
+    modelEntryIndex: 0,
+  });
+  try {
+    const agent = runtime.getManager().getAgent(session.id);
+    const restored = agent.applyPersistedModel({
+      model: "shared-model",
+      modelStyle: shared.style,
+      modelBaseURL: shared.baseURL,
+      modelEntryIndex: 1,
+      modelEntryId: shared.entryId,
+    });
+    assert.equal(restored.modelEntryIndex, 1, "the positional hint selects the second duplicate entry");
+    await agent.refreshModelMetadata();
+    assert.equal(agent.getModelInfo().apiModel, "second-deployment");
+  } finally {
+    await runtime.dispose();
+  }
+}
+
+// A server-owned catalog with a client-supplied direct connection keeps the target's persisted
+// model/entry record on resume instead of rewriting it with the client connection.
+{
+  const runtime = await CodentAgent.create({
+    env: mockEnv,
+    provider: { getConnection: async () => ({ mode: "direct", style: "openai", baseURL: "", apiKey: "" }) },
+    models: {
+      entries: [
+        {
+          type: "direct",
+          entryId: "named:server-entry",
+          style: "anthropic",
+          baseURL: "https://server.example/v1",
+          models: ["server-model"],
+        },
+      ],
+      restoreDefault: { entryIndex: 0, model: "server-model" },
+    },
+    manager: new AgentManager(),
+  });
+  try {
+    const { session } = await runtime.host.create({
+      name: "client-direct-resume",
+      model: "client-model",
+      modelStyle: "openai",
+      modelBaseURL: "https://client.example/v1",
+      modelApiKey: "client-key",
+    });
+    const agent = runtime.getManager().getAgent(session.id);
+    const result = agent.applyPersistedModel({
+      model: "server-model",
+      modelStyle: "anthropic",
+      modelEntryIndex: 0,
+      modelEntryId: "named:server-entry",
+    });
+    assert.equal(result.changed, false, "client-direct connection is kept live");
+    assert.equal(result.preservePersistedRecord, true, "restore must not rewrite the target's saved model record");
+    assert.equal(agent.config.model, "client-model");
+  } finally {
+    await runtime.dispose();
+  }
+}
+
 // Let the last runtime's log sink drain before the workspace disappears (a retry against a removed
 // directory is a noisy ENOENT at exit, not a failure).
 await sleep(50);

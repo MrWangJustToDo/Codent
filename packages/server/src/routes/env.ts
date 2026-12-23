@@ -95,7 +95,20 @@ export const envRoutes = new Hono()
   .get("/info", async (c) => {
     const env = getServerEnv();
     const [platform, arch, homedir] = await Promise.all([env.getPlatform(), env.getArch(), env.homedir()]);
-    return c.json({ rootPath: env.rootPath, platform, arch, homedir, sep: env.path.getSep() });
+    return c.json({
+      rootPath: env.rootPath,
+      platform,
+      arch,
+      homedir,
+      sep: env.path.getSep(),
+      // Capability flags let a remote client omit `imageToText` / `imageToPng` when the server has
+      // no decoder instead of uploading whole files to a route that would answer `null`. Older
+      // servers omit this object; clients treat the missing flag as unsupported.
+      capabilities: {
+        imageToText: typeof env.imageToText === "function",
+        imageToPng: typeof env.imageToPng === "function",
+      },
+    });
   })
   .get("/workspace", async (c) => {
     const env = getServerEnv();

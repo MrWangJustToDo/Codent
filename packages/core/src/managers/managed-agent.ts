@@ -2185,6 +2185,7 @@ export class ManagedAgent {
     modelStyle?: ModelStyle;
     modelEntryIndex?: number;
     modelEntryId?: string;
+    preservePersistedRecord?: boolean;
   } {
     return this.modelFacet.applyPersistedModel(next);
   }
@@ -2801,6 +2802,7 @@ export class ManagedAgent {
         ...(this.config.modelApiKey ? { apiKey: this.config.modelApiKey } : {}),
       }),
       getExtensionCatalog: () => this.runtime?.readModels()?.entries,
+      resolveEnvModelInfo: (model: string, style: ModelStyle) => this.runtime?.resolveEnvModelInfo?.(model, style),
       getExtensionSignal: () => this.extensionRunSignal(),
       getExtensionModel: () => this.config.model || this.getModelInfo()?.id,
       getExtensionMaxOutputTokens: () => this.config.extensionLlm?.maxOutputTokens,
