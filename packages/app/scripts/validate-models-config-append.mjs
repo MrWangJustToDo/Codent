@@ -15,7 +15,7 @@ import {
 } from "../../core/dist/index.mjs";
 import { TEMP_RM_OPTIONS } from "../../core/scripts/helpers/temp-cleanup.mjs";
 import { createNodeEnv } from "../../node/dist/index.mjs";
-import { applyModelsConfigEdit, useConfig } from "../dist/index.mjs";
+import { applyModelsConfigEdit, bindAgentSession, useConfig } from "../dist/index.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "codent-config-append-"));
 const configPath = join(root, ".agents/config/models.json");
@@ -40,7 +40,10 @@ try {
     active: { entryIndex: 0, model: "first-model" },
   });
   const loaded = await loadModels({ kind: "file", env });
-  useConfig.getActions().setModelsConfig({ ...loaded, active: { entryIndex: 1, model: "second-model" } });
+  useConfig.getActions().setModelsConfig(loaded);
+  bindAgentSession({
+    getSnapshot: () => ({ model: "second-model", modelEntryIndex: 1, modelEntryId: loaded.entries[1].entryId }),
+  });
   registerModelProvider(createDirectModelProvider({ model: "second-model", style: "openai", apiKey: "key-second" }));
   const provider = getModelProvider();
 
@@ -54,10 +57,14 @@ try {
   assert.equal(result.entryIndex, 3);
   assert.deepEqual(read(), { ...latest, models: [...latest.models, draft.models[0]] });
   assert.equal(result.loaded.entries.length, 4);
-  assert.deepEqual(result.loaded.active, { entryIndex: 1, model: "second-model" }, "live choice stays live");
+  assert.deepEqual(result.loaded.active, latest.active, "the reloaded file reports the startup choice");
   assert.deepEqual(read().active, latest.active, "startup choice stays on disk");
   assert.equal(getModelProvider(), provider, "append must not register a different ambient provider");
-  assert.deepEqual(useConfig.getReadonlyState().modelsConfig.active, result.loaded.active);
+  assert.deepEqual(
+    useConfig.getReadonlyState().modelsConfig.active,
+    { entryIndex: 1, model: "second-model" },
+    "the App catalog keeps the bound session's live choice"
+  );
 
   // Malformed JSON is never replaced with a fresh document.
   writeFileSync(configPath, "{broken");
@@ -86,6 +93,7 @@ try {
 
   // No file yet: append creates the document and keeps its implicit entry-0 default.
   rmSync(configPath);
+  bindAgentSession(null);
   useConfig.getActions().setModelsConfig(null);
   const created = await applyModelsConfigEdit(draft, { mode: "append", env });
   assert.equal(created.ok, true, created.error);
@@ -95,6 +103,7 @@ try {
   assert.equal(created.loaded.entries.length, 1);
   console.log("models-config-append: ok");
 } finally {
+  bindAgentSession(null);
   clearCoreEnv();
   rmSync(root, TEMP_RM_OPTIONS);
 }

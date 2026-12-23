@@ -12,13 +12,34 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-process.env.ROOT_PATH = mkdtempSync(join(tmpdir(), "websearch-toolconfig-http-"));
+import { TEMP_RM_OPTIONS } from "../../core/scripts/helpers/temp-cleanup.mjs";
+
+const root = mkdtempSync(join(tmpdir(), "websearch-toolconfig-http-"));
+process.env.ROOT_PATH = root;
 process.env.SERVER_PORT = "0";
 process.env.SANDBOX_ENV = "native";
+
+const serverModel = "websearch-server-model";
+const serverModelName = "Server catalog label";
+const configDir = join(root, ".agents", "config");
+mkdirSync(configDir, { recursive: true });
+writeFileSync(
+  join(configDir, "models.json"),
+  JSON.stringify({
+    models: [
+      {
+        type: "direct",
+        style: "openai",
+        models: [serverModel],
+        modelInfoOverrides: { [serverModel]: { name: serverModelName } },
+      },
+    ],
+  })
+);
 
 const { createServer, getServerManager } = await import("../dist/index.mjs");
 const { createRemoteAgentSessionHost } = await import("../dist/remote-session-host.mjs");
@@ -83,11 +104,12 @@ try {
   {
     const { session } = await host.create({
       name: "toolconfig-agent",
-      model: process.env.MODEL || "test-model",
+      model: "client-model",
+      modelBaseURL: "https://client-model.example/v1",
       maxConcurrentTasks: 7,
       toolConfig: { websearch: WEBSEARCH },
       builtins: { lsp: false, skills: false },
-      modelInfo: { id: "client-model", name: "Client Model", style: "openai", apiModel: "test-model" },
+      modelInfo: { id: "client-model", name: "Client Model", style: "openai", apiModel: "client-model" },
     });
     const snapshot = session.getSnapshot();
     const agent = getServerManager().getAgent(snapshot.agentId);
@@ -98,7 +120,8 @@ try {
     assert.equal(effective.braveApiKey, WEBSEARCH.braveApiKey, "brave key must be forwarded");
     assert.equal(effective.parallelApiKey, WEBSEARCH.parallelApiKey, "parallel key must be forwarded");
     assert.equal(agent.config.maxConcurrentTasks, 7, "maxConcurrentTasks must be forwarded to the server-side agent");
-    assert.equal(agent.getModelInfo()?.id, "client-model", "modelInfo must be forwarded to the server-side agent");
+    assert.equal(agent.getModelInfo()?.id, "client-model", "matching client metadata reaches the direct agent");
+    assert.equal(agent.getModelInfo()?.name, "Client Model");
     assert.equal(agent.config.lsp, false, "builtins.lsp must reach the server-side agent");
     assert.equal(agent.config.skills, false, "builtins.skills must reach the server-side agent");
   }
@@ -107,7 +130,8 @@ try {
   {
     const { session } = await host.create({
       name: "no-toolconfig-agent",
-      model: process.env.MODEL || "test-model",
+      model: serverModel,
+      modelInfo: { id: serverModel, name: "Untrusted client label", style: "openai", apiModel: serverModel },
     });
     const agent = getServerManager().getAgent(session.getSnapshot().agentId);
     assert.ok(agent);
@@ -115,9 +139,11 @@ try {
     assert.equal(effective?.provider, undefined, "no client toolConfig → no forwarded provider");
     assert.equal(effective?.braveApiKey, undefined, "no client toolConfig → no forwarded key");
     assert.equal(agent.config.maxConcurrentTasks, undefined, "no client cap → server default");
+    assert.equal(agent.getModelInfo()?.name, serverModelName, "a server-owned connection uses server metadata");
   }
 
   console.log("websearch toolConfig forwarding validation passed");
 } finally {
-  server.close();
+  await new Promise((resolve) => server.close(resolve));
+  rmSync(root, TEMP_RM_OPTIONS);
 }

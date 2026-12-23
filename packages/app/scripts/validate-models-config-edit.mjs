@@ -13,10 +13,9 @@
  *    schema does not declare, so a save that validated before writing deleted the
  *    user's own `$schema` / `headers` / future `global` keys while reporting success.
  *    The write path reads raw and merges raw; this case asserts the bytes come back.
- * 3. **The reload failure is not an edit failure.** `loadModels` fetches every
- *    `remote-provider` entry, so one unreachable sibling server makes the reload
- *    throw — after the write. The edit must stay committed and report the degraded
- *    state (`reloadError`), never roll back or claim the model went live.
+ * 3. **A reload failure is not an edit failure.** An unreachable inactive provider
+ *    must not block reload, but an unreachable startup provider does. In either
+ *    case the save stays on disk; a failed reload reports `reloadError`.
  * 4. **The edited entry keeps its index and identity**, so `active` follows it
  *    instead of jumping to entry 0.
  *
@@ -39,7 +38,9 @@ const { createNodeEnv } = await import(new URL("../../node/dist/index.mjs", impo
 const { clearCoreEnv, parseModelsConfig, registerCoreEnv } = await import(
   new URL("../../core/dist/index.mjs", import.meta.url).href
 );
-const { applyModelsConfigEdit, mergeModelsConfig } = await import(new URL("../dist/index.mjs", import.meta.url).href);
+const { applyModelsConfigEdit, mergeModelsConfig, useConfig } = await import(
+  new URL("../dist/index.mjs", import.meta.url).href
+);
 
 const draft = (entry) => parseModelsConfig(JSON.stringify({ models: [entry] }));
 
@@ -58,7 +59,8 @@ try {
     active: { entryIndex: 0, model: "gpt-4o" },
   });
 
-  registerCoreEnv(createNodeEnv({ rootPath: root, mode: "native" }));
+  const env = createNodeEnv({ rootPath: root, mode: "native" });
+  registerCoreEnv(env);
 
   const first = await applyModelsConfigEdit(
     draft({
@@ -85,8 +87,8 @@ try {
   assert.equal(w1.global.toolConfig.braveApiKey, "sk-brave-keep-me", "nested global preserved");
   assert.deepEqual(w1.active, { entryIndex: 0, model: "claude-x" }, "active follows the draft's models");
   assert.equal(first.loaded.entries.length, 2, "reloaded entry list");
-  assert.equal(first.loaded.active.model, "claude-x", "reloaded active model");
-  assert.equal(first.model, "claude-x", "live model reported");
+  assert.equal(first.loaded.active.model, "claude-x", "reloaded startup model");
+  assert.equal(useConfig.getReadonlyState().modelsConfig.active.model, "claude-x", "App catalog adopts the reload");
 
   // The store was never populated in this process — the merge read the disk. If it
   // had read the (empty) store, step 1 would have written a one-entry file.
@@ -107,10 +109,11 @@ try {
   assert.deepEqual(
     w2.active,
     { entryIndex: 0, model: "claude-x" },
-    "editing an inactive entry keeps the live selection"
+    "editing an inactive entry leaves the startup choice untouched"
   );
   assert.equal(second.entryIndex, 1, "the reported entryIndex still names the edited entry");
-  assert.equal(second.loaded.active.model, "claude-x", "reload keeps the live selection");
+  assert.equal(second.loaded.active.model, "claude-x", "reload keeps the startup choice");
+  assert.equal(useConfig.getReadonlyState().modelsConfig.active.model, "claude-x", "App selection stays unchanged");
 
   // ---------------------------------------------------------------------------
   // 3. Unknown keys survive the round trip
@@ -164,28 +167,49 @@ try {
   assert.equal(preserved.loaded.active.model, "claude-y");
 
   // ---------------------------------------------------------------------------
-  // 4. Degraded reload — the write stands and is reported as not-live-yet
+  // 4. An inactive offline provider doesn't block reload; an active one reports failure after save
   // ---------------------------------------------------------------------------
+  const offline = { type: "remote-provider", url: "https://offline.example" };
+  const offlineEnv = {
+    ...env,
+    fetch: async () => {
+      throw new Error("offline");
+    },
+  };
   write({
-    models: [
-      { type: "direct", style: "openai", baseURL: "https://old.example/v1", models: ["gpt-4o"] },
-      // Unreachable on purpose: `loadModels` fetches every remote-provider entry.
-      { type: "remote-provider", url: "http://127.0.0.1:3999" },
-    ],
+    models: [{ type: "direct", style: "openai", baseURL: "https://old.example/v1", models: ["gpt-4o"] }, offline],
     active: { entryIndex: 0, model: "gpt-4o" },
   });
 
   const third = await applyModelsConfigEdit(
     draft({ type: "direct", style: "openai", baseURL: "https://c.example/v1", models: ["m-c"] }),
-    { entryIndex: 0 }
+    { entryIndex: 0, env: offlineEnv }
   );
-  assert.equal(third.ok, true, "a written file is a successful save even when the reload fails");
-  assert.equal(third.loaded, null, "no live pipeline state");
-  assert.ok(third.reloadError, "the reload failure is surfaced");
+  assert.equal(third.ok, true, third.error);
+  assert.equal(third.reloadError, undefined, "an inactive offline provider does not block reload");
+  assert.deepEqual(third.loaded.active, { entryIndex: 0, model: "m-c" });
+  assert.deepEqual(third.loaded.entries[1].models, [], "the unavailable entry has no selectable model");
+
   const w3 = read();
-  assert.equal(w3.models.length, 2, "the write was not rolled back");
-  assert.equal(w3.models[0].baseURL, "https://c.example/v1", "the edit is on disk");
-  assert.equal(w3.models[1].type, "remote-provider", "the unreachable sibling is preserved");
+  assert.deepEqual(w3.models[1], offline, "the unreachable sibling is preserved");
+  const startup = { entryIndex: 1 };
+  write({ ...w3, active: startup });
+  const fourth = await applyModelsConfigEdit(
+    draft({ type: "direct", style: "openai", baseURL: "https://d.example/v1", models: ["m-d"] }),
+    { entryIndex: 0, env: offlineEnv }
+  );
+  assert.equal(fourth.ok, true, "a written file is a successful save even when the reload fails");
+  assert.equal(fourth.loaded, null, "no reloaded catalog");
+  assert.ok(fourth.reloadError, "the reload failure is surfaced");
+  assert.deepEqual(
+    read(),
+    {
+      ...w3,
+      active: startup,
+      models: [{ ...w3.models[0], baseURL: "https://d.example/v1", models: ["m-d"] }, offline],
+    },
+    "the write was not rolled back"
+  );
 
   // ---------------------------------------------------------------------------
   // 5. Pure merge contract (no fs): a missing file cannot produce an invalid write
