@@ -32,6 +32,7 @@
 
 import "./neutralize-ci-env.mjs";
 
+import { parseModelsConfig } from "@codent/core";
 import { createElement, useState } from "@my-react/react";
 import { render } from "@my-react/react-terminal";
 import { EventEmitter } from "node:events";
@@ -2387,15 +2388,24 @@ console.error = realConsoleError;
       .map((l) => l.match(/>\s*(openai|anthropic)/)?.[1])
       .find((v) => v);
 
+  const saved = [];
+  const done = [];
+  const wizardFrame = () => frameLines(wizardStdout).join("\n");
+  const sendWizardKey = async (key) => {
+    wizardStdin.push(key);
+    await settle(120);
+  };
   const instance = render(
     createElement(
       InputScopeProvider,
       { value: "main" },
       createElement(ConfigEditor, {
-        onDone: () => {},
+        onDone: (config) => done.push(config),
         onCancel: () => {},
-        parseModelsConfig: (raw) => JSON.parse(raw),
-        saveModelsConfig: async () => {},
+        parseModelsConfig,
+        saveModelsConfig: async (config) => {
+          saved.push(config);
+        },
       })
     ),
     { stdout: wizardStdout, stdin: wizardStdin, exitOnCtrlC: false, patchConsole: false, maxFps: 30 }
@@ -2419,6 +2429,50 @@ console.error = realConsoleError;
     before: first,
     after: cursorStyle(),
   });
+
+  for (let i = 0; i < 3; i += 1) await sendWizardKey("\r"); // style → URL → API key
+  await sendWizardKey("wizard-model");
+  await sendWizardKey("\r");
+  record(
+    "first-run setup opens the same optional model metadata form",
+    /Model metadata \(optional\)/.test(wizardFrame()) &&
+      />\s*Continue with default model info/.test(wizardFrame()) &&
+      !wizardFrame().includes("JSON"),
+    {}
+  );
+  await sendWizardKey("\r");
+  record(
+    "first-run setup can skip metadata without writing before confirmation",
+    /Ready to write config/.test(wizardFrame()) &&
+      /Default model information/.test(wizardFrame()) &&
+      saved.length === 0,
+    {}
+  );
+  await sendWizardKey("e");
+  for (let i = 0; i < 5; i += 1) await sendWizardKey("\r"); // review connection, return to metadata
+  await sendWizardKey("\u001b[B");
+  await sendWizardKey("\r"); // select model
+  for (let i = 0; i < 3; i += 1) await sendWizardKey("\u001b[B"); // context window
+  await sendWizardKey("\r");
+  await sendWizardKey("8192");
+  await sendWizardKey("\r");
+  await sendWizardKey("\u001b"); // back to model list
+  await sendWizardKey("\u001b[A");
+  await sendWizardKey("\r");
+  record(
+    "first-run confirmation previews the chosen override before saving",
+    /wizard-model.+Context window \(tokens\): 8192/.test(wizardFrame()) && saved.length === 0,
+    {}
+  );
+  await sendWizardKey("\r");
+  record(
+    "first-run setup saves the validated per-model override before bootstrapping",
+    saved.length === 1 &&
+      done.length === 1 &&
+      done[0] === saved[0] &&
+      saved[0].models[0].modelInfoOverrides?.["wizard-model"]?.contextWindow === 8192,
+    { writes: saved.length, completions: done.length }
+  );
 
   instance.unmount();
 }

@@ -16,7 +16,17 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
     $schema: "https://example.com/models.schema.json",
     global: { futureSetting: "preserved" },
     models: [
-      { type: "direct", style: "responses", baseURL: "https://old/v1", apiKey: "old-key", models: ["old-model"] },
+      {
+        type: "direct",
+        style: "responses",
+        baseURL: "https://old/v1",
+        apiKey: "old-key",
+        models: ["old-model"],
+        modelInfoOverrides: {
+          "old-model": { contextWindow: 4096, pricing: { inputPerM: 1, futurePrice: 2 }, capabilities: [] },
+          "unlisted-model": { name: "Keep this" },
+        },
+      },
     ],
     active: { entryIndex: 0, model: "old-model" },
   };
@@ -99,21 +109,42 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
     await send("\r");
     await send("new-a, new-b");
     await send("\r");
-    record("appending opens the per-model metadata editor", /metadata overrides/.test(frame()), {});
-    await send("\u0001"); // Ctrl+A
-    await send("\u000b"); // Ctrl+K: clear the seeded JSON before typing
-    await send("{");
+    record(
+      "appending opens the optional per-model form with a default choice and no JSON",
+      /Model metadata \(optional\)/.test(frame()) &&
+        />\s*Continue with default model info/.test(frame()) &&
+        !/JSON/.test(frame()),
+      {}
+    );
+    await send("\r"); // accept the default option without opening any field
+    record(
+      "skipping metadata proceeds to confirmation with no explicit overrides",
+      /Ready to save/.test(frame()) && /Default model information/.test(frame()) && writes === 0,
+      {}
+    );
+    await send("e");
+    for (let i = 0; i < 5; i += 1) await send("\r"); // review the draft and return to metadata
+    await send("\u001b[B"); // new-a
     await send("\r");
-    record("invalid metadata blocks confirmation", /must be a JSON object/.test(frame()) && writes === 0, {});
-    await send("\u0001");
-    await send("\u000b");
-    await send('{"new-a":{"contextWindow":8192,"capabilities":[],"supportsComputerUse":false}}');
+    for (let i = 0; i < 3; i += 1) await send("\u001b[B"); // context window
+    await send("\r");
+    await send("-1");
+    await send("\r");
+    record("invalid token counts stay in the field", /positive whole number/.test(frame()) && writes === 0, {});
+    await send("\u0001"); // Ctrl+A
+    await send("\u000b"); // Ctrl+K
+    await send("8192");
+    await send("\r");
+    record("an accepted value is shown next to its field", /Context window \(tokens\): 8192/.test(frame()), {});
+    await send("\u001b"); // field menu → model menu
+    await send("\u001b[A"); // continue
     await send("\r");
     const confirmation = frame();
     record(
       "append confirmation describes preservation and masks the new key",
       /to append/.test(confirmation) &&
         /active selection are kept/.test(confirmation) &&
+        /new-a.+Context window \(tokens\): 8192/.test(confirmation) &&
         !confirmation.includes("new-key"),
       { confirmation }
     );
@@ -130,9 +161,7 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
         newEntry?.baseURL === "https://new.example/v1" &&
         newEntry?.apiKey === "new-key" &&
         JSON.stringify(newEntry.models) === JSON.stringify(["new-a", "new-b"]) &&
-        newEntry.modelInfoOverrides["new-a"].contextWindow === 8192 &&
-        newEntry.modelInfoOverrides["new-a"].capabilities.length === 0 &&
-        newEntry.modelInfoOverrides["new-a"].supportsComputerUse === false,
+        JSON.stringify(newEntry.modelInfoOverrides) === JSON.stringify({ "new-a": { contextWindow: 8192 } }),
       { writes, count: written.models.length }
     );
     record(
@@ -182,6 +211,43 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
       {}
     );
 
+    actions.open();
+    await settle(150);
+    for (let i = 0; i < 6; i += 1) await send("\r"); // choose entry → submit model ids
+    record(
+      "existing overrides can be kept by accepting the default row",
+      />\s*Continue with current overrides/.test(frame()),
+      {}
+    );
+    await send("\u001b[B"); // old-model
+    await send("\r");
+    for (let i = 0; i < 3; i += 1) await send("\u001b[B");
+    await send("\r");
+    record("a saved override is prefilled for editing", /4096/.test(frame()), {});
+    await send("\u0001");
+    await send("\u000b");
+    await send("\r");
+    record("clearing the field restores the default", /Context window \(tokens\): Default/.test(frame()), {});
+    await send("\u001b");
+    await send("\u001b[A");
+    await send("\r"); // finish metadata
+    await send("\r"); // accept Responses computer use
+    const external = JSON.parse(disk);
+    external.models[0].modelInfoOverrides["old-model"].apiModel = "external-alias";
+    disk = JSON.stringify(external);
+    await send("\r"); // save
+    const edited = JSON.parse(disk).models[0].modelInfoOverrides;
+    record(
+      "saving clears only the touched override and keeps raw advanced settings, unlisted models and concurrent changes",
+      writes === 2 &&
+        edited["old-model"].contextWindow === undefined &&
+        edited["old-model"].pricing.futurePrice === 2 &&
+        edited["old-model"].capabilities.length === 0 &&
+        edited["old-model"].apiModel === "external-alias" &&
+        edited["unlisted-model"].name === "Keep this",
+      { writes, edited }
+    );
+
     disk = JSON.stringify({
       models: Array.from({ length: 14 }, (_, i) => ({ ...original.models[0], name: `Config ${i + 1}` })),
       active: { entryIndex: 11, model: "old-model" },
@@ -207,7 +273,7 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
       {}
     );
     await send("\u001b");
-    record("scrolling and cancellation do not write", writes === 1, { writes });
+    record("scrolling and cancellation do not write", writes === 2, { writes });
   } finally {
     instance.unmount();
     actions.close();

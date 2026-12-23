@@ -34,6 +34,9 @@
  * the draft, so `draft.models` holds exactly one well-formed entry.
  */
 
+import { applyModelMetadataEdits, metadataObject } from "./model-metadata-edits.js";
+
+import type { ModelMetadataEdits } from "./model-metadata-edits.js";
 import type { ModelsConfig, ModelsConfigEntry, RawModelsConfig } from "@codent/core";
 
 export type ModelsConfigEditMode = "edit" | "append";
@@ -47,6 +50,8 @@ export interface MergeModelsConfigOptions {
    * user is editing the connection the session is running on.
    */
   entryIndex?: number;
+  /** Settings edits own only touched metadata fields; other callers can still supply a complete override map. */
+  metadataEdits?: ModelMetadataEdits;
 }
 
 /**
@@ -69,12 +74,22 @@ const WIZARD_ENTRY_KEYS = [
 ] as const;
 
 /** Overlay the draft's connection onto an entry, keeping the entry's own keys. */
-function mergeEntry(existingEntry: unknown, draftEntry: ModelsConfigEntry): unknown {
-  if (!existingEntry || typeof existingEntry !== "object" || Array.isArray(existingEntry)) {
-    return draftEntry;
-  }
-  const rest = { ...(existingEntry as Record<string, unknown>) };
+function mergeEntry(
+  existingEntry: unknown,
+  draftEntry: ModelsConfigEntry,
+  metadataEdits?: ModelMetadataEdits
+): unknown {
+  const existing = metadataObject(existingEntry);
+  if (!existing) return draftEntry;
+  const rest = { ...existing };
   for (const key of WIZARD_ENTRY_KEYS) delete rest[key];
+  if (metadataEdits && existing.type === "direct" && draftEntry.type === "direct") {
+    const { modelInfoOverrides: _draftOverrides, ...connection } = draftEntry;
+    const storedOverrides = metadataObject(existing.modelInfoOverrides);
+    const overrides = applyModelMetadataEdits(storedOverrides ?? {}, metadataEdits);
+    const keepOverrides = Object.keys(overrides).length > 0 || (storedOverrides !== undefined && !metadataEdits.size);
+    return { ...rest, ...connection, ...(keepOverrides ? { modelInfoOverrides: overrides } : {}) };
+  }
   return { ...rest, ...draftEntry };
 }
 
@@ -107,7 +122,7 @@ export function mergeModelsConfig(
   const index = replacesExisting ? requested : rawEntries.length;
 
   if (replacesExisting) {
-    rawEntries[index] = mergeEntry(rawEntries[index], draftEntry);
+    rawEntries[index] = mergeEntry(rawEntries[index], draftEntry, options.metadataEdits);
   } else {
     rawEntries.push(draftEntry);
   }

@@ -8,6 +8,7 @@ import { applyModelsConfigEdit, describeEditedEntry } from "../utils/apply-model
 
 import { ConfigEditor } from "./ConfigEditor.js";
 
+import type { ModelMetadataEdits } from "../utils/model-metadata-edits.js";
 import type { ModelsConfig } from "@codent/core";
 
 /**
@@ -33,9 +34,14 @@ export const ConfigEditorOverlay = () => {
   const activeEntryIndex = useConfig((s) => s.modelsConfig?.active.entryIndex ?? 0);
   const command = "/settings config";
 
-  const handleDone = (config: ModelsConfig, selectedMode: "edit" | "append", entryIndex?: number): void => {
+  const handleDone = (
+    config: ModelsConfig,
+    selectedMode: "edit" | "append",
+    entryIndex?: number,
+    metadataEdits?: ModelMetadataEdits
+  ): void => {
     close();
-    void applyModelsConfigEdit(config, { mode: selectedMode, entryIndex, env }).then((result) => {
+    void applyModelsConfigEdit(config, { mode: selectedMode, entryIndex, metadataEdits, env }).then((result) => {
       if (!result.ok) {
         showOutput(command, `Config not saved: ${result.error}`);
         return;

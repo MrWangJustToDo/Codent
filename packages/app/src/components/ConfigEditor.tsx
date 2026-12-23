@@ -8,13 +8,16 @@ import { useSize } from "../hooks/use-size.js";
 import { WelcomePanel, welcomeTierForWidth } from "../layout/WelcomePanel.js";
 import { BG, COLORS } from "../theme/colors.js";
 import { KeyLabel, listNavHint, newlineEnterLabel } from "../utils/keyboard-labels.js";
+import { applyModelMetadataEdits, modelMetadataSummary } from "../utils/model-metadata-edits.js";
 
 import { FullBox } from "./FullBox.js";
+import { ModelMetadataEditor } from "./ModelMetadataEditor.js";
 import { SelectListView } from "./SelectList.js";
 import { Spinner } from "./Spinner.js";
 import { TextInput } from "./TextInput.js";
 
 import type { ModelsConfigEditMode } from "../utils/merge-models-config.js";
+import type { ModelMetadataEdits, ModelMetadataOverrides, ModelMetadataPatch } from "../utils/model-metadata-edits.js";
 import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 
 // ============================================================================
@@ -81,7 +84,12 @@ function stepOrderForStyle(style: StyleChoice): readonly Step[] {
 }
 
 export interface ConfigEditorProps {
-  onDone: (config: ModelsConfig, mode: ModelsConfigEditMode, entryIndex?: number) => void;
+  onDone: (
+    config: ModelsConfig,
+    mode: ModelsConfigEditMode,
+    entryIndex?: number,
+    metadataEdits?: ModelMetadataEdits
+  ) => void;
   onCancel: () => void;
   /**
    * Persist a validated config to the file source. Injected by the host so the
@@ -122,8 +130,7 @@ interface Draft {
   explicitEmptyKey?: boolean;
   modelsCsv: string;
   supportsComputerUse?: boolean;
-  /** Compact JSON map keyed by model id; empty means no explicit metadata overrides. */
-  modelInfoOverridesJson: string;
+  modelInfoOverrides: ModelMetadataOverrides;
 }
 
 const DEFAULT_DRAFT: Draft = {
@@ -132,7 +139,7 @@ const DEFAULT_DRAFT: Draft = {
   baseURL: DEFAULT_BASE_URLS.openai,
   apiKey: "",
   modelsCsv: "",
-  modelInfoOverridesJson: "{}",
+  modelInfoOverrides: {},
 };
 
 type ComputerUseChoice = "auto" | "enabled" | "disabled";
@@ -170,7 +177,7 @@ function draftFromEntry(entry: ConfigPickerEntry | undefined): Draft {
     apiKey: entry.apiKey ?? "",
     explicitEmptyKey: entry.apiKey === "",
     modelsCsv: (entry.models ?? []).join(", "),
-    modelInfoOverridesJson: JSON.stringify(entry.modelInfoOverrides ?? {}),
+    modelInfoOverrides: entry.modelInfoOverrides ?? {},
     ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
   };
 }
@@ -190,21 +197,17 @@ function styleLabel(style: StyleChoice): string {
   return STYLE_LABELS[style];
 }
 
-function parseDraft(draft: Draft, parse: ConfigEditorProps["parseModelsConfig"]): ModelsConfig | null {
-  const models = draft.modelsCsv
+function modelIds(text: string): string[] {
+  return text
     .split(/[,\n]/)
-    .map((m) => m.trim())
+    .map((model) => model.trim())
     .filter(Boolean);
-  if (models.length === 0) return null;
-  if (!draft.baseURL.trim()) return null;
-  let modelInfoOverrides: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(draft.modelInfoOverridesJson || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    modelInfoOverrides = parsed as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+}
+
+function parseDraft(draft: Draft, parse: ConfigEditorProps["parseModelsConfig"]): ModelsConfig | null {
+  const models = modelIds(draft.modelsCsv);
+  if (models.length === 0 || !draft.baseURL.trim()) return null;
+  const { modelInfoOverrides } = draft;
   try {
     // Emits `{ models: [entry] }` only — no `global`, no `active`. Harmless on first run (there is
     // nothing to lose); a first-run install simply has no `active.model` until a save through the
@@ -261,6 +264,8 @@ export const ConfigEditor = ({
   const [step, setStep] = useState<Step>(mode === "edit" ? "select" : "name");
   const [selectedEntryIndex, setSelectedEntryIndex] = useState(activeEntryIndex);
   const [draft, setDraft] = useState<Draft>(() => draftFromEntry(appending ? undefined : initialEntry));
+  const [metadataEdits, setMetadataEdits] = useState<ModelMetadataEdits>(() => new Map());
+  const overrides = applyModelMetadataEdits(draft.modelInfoOverrides, metadataEdits);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -291,6 +296,7 @@ export const ConfigEditor = ({
       setEditorMode(selected ? "edit" : "append");
       setSelectedEntryIndex(index);
       setDraft(draftFromEntry(selected));
+      setMetadataEdits(new Map());
       setStep("name");
       setText(selected?.name ?? "");
       setError("");
@@ -334,6 +340,16 @@ export const ConfigEditor = ({
     },
   });
 
+  function finishMetadata(): void {
+    if (draft.style === "responses") computerUsePicker.reset(computerUseOptionIndex(draft.supportsComputerUse));
+    setStep(draft.style === "responses" ? "computerUse" : "confirm");
+    setError("");
+  }
+
+  function editMetadata(model: string, patch: ModelMetadataPatch): void {
+    setMetadataEdits((edits) => new Map(edits).set(model, { ...edits.get(model), ...patch }));
+  }
+
   function commitText(): void {
     if (step === "name") {
       setDraft((d) => ({ ...d, name: text }));
@@ -366,20 +382,7 @@ export const ConfigEditor = ({
         setError("Provide at least one model id (one per line).");
         return;
       }
-      setText(nextDraft.modelInfoOverridesJson);
       setStep("metadata");
-      setError("");
-    } else if (step === "metadata") {
-      const nextDraft = { ...draft, modelInfoOverridesJson: text.trim() || "{}" };
-      const config = parseDraft(nextDraft, parseModelsConfig);
-      if (!config) {
-        setError("Metadata overrides must be a JSON object keyed by model id.");
-        return;
-      }
-      setDraft(nextDraft);
-      if (nextDraft.style === "responses")
-        computerUsePicker.reset(computerUseOptionIndex(nextDraft.supportsComputerUse));
-      setStep(nextDraft.style === "responses" ? "computerUse" : "confirm");
       setError("");
     }
   }
@@ -414,12 +417,15 @@ export const ConfigEditor = ({
       if (step === "confirm") {
         if (key.return) {
           void (async () => {
-            const config = parseDraft(draft, parseModelsConfig);
-            if (!config) return;
+            const config = parseDraft({ ...draft, modelInfoOverrides: overrides }, parseModelsConfig);
+            if (!config) {
+              setError("The model configuration is invalid. Press e to review it.");
+              return;
+            }
             setSaving(true);
             try {
               await saveModelsConfig(config);
-              onDone(config, editorMode, selectedEntryIndex);
+              onDone(config, editorMode, selectedEntryIndex, editing ? metadataEdits : undefined);
             } catch (err) {
               setSaving(false);
               setError(errorMessage(err));
@@ -474,7 +480,7 @@ export const ConfigEditor = ({
               : step === "models"
                 ? "Model ids"
                 : step === "metadata"
-                  ? "Per-model metadata overrides (JSON)"
+                  ? "Model metadata (optional)"
                   : step === "computerUse"
                     ? "Native computer tool"
                     : editing
@@ -494,15 +500,10 @@ export const ConfigEditor = ({
           ? compactChrome
             ? `(${newlineEnterLabel()} · ${KeyLabel.enter} · ${KeyLabel.esc})`
             : `(${newlineEnterLabel()} for newline, ${KeyLabel.enter} to continue, ${KeyLabel.esc} to cancel)`
-          : step === "metadata"
-            ? "JSON object keyed by model id; omitted fields keep models.dev values"
-            : "";
+          : "";
 
-  const modelList = draft.modelsCsv
-    .split(/[,\n]/)
-    .map((m) => m.trim())
-    .filter(Boolean)
-    .join(", ");
+  const models = modelIds(draft.modelsCsv);
+  const metadataSummary = step === "confirm" ? modelMetadataSummary(overrides) : [];
 
   return (
     <FullBox flexDirection="column">
@@ -604,16 +605,13 @@ export const ConfigEditor = ({
         )}
 
         {step === "metadata" && (
-          <Box marginTop={1}>
-            <TextInput
-              value={text}
-              onChange={setText}
-              onSubmit={commitText}
-              onEscape={onCancel}
-              disabled={saving}
-              placeholder='{"gpt-4o":{"contextWindow":128000}}'
-            />
-          </Box>
+          <ModelMetadataEditor
+            models={[...new Set(models)]}
+            overrides={overrides}
+            onChange={editMetadata}
+            onContinue={finishMetadata}
+            onCancel={onCancel}
+          />
         )}
 
         {step === "computerUse" && (
@@ -629,8 +627,12 @@ export const ConfigEditor = ({
               <SummaryRow label="style" value={styleLabel(draft.style)} />
               <SummaryRow label="baseURL" value={draft.baseURL.trim() || "(none)"} />
               <SummaryRow label="apiKey" value={draft.apiKey.trim() ? "••••" : "(none)"} />
-              <SummaryRow label="models" value={modelList} />
-              <SummaryRow label="metadata" value={draft.modelInfoOverridesJson.trim() || "{}"} />
+              <SummaryRow label="models" value={models.join(", ")} />
+              {metadataSummary.length > 0 ? (
+                metadataSummary.map((summary) => <SummaryRow key={summary} label="metadata" value={summary} />)
+              ) : (
+                <SummaryRow label="metadata" value="Default model information" />
+              )}
               {draft.style === "responses" && (
                 <SummaryRow label="computer" value={computerUseLabel(draft.supportsComputerUse)} />
               )}
