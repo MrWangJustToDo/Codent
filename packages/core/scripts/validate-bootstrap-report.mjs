@@ -1,6 +1,6 @@
 /**
  * Validates bootstrap accounting: every attempted extension load lands in exactly one of
- * active/failed, including fail-open activation errors and loaders that threw before producing
+ * active/disabled/failed, including fail-open activation errors and loaders that threw before producing
  * an instance. This is the invariant the old per-site counters violated.
  *
  * Run: pnpm --filter @codent/core run validate:bootstrap-report
@@ -163,12 +163,13 @@ assert.deepEqual(
     // entry point even in a workspace without `.agents/hooks.json`.
     assert.equal(
       report.extensions.attempted,
-      4,
-      "Jobs + commit attribution + codent-hooks (active) + config factory (failed)"
+      5,
+      "Jobs + commit attribution + Hooks (active), Image Generation (inactive), config factory (failed)"
     );
     assert.equal(report.extensions.active, 3);
-    assert.equal(report.extensions.disabled, 0, "codent-hooks stays active so /hooks is reachable");
-    assert.deepEqual(report.extensions.disabledExtensions, [], "no built-in reports itself disabled");
+    assert.equal(report.extensions.disabled, 1, "unsupported hosts show Image Generation as inactive");
+    assert.equal(report.extensions.disabledExtensions[0].id, "codent-image-generation");
+    assert.match(report.extensions.disabledExtensions[0].reason, /supported local CLI or ACP host/);
     assert.equal(report.extensions.failed, 1);
     assert.equal(report.extensions.failures[0].id, "config");
     assert.match(report.extensions.failures[0].error, /factory boom/);

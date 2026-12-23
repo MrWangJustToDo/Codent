@@ -10,6 +10,7 @@ overrides:
 
 patchedDependencies:
   '@tanstack/ai-mcp@1.5.0': f3d1cd5be383c88fd6696bf4becc18b11b07e0aad650c671c0346735ccb1ae81
+  '@tanstack/ai-openai@1.5.0': b2e5c361c71270a97cc73a7865dfdf533a07729ef5d1ae815165095ec60a5776
 
 importers:
 
@@ -266,6 +267,9 @@ importers:
       '@tanstack/ai-mcp':
         specifier: ^1.5.0
         version: 1.5.0(patch_hash=f3d1cd5be383c88fd6696bf4becc18b11b07e0aad650c671c0346735ccb1ae81)(@opentelemetry/api@1.9.1)(zod@4.6.5)
+      '@tanstack/ai-openai':
+        specifier: 1.5.0
+        version: 1.5.0(patch_hash=b2e5c361c71270a97cc73a7865dfdf533a07729ef5d1ae815165095ec60a5776)(@tanstack/ai@1.15.0(@opentelemetry/api@1.9.1)(zod@4.6.5))(ws@8.21.3)(zod@4.6.5)
       '@tanstack/openai-base':
         specifier: ^1.4.0
         version: 1.4.0(@tanstack/ai@1.15.0(@opentelemetry/api@1.9.1)(zod@4.6.5))(ws@8.21.3)(zod@4.6.5)
@@ -1762,6 +1766,11 @@ packages:
     peerDependenciesMeta:
       '@tanstack/ai-harness':
         optional: true
+
+  '@tanstack/ai-openai@1.5.0':
+    resolution: {integrity: sha512-JWieJupc9fxrbORfsr/lMfURo4YWk94iD/xZ751QElF6Fqm6CMERW0QocnPumGowuOS50DDxf9QTfO8riHUqlw==}
+    peerDependencies:
+      '@tanstack/ai': 1.15.0
 
   '@tanstack/ai-utils@1.2.0':
     resolution: {integrity: sha512-qIq7PMGwo9G6KBxh0XwJeT/LI88exq0ixbq+seMrEW6Mpz3rAOaxcqf6lT5gBndaWG9Ede8QdCzVcmL2dldQDg==}
@@ -6345,6 +6354,20 @@ snapshots:
       jose: 6.2.12
     transitivePeerDependencies:
       - '@opentelemetry/api'
+      - zod
+
+  '@tanstack/ai-openai@1.5.0(patch_hash=b2e5c361c71270a97cc73a7865dfdf533a07729ef5d1ae815165095ec60a5776)(@tanstack/ai@1.15.0(@opentelemetry/api@1.9.1)(zod@4.6.5))(ws@8.21.3)(zod@4.6.5)':
+    dependencies:
+      '@tanstack/ai': 1.15.0(@opentelemetry/api@1.9.1)(zod@4.6.5)
+      '@tanstack/ai-utils': 1.2.0
+      '@tanstack/openai-base': 1.4.0(@tanstack/ai@1.15.0(@opentelemetry/api@1.9.1)(zod@4.6.5))(ws@8.21.3)(zod@4.6.5)
+      openai: 7.31.0(ws@8.21.3)(zod@4.6.5)
+    transitivePeerDependencies:
+      - '@aws-sdk/credential-provider-node'
+      - '@smithy/hash-node'
+      - '@smithy/signature-v4'
+      - undici
+      - ws
       - zod
 
   '@tanstack/ai-utils@1.2.0': {}

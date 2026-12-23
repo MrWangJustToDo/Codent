@@ -55,6 +55,7 @@
     "validate:exec-file-status": "pnpm build && node scripts/validate-exec-file-status.mjs",
     "validate:run-command-safety-guard": "pnpm run build && node scripts/validate-run-command-safety-guard.mjs",
     "validate:fs-symlink-containment": "pnpm run build && node scripts/validate-fs-symlink-containment.mjs",
+    "validate:image-artifacts": "pnpm run build && node scripts/validate-image-artifacts.mjs",
     "validate:image-to-text": "pnpm run build && node scripts/validate-image-to-text.mjs",
     "validate:model-env": "pnpm run build && node scripts/validate-model-env.mjs",
     "validate:computer-driver": "pnpm run build && node scripts/validate-computer-driver.mjs && node scripts/validate-computer-input-safety.mjs",

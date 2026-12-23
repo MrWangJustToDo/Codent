@@ -77,6 +77,9 @@ export const BUILTIN_TOOL_NAMES = {
   executeTypescript: "execute_typescript",
   discoverTools: "discover_tools",
 
+  // Local image generation.
+  generateImage: "generate_image",
+
   // Computer use (native screen + input; registered only when `env.computer` exists).
   computerScreenshot: "computer_screenshot",
   computerAction: "computer",

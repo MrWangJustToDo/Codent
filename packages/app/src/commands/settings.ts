@@ -1,4 +1,4 @@
-import { AGENT_DATA_DIR } from "@codent/core";
+import { AGENT_DATA_DIR, parseImageModelSetting } from "@codent/core";
 
 import { useConfigEditor } from "../hooks/use-config-editor.js";
 import { useConfig } from "../hooks/use-config.js";
@@ -8,6 +8,7 @@ import { useThinkingLine } from "../hooks/use-thinking-line.js";
 import { useTranscriptDisplay } from "../hooks/use-transcript-display.js";
 import { isThemeName, THEME_NAMES } from "../theme/colors.js";
 
+import { changeImageModel, imageModelOptions } from "./settings-image-model.js";
 import { registerBuiltinCommand } from "./utils/registry.js";
 
 import type { TranscriptDisplayMode } from "../hooks/use-transcript-display.js";
@@ -58,6 +59,12 @@ registerBuiltinCommand("settings", {
         value: "thinking",
         description: `Show the live thinking line in the footer (current: ${thinking ? "on" : "off"})`,
       },
+      {
+        label: "image-model",
+        value: "image-model",
+        description: "Select a workspace image endpoint",
+        getOptions: imageModelOptions,
+      },
       { separator: true, label: "", value: "" },
       {
         label: "config",
@@ -66,7 +73,10 @@ registerBuiltinCommand("settings", {
       },
     ];
   },
-  execute: (args) => {
+  execute: (args, ctx) => {
+    const imageSetting = parseImageModelSetting(args);
+    if (imageSetting?.kind === "invalid") return { ok: false, error: "Usage: /settings image-model [id|off]" };
+    if (imageSetting) return changeImageModel(imageSetting.kind === "select" ? imageSetting.selection : undefined, ctx);
     const theme = useTheme.getActions();
     const display = useTranscriptDisplay.getActions();
     const diff = useDiffRenderer.getActions();

@@ -38,3 +38,6 @@ export {
 } from "../models/cache/prompt-cache.js";
 export { ReasoningContentCache } from "../models/cache/reasoning-content-cache.js";
 export { resolveReasoningContentForAssistant } from "../models/adapter/resolve-reasoning-content.js";
+export { readSelectedImageEndpoint, setImageGenerationManuallyDisabled } from "../models/config/image-models-config.js";
+export { requestImage } from "../agent/image-generation/openai-image.js";
+export { createImageGenerationExtension } from "../agent/image-generation/extension.js";

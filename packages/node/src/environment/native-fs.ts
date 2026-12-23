@@ -143,7 +143,9 @@ export function createNativeFilesystem(
     const lexicallyContained =
       withinRoot(resolved, resolvedRoot) ||
       extraRoots.some((extra) => withinRoot(resolved, extra)) ||
-      readOnlyRoots.some((extra) => withinRoot(resolved, extra));
+      readOnlyRoots.some((extra) => withinRoot(resolved, extra)) ||
+      // Atomic writes use realpath targets. Both spellings identify the same authorized roots.
+      realRoots.some((root) => withinRoot(resolved, root));
     if (!lexicallyContained) {
       throw new FileError(
         "permission_denied",
@@ -168,6 +170,30 @@ export function createNativeFilesystem(
       throw new FileError("permission_denied", `Write blocked: "${inputPath}" is inside a read-only root`, inputPath);
     }
     return resolved;
+  };
+
+  const workspaceOnly = (input: string): string => {
+    const lexical = path.resolve(resolvedRoot, input);
+    const real = realpathAllowMissing(lexical);
+    if (
+      !withinRoot(lexical, resolvedRoot) ||
+      !withinRoot(real, realRoots[0]!) ||
+      realReadOnlyRoots.some((root) => withinRoot(real, root))
+    ) {
+      throw new FileError("permission_denied", "Image path is outside the workspace.", input);
+    }
+    return lexical;
+  };
+
+  const checkWorkspaceFileTarget = async (input: string): Promise<void> => {
+    const target = workspaceOnly(input);
+    try {
+      await fs.lstat(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    throw new FileError("invalid", "Image destination already exists.", input);
   };
 
   const filesystem: CoreEnvFs = {
@@ -208,6 +234,49 @@ export function createNativeFilesystem(
       }
     },
 
+    readWorkspaceFileBounded: async (input, maxBytes) => {
+      const target = workspaceOnly(input);
+      // Nonblocking open avoids waiting on a substituted FIFO before we can fstat it.
+      const handle = await fs.open(
+        target,
+        fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW | fsSync.constants.O_NONBLOCK
+      );
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > maxBytes || !Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+          throw new FileError("invalid", "Reference is not a regular file or exceeds the image size limit.", input);
+        }
+        const data = Buffer.alloc(stat.size + 1);
+        let offset = 0;
+        while (offset < data.length) {
+          const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (offset > maxBytes || offset > stat.size)
+          throw new FileError("invalid", "Reference changed while being read.", input);
+        return data.subarray(0, offset);
+      } finally {
+        await handle.close();
+      }
+    },
+    checkWorkspaceFileTarget,
+    writeWorkspaceFileExclusive: async (input, data) => {
+      await checkWorkspaceFileTarget(input);
+      const target = workspaceOnly(input);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const parent = path.dirname(workspaceOnly(input));
+      const directory = await fs.mkdtemp(path.join(parent, ".codent-image-"));
+      const temp = path.join(directory, "image.png");
+      try {
+        await fs.writeFile(temp, data, { flag: "wx", mode: 0o600 });
+        // A link publishes the complete file and fails atomically if a concurrent writer won.
+        await fs.link(temp, workspaceOnly(input));
+      } finally {
+        await fs.unlink(temp).catch(() => undefined);
+        await fs.rmdir(directory).catch(() => undefined);
+      }
+    },
     stat: async (filePath: string) => {
       const fullPath = resolvePath(filePath);
       const stats = await fs.stat(fullPath);
@@ -231,13 +300,13 @@ export function createNativeFilesystem(
     // `resolveSearchPath` can reject an in-root symlink pointing outside the workspace.
     realpath: async (filePath: string) => realpathAllowMissing(resolvePath(filePath)),
 
-    writeFile: async (filePath: string, content: string | Uint8Array) => {
+    writeFile: async (filePath: string, content: string | Uint8Array, options?: { mode?: number }) => {
       const fullPath = resolveWritePath(filePath);
       await fs.mkdir(path.dirname(fullPath), { recursive: true });
       if (typeof content === "string") {
-        await fs.writeFile(fullPath, content, "utf-8");
+        await fs.writeFile(fullPath, content, { encoding: "utf-8", ...options });
       } else {
-        await fs.writeFile(fullPath, content);
+        await fs.writeFile(fullPath, content, options);
       }
     },
 

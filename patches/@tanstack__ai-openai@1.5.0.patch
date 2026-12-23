@@ -1,0 +1,42 @@
+diff --git a/dist/esm/image/image-provider-options.js b/dist/esm/image/image-provider-options.js
+index 90db3cb0f505fd5c55ebf962bff2de8d994c00ae..ecc024bd39232beb95c0a66b0898a2fe00a74b9b 100644
+--- a/dist/esm/image/image-provider-options.js
++++ b/dist/esm/image/image-provider-options.js
+@@ -5,7 +5,7 @@
+ */
+ function validateImageSize(model, size) {
+ 	if (!size || size === "auto") return;
+-	const modelSizes = {
++	const validSizes = {
+ 		"gpt-image-2.6-flare": [
+ 			"1024x1024",
+ 			"1536x1024",
+@@ -48,8 +48,9 @@ function validateImageSize(model, size) {
+ 			"1024x1536",
+ 			"auto"
+ 		]
+-	}[model];
+-	if (!modelSizes) throw new Error(`Unknown image model: ${model}`);
++	};
++	if (!Object.hasOwn(validSizes, model)) return;
++	const modelSizes = validSizes[model];
+ 	if (!modelSizes.includes(size)) throw new Error(`Size "${size}" is not supported by model "${model}". Supported sizes: ${modelSizes.join(", ")}`);
+ }
+ /**
+diff --git a/src/image/image-provider-options.ts b/src/image/image-provider-options.ts
+index ad04e189e11069483e0f891956c193c19752678e..47a7cc28e2c192af115b4aa3694b7932bb5c4041 100644
+--- a/src/image/image-provider-options.ts
++++ b/src/image/image-provider-options.ts
+@@ -191,10 +191,9 @@ export function validateImageSize(
+     'gpt-image-1-mini': ['1024x1024', '1536x1024', '1024x1536', 'auto'],
+   }
+ 
++  // Compatible gateways own size validation for custom IDs.
++  if (!Object.hasOwn(validSizes, model)) return
+   const modelSizes = validSizes[model]
+-  if (!modelSizes) {
+-    throw new Error(`Unknown image model: ${model}`)
+-  }
+ 
+   if (!modelSizes.includes(size)) {
+     throw new Error(

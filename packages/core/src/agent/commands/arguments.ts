@@ -257,3 +257,16 @@ export function parseUsageCommand(rawArgs = ""): UsageCommandIntent {
   // re-state the clamp with a different answer.
   return { kind: "history", view, weeks: Math.min(USAGE_HISTORY_MAX_WEEKS, Math.max(1, weeks)) };
 }
+
+/** Parse the image-model branch of /settings, retaining case-sensitive endpoint IDs.
+ * @example parseImageModelSetting("image-model Studio") // { kind: "select", selection: "Studio" }
+ */
+export function parseImageModelSetting(
+  args: string
+): { kind: "status" | "invalid" } | { kind: "select"; selection: string | null } | undefined {
+  const [setting, value, extra] = args.trim().split(/\s+/);
+  if (setting?.toLowerCase() !== "image-model") return undefined;
+  if (extra) return { kind: "invalid" };
+  if (!value) return { kind: "status" };
+  return { kind: "select", selection: value === "off" ? null : value };
+}

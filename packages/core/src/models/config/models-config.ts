@@ -3,8 +3,8 @@
  *
  * A `models.json` file lives at `.agents/config/models.json` and has
  * two sections:
- * - `global`: runtime-wide settings. Today that is `toolConfig` only (websearch secrets and the
- *   preferred provider), applied when a file-backed host creates an agent. Runtime knobs such as
+ * - `global`: runtime-wide settings. Chat loading consumes `toolConfig` (websearch secrets and the
+ *   preferred provider); image endpoints are read independently from the raw document. Runtime knobs such as
  *   `maxIterations` / `mcpConfigPath` / `systemPrompt` are NOT read from this file — they belong to
  *   the CLI/env plane (`--max-iterations` / `--mcp-config` / `--system`, `MAX_ITERATIONS`, …).
  *   They used to be declared here and were silently ignored; they are gone from the schema so a
@@ -30,7 +30,7 @@ import {
   REMOTE_PROVIDER_API_KEY,
   serverAdvertisedModels,
 } from "../../provider/remote-model-provider.js";
-import { writeFileAtomic } from "../../utils/atomic-write.js";
+import { writeFileAtomic, type AtomicWriteOptions } from "../../utils/atomic-write.js";
 import { sha256Stable } from "../../utils/sha256.js";
 import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
 import { MODEL_CAPABILITIES, MODEL_STYLES, REASONING_EFFORT_VALUES } from "../types.js";
@@ -407,13 +407,21 @@ export async function readModelsConfigFile(rootPath?: string, env?: CoreEnv): Pr
  * keys this package's types do not declare. Validation belongs to the producer
  * (`parseModelsConfig` for a draft), not to the writer.
  */
-export async function writeModelsConfigFile(config: unknown, rootPath?: string, env?: CoreEnv): Promise<void> {
+export async function writeModelsConfigFile(
+  config: unknown,
+  rootPath?: string,
+  env?: CoreEnv,
+  options?: AtomicWriteOptions
+): Promise<void> {
   const { env: resolved, dir, configPath } = modelsConfigPaths(rootPath, env);
   const dirExists = await resolved.fs.exists(dir);
   if (!dirExists) await resolved.fs.mkdir(dir);
   // Crash-safe: a torn write would leave invalid JSON, and the next launch would discard the
   // whole config (including every provider entry and the websearch toolConfig).
-  await writeFileAtomic(resolved.fs, configPath, JSON.stringify(config, null, 2));
+  await writeFileAtomic(resolved.fs, configPath, JSON.stringify(config, null, 2), {
+    ...(!resolved.remote ? { mode: 0o600 } : {}),
+    ...options,
+  });
 }
 
 // ============================================================================

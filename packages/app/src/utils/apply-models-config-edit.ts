@@ -24,9 +24,8 @@
 
 import {
   loadModels,
-  readModelsConfigFile,
   normalizeRawGlobalToolConfig,
-  writeModelsConfigFile,
+  updateModelsConfigFile,
   type LoadedModelsState,
   type ModelsConfig,
   type RawModelsConfig,
@@ -86,20 +85,21 @@ export async function applyModelsConfigEdit(
     //   can legitimately be empty (a config that failed to load, or a session
     //   started before the file existed), and merging against that would drop every
     //   entry the user already had.
-    const existing = await readModelsConfigFile(undefined, options.env);
-    const merged = mergeModelsConfig(existing, draft, options);
-    const entryIndex =
-      options.mode === "append"
-        ? (existing?.models.length ?? 0)
-        : (options.entryIndex ?? merged.active?.entryIndex ?? 0);
+    const { merged, entryIndex } = await updateModelsConfigFile(options.env, (existing) => {
+      const merged = mergeModelsConfig(existing, draft, options);
+      const entryIndex =
+        options.mode === "append"
+          ? (existing?.models.length ?? 0)
+          : (options.entryIndex ?? merged.active?.entryIndex ?? 0);
 
-    // Rewrite the legacy `global.toolConfig.websearchProvider` key to `provider` on an edit.
-    // Append owns only the new entry: even legacy spellings in existing global settings stay put.
-    const normalizedGlobal = options.mode === "append" ? merged.global : normalizeRawGlobalToolConfig(merged.global);
-    const toWrite =
-      normalizedGlobal === merged.global ? merged : { ...merged, global: normalizedGlobal as ModelsConfig["global"] };
+      // Rewrite the legacy `global.toolConfig.websearchProvider` key to `provider` on an edit.
+      // Append owns only the new entry: even legacy spellings in existing global settings stay put.
+      const normalizedGlobal = options.mode === "append" ? merged.global : normalizeRawGlobalToolConfig(merged.global);
+      const toWrite =
+        normalizedGlobal === merged.global ? merged : { ...merged, global: normalizedGlobal as ModelsConfig["global"] };
 
-    await writeModelsConfigFile(toWrite, undefined, options.env);
+      return { config: toWrite, result: { merged, entryIndex } };
+    });
 
     // Read back what was actually written — the merge and the schema both get a
     // vote here, so a live provider can never disagree with the file. The write is

@@ -278,6 +278,15 @@ assert.ok(
 /** Tools whose own `catch` settles the abort must declare the marker they write. */
 const CATCHER_TOOLS = [
   {
+    file: "agent/image-generation/workspace-images.ts",
+    name: "generate_image",
+    marker: "cancelled",
+    evidence: [
+      [/\{ files, cancelled: true/, "retains saved files on cancellation of a batch"],
+      [/isAbortError\(/, "classifies the abort through the shared predicate"],
+    ],
+  },
+  {
     file: "agent/tools/builtin/shell/run-command-tool.ts",
     name: "run_command",
     marker: "cancelled",

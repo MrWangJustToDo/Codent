@@ -3,9 +3,11 @@
  */
 
 import { withCallbackTimeout } from "../agent/extension/callback-timeout.js";
+import { IMAGE_GENERATION_EXTENSION_ID } from "../agent/image-generation/extension.js";
 import { describeToolPresentations } from "../agent/tools/presentation/describe.js";
 import { errorMessage } from "../utils/errors.js";
 
+import { imageModelsStatus, refreshImageGeneration, updateImageGeneration } from "./image-model-commands.js";
 import {
   applySessionRename,
   branchSession,
@@ -84,6 +86,7 @@ const PLAN_MUTATIONS = new Set<AgentSessionCommand["type"]>([
 ]);
 
 interface LocalSessionDispatchOptions {
+  getWorkspaceAgents?: () => ManagedAgent[];
   /**
    * Bound for one extension command callback (`execute` / `getOptions`).
    *
@@ -294,10 +297,17 @@ export async function dispatchLocalAgentSessionCommand(
         managed.getEventBus()?.emit("session:mcp", payload);
         return { ok: true, data: payload };
       }
+      case "imageModels.status":
+        return { ok: true, data: await imageModelsStatus(managed) };
+      case "imageModels.select":
+        return await updateImageGeneration(managed, { selection: command.selection }, options.getWorkspaceAgents);
       case "extension.toggle": {
         const runner = managed.getExtensionRunner();
         if (!runner) {
           return { ok: false, code: "failed", error: "No extension runner" };
+        }
+        if (command.id === IMAGE_GENERATION_EXTENSION_ID && runner.isBuiltinExtensionId(command.id)) {
+          return await updateImageGeneration(managed, { enabled: command.enabled }, options.getWorkspaceAgents);
         }
         const result = await runner.setEnabled(command.id, command.enabled);
         // `session:extensions` is published by the runner's `onExtensionStateChanged` (the state
@@ -397,6 +407,7 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "session.resume": {
         const data = await managed.restoreSession(command.sessionId);
+        await refreshImageGeneration(managed);
         return {
           ok: true,
           data: {
@@ -483,6 +494,7 @@ export async function dispatchLocalAgentSessionCommand(
         return { ok: true, data: { effort: managed.getReasoningEffort() } };
       }
       case "model.set": {
+        const priorMode = managed.config.providerMode;
         managed.setModel({
           model: command.model,
           modelStyle: command.modelStyle,
@@ -494,6 +506,7 @@ export async function dispatchLocalAgentSessionCommand(
           modelInfo: command.modelInfo,
         });
         const { config } = managed;
+        if (priorMode !== config.providerMode) await refreshImageGeneration(managed);
         return {
           ok: true,
           data: { model: config.model, modelStyle: config.modelStyle, modelBaseURL: config.modelBaseURL },

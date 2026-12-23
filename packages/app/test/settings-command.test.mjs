@@ -29,7 +29,11 @@ assert.equal(
 // ---------------------------------------------------------------------------
 const options = settings.getOptions();
 const rows = options.filter((o) => !o.separator).map((o) => o.label);
-assert.deepEqual(rows, ["theme", "display", "diff", "thinking", "config"], "settings and config actions");
+assert.deepEqual(
+  rows,
+  ["theme", "display", "diff", "thinking", "image-model", "config"],
+  "settings and config actions"
+);
 assert.equal(options.filter((o) => o.separator).length, 1, "settings grouped above the config entry");
 
 // ---------------------------------------------------------------------------

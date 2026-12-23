@@ -374,6 +374,8 @@ SERVER_PORT=3100
 
 CLI/TUI and ACP resolve local settings field by field: **explicit flags → active `models.json` entry → environment → public models.dev metadata → defaults**. Public metadata describes the selected model; it does not supply credentials or change the endpoint. An API key from the file or environment does not follow an endpoint change. Supply `--api-key` explicitly for the new endpoint; `--api-key=` disables authentication.
 
+For the optional image generation tool and its independent endpoints, see [Image generation](docs/image-generation.md).
+
 Use `.agents/config/models.json` or `/settings config` to set metadata for individual models:
 
 ```json

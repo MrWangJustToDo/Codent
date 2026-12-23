@@ -64,9 +64,11 @@ function normalizeOptions(command: Command, options: CommandOption[]): CommandOp
  * before matching — otherwise every row of a submenu would fail to match the text that opened it.
  */
 function filterOptions(options: CommandOption[], optionPrefix: string, pathPrefix: string): CommandOption[] {
-  // `optionPrefix` is the typed text, already lowercased by the caller; the path keeps the option's
+  // Preserve typed case for exact selection; filtering and path matching remain case-insensitive.
+  // The path keeps the option's
   // spelling (a model id may be `Qwen/Qwen3`). Compare case-insensitively, or descending into a level
   // whose value has an uppercase letter immediately "types past" it and closes the menu.
+  optionPrefix = optionPrefix.toLowerCase();
   const prefix = pathPrefix.toLowerCase();
   const typed = optionPrefix.startsWith(prefix) ? optionPrefix.slice(prefix.length).trim() : optionPrefix;
   const filtered = options.filter((o) => {
@@ -94,9 +96,12 @@ export function applyOptionsToState(
   const normalized = path.length === 0 ? normalizeOptions(command, options) : options;
   const filtered = filterOptions(normalized, optionPrefix, path.join(" "));
   state.suggestions = filtered.map((o) => optionToSuggestion(o, command, path));
-  // Auto-select default — prefer option with defaultSelected, then first non-freeform
+  // A fully typed value takes priority over the current/default entry.
+  const typedValue = optionPrefix.slice(path.join(" ").length).trim();
+  const exactIndex = typedValue ? filtered.findIndex((o) => !o.freeform && o.value === typedValue) : -1;
   const defaultIndex = filtered.findIndex((o) => o.defaultSelected && !o.freeform);
-  state.selectedIndex = defaultIndex >= 0 ? defaultIndex : Math.min(0, filtered.length - 1);
+  state.selectedIndex =
+    exactIndex >= 0 ? exactIndex : defaultIndex >= 0 ? defaultIndex : Math.min(0, filtered.length - 1);
   state.visible = filtered.length > 0;
 }
 
@@ -117,11 +122,12 @@ export function applyOptionsToState(
  * A level load still in flight is dropped by the pop: `descend`'s continuation compares the stack
  * depth it captured, so late rows cannot land in a level the user has already retreated out of.
  *
- * `optionPrefix` is the typed text after the command, already lowercased by the caller.
+ * `optionPrefix` is the typed text after the command.
  *
  * @returns `false` when the text left the level without being a truncation of its path.
  */
 export function retreatToTypedText(state: AutocompleteState, optionPrefix: string): boolean {
+  optionPrefix = optionPrefix.toLowerCase();
   while (state.optionPath.length > 0) {
     const pathPrefix = state.optionPath.join(" ").toLowerCase();
     // The text still names this level — equal, or extended past it by typed args.

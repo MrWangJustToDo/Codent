@@ -56,3 +56,4 @@ overrides:
 
 patchedDependencies:
   "@tanstack/ai-mcp@1.5.0": patches/@tanstack__ai-mcp@1.5.0.patch
+  "@tanstack/ai-openai@1.5.0": patches/@tanstack__ai-openai@1.5.0.patch

@@ -738,7 +738,7 @@ export class ExtensionRunner {
     return createExtensionContext(this.contextHost, api, config, registrations);
   }
 
-  private isBuiltinExtensionId(extensionId: string): boolean {
+  isBuiltinExtensionId(extensionId: string): boolean {
     const instance = this.lifecycle.instanceOf(extensionId);
     return instance ? isBuiltinExtension(instance.api) : false;
   }

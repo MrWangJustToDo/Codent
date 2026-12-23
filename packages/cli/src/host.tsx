@@ -487,7 +487,11 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
       process.exit(1);
     }
   } else {
-    coreEnv = createNodeEnv({ rootPath: process.cwd(), mode: sandboxMode === "native" ? "native" : "os" });
+    coreEnv = createNodeEnv({
+      rootPath: process.cwd(),
+      mode: sandboxMode === "native" ? "native" : "os",
+      localImageGeneration: !remoteProvider,
+    });
     registerCoreEnv(coreEnv);
   }
 

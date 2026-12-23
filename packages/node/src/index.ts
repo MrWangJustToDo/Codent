@@ -223,6 +223,8 @@ const MAX_NATIVE_IMAGE_BYTES = 16 * 1024 * 1024;
 let warnedImagePngUnavailable = false;
 
 export interface CreateNodeEnvOptions extends LocalEnvironmentConfig {
+  /** Allow image generation in a local interactive host, never on a remote session server. */
+  localImageGeneration?: boolean;
   /** Workspace root path for agent file operations */
   rootPath: string;
 }
@@ -287,6 +289,7 @@ export function createNodeEnv(options: CreateNodeEnvOptions): CoreEnv {
 
   const env: CoreEnv = {
     rootPath,
+    localImageGeneration: options.localImageGeneration === true,
 
     path: {
       join: path.join,
@@ -478,6 +481,30 @@ export function createNodeEnv(options: CreateNodeEnvOptions): CoreEnv {
           console.warn(`[node] image resizing unavailable (degrading): ${describeResizeFailure(err)}`);
         }
         return null;
+      }
+    },
+
+    imageGenerationUnavailableReason: async () => {
+      try {
+        const sharp = (await import("sharp")).default;
+        await sharp({ create: { width: 1, height: 1, channels: 4, background: "transparent" } })
+          .png()
+          .toBuffer();
+        return undefined;
+      } catch {
+        return "Image generation requires the optional sharp image decoder. Reinstall with optional dependencies enabled.";
+      }
+    },
+
+    validateGeneratedPng: async (data) => {
+      try {
+        const sharp = (await import("sharp")).default;
+        const image = sharp(data, { failOn: "warning", limitInputPixels: MAX_NATIVE_IMAGE_DIMENSION ** 2 });
+        if ((await image.metadata()).format !== "png") return false;
+        await image.stats();
+        return true;
+      } catch {
+        return false;
       }
     },
 

@@ -17,6 +17,7 @@ import { ExtensionLoader, ExtensionRunner, getDefaultExtensionDirs } from "../ag
 import { markBuiltinExtension } from "../agent/extension/builtin-origin.js";
 import { readExtensionSummary } from "../agent/extension/extension-summary.js";
 import { createHooksExtension, HOOKS_EXTENSION_ID } from "../agent/hooks/extension.js";
+import { createImageGenerationExtension, IMAGE_GENERATION_EXTENSION_ID } from "../agent/image-generation/extension.js";
 import { createJobsExtension } from "../agent/jobs/extension.js";
 import { createLspExtension } from "../agent/lsp";
 import { createMcpExtension, mcpConfigFromServers, type McpElicitHook, type McpExtensionConfig } from "../agent/mcp";
@@ -29,6 +30,7 @@ import { createSkillsExtension } from "../agent/skills/extension.js";
 import { SkillRegistry, type SkillDirectory } from "../agent/skills/skill-registry.js";
 import { createTaskTool } from "../agent/subagent/task-tool.js";
 import { BUILTIN_TOOL_NAMES } from "../agent/tools/catalog/tool-names.js";
+import { imageGenerationHostReason, readSelectedImageEndpoint } from "../models/config/image-models-config.js";
 import { errorMessage } from "../utils/errors.js";
 
 import type { LspManager } from "../agent/lsp/lsp-manager.js";
@@ -646,6 +648,25 @@ export class AgentBootstrap {
         this.extensionError("config", errorMessage(err), "codent-computer-use");
       }
     }
+    try {
+      recordExtensionResult(
+        report,
+        IMAGE_GENERATION_EXTENSION_ID,
+        await extensionRunner.loadExtension(
+          markBuiltinExtension(
+            createImageGenerationExtension({
+              blocked: (env) =>
+                imageGenerationHostReason(env, { remoteProvider: managed.config.providerMode === "remote" }),
+              readEndpoint: readSelectedImageEndpoint,
+            })
+          )
+        )
+      );
+    } catch (err) {
+      recordExtensionError(report, IMAGE_GENERATION_EXTENSION_ID, err);
+      this.extensionError("config", errorMessage(err), IMAGE_GENERATION_EXTENSION_ID);
+    }
+
     // Built-in hooks extension (enabled unless explicitly disabled). The config is read inside
     // `activate` through the workspace's own `CoreEnv`, so a remote workspace loads the file that
     // lives beside the files it will format — not the one on the client.

@@ -279,6 +279,14 @@ export {
   supportsComputerUseForModel,
   writeModelsConfigFile,
 } from "./models/config/models-config.js";
+export {
+  imageGenerationHostReason,
+  readImageModelsStatus,
+  setImageModelSelection,
+  type ImageModelsStatus,
+} from "./models/config/image-models-config.js";
+export { IMAGE_GENERATION_EXTENSION_ID } from "./agent/image-generation/extension.js";
+export { updateModelsConfigFile } from "./models/config/update-models-config.js";
 export { resolveDirectStartupModel } from "./models/config/model-startup.js";
 export { selectModel } from "./models/config/model-selection.js";
 
@@ -329,6 +337,7 @@ export {
 } from "./models/types.js";
 export {
   parseModeCommand,
+  parseImageModelSetting,
   parseModelsCommand,
   parseUsageCommand,
   USAGE_HISTORY_MAX_WEEKS,

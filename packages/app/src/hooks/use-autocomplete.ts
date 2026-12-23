@@ -123,13 +123,7 @@ export const useAutocomplete = createState(() => ({ ...initialState }), {
       }
 
       const spaceIndex = input.indexOf(" ");
-      const optionPrefix =
-        spaceIndex === -1
-          ? ""
-          : input
-              .slice(spaceIndex + 1)
-              .toLowerCase()
-              .trim();
+      const optionPrefix = spaceIndex === -1 ? "" : input.slice(spaceIndex + 1).trim();
 
       const opened = state.mode === "options" ? state.currentCommand : null;
       if (opened) {

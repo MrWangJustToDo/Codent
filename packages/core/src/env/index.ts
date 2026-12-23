@@ -135,6 +135,12 @@ export interface CoreEnvFs {
    * round-trip cost, so a host that has it should use it precisely to avoid shipping 44 MB.
    */
   readFileRange?(path: string, start: number, end: number): Promise<string>;
+  /** Read at most maxBytes from a regular, workspace-only file; fail rather than truncate. */
+  readWorkspaceFileBounded?(path: string, maxBytes: number): Promise<Uint8Array>;
+  /** Verify workspace containment and that the destination does not exist. */
+  checkWorkspaceFileTarget?(path: string): Promise<void>;
+  /** Publish a complete workspace file atomically with no replacement. */
+  writeWorkspaceFileExclusive?(path: string, data: Uint8Array): Promise<void>;
   /** Get file/directory stats */
   stat(path: string): Promise<CoreEnvFsStat>;
   /**
@@ -148,7 +154,7 @@ export interface CoreEnvFs {
   /** List direct children of a directory */
   readdir(path: string): Promise<FileEntry[]>;
   /** Create or overwrite a file (UTF-8 string or binary bytes), creating parent dirs when supported */
-  writeFile(path: string, content: string | Uint8Array): Promise<void>;
+  writeFile(path: string, content: string | Uint8Array, options?: { mode?: number }): Promise<void>;
   /** Create a directory (recursive by default) */
   mkdir(path: string): Promise<void>;
   /** Return whether a path exists */
@@ -462,6 +468,9 @@ export interface CoreEnv {
   /** Workspace root path for agent file operations and default command cwd */
   rootPath: string;
 
+  /** Opt-in from local CLI/ACP hosts; server and browser environments leave this unset. */
+  readonly localImageGeneration?: boolean;
+
   /**
    * True when this env's filesystem and commands live in ANOTHER process/machine (`createRemoteEnv`).
    *
@@ -650,6 +659,11 @@ export interface CoreEnv {
    * downsamples, so every host renders the same image the same way.
    */
   imageToText?(buffer: Uint8Array, options: CoreEnvImageToTextOptions): Promise<CoreEnvImageTextResult | null>;
+
+  /** Validate PNG pixels without including provider data in diagnostics. */
+  validateGeneratedPng?(data: Uint8Array): Promise<boolean>;
+  /** Explain a missing local decoder before submitting a billable image request. */
+  imageGenerationUnavailableReason?(): Promise<string | undefined>;
 
   /** Prepare a bounded PNG image for a native terminal image protocol (optional). */
   imageToPng?(buffer: Uint8Array, options: CoreEnvImageToPngOptions): Promise<CoreEnvImagePngResult | null>;

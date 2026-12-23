@@ -27,7 +27,8 @@ import type { AgentManager } from "../managers/agent-manager.js";
 import type { ManagedAgent } from "../managers/managed-agent.js";
 
 /** Manager surface used by Local Session (AgentManager satisfies this). */
-export type LocalAgentSessionManager = Pick<AgentManager, "getAgent" | "getSubagents">;
+export type LocalAgentSessionManager = Pick<AgentManager, "getAgent" | "getSubagents"> &
+  Partial<Pick<AgentManager, "getAgents">>;
 
 export interface CreateLocalAgentSessionOptions {
   managed: ManagedAgent;
@@ -526,7 +527,9 @@ class LocalAgentSessionImpl implements AgentSession {
   async dispatch<C extends AgentSessionCommand["type"]>(
     command: Extract<AgentSessionCommand, { type: C }>
   ): Promise<AgentSessionCommandResultFor<C>> {
-    return dispatchLocalAgentSessionCommand(this.managed, command) as Promise<AgentSessionCommandResultFor<C>>;
+    return dispatchLocalAgentSessionCommand(this.managed, command, {
+      getWorkspaceAgents: () => this.manager?.getAgents?.() ?? [],
+    }) as Promise<AgentSessionCommandResultFor<C>>;
   }
 }
 

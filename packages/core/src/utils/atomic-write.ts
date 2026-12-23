@@ -17,7 +17,7 @@
  */
 
 export interface AtomicWriteFs {
-  writeFile(path: string, content: string | Uint8Array): Promise<void>;
+  writeFile(path: string, content: string | Uint8Array, options?: { mode?: number }): Promise<void>;
   /** Optional: hosts that provide it get the atomic path. */
   rename?(oldPath: string, newPath: string): Promise<void>;
   /** Optional: lets the atomic path preserve the destination's permission bits. */
@@ -78,7 +78,7 @@ export async function writeFileAtomic(
   options: AtomicWriteOptions = {}
 ): Promise<void> {
   if (!fs.rename) {
-    await fs.writeFile(path, content);
+    await fs.writeFile(path, content, options.mode === undefined ? undefined : { mode: options.mode });
     return;
   }
 
@@ -99,7 +99,7 @@ export async function writeFileAtomic(
     // serialized) must not share one temp file and rename each other's body.
     const tmpPath = `${destination}.tmp-${processTag()}-${Date.now().toString(36)}-${++tempSequence}.tmp`;
     try {
-      await fs.writeFile(tmpPath, content);
+      await fs.writeFile(tmpPath, content, options.mode === undefined ? undefined : { mode: options.mode });
       if (options.mode !== undefined && fs.chmod) await fs.chmod(tmpPath, options.mode);
       await fs.rename!(tmpPath, destination);
     } catch (error) {
@@ -139,7 +139,7 @@ export async function writeFileAtomic(
   }
   // Best-effort document save: fall back to an in-place write rather than dropping it; the OS
   // follows a symlink on `writeFile`, so this writes THROUGH the link instead of replacing it.
-  await fs.writeFile(path, content);
+  await fs.writeFile(path, content, options.mode === undefined ? undefined : { mode: options.mode });
 }
 
 /**

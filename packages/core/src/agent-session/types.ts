@@ -22,6 +22,7 @@ import type { TodoItem } from "../agent/todo/types.js";
 import type { ToolPresentation, ToolPresentationInfo } from "../agent/tools/presentation/types.js";
 import type { UsageHistoryResult } from "../agent/usage/usage-store.js";
 import type { UsageChangeSnapshot } from "../managers/telemetry/usage-tracker.js";
+import type { ImageModelsStatus } from "../models/config/image-models-config.js";
 import type { ModelInfo, ModelStyle, ReasoningEffort } from "../models/types.js";
 import type { AgentRetryState } from "../runtime-types/agent-retry.js";
 import type { AgentState } from "../runtime-types/agent-state.js";
@@ -255,6 +256,8 @@ export type AgentSessionCommand =
   | { type: "plan.list" }
   | { type: "plan.complete" }
   | { type: "mcp.refresh" }
+  | { type: "imageModels.status" }
+  | { type: "imageModels.select"; selection: string | null }
   | { type: "extension.toggle"; id: string; enabled: boolean }
   | { type: "extension.invokeCommand"; name: string; args?: string[] }
   | { type: "extension.getCommandOptions"; name: string; args?: string[] }
@@ -337,6 +340,8 @@ export interface AgentSessionCommandResultData {
   "plan.list": { files: string[] };
   "plan.complete": undefined;
   "mcp.refresh": AgentSessionMcpSummary;
+  "imageModels.status": ImageModelsStatus;
+  "imageModels.select": ImageModelsStatus;
   "extension.toggle": { ok: boolean; message: string };
   "extension.invokeCommand": { message?: string };
   "extension.getCommandOptions": { options: ExtensionCommandOption[] };

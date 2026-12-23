@@ -12,6 +12,7 @@ import { SessionCatalog } from "../agent/session/session-catalog.js";
 import { getEnv, type ResolvedCoreEnv } from "../env";
 import { DEFAULT_AGENT_MAX_ITERATIONS } from "../runtime-types/agent-limits.js";
 
+import { refreshImageGeneration } from "./image-model-commands.js";
 import { createLocalAgentSession } from "./local-agent-session.js";
 
 import type {
@@ -181,6 +182,7 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
       // Full disk restore — same `restoreSession` path as `session.resume`
       // (queues cleared + approval/ask_user reconciled inside restore).
       const restored = targetSessionId ? await managed.restoreSession(targetSessionId) : undefined;
+      await refreshImageGeneration(managed);
       const initial = restored?.uiMessages ?? [];
 
       // `AgentManager.dispose()` waits for in-flight BUILDS, not for the rest of this create (the

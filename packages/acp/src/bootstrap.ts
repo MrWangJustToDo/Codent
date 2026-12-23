@@ -123,7 +123,10 @@ export async function bootstrapLocalAcp(
   // The FLAG vocabulary is `local|native` (what a user types); the CoreEnv mode is `os|native`.
   const sandboxMode = options.sandbox ?? (process.env.SANDBOX_ENV === "native" ? "native" : "local");
   const sandboxEnvMode = sandboxMode === "native" ? "native" : "os";
-  const env = createNodeEnv({ rootPath, mode: sandboxEnvMode });
+  const remoteProvider = options.model?.remoteProvider;
+  const createLocalEnv = (root: string) =>
+    createNodeEnv({ rootPath: root, mode: sandboxEnvMode, localImageGeneration: !remoteProvider });
+  const env = createLocalEnv(rootPath);
   registerCoreEnv(env);
 
   let provider: ModelProvider | undefined;
@@ -141,7 +144,6 @@ export async function bootstrapLocalAcp(
   /** The one model CATALOG every plane produces; carried by the runtime and projected by the host. */
   let models: ModelCatalogRead | undefined;
   const envConnection = readModelEnvFields(modelEnv);
-  const remoteProvider = options.model?.remoteProvider;
   const loaded = remoteProvider
     ? await loadModels({ kind: "provider", serverUrl: remoteProvider })
     : await loadModels({ kind: "file", env, modelEnv: envConnection, modelFlags: options.model }).catch(() => null);
@@ -229,7 +231,7 @@ export async function bootstrapLocalAcp(
       options.clientEnv && isDefaultRoot
         ? undefined
         : await CodentAgent.create({
-            env: createNodeEnv({ rootPath: context.rootPath, mode: sandboxEnvMode }),
+            env: createLocalEnv(context.rootPath),
             ...(provider ? { provider } : {}),
             ...(models ? { models } : {}),
             resolveEnvModelInfo,
@@ -296,7 +298,7 @@ export async function bootstrapLocalAcp(
   // other than the process default, build a short-lived one over that root and release it.
   const withRootHost = async <T>(root: string, run: (host: AgentSessionHost) => Promise<T>): Promise<T> => {
     if (root === rootPath) return run(agent.host);
-    const rootEnv = createNodeEnv({ rootPath: root, mode: sandboxEnvMode });
+    const rootEnv = createLocalEnv(root);
     const rootAgent = await CodentAgent.create({
       env: rootEnv,
       ...(provider ? { provider } : {}),

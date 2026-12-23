@@ -35,7 +35,7 @@ const CONST_NAMED = ["begin_summary"];
  * scanner below cannot see them. They must be reachable through the registry anyway: a host
  * classifies a row by identity, and a name it cannot look up is a name it has to spell.
  */
-const EXTENSION_CONST_NAMED = ["computer_screenshot", "computer"];
+const EXTENSION_CONST_NAMED = ["computer_screenshot", "computer", "generate_image"];
 
 function walk(dir) {
   return readdirSync(dir).flatMap((entry) => {

@@ -50,6 +50,7 @@ export const BUILTIN_PRESENTATION: Partial<Record<BuiltinToolName, BuiltinPresen
   lsp_rename: { category: "edits" },
   code_rewrite: { category: "edits" },
   memory_write: { category: "edits" },
+  generate_image: { category: "edits" },
 
   // Discovery / searching.
   grep: { category: "searches" },
