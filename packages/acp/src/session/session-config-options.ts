@@ -27,11 +27,13 @@ import {
   AGENT_DATA_DIR,
   decodeModelChoice,
   encodeModelChoice,
+  modelInfoOverrideFor,
   offerableReasoningEfforts,
   resolveModelInfoFromModelsDev,
   supportsComputerUseForModel,
   supportedReasoningEfforts,
 } from "@codent/core";
+import { resolveStartupEnvModelInfo } from "@codent/node";
 
 import type { SessionConfigOption, SessionConfigSelectOption } from "@agentclientprotocol/sdk";
 import type {
@@ -66,6 +68,7 @@ export const MODE_META: Record<AgentMode, { name: string; description: string }>
  */
 export interface AcpModelCatalogEntry {
   index: number;
+  entryId?: string;
   type: LoadedModelEntry["type"];
   style: ModelStyle;
   baseURL: string;
@@ -73,6 +76,7 @@ export interface AcpModelCatalogEntry {
   models: string[];
   supportsComputerUse?: boolean;
   servedModel?: string;
+  modelInfoOverrides?: LoadedModelEntry["modelInfoOverrides"];
 }
 
 function modeConfigOption(current: AgentMode): SessionConfigOption {
@@ -132,10 +136,12 @@ function thoughtLevelConfigOption(snapshot: AgentSessionSnapshot): SessionConfig
 function entriesOf(read: ModelCatalogRead | undefined): AcpModelCatalogEntry[] | undefined {
   return read?.entries.map((entry, index) => ({
     index,
+    entryId: entry.entryId,
     type: entry.type,
     style: entry.style,
     baseURL: entry.baseURL,
-    ...(entry.apiKey ? { apiKey: entry.apiKey } : {}),
+    ...(entry.apiKey !== undefined ? { apiKey: entry.apiKey } : {}),
+    modelInfoOverrides: entry.modelInfoOverrides,
     models: entry.models,
     ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
     ...(entry.servedModel ? { servedModel: entry.servedModel } : {}),
@@ -375,7 +381,13 @@ export async function applyModel(
   let modelInfo: Awaited<ReturnType<typeof resolveModelInfoFromModelsDev>>;
   if (entry) {
     try {
-      modelInfo = await resolveModelInfoFromModelsDev(model, entry.style, supportsComputerUseForModel(entry, model));
+      modelInfo = await resolveModelInfoFromModelsDev(
+        model,
+        entry.style,
+        supportsComputerUseForModel(entry, model),
+        modelInfoOverrideFor(entry, model),
+        entry.type === "direct" ? resolveStartupEnvModelInfo(process.env, model, entry.style) : undefined
+      );
     } catch {
       modelInfo = undefined;
     }
@@ -383,7 +395,15 @@ export async function applyModel(
   const result = await target.session.dispatch({
     type: "model.set",
     model,
-    ...(entry && { modelStyle: entry.style, modelBaseURL: entry.baseURL, modelApiKey: entry.apiKey }),
+    modelEntryIndex: entry?.index,
+    modelEntryId: entry?.entryId,
+    ...(entry &&
+      entry.type !== "session" && {
+        modelStyle: entry.style,
+        modelBaseURL: entry.baseURL,
+        modelApiKey: entry.apiKey ?? "",
+        providerMode: entry.type === "remote" ? ("remote" as const) : ("direct" as const),
+      }),
     ...(modelInfo ? { modelInfo } : {}),
   });
   if (!result.ok) throw new Error(result.error ?? `Failed to switch model: ${model}`);

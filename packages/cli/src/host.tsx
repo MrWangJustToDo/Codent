@@ -15,8 +15,7 @@
  * via {@link CliHostServerFactories}. The self-contained release host omits it
  * (its bundle must stay free of `@codent/server`), so the remote env/session
  * planes degrade with a clear error instead of importing server code.
- * `--remote-provider` needs no injection: `createRemoteProvider` lives in
- * `@codent/core` (global fetch only), so every host can carry it.
+ * `--remote-provider` uses the shared Core provider catalog loader.
  */
 
 import {
@@ -45,7 +44,6 @@ import {
 } from "@codent/app";
 import {
   createDirectModelProvider,
-  createRemoteProvider,
   installAgentLogProcessGuards,
   loadModelsConfigFromFile,
   MAX_AGENT_ITERATIONS,
@@ -55,7 +53,7 @@ import {
   saveModelsConfig,
   errorMessage,
 } from "@codent/core";
-import { createNodeEnv } from "@codent/node";
+import { createNodeEnv, resolveStartupEnvModelInfo } from "@codent/node";
 import { config as loadEnv } from "dotenv";
 import { render } from "ink";
 import { useEffect, useState } from "react";
@@ -74,7 +72,7 @@ import {
 import { TerminalTitle } from "./terminal-title.js";
 
 import type { EditorTarget } from "@codent/app";
-import type { AgentSessionHost, CoreEnv, ModelProvider } from "@codent/core";
+import type { AgentSessionHost, CoreEnv } from "@codent/core";
 import type { Instance } from "ink";
 
 /**
@@ -256,10 +254,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     await runAcpCommand(
       acpConfig.modelExplicit || acpConfig.remoteProvider
         ? {
-            model: acpConfig.model,
-            style: acpConfig.style,
-            baseURL: acpConfig.baseURL,
-            apiKey: acpConfig.apiKey,
+            ...acpConfig.modelOverrides,
             ...(acpConfig.remoteProvider ? { remoteProvider: acpConfig.remoteProvider } : {}),
           }
         : undefined,
@@ -509,29 +504,9 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     );
   }
 
-  // Provider plane — local LLM keys from flags / `.env`, or remote keys held on
-  // a `--remote-provider` server (orthogonal to CoreEnv). `createRemoteProvider`
-  // is server-free (lives in core, global fetch only), so every host can carry it.
-  let modelProvider: ModelProvider;
-  if (remoteProvider) {
-    try {
-      modelProvider = await createRemoteProvider(remoteProvider);
-      registerModelProvider(modelProvider);
-      console.log(`[${options.productName}] Using remote model provider: ${remoteProvider}`);
-    } catch (err) {
-      console.error(`[${options.productName}] Failed to connect to remote model provider at ${remoteProvider}`);
-      console.error(`  ${errorMessage(err)}`);
-      process.exit(1);
-    }
-  } else {
-    modelProvider = createDirectModelProvider({
-      model: appConfig.model,
-      style: appConfig.style,
-      baseURL: appConfig.baseURL,
-      apiKey: appConfig.apiKey,
-    });
-    registerModelProvider(modelProvider);
-  }
+  // File/proxy entries are resolved once by initConfig; keep a direct fallback for hosts without a catalog.
+  const modelProvider = remoteProvider ? undefined : createDirectModelProvider(appConfig);
+  if (modelProvider) registerModelProvider(modelProvider);
 
   if (remoteSession) {
     console.log(`[${options.productName}] Remote Agent Session configured: ${remoteSession}`);
@@ -593,10 +568,24 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     !remoteSession &&
     !remoteProvider &&
     !appConfig.modelExplicit &&
-    !(await loadModelsConfigFromFile(undefined, coreEnv));
+    !appConfig.model?.trim() &&
+    !(await loadModelsConfigFromFile(undefined, coreEnv).catch(() => null));
+
+  if (!remoteProvider && (!remoteSession || appConfig.modelExplicit)) {
+    const env = { ...process.env };
+    appConfig.resolveEnvModelInfo = (model, style) => resolveStartupEnvModelInfo(env, model, style);
+  }
 
   if (!needsConfigEditor) {
-    await initConfig(appConfig, coreEnv);
+    try {
+      await initConfig(appConfig, coreEnv);
+    } catch (error) {
+      if (!remoteProvider) throw error;
+      console.error(
+        `[${options.productName}] Failed to connect to remote model provider at ${remoteProvider}: ${errorMessage(error)}`
+      );
+      process.exit(1);
+    }
     await useWorkspaceInfo.getActions().init(coreEnv);
   }
 

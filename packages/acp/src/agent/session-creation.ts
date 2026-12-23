@@ -129,9 +129,12 @@ export function createSessionCreation(deps: SessionCreationDeps): SessionCreatio
     return {
       name: `${AGENT_NAME}-${sessionSeq}`,
       model: options.defaults.model,
+      modelEntryIndex: options.modelsDefaultEntryIndex,
+      modelEntryId: options.models?.entries[options.modelsDefaultEntryIndex ?? -1]?.entryId,
       ...(options.defaults.modelStyle ? { modelStyle: options.defaults.modelStyle } : {}),
       ...(options.defaults.modelBaseURL ? { modelBaseURL: options.defaults.modelBaseURL } : {}),
-      ...(options.defaults.modelApiKey ? { modelApiKey: options.defaults.modelApiKey } : {}),
+      ...(options.defaults.modelApiKey !== undefined ? { modelApiKey: options.defaults.modelApiKey } : {}),
+      ...(options.defaults.providerMode ? { providerMode: options.defaults.providerMode } : {}),
       ...(options.defaults.modelInfo ? { modelInfo: options.defaults.modelInfo } : {}),
       ...(options.defaults.maxIterations !== undefined ? { maxIterations: options.defaults.maxIterations } : {}),
       ...(options.defaults.maxConcurrentTasks !== undefined

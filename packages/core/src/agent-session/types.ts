@@ -10,6 +10,7 @@
  * - There is no in-place `clear` command: a new conversation is always a new session.
  */
 
+import type { AgentSessionCreateOptions } from "./host-types.js";
 import type { AgentEvent } from "../agent/agent-event-bus";
 import type { AgentExtensionUiEvent } from "../agent/agent-event-bus/types.js";
 import type { ExtensionCommandOption, ExtensionInfo } from "../agent/extension/types.js";
@@ -184,6 +185,9 @@ export interface AgentSessionSnapshot {
   lastIteration: AgentIterationState | null;
   /** Model name (informational). */
   model?: string;
+  /** Index of the selected entry in the owning model catalog. */
+  modelEntryIndex?: number;
+  modelEntryId?: string;
   /** Model metadata (incl. reasoningConfig / effortValues) for UI display. */
   modelInfo?: ModelInfo;
   /** Current reasoning-effort level for this session (undefined = model default). */
@@ -271,7 +275,10 @@ export type AgentSessionCommand =
       model?: string;
       modelStyle?: ModelStyle;
       modelBaseURL?: string;
+      modelEntryIndex?: number;
+      modelEntryId?: string;
       modelApiKey?: string;
+      providerMode?: AgentSessionCreateOptions["providerMode"];
       modelInfo?: ModelInfo | null;
     }
   /**

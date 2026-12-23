@@ -101,6 +101,8 @@ export interface AppliedPersistedModel {
    */
   model: string;
   modelStyle?: ModelStyle;
+  modelEntryIndex?: number;
+  modelEntryId?: string;
 }
 
 /** One settled background-task result, keyed by its `task` tool call. */
@@ -215,7 +217,12 @@ export interface SessionHost {
   /** Persist current state only (no transcript) — used when a restore corrects the model. */
   persistSession?: (options?: { allowDuringSwitch?: SessionPersistAllowance; runId?: string | null }) => void;
   /** Adopt the model a resumed session was saved with (no-op under remote-provider). */
-  applyPersistedModel?: (next: { model: string; modelStyle?: ModelStyle }) => AppliedPersistedModel;
+  applyPersistedModel?: (next: {
+    model: string;
+    modelStyle?: ModelStyle;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
+  }) => AppliedPersistedModel;
   /** Re-resolve capabilities / context window / pricing for the configured model. */
   refreshModelMetadata?: () => Promise<void>;
   /** Record how many `media://` refs the restore could not hydrate (`0` clears it). */

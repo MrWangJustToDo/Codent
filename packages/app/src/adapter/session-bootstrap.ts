@@ -10,7 +10,7 @@
  * and are kept current by `useAgentChat`'s session subscription (the `extensions` channel).
  */
 
-import { buildDefaultSystemPrompt, resolveModelConfigFromProvider } from "@codent/core";
+import { buildDefaultSystemPrompt, resolveModelConfig, resolveModelConfigFromProvider } from "@codent/core";
 
 import { useAgent } from "../hooks/use-agent.js";
 import { useConfig } from "../hooks/use-config.js";
@@ -22,7 +22,6 @@ import type {
   AgentSessionCreateResult,
   AgentSessionHost,
   CoreEnv,
-  ModelCatalogRead,
   ModelProvider,
 } from "@codent/core";
 
@@ -42,12 +41,6 @@ export interface AgentRuntimePort {
   getEnv(): CoreEnv;
   /** The runtime's model provider, or `undefined` (remote-session / no local provider). */
   getModelProvider(): ModelProvider | undefined;
-  /**
-   * The models this runtime may run — the read it was created with (one `loadModels` result). Optional so a
-   * host that cannot supply it keeps its previous behaviour instead of inventing a list; when present it is
-   * the ONLY source for model lists (`/models`, the selector), so no second pipeline runs.
-   */
-  readModels?(): ModelCatalogRead | undefined;
 }
 
 /** Wire the runtime's root AgentSession (+ Host) into the app store. */
@@ -74,19 +67,18 @@ export async function createAgentSessionFromConfig({
   name,
   runtime,
 }: CreateAgentSessionOptions): Promise<InitResult> {
-  const { connection, modelInfo, providerMode } = await resolveModelConfigFromProvider(
-    {
-      model: config.model,
-      style: config.style,
-      baseURL: config.baseURL,
-      apiKey: config.apiKey,
-      modelInfo: config.modelInfo,
-      ...(config.supportsComputerUse !== undefined ? { supportsComputerUse: config.supportsComputerUse } : {}),
-    },
-    // The runtime's provider — so a CodentAgent's LLM keys/baseURL resolve from its own
-    // runtime (remote-session / no-provider runtimes leave ambient resolution).
-    runtime.getModelProvider()
-  );
+  const modelInput = {
+    model: config.model,
+    style: config.style,
+    baseURL: config.baseURL,
+    apiKey: config.providerMode === "direct" || config.apiKey ? config.apiKey : undefined,
+    modelInfo: config.modelInfo,
+    modelInfoOverride: config.modelInfoOverride,
+    ...(config.supportsComputerUse !== undefined ? { supportsComputerUse: config.supportsComputerUse } : {}),
+  };
+  const { connection, modelInfo, providerMode } = config.remoteSession
+    ? { ...(await resolveModelConfig(modelInput)), providerMode: undefined }
+    : await resolveModelConfigFromProvider(modelInput, runtime.getModelProvider());
 
   if (!connection.model?.trim() && !config.remoteSession) {
     throw new Error(
@@ -104,9 +96,13 @@ export async function createAgentSessionFromConfig({
     providerMode,
   });
 
+  const catalog = config.remoteSession ? null : useConfig.getReadonlyState().modelsConfig;
+  const entryIndex = catalog?.active.entryIndex;
   const { session, initialMessages } = await runtime.createSession({
     name,
     model: connection.model,
+    modelEntryIndex: entryIndex !== undefined && entryIndex >= 0 ? entryIndex : undefined,
+    modelEntryId: entryIndex === undefined ? undefined : catalog?.entries[entryIndex]?.entryId,
     systemPrompt:
       config.systemPrompt ||
       (config.remoteSession ? undefined : await buildDefaultSystemPrompt(undefined, runtime.getEnv())),
@@ -127,25 +123,8 @@ export async function createAgentSessionFromConfig({
     ...(config.toolConfig ? { toolConfig: config.toolConfig } : {}),
   });
 
-  const snap = session.getSnapshot();
   const initial = initialMessages ?? [];
-
-  // Remote Agent Session without an explicit local model: the agent server
-  // resolves the model from its own `.env`. Surface that resolved model so the
-  // UI shows the real model name instead of a blank one.
-  if (!connection.model?.trim() && snap.model) {
-    // Display-only: writing `model` here would flip useAgentChat's effect dep and
-    // tear down (DELETE) the remote session we just created via adapter.destroy().
-    // Keep it out of the session-rebuild deps (see use-agent-chat effect).
-    useConfig.getActions().updateConfig({ serverModel: snap.model });
-  }
-
-  // Session/Host binding is the caller's job (`bindAgentSession`), NOT done here.
-  // Binding inside this async function races with use-agent-chat's effect rebuild:
-  // `updateConfig` above flips the effect deps (config.model/baseURL/...), and the
-  // old init's session/host could overwrite the store unconditionally (no
-  // currentInitId guard here). The caller binds after its initId guard, so a stale
-  // init's runtime never enters the store.
+  // The caller binds the session after its init-generation check; the state channel projects its model.
   return { host: runtime.host, session, ...(initial.length ? { initialMessages: initial } : {}) };
 }
 

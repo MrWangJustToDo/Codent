@@ -15,13 +15,7 @@ import { Spinner } from "./Spinner.js";
 import { TextInput } from "./TextInput.js";
 
 import type { ModelsConfigEditMode } from "../utils/merge-models-config.js";
-import type {
-  ModelsConfig,
-  ModelsConfigEntry,
-  ModelStyle,
-  DirectModelsConfigEntry,
-  RemoteProviderConfigEntry,
-} from "@codent/core";
+import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 
 // ============================================================================
 // ConfigEditor — model configuration editor
@@ -44,7 +38,7 @@ import type {
 //   file without replacing entries or changing the active selection.
 //
 // TODO(models-config): this wizard is the file's only UI, and it can only reach `models[i]`
-// (`style` / `baseURL` / `apiKey` / `models` / Responses `supportsComputerUse`). It has NO field
+// (connection, models and per-model metadata). It has NO field
 // for `global.toolConfig` (websearch keys/provider), so that block is hand-edit-only; `firstRun`
 // also writes a document with neither `global` nor `active` (`parseDraft` below), so a fresh
 // install has no place for it to live.
@@ -65,15 +59,24 @@ type StyleChoice = ModelStyle;
  */
 export const STYLE_OPTIONS: readonly StyleChoice[] = MODEL_STYLES;
 
-type Step = "select" | "name" | "style" | "baseURL" | "apiKey" | "models" | "computerUse" | "confirm";
+type Step = "select" | "name" | "style" | "baseURL" | "apiKey" | "models" | "metadata" | "computerUse" | "confirm";
 
 /** Ordered steps — drives the `Step N/M` progress indicator. */
-const BASE_STEP_ORDER: readonly Step[] = ["select", "name", "style", "baseURL", "apiKey", "models", "confirm"];
+const BASE_STEP_ORDER: readonly Step[] = [
+  "select",
+  "name",
+  "style",
+  "baseURL",
+  "apiKey",
+  "models",
+  "metadata",
+  "confirm",
+];
 
 /** Responses entries additionally ask how the native hosted computer tool should be exposed. */
 function stepOrderForStyle(style: StyleChoice): readonly Step[] {
   return style === "responses"
-    ? ["select", "name", "style", "baseURL", "apiKey", "models", "computerUse", "confirm"]
+    ? ["select", "name", "style", "baseURL", "apiKey", "models", "metadata", "computerUse", "confirm"]
     : BASE_STEP_ORDER;
 }
 
@@ -103,17 +106,24 @@ export interface ConfigEditorProps {
 
 export type ConfigEditorMode = "firstRun" | ModelsConfigEditMode;
 
-type ConfigPickerEntry =
-  (Omit<DirectModelsConfigEntry, "models"> & { models?: readonly string[] }) | RemoteProviderConfigEntry;
+type DeepReadonly<T> = T extends (infer U)[]
+  ? readonly DeepReadonly<U>[]
+  : T extends object
+    ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+    : T;
+
+type ConfigPickerEntry = DeepReadonly<ModelsConfigEntry>;
 
 interface Draft {
   name: string;
   style: StyleChoice;
   baseURL: string;
   apiKey: string;
+  explicitEmptyKey?: boolean;
   modelsCsv: string;
-  /** Responses only: explicit native computer-tool opt-in/out; undefined = automatic. */
   supportsComputerUse?: boolean;
+  /** Compact JSON map keyed by model id; empty means no explicit metadata overrides. */
+  modelInfoOverridesJson: string;
 }
 
 const DEFAULT_DRAFT: Draft = {
@@ -122,6 +132,7 @@ const DEFAULT_DRAFT: Draft = {
   baseURL: DEFAULT_BASE_URLS.openai,
   apiKey: "",
   modelsCsv: "",
+  modelInfoOverridesJson: "{}",
 };
 
 type ComputerUseChoice = "auto" | "enabled" | "disabled";
@@ -154,10 +165,12 @@ function draftFromEntry(entry: ConfigPickerEntry | undefined): Draft {
   if (!entry || entry.type !== "direct") return { ...DEFAULT_DRAFT, name: entry?.name ?? "" };
   return {
     name: entry.name ?? "",
-    style: entry.style,
-    baseURL: entry.baseURL,
+    style: entry.style ?? DEFAULT_DRAFT.style,
+    baseURL: entry.baseURL ?? "",
     apiKey: entry.apiKey ?? "",
+    explicitEmptyKey: entry.apiKey === "",
     modelsCsv: (entry.models ?? []).join(", "),
+    modelInfoOverridesJson: JSON.stringify(entry.modelInfoOverrides ?? {}),
     ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
   };
 }
@@ -184,6 +197,14 @@ function parseDraft(draft: Draft, parse: ConfigEditorProps["parseModelsConfig"])
     .filter(Boolean);
   if (models.length === 0) return null;
   if (!draft.baseURL.trim()) return null;
+  let modelInfoOverrides: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(draft.modelInfoOverridesJson || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    modelInfoOverrides = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
   try {
     // Emits `{ models: [entry] }` only — no `global`, no `active`. Harmless on first run (there is
     // nothing to lose); a first-run install simply has no `active.model` until a save through the
@@ -196,8 +217,9 @@ function parseDraft(draft: Draft, parse: ConfigEditorProps["parseModelsConfig"])
             ...(draft.name.trim() ? { name: draft.name.trim() } : {}),
             style: draft.style,
             baseURL: draft.baseURL.trim(),
-            ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
+            ...(draft.apiKey.trim() || draft.explicitEmptyKey ? { apiKey: draft.apiKey.trim() } : {}),
             models,
+            ...(Object.keys(modelInfoOverrides).length ? { modelInfoOverrides } : {}),
             // Preserve a hand-written flag on a non-responses entry while editing it; switching AWAY
             // from responses clears the draft field in the style picker, so WIZARD_ENTRY_KEYS then
             // removes it from the file on save.
@@ -255,7 +277,7 @@ export const ConfigEditor = ({
 
   const configOptions = [
     ...configEntries.map((entry, i) => ({
-      label: `${i + 1}. ${entry.name || (entry.type === "direct" ? `${entry.style} · ${entry.baseURL}` : entry.url)}${i === activeEntryIndex ? " (active)" : ""}`,
+      label: `${i + 1}. ${entry.name || (entry.type === "direct" ? `${entry.style ?? "default style"} · ${entry.baseURL ?? "default URL"}` : entry.url)}${i === activeEntryIndex ? " (active)" : ""}`,
       value: String(i),
     })),
     { label: "＋ Append new configuration", value: "append" },
@@ -328,7 +350,11 @@ export const ConfigEditor = ({
       setStep("apiKey");
       setError("");
     } else if (step === "apiKey") {
-      setDraft((d) => ({ ...d, apiKey: text }));
+      setDraft((d) => ({
+        ...d,
+        apiKey: text,
+        explicitEmptyKey: !text.trim() && (d.explicitEmptyKey || !!d.apiKey.trim()),
+      }));
       setText(draft.modelsCsv);
       setStep("models");
       setError("");
@@ -340,12 +366,20 @@ export const ConfigEditor = ({
         setError("Provide at least one model id (one per line).");
         return;
       }
-      if (nextDraft.style === "responses") {
-        computerUsePicker.reset(computerUseOptionIndex(nextDraft.supportsComputerUse));
-        setStep("computerUse");
-      } else {
-        setStep("confirm");
+      setText(nextDraft.modelInfoOverridesJson);
+      setStep("metadata");
+      setError("");
+    } else if (step === "metadata") {
+      const nextDraft = { ...draft, modelInfoOverridesJson: text.trim() || "{}" };
+      const config = parseDraft(nextDraft, parseModelsConfig);
+      if (!config) {
+        setError("Metadata overrides must be a JSON object keyed by model id.");
+        return;
       }
+      setDraft(nextDraft);
+      if (nextDraft.style === "responses")
+        computerUsePicker.reset(computerUseOptionIndex(nextDraft.supportsComputerUse));
+      setStep(nextDraft.style === "responses" ? "computerUse" : "confirm");
       setError("");
     }
   }
@@ -439,11 +473,13 @@ export const ConfigEditor = ({
                 : "API key (empty to skip)"
               : step === "models"
                 ? "Model ids"
-                : step === "computerUse"
-                  ? "Native computer tool"
-                  : editing
-                    ? "Ready to save"
-                    : "Ready to write config";
+                : step === "metadata"
+                  ? "Per-model metadata overrides (JSON)"
+                  : step === "computerUse"
+                    ? "Native computer tool"
+                    : editing
+                      ? "Ready to save"
+                      : "Ready to write config";
 
   const stepHint =
     step === "select" || step === "style" || step === "computerUse"
@@ -458,7 +494,9 @@ export const ConfigEditor = ({
           ? compactChrome
             ? `(${newlineEnterLabel()} · ${KeyLabel.enter} · ${KeyLabel.esc})`
             : `(${newlineEnterLabel()} for newline, ${KeyLabel.enter} to continue, ${KeyLabel.esc} to cancel)`
-          : "";
+          : step === "metadata"
+            ? "JSON object keyed by model id; omitted fields keep models.dev values"
+            : "";
 
   const modelList = draft.modelsCsv
     .split(/[,\n]/)
@@ -565,6 +603,19 @@ export const ConfigEditor = ({
           </Box>
         )}
 
+        {step === "metadata" && (
+          <Box marginTop={1}>
+            <TextInput
+              value={text}
+              onChange={setText}
+              onSubmit={commitText}
+              onEscape={onCancel}
+              disabled={saving}
+              placeholder='{"gpt-4o":{"contextWindow":128000}}'
+            />
+          </Box>
+        )}
+
         {step === "computerUse" && (
           <Box flexDirection="column" marginTop={1}>
             <SelectListView options={COMPUTER_USE_OPTIONS} selectedIndex={computerUsePicker.selectedIndex} />
@@ -579,6 +630,7 @@ export const ConfigEditor = ({
               <SummaryRow label="baseURL" value={draft.baseURL.trim() || "(none)"} />
               <SummaryRow label="apiKey" value={draft.apiKey.trim() ? "••••" : "(none)"} />
               <SummaryRow label="models" value={modelList} />
+              <SummaryRow label="metadata" value={draft.modelInfoOverridesJson.trim() || "{}"} />
               {draft.style === "responses" && (
                 <SummaryRow label="computer" value={computerUseLabel(draft.supportsComputerUse)} />
               )}

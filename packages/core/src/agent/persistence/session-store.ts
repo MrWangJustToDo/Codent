@@ -162,7 +162,13 @@ export class SessionStore {
    * Create a new empty session and return its SessionData.
    * Does NOT write to disk — the first call to save() writes the log.
    */
-  create(options: { modelStyle: string; model: string; name?: string }): SessionData {
+  create(options: {
+    modelStyle: string;
+    model: string;
+    name?: string;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
+  }): SessionData {
     const id = generateId("ses");
     const now = Date.now();
 
@@ -173,6 +179,8 @@ export class SessionStore {
       // Normalize with the shared parser so every supported style is persisted in a new session.
       modelStyle: parseModelStyle(options.modelStyle),
       model: options.model,
+      modelEntryIndex: options.modelEntryIndex,
+      modelEntryId: options.modelEntryId,
       uiMessages: [],
       usage: { ...EMPTY_USAGE },
       todos: [],
@@ -208,6 +216,8 @@ export class SessionStore {
       version: SESSION_VERSION,
       modelStyle: source.modelStyle,
       model: source.model,
+      modelEntryIndex: source.modelEntryIndex,
+      modelEntryId: source.modelEntryId,
       uiMessages: messages as SessionData["uiMessages"],
       // Working state (usage/todos/plan/auto) is reset, but a CLONE copies the whole transcript —
       // so its context fill is a property of that transcript, not of the work. Omitting it made the

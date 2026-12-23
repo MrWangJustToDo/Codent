@@ -84,6 +84,8 @@ export function createRemoteAgentSessionHost(options: RemoteAgentSessionHostOpti
         body: JSON.stringify({
           name: createOptions.name,
           model: createOptions.model,
+          modelEntryIndex: createOptions.modelEntryIndex,
+          modelEntryId: createOptions.modelEntryId,
           style: createOptions.modelStyle,
           baseURL: createOptions.modelBaseURL,
           apiKey: createOptions.modelApiKey,

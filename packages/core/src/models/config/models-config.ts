@@ -26,20 +26,32 @@ import { getEnv, resolveCoreEnv } from "../../env";
 import { registerModelProvider } from "../../provider/model-provider-registry.js";
 import { createDirectModelProvider } from "../../provider/model-provider.js";
 import {
-  createRemoteProvider,
   fetchProviderInfo,
   REMOTE_PROVIDER_API_KEY,
   serverAdvertisedModels,
 } from "../../provider/remote-model-provider.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
+import { generateId } from "../../utils/generate-id.js";
+import { sha256Stable } from "../../utils/sha256.js";
 import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
-import { MODEL_STYLES } from "../types.js";
+import { MODEL_CAPABILITIES, MODEL_STYLES, REASONING_EFFORT_VALUES } from "../types.js";
 
-import { withSupportsComputerUse } from "./model-connection.js";
+import {
+  resolveModelConfig,
+  type ModelConnection,
+  type ModelEnvOverrides,
+  type ResolveModelConfigInput,
+} from "./model-connection.js";
 import { selectModel } from "./model-selection.js";
+import { resolveDirectStartupModel } from "./model-startup.js";
 
 import type { CoreEnv, ResolvedCoreEnv } from "../../env";
+import type { ModelProvider } from "../../provider/model-provider.js";
+import type { ProviderInfoResponse } from "../../provider/remote-model-provider.js";
 import type { ModelInfo, ModelStyle } from "../types.js";
+
+/** Metadata fields a local models.json entry may override on a per-model basis. */
+export type ModelInfoOverride = NonNullable<ResolveModelConfigInput["modelInfoOverride"]>;
 
 // ============================================================================
 // Constants
@@ -68,19 +80,51 @@ const globalSchema = z.object({
     .optional(),
 });
 
+const modelInfoOverrideSchema = z.object({
+  name: z.string().optional(),
+  apiModel: z.string().trim().min(1).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  defaultMaxTokens: z.number().int().positive().optional(),
+  pricing: z
+    .object({
+      inputPerM: z.number().nonnegative().optional(),
+      outputPerM: z.number().nonnegative().optional(),
+      cacheWritePerM: z.number().nonnegative().optional(),
+      cacheReadPerM: z.number().nonnegative().optional(),
+    })
+    .optional(),
+  capabilities: z.array(z.enum(MODEL_CAPABILITIES)).optional(),
+  reasoningConfig: z
+    .object({
+      tagName: z.string().optional(),
+      defaultEffort: z.enum(REASONING_EFFORT_VALUES).optional(),
+      effortValues: z.array(z.enum(REASONING_EFFORT_VALUES)).optional(),
+      maxBudget: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
+  reasoningInterleaved: z.boolean().optional(),
+  reasoningEchoField: z.enum(["reasoning_content", "reasoning_details"]).optional(),
+  isDefault: z.boolean().optional(),
+  supportsComputerUse: z.boolean().optional(),
+});
+
 const directEntrySchema = z.object({
   type: z.literal("direct"),
+  entryId: z.string().trim().min(1).optional(),
   name: z.string().trim().min(1).optional(),
-  style: modelStyleSchema,
-  baseURL: z.string().min(1),
+  style: modelStyleSchema.optional(),
+  baseURL: z.string().trim().min(1).optional(),
   apiKey: z.string().optional(),
   models: z.array(z.string().min(1)).optional(),
   /** Explicit native hosted computer-tool capability for this entry's models (Responses style). */
   supportsComputerUse: z.boolean().optional(),
+  /** Per-model partial metadata overrides applied over models.dev for these ids. */
+  modelInfoOverrides: z.record(z.string().min(1), modelInfoOverrideSchema).optional(),
 });
 
 const remoteProviderEntrySchema = z.object({
   type: z.literal("remote-provider"),
+  entryId: z.string().trim().min(1).optional(),
   name: z.string().trim().min(1).optional(),
   url: z.string().min(1),
 });
@@ -129,10 +173,11 @@ export interface ModelsConfigGlobal {
 
 export interface DirectModelsConfigEntry {
   type: "direct";
+  entryId?: string;
   /** Optional human-readable name used to distinguish entries in menus. */
   name?: string;
-  style: ModelStyle;
-  baseURL: string;
+  style?: ModelStyle;
+  baseURL?: string;
   apiKey?: string;
   models?: string[];
   /**
@@ -141,10 +186,13 @@ export interface DirectModelsConfigEntry {
    * else stays on the portable function schema.
    */
   supportsComputerUse?: boolean;
+  /** Per-model metadata overrides applied after models.dev lookup. */
+  modelInfoOverrides?: Record<string, ModelInfoOverride>;
 }
 
 export interface RemoteProviderConfigEntry {
   type: "remote-provider";
+  entryId?: string;
   /** Optional human-readable name used to distinguish entries in menus. */
   name?: string;
   url: string;
@@ -185,6 +233,10 @@ export interface ModelsConfigSource {
   /** Provider mode: provider-proxy base URL exposing `GET /api/provider/info`.
    *  Session mode: agent-server base URL exposing `GET /api/agent/models`. */
   serverUrl?: string;
+  /** Explicit local overrides; skip contacting the displaced file proxy at startup. */
+  modelFlags?: ModelEnvOverrides;
+  /** Host-supplied direct connection defaults for each local file entry. */
+  modelEnv?: ModelEnvOverrides;
 }
 
 /** A single resolved, selectable provider entry in memory. */
@@ -197,6 +249,9 @@ export interface LoadedModelEntry {
    *   carries no baseURL/apiKey — the server resolves the connection itself.
    */
   type: "direct" | "remote" | "session";
+  /** Server catalog identity, when public rows omit entries. */
+  sourceEntryIndex?: number;
+  entryId?: string;
   style: ModelStyle;
   baseURL: string;
   apiKey?: string;
@@ -204,6 +259,8 @@ export interface LoadedModelEntry {
   models: string[];
   /** Explicit native computer-tool capability carried from the direct config entry. */
   supportsComputerUse?: boolean;
+  /** Per-model partial metadata overrides; omitted fields inherit models.dev results. */
+  modelInfoOverrides?: Record<string, ModelInfoOverride>;
   /**
    * Remote entries only: the model the provider server serves (its `/api/provider/info`
    * `model`). It is the FALLBACK for a selection the entry does not offer — the client picks
@@ -319,9 +376,15 @@ function modelsConfigPaths(
  */
 export async function readModelsConfigFile(rootPath?: string, env?: CoreEnv): Promise<RawModelsConfig | null> {
   const { env: resolved, configPath } = modelsConfigPaths(rootPath, env);
-  const exists = await resolved.fs.exists(configPath);
-  if (!exists) return null;
-  return JSON.parse(await resolved.fs.readFile(configPath)) as RawModelsConfig;
+  let content: string;
+  try {
+    content = await resolved.fs.readFile(configPath);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "not_found" || code === "ENOENT") return null;
+    throw error;
+  }
+  return JSON.parse(content) as RawModelsConfig;
 }
 
 /**
@@ -371,25 +434,13 @@ export async function resolveModelsConfigFromProvider(
   serverUrl: string,
   fetcher: typeof fetch = fetch
 ): Promise<ModelsConfig> {
-  const info = await fetchProviderInfo(serverUrl, fetcher);
-  // A provider source ALWAYS routes through the server proxy: keys stay on the
-  // server and the client must never talk to an upstream directly. Collapsing
-  // the server's config (if any) into one remote-provider entry is what keeps
-  // `registerModelProviderForEntry` registering a remote-mode provider —
-  // returning the server's raw direct entries would leak its apiKey to the
-  // client and bypass the proxy (empty streams when the client's network
-  // cannot reach the upstream). loadModelEntries expands this entry into the
-  // selectable list (union of the server's direct-entry models + its env
-  // model) via /api/provider/info.
+  return providerConfig(serverUrl, await fetchProviderInfo(serverUrl, fetcher));
+}
+
+function providerConfig(serverUrl: string, info: ProviderInfoResponse): ModelsConfig {
   return {
     models: [{ type: "remote-provider", url: serverUrl.replace(/\/+$/, "") }],
-    active: {
-      entryIndex: 0,
-      // Fallback only: `loadModels` overrides this with the model the provider serves
-      // (`LoadedModelEntry.servedModel`) whenever the server declares one, because that
-      // is the model every proxied request carries. Kept for a server that names none.
-      ...(info.config?.active?.model ? { model: info.config.active.model } : {}),
-    },
+    active: { entryIndex: 0, model: info.model?.trim() || info.config?.active?.model },
   };
 }
 
@@ -399,7 +450,7 @@ export async function resolveModelsConfigFromProvider(
 
 /** `GET /api/agent/models` shape served by the Agent-Session plane (sanitized). */
 interface AgentModelsResponse {
-  entries: { style: ModelStyle; models: string[] }[];
+  entries: { style: ModelStyle; models: string[]; sourceEntryIndex?: number; entryId?: string }[];
   active?: ModelsConfigActive;
 }
 
@@ -429,6 +480,7 @@ export async function resolveModelsConfig(source: ModelsConfigSource): Promise<M
   if (source.kind === "provider" && source.serverUrl) {
     return resolveModelsConfigFromProvider(source.serverUrl, fetcher);
   }
+  if (source.kind === "session") return (await loadModels(source))?.config ?? null;
   return loadModelsConfigFromFile(source.rootPath, source.env);
 }
 
@@ -438,34 +490,52 @@ export async function resolveModelsConfig(source: ModelsConfigSource): Promise<M
 
 export async function loadModelEntries(
   config: ModelsConfig,
-  fetcher: typeof fetch = fetch
+  fetcher: typeof fetch = fetch,
+  modelEnv?: ModelEnvOverrides,
+  options?: { providerInfo?: ProviderInfoResponse; requiredRemoteIndex?: number }
 ): Promise<LoadedModelEntry[]> {
   const entries: LoadedModelEntry[] = [];
-  for (const entry of config.models) {
+  const remoteReads = new Map<string, Promise<ProviderInfoResponse>>();
+  for (const [index, entry] of config.models.entries()) {
     if (entry.type === "direct") {
+      const models = entry.models ?? [];
       entries.push({
         type: "direct",
-        style: entry.style,
-        baseURL: entry.baseURL,
-        apiKey: entry.apiKey,
-        models: entry.models ?? [],
+        entryId: await resolveModelEntryId(entry),
+        ...resolveDirectStartupModel({}, { ...entry, models }, undefined, modelEnv),
+        models,
         ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
+        ...(entry.modelInfoOverrides ? { modelInfoOverrides: entry.modelInfoOverrides } : {}),
       });
       continue;
     }
     // remote-provider: ask the server for its connection + selectable list. The allowlist is the
     // shared `serverAdvertisedModels` — its ids ∪ its recorded `active.model` ∪ the served model —
     // so this list and bootstrap's `selectModel` cannot disagree about what the proxy accepts.
-    const info = await fetchProviderInfo(entry.url, fetcher);
     const baseUrl = entry.url.replace(/\/+$/, "");
+    const read =
+      remoteReads.get(baseUrl) ??
+      (options?.providerInfo ? Promise.resolve(options.providerInfo) : fetchProviderInfo(baseUrl, fetcher));
+    remoteReads.set(baseUrl, read);
+    const info = await read.catch((error: unknown) => {
+      if (!options || index === options.requiredRemoteIndex) throw error;
+      return undefined;
+    });
+    const entryId = await resolveModelEntryId(entry);
+    if (!info) {
+      entries.push({ type: "remote", entryId, style: "openai", baseURL: "", models: [] });
+      continue;
+    }
     const remoteModels = [...serverAdvertisedModels(info)];
     entries.push({
       type: "remote",
+      entryId,
       style: info.style,
       baseURL: `${baseUrl}${info.basePath}`,
       apiKey: REMOTE_PROVIDER_API_KEY,
       models: remoteModels,
       ...(info.model ? { servedModel: info.model } : {}),
+      modelInfoOverrides: info.modelInfoOverrides,
       ...(info.supportsComputerUse !== undefined ? { supportsComputerUse: info.supportsComputerUse } : {}),
     });
   }
@@ -490,6 +560,8 @@ export async function loadModels(source: ModelsConfigSource): Promise<LoadedMode
     const data = await fetchAgentModels(source.serverUrl, fetcher);
     const entries: LoadedModelEntry[] = data.entries.map((e) => ({
       type: "session" as const,
+      sourceEntryIndex: e.sourceEntryIndex,
+      entryId: e.entryId,
       style: e.style,
       baseURL: "",
       models: e.models,
@@ -499,9 +571,20 @@ export async function loadModels(source: ModelsConfigSource): Promise<LoadedMode
       data.active && data.active.entryIndex < entries.length ? data.active : { entryIndex: 0 };
     return { config: { models: [], active }, entries, active };
   }
-  const config = await resolveModelsConfig(source);
+  const provider = source.kind === "provider" ? source.serverUrl : undefined;
+  const info = provider ? await fetchProviderInfo(provider, fetcher) : undefined;
+  const config =
+    provider && info ? providerConfig(provider, info) : await loadModelsConfigFromFile(source.rootPath, source.env);
   if (!config) return null;
-  const entries = await loadModelEntries(config, fetcher);
+  const activeIndex = config.active?.entryIndex ?? 0;
+  const entries = await loadModelEntries(config, fetcher, source.modelEnv, {
+    providerInfo: info,
+    requiredRemoteIndex: !hasLocalModelFlags(source.modelFlags)
+      ? activeIndex < config.models.length
+        ? activeIndex
+        : 0
+      : undefined,
+  });
   let active: ModelsConfigActive = config.active ?? { entryIndex: 0 };
   // A hand-edited / stale file can point past the entry list (a deleted entry). The schema has no
   // upper bound, and `registerModelProviderForEntry` throws `No model entry at index N` — which a
@@ -517,12 +600,13 @@ export async function loadModels(source: ModelsConfigSource): Promise<LoadedMode
   if (activeEntry) {
     const selection = selectModel({
       requested: active.model,
-      fallback: activeEntry.servedModel,
+      fallback: activeEntry.servedModel ?? activeEntry.models[0],
       allowed: activeEntry.models,
     });
     if (selection.model && selection.model !== active.model) active = { ...active, model: selection.model };
   }
-  return { config, entries, active };
+  const loaded = { config, entries, active };
+  return source.kind === "file" ? applyLocalModelFlags(loaded, source.modelFlags, source.modelEnv ?? {}) : loaded;
 }
 
 /**
@@ -546,33 +630,98 @@ export function selectableModelIds(
 // Provider registration for an entry
 // ============================================================================
 
-/**
- * Register the model provider that corresponds to the active entry so agent
- * creation resolves models through it. Re-registering the module-level provider
- * at runtime is supported, which is what makes mid-session entry switches work.
- */
+/** Build the provider from the same resolved entry used by the session catalog. */
+export function createModelProviderForEntry(entry: LoadedModelEntry, model = entry.models[0] ?? ""): ModelProvider {
+  if (entry.type === "session") throw new Error("A server session owns its provider");
+  if (entry.type === "remote") {
+    return {
+      getConnection: async () => ({
+        mode: "remote",
+        style: entry.style,
+        model: entry.servedModel || model,
+        baseURL: entry.baseURL,
+        apiKey: REMOTE_PROVIDER_API_KEY,
+        models: entry.models,
+        modelInfoOverrides: entry.modelInfoOverrides,
+        supportsComputerUse: entry.supportsComputerUse,
+      }),
+    };
+  }
+  return createDirectModelProvider({ ...entry, model });
+}
+
+/** Register the active entry for ambient consumers without re-reading the provider. */
 export async function registerModelProviderForEntry(state: LoadedModelsState): Promise<ModelStyle> {
   const entry = state.entries[state.active.entryIndex];
   if (!entry) throw new Error(`No model entry at index ${state.active.entryIndex}`);
-  const configEntry = state.config.models[state.active.entryIndex];
-  const activeModel = state.active.model ?? entry.models[0] ?? "";
-
-  if (entry.type === "remote") {
-    const url = configEntry?.type === "remote-provider" ? configEntry.url : "";
-    registerModelProvider(await createRemoteProvider(url));
-    return entry.style;
-  }
-
-  registerModelProvider(
-    createDirectModelProvider({
-      model: activeModel,
-      style: entry.style,
-      baseURL: entry.baseURL,
-      apiKey: entry.apiKey,
-      ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
-    })
-  );
+  registerModelProvider(createModelProviderForEntry(entry, state.active.model));
   return entry.style;
+}
+
+function hasLocalModelFlags(flags?: ModelEnvOverrides): boolean {
+  return Boolean(flags?.model || flags?.style || flags?.baseURL || flags?.apiKey !== undefined);
+}
+
+/** Project an env/flags-only connection onto the same catalog used by file-backed hosts. */
+export function singleModelCatalog(connection: ModelConnection): LoadedModelsState {
+  const active = { entryIndex: 0, model: connection.model };
+  return {
+    config: { models: [], active },
+    entries: [{ type: "direct", ...connection, models: [connection.model] }],
+    active,
+  };
+}
+
+/** Stable, non-secret identity. Give otherwise identical entries distinct explicit IDs. */
+export async function resolveModelEntryId(entry: ModelsConfigEntry): Promise<string> {
+  if (entry.entryId) return `named:${entry.entryId}`;
+  const identity =
+    entry.type === "direct"
+      ? [entry.type, entry.name, entry.style, entry.baseURL]
+      : [entry.type, entry.name, entry.url.replace(/\/+$/, "")];
+  return `config:${await sha256Stable(JSON.stringify(identity))}`;
+}
+
+/** Apply local flags to a loaded file without mutating its saved entries or default. */
+function applyLocalModelFlags(
+  state: LoadedModelsState,
+  flags: ModelEnvOverrides | undefined,
+  env: ModelEnvOverrides
+): LoadedModelsState {
+  const { active, entries } = state;
+  const entry = entries[active.entryIndex];
+  const raw = state.config.models[active.entryIndex];
+  if (!entry || !raw) return state;
+  // An explicit local connection choice outranks a file's proxy entry. Never use the proxy's
+  // model, metadata, or sentinel credential as a fallback for the new direct connection.
+  if (raw.type === "remote-provider" && !hasLocalModelFlags(flags)) return state;
+  const direct = raw.type === "direct";
+  const connection = resolveDirectStartupModel(
+    flags,
+    direct ? { ...raw, models: entry.models } : undefined,
+    direct ? active.model : undefined,
+    env
+  );
+  const index = direct ? active.entryIndex : entries.length;
+  const updated = [...entries];
+  updated[index] = {
+    ...(direct ? entry : { type: "direct" as const }),
+    ...(connection.baseURL !== entry.baseURL || connection.style !== entry.style || connection.apiKey !== entry.apiKey
+      ? { entryId: generateId("temporary-model") }
+      : {}),
+    ...connection,
+    models: [...new Set([...(direct ? entry.models : []), connection.model].filter(Boolean))],
+  };
+  return { ...state, entries: updated, active: { entryIndex: index, model: connection.model } };
+}
+
+/** Resolve only a model's own override from the selected entry. */
+export function modelInfoOverrideFor(
+  entry: Pick<LoadedModelEntry, "type" | "modelInfoOverrides"> | undefined,
+  model: string
+): ModelInfoOverride | undefined {
+  const overrides = entry?.type !== "session" ? entry?.modelInfoOverrides : undefined;
+  return overrides && Object.hasOwn(overrides, model) ? overrides[model] : undefined;
 }
 
 /**
@@ -583,10 +732,13 @@ export async function registerModelProviderForEntry(state: LoadedModelsState): P
  * from the same proxy catalog must not inherit it.
  */
 export function supportsComputerUseForModel(
-  entry: Pick<LoadedModelEntry, "type" | "supportsComputerUse" | "servedModel">,
+  entry: Pick<LoadedModelEntry, "type" | "supportsComputerUse" | "servedModel" | "modelInfoOverrides">,
   model?: string
 ): boolean | undefined {
-  if (entry.supportsComputerUse === undefined) return undefined;
+  if (model) {
+    const flag = modelInfoOverrideFor(entry, model)?.supportsComputerUse;
+    if (flag !== undefined) return flag;
+  }
   if (entry.type === "remote" && entry.servedModel && model && entry.servedModel !== model) return undefined;
   return entry.supportsComputerUse;
 }
@@ -600,9 +752,16 @@ export function supportsComputerUseForModel(
 export async function resolveModelInfoFromModelsDev(
   modelId: string,
   style?: ModelStyle,
-  supportsComputerUse?: boolean
+  supportsComputerUse?: boolean,
+  modelInfoOverride?: ModelInfoOverride,
+  modelInfo?: ResolveModelConfigInput["modelInfo"]
 ): Promise<ModelInfo | undefined> {
-  const { lookupModelFromModelsDev } = await import("../../provider/models-dev/lookup.js");
-  const info = await lookupModelFromModelsDev(modelId, style);
-  return withSupportsComputerUse(info, { model: modelId, style, supportsComputerUse });
+  const resolved = await resolveModelConfig({
+    model: modelId,
+    style,
+    supportsComputerUse,
+    modelInfoOverride,
+    modelInfo,
+  });
+  return resolved.modelInfo;
 }

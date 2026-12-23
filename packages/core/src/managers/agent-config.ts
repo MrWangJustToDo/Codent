@@ -15,6 +15,8 @@ export const AgentConfigSchema = z.object({
   model: z.string().min(1).describe("Model name to use"),
   modelStyle: z.enum(MODEL_STYLES).optional().describe("API style (OpenAI-compatible, Anthropic, or OpenAI Responses)"),
   modelBaseURL: z.string().optional().describe("Base URL for the model API"),
+  modelEntryIndex: z.number().int().nonnegative().optional(),
+  modelEntryId: z.string().min(1).optional(),
   modelApiKey: z.string().optional().describe("API key for the model endpoint"),
   /**
    * Where the model connection comes from. `remote` means a provider server owns

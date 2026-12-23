@@ -51,24 +51,21 @@ export async function resolveModelConfigFromProvider(
 ): Promise<ResolvedModelConfigFromProvider> {
   const providerConn = await (provider ?? getModelProvider()).getConnection();
 
-  // `??` was not enough for the two STRING overrides: `""` is not nullish, so a host that carries
-  // empty connection fields (the documented `AppConfig` shape for "not set") replaced the provider's
-  // gateway with nothing — and `resolveModelConnection` then filled in `https://api.openai.com/v1`
-  // with an empty key. The server's create route already treats `""` as absent
-  // (`clientSuppliedConnection`); this is the same rule one layer down.
+  // Ignore a blank URL but preserve an explicit empty key.
   const baseURL = input.baseURL?.trim();
-  const apiKey = input.apiKey?.trim();
-  // Precedence: explicit input/modelInfo > the provider connection's config entry. For a
-  // remote-provider connection the entry flag describes the server's SERVED model only, so it is
-  // applied after selection only when that model is actually the one being run.
-  const explicitSupportsComputerUse = input.supportsComputerUse ?? input.modelInfo?.supportsComputerUse;
+
+  const remoteProvider = providerConn.mode === "remote";
+
   const merged: ResolveModelConfigInput = {
     ...input,
     model: input.model?.trim() ? input.model : providerConn.model,
     style: input.style ?? asStyle(providerConn.style),
     baseURL: baseURL ? baseURL : providerConn.baseURL,
-    apiKey: apiKey ? apiKey : providerConn.apiKey,
-    supportsComputerUse: explicitSupportsComputerUse ?? providerConn.supportsComputerUse,
+    apiKey:
+      input.apiKey ??
+      (baseURL && baseURL.replace(/\/+$/, "") !== providerConn.baseURL.replace(/\/+$/, "") ? "" : providerConn.apiKey),
+    ...(remoteProvider ? { modelInfo: undefined } : {}),
+    supportsComputerUse: input.supportsComputerUse ?? providerConn.supportsComputerUse,
   };
 
   if (providerConn.mode === "remote") {
@@ -87,22 +84,15 @@ export async function resolveModelConfigFromProvider(
     merged.apiKey = providerConn.apiKey;
     merged.style = providerConn.style;
     merged.model = selection.model;
-    merged.supportsComputerUse =
-      explicitSupportsComputerUse ??
-      (selection.model === providerConn.model ? providerConn.supportsComputerUse : undefined);
+    const overrides = providerConn.modelInfoOverrides;
+    merged.modelInfoOverride =
+      overrides && Object.hasOwn(overrides, selection.model) ? overrides[selection.model] : undefined;
+    merged.supportsComputerUse = selection.model === providerConn.model ? providerConn.supportsComputerUse : undefined;
 
     const resolved = await resolveModelConfig(merged);
 
-    // resolveModelConfig may overwrite baseURL from models.dev metadata —
-    // re-force the remote endpoint so LLM traffic stays on the provider server.
     return {
-      connection: {
-        ...resolved.connection,
-        style: providerConn.style,
-        baseURL: providerConn.baseURL,
-        apiKey: providerConn.apiKey,
-        model: selection.model,
-      },
+      ...resolved,
       modelInfo: resolved.modelInfo ? { ...resolved.modelInfo, baseURL: undefined } : undefined,
       providerMode: "remote",
       ...(selection.fallback ? { modelFallback: selection.fallback } : {}),

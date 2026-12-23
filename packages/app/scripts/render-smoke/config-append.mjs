@@ -99,13 +99,23 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
     await send("\r");
     await send("new-a, new-b");
     await send("\r");
+    record("appending opens the per-model metadata editor", /metadata overrides/.test(frame()), {});
+    await send("\u0001"); // Ctrl+A
+    await send("\u000b"); // Ctrl+K: clear the seeded JSON before typing
+    await send("{");
+    await send("\r");
+    record("invalid metadata blocks confirmation", /must be a JSON object/.test(frame()) && writes === 0, {});
+    await send("\u0001");
+    await send("\u000b");
+    await send('{"new-a":{"contextWindow":8192,"capabilities":[],"supportsComputerUse":false}}');
+    await send("\r");
     const confirmation = frame();
     record(
       "append confirmation describes preservation and masks the new key",
       /to append/.test(confirmation) &&
         /active selection are kept/.test(confirmation) &&
         !confirmation.includes("new-key"),
-      {}
+      { confirmation }
     );
     await send("\r");
     await settle(200);
@@ -119,7 +129,10 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
         newEntry?.style === "openai" &&
         newEntry?.baseURL === "https://new.example/v1" &&
         newEntry?.apiKey === "new-key" &&
-        JSON.stringify(newEntry.models) === JSON.stringify(["new-a", "new-b"]),
+        JSON.stringify(newEntry.models) === JSON.stringify(["new-a", "new-b"]) &&
+        newEntry.modelInfoOverrides["new-a"].contextWindow === 8192 &&
+        newEntry.modelInfoOverrides["new-a"].capabilities.length === 0 &&
+        newEntry.modelInfoOverrides["new-a"].supportsComputerUse === false,
       { writes, count: written.models.length }
     );
     record(

@@ -16,29 +16,13 @@
  */
 
 import { buildDataUrl, stripDataUrlPrefix } from "../../utils/data-url.js";
+import { sha256Stable } from "../../utils/sha256.js";
 import { sweepWorkspaceCaches } from "../tools/shared/cache/workspace-cache.js";
 
 import { MEDIA_DIR, isMediaHash, mimeToExtension } from "./types.js";
 
 import type { MediaRef } from "./types.js";
 import type { ResolvedCoreEnv } from "../../env";
-
-// ============================================================================
-// SHA-256 Hash
-// ============================================================================
-
-/**
- * Compute SHA-256 hex digest of a string's UTF-8 bytes.
- * Uses the Web Crypto API (available in Node.js 19+, browsers, Deno, Bun).
- * Exported for fingerprinting in media-utils.
- */
-export async function sha256Stable(data: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(data);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", bytes);
-  const hashArray = new Uint8Array(hashBuffer);
-  return Array.from(hashArray, (b) => b.toString(16).padStart(2, "0")).join("");
-}
 
 // ============================================================================
 // Base64 Extraction

@@ -318,6 +318,14 @@ await retired.dispose();
       { type: "direct", style: "openai", baseURL: "http://boot/v1", apiKey: "key-boot", models: ["model-a"] },
       { type: "direct", style: "anthropic", baseURL: "http://a/v1", apiKey: "key-a", models: ["model-x"] },
       { type: "direct", style: "openai", baseURL: "http://b/v1", apiKey: "key-b", models: ["model-x"] },
+      {
+        type: "direct",
+        style: "openai",
+        baseURL: "http://b/v1",
+        apiKey: "key-variant",
+        models: ["model-x"],
+        modelInfoOverrides: { "model-x": { apiModel: "deployment-x", contextWindow: 16384, capabilities: [] } },
+      },
       { type: "direct", style: "openai", baseURL: "http://c/v1", models: ["model-y"] },
     ],
   };
@@ -348,7 +356,16 @@ await retired.dispose();
   assert.equal(agent.config.modelApiKey, "key-b");
   assert.equal(applied.modelStyle, "openai", "and the reported style is the one actually written");
 
-  // (b) an entry with NO key on a different host: the previous host's key must not travel with it.
+  const restoredEntry = agent.applyPersistedModel({ model: "model-x", modelStyle: "openai", modelEntryIndex: 3 });
+  assert.equal(restoredEntry.changed, true, "same model and endpoint but a different entry still switches");
+  assert.equal(restoredEntry.modelEntryIndex, 3);
+  assert.equal(agent.config.modelApiKey, "key-variant");
+  await agent.refreshModelMetadata();
+  assert.equal(agent.getModelInfo().apiModel, "deployment-x");
+  assert.equal(agent.getModelInfo().contextWindow, 16384);
+  assert.deepEqual(agent.getModelInfo().capabilities, []);
+
+  // A keyless entry must not inherit the previous entry's credential.
   agent.applyPersistedModel({ model: "model-y", modelStyle: "openai" });
   assert.equal(agent.config.modelBaseURL, "http://c/v1", "the keyless entry is still adopted");
   assert.equal(
@@ -357,6 +374,52 @@ await retired.dispose();
     "a key belongs to the host it authenticates — another host's secret is cleared, not sent"
   );
   await runtime.dispose();
+}
+
+// A persisted proxy entry is validated against its own models, not the startup direct entry.
+{
+  const direct = {
+    type: "direct",
+    entryId: "direct-entry",
+    style: "openai",
+    baseURL: "https://direct.example/v1",
+    models: ["direct-model"],
+  };
+  const remote = {
+    type: "remote",
+    entryId: "proxy-entry",
+    style: "anthropic",
+    baseURL: "https://proxy.example/api/provider/anthropic",
+    models: ["proxy-model"],
+    apiKey: "remote-provider",
+  };
+  const runtime = await CodentAgent.create({
+    env: mockEnv,
+    models: { entries: [remote, direct] },
+    restoreModelAcrossProviders: true,
+  });
+  const { session } = await runtime.host.create({
+    name: "cross-plane",
+    model: "direct-model",
+    modelStyle: direct.style,
+    modelBaseURL: direct.baseURL,
+    modelEntryId: direct.entryId,
+    modelEntryIndex: 1,
+  });
+  try {
+    const agent = runtime.getManager().getAgent(session.id);
+    const picked = agent.applyPersistedModel({
+      model: "proxy-model",
+      modelEntryId: remote.entryId,
+      modelEntryIndex: 1,
+    });
+    assert.equal(picked.model, "proxy-model");
+    assert.equal(picked.modelEntryIndex, 0);
+    assert.equal(agent.config.providerMode, "remote");
+    assert.equal(agent.config.modelBaseURL, remote.baseURL);
+  } finally {
+    await runtime.dispose();
+  }
 }
 
 // Let the last runtime's log sink drain before the workspace disappears (a retry against a removed

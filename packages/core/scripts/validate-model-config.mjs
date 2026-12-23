@@ -6,19 +6,39 @@
 
 import assert from "node:assert/strict";
 
-import { createTextAdapter, maxTokensOption } from "../dist/dev.mjs";
+import { createTextAdapter, maxTokensOption, resolveTextAdapterForManaged } from "../dist/dev.mjs";
 import {
   createDirectModelProvider,
   DEFAULT_BASE_URLS,
   DEFAULT_LOCAL_OPENAI_BASE_URL,
   parseModelStyle,
   parseModelsConfig,
+  readModelEnvFields,
+  resolveDirectStartupModel,
   resolveModelConfig,
   resolveModelConfigFromProvider,
   resolveModelConnection,
   resolveModelConnectionFromEnv,
   supportsComputerUseForModel,
 } from "../dist/index.mjs";
+
+// Deterministic public metadata fixture; this validator never contacts models.dev.
+globalThis.fetch = async (url) => {
+  assert.equal(String(url), "https://models.dev/api.json");
+  return Response.json({
+    openai: {
+      models: {
+        "priority-model": {
+          name: "Public label",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["low", "medium"] }],
+          cost: { input: 1, output: 2, cache_read: 0.25 },
+          limit: { context: 64000, output: 4096 },
+        },
+      },
+    },
+  });
+};
 
 assert.equal(parseModelStyle("anthropic"), "anthropic");
 assert.equal(parseModelStyle("openai"), "openai");
@@ -220,6 +240,105 @@ assert.equal(noV1.baseURL, "https://gateway.example.com/api");
   );
   assert.equal(parsed.models[0].style, "responses", "models.json keeps the responses style verbatim");
   assert.equal(parsed.models[0].name, "Work", "models.json preserves the config display name");
+
+  const withOverrides = parseModelsConfig(
+    JSON.stringify({
+      models: [
+        {
+          type: "direct",
+          style: "responses",
+          baseURL: DEFAULT_BASE_URLS.responses,
+          models: ["gpt-5"],
+          modelInfoOverrides: {
+            "gpt-5": {
+              apiModel: "gpt-5-custom",
+              contextWindow: 131072,
+              capabilities: [],
+              supportsComputerUse: false,
+              baseURL: "https://metadata-must-not-route.example/v1",
+            },
+          },
+        },
+      ],
+    })
+  );
+  const metadataOverride =
+    withOverrides.models[0].type === "direct" ? withOverrides.models[0].modelInfoOverrides?.["gpt-5"] : undefined;
+  assert.equal(metadataOverride?.apiModel, "gpt-5-custom", "a model entry may override its API model name");
+  assert.equal(metadataOverride?.contextWindow, 131072, "metadata overrides are parsed per model id");
+  assert.deepEqual(metadataOverride?.capabilities, [], "an empty capabilities list is a strict override");
+  assert.equal(metadataOverride?.supportsComputerUse, false, "false is an explicit metadata override");
+  assert.equal("baseURL" in (metadataOverride ?? {}), false, "metadata overrides cannot redefine connection routing");
+}
+
+{
+  const [entry] = parseModelsConfig('{"models":[{"type":"direct","models":["file-model"]}]}').models;
+  const env = readModelEnvFields({ MODEL: "env-model", MODEL_STYLE: "anthropic", API_KEY: "env-key" });
+  const connection = resolveDirectStartupModel({ model: "cli-model" }, entry, "file-model", env);
+  assert.deepEqual(connection, {
+    model: "cli-model",
+    style: "anthropic",
+    baseURL: DEFAULT_BASE_URLS.anthropic,
+    apiKey: "env-key",
+  });
+  assert.equal(
+    resolveDirectStartupModel({ style: "responses" }, entry, "file-model", env).baseURL,
+    DEFAULT_BASE_URLS.responses
+  );
+  assert.equal(resolveDirectStartupModel({ style: "responses" }, entry, "file-model", env).apiKey, "");
+  assert.equal(resolveDirectStartupModel({ apiKey: "" }, entry, "file-model", env).apiKey, "");
+}
+
+{
+  const model = "priority-model";
+  const caller = {
+    id: model,
+    name: "Env label",
+    apiModel: model,
+    style: "openai",
+    contextWindow: 32000,
+    reasoningConfig: { maxBudget: 256 },
+    pricing: { cacheWritePerM: 0.5 },
+  };
+  const { modelInfo, connection } = await resolveModelConfig({
+    model,
+    style: "responses",
+    baseURL: "https://gateway.example/v1",
+    modelInfo: caller,
+    modelInfoOverride: {
+      apiModel: "vendor-deployment",
+      capabilities: [],
+      supportsComputerUse: false,
+      reasoningConfig: { defaultEffort: "low" },
+      pricing: { inputPerM: 0 },
+    },
+  });
+  assert.equal(modelInfo.contextWindow, 32000);
+  assert.equal(modelInfo.defaultMaxTokens, 4096);
+  assert.equal(modelInfo.name, "Env label");
+  assert.deepEqual(modelInfo.capabilities, []);
+  assert.equal(modelInfo.supportsComputerUse, false);
+  assert.deepEqual(modelInfo.reasoningConfig, {
+    defaultEffort: "low",
+    effortValues: ["low", "medium"],
+    maxBudget: 256,
+  });
+  assert.deepEqual(modelInfo.pricing, { inputPerM: 0, outputPerM: 2, cacheReadPerM: 0.25, cacheWritePerM: 0.5 });
+  assert.equal(connection.model, model);
+  const stub = (providerMode) => ({
+    config: { model, modelStyle: connection.style, modelBaseURL: connection.baseURL, providerMode },
+    getModelInfo: () => modelInfo,
+    getTextAdapter: () => undefined,
+    setTextAdapter() {},
+  });
+  assert.equal(resolveTextAdapterForManaged(stub("direct")).adapter.model, "vendor-deployment");
+  assert.equal(resolveTextAdapterForManaged(stub("remote")).adapter.model, model);
+  const different = await resolveModelConfig({
+    model,
+    modelInfo: { ...caller, id: "other-model", baseURL: "https://different.example" },
+  });
+  assert.equal(different.modelInfo.contextWindow, 64000);
+  assert.equal(different.connection.baseURL, DEFAULT_BASE_URLS.openai);
 }
 
 console.log("model-config validation passed");

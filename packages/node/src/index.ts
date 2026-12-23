@@ -38,6 +38,7 @@ import type { ChildProcess } from "node:child_process";
 
 // Re-export environment implementations
 export * from "./environment";
+export { resolveStartupEnvModelInfo } from "./environment/model-env.js";
 
 /**
  * Build the reported result for a `child_process` callback's error branch.

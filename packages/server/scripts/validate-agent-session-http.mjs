@@ -10,7 +10,7 @@
  */
 /* eslint-disable no-undef */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -320,16 +320,13 @@ assert.ok(renamed, `rename must propagate via state channel (got "${session.getS
   assert.ok(lazy, "connect stays synchronous and delegates existence to the server");
 }
 
-// ── 5b. `/models` must always offer the server's own model ──
+// ── 5b. The session server defaults to the active file entry; env remains selectable ──
 {
-  // The connection `POST /api/agent` falls back to when a client names no model is the
-  // server's `.env` MODEL. A models.json listing other ids used to hide it: the route
-  // added the fallback entry only when models.json was absent, so the advertised list
-  // was one no session could select its own default model from.
   process.env.MODEL = "served-model";
   mkdirSync(join(process.env.ROOT_PATH, ".agents", "config"), { recursive: true });
+  const configPath = join(process.env.ROOT_PATH, ".agents", "config", "models.json");
   writeFileSync(
-    join(process.env.ROOT_PATH, ".agents", "config", "models.json"),
+    configPath,
     JSON.stringify({
       models: [
         {
@@ -339,7 +336,16 @@ assert.ok(renamed, `rename must propagate via state channel (got "${session.getS
           apiKey: "sk-must-not-leak",
           models: ["other-model"],
         },
+        {
+          type: "direct",
+          style: "openai",
+          baseURL: "https://other-gateway.example/v1",
+          apiKey: "sk-other-must-not-leak",
+          models: ["other-model"],
+          modelInfoOverrides: { "other-model": { name: "Second entry", contextWindow: 8192, capabilities: [] } },
+        },
       ],
+      active: { entryIndex: 1, model: "other-model" },
     })
   );
 
@@ -349,13 +355,158 @@ assert.ok(renamed, `rename must propagate via state channel (got "${session.getS
   const offered = payload.entries.flatMap((entry) => entry.models);
   assert.ok(offered.includes("other-model"), "models.json ids stay offered");
   assert.ok(offered.includes("served-model"), "the server's own .env model must always be offered");
-  assert.equal(payload.active.model, "served-model", "and it is what a session started now would run");
+  assert.deepEqual(payload.active, { entryIndex: 1, model: "other-model" });
+  assert.deepEqual(
+    payload.entries.slice(0, 2).map((entry) => entry.sourceEntryIndex),
+    [0, 1]
+  );
   assert.ok(
     payload.entries[payload.active.entryIndex].models.includes(payload.active.model),
     "active must point at an entry that offers it"
   );
   assert.ok(!JSON.stringify(payload).includes("upstream.example.com"), "no upstream baseURL leaves the server");
   assert.ok(!JSON.stringify(payload).includes("sk-must-not-leak"), "no apiKey either");
+
+  const { session: switched } = await host.create({ name: "entry-selection", model: "  ", baseURL: "  " });
+  const id = switched.getSnapshot().agentId;
+  try {
+    assert.equal(switched.getSnapshot().model, "other-model");
+    assert.equal(switched.getSnapshot().modelEntryIndex, 1);
+    assert.equal(switched.getSnapshot().modelInfo.contextWindow, 8192);
+    const serverAgent = getServerManager().getAgent(id);
+    assert.equal(serverAgent.config.modelApiKey, "sk-other-must-not-leak");
+    await new Promise((resolve, reject) => {
+      const stop = switched.subscribe(
+        () => {
+          if (switched.getSnapshot().modelEntryIndex !== 0) return;
+          clearTimeout(timeout);
+          stop();
+          resolve();
+        },
+        { channels: ["state"] }
+      );
+      const timeout = setTimeout(() => {
+        stop();
+        reject(new Error("entry switch did not reach the SSE snapshot"));
+      }, 5000);
+      switched.dispatch({ type: "model.set", model: "other-model", modelEntryIndex: 0 }).then(
+        (result) => {
+          if (!result.ok) {
+            clearTimeout(timeout);
+            stop();
+            reject(new Error(result.error));
+          }
+        },
+        (error) => {
+          clearTimeout(timeout);
+          stop();
+          reject(error);
+        }
+      );
+    });
+    assert.equal(serverAgent.config.modelBaseURL, "https://upstream.example.com/v1");
+    assert.equal(serverAgent.config.modelApiKey, "sk-must-not-leak");
+    assert.notEqual(switched.getSnapshot().modelInfo?.contextWindow, 8192);
+    const record = serverAgent.getSessionData();
+    await serverAgent.getSessionStore().save(record);
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    config.models.reverse();
+    config.active.entryIndex = 0;
+    config.models[1].models.push("new-on-original-upstream");
+    writeFileSync(configPath, JSON.stringify(config));
+    const selected = await switched.dispatch({
+      type: "model.set",
+      model: "other-model",
+      modelEntryIndex: 0,
+      modelEntryId: payload.entries[0].entryId,
+    });
+    assert.equal(selected.ok, true);
+    assert.equal(serverAgent.config.modelEntryIndex, 1, "stale menu follows identity, not the old position");
+    assert.equal(serverAgent.config.modelApiKey, "sk-must-not-leak");
+
+    writeFileSync(configPath, "{");
+    const lastGood = await fetch(`${baseUrl}/api/agent/models`).then((res) => res.json());
+    assert.equal(
+      lastGood.entries[1].entryId,
+      payload.entries[0].entryId,
+      "invalid reload keeps the last valid directory"
+    );
+    config.models.pop();
+    writeFileSync(configPath, JSON.stringify(config));
+    const removed = await switched.dispatch({
+      type: "model.set",
+      model: "other-model",
+      modelEntryIndex: 0,
+      modelEntryId: payload.entries[0].entryId,
+    });
+    assert.equal(removed.ok, false, "a removed identity cannot select another account");
+    const restored = await switched.dispatch({ type: "session.resume", sessionId: record.id });
+    assert.equal(restored.ok, true, restored.error);
+    assert.equal(
+      serverAgent.config.modelBaseURL,
+      "https://other-gateway.example/v1",
+      "restore stops using a removed server entry"
+    );
+    assert.equal(serverAgent.config.modelApiKey, "sk-other-must-not-leak");
+    assert.equal(serverAgent.getModelInfo()?.contextWindow, 8192);
+
+    // Hold the older catalog selection at a real filesystem await. The newer direct selection
+    // does not wait for a catalog, so it must win even though the older HTTP request finishes last.
+    const fs = serverAgent.getCoreEnv().fs;
+    const originalRead = fs.readFile;
+    const catalogReadStarted = Promise.withResolvers();
+    const continueCatalogRead = Promise.withResolvers();
+    fs.readFile = async (path, ...options) => {
+      if (path === configPath) {
+        catalogReadStarted.resolve();
+        await continueCatalogRead.promise;
+      }
+      return originalRead.call(fs, path, ...options);
+    };
+    const older = switched.dispatch({
+      type: "model.set",
+      model: "other-model",
+      modelEntryId: payload.entries[1].entryId,
+    });
+    let directSwitch;
+    try {
+      await Promise.race([
+        catalogReadStarted.promise,
+        older.then((result) =>
+          assert.fail(`older selection settled before the catalog read: ${JSON.stringify(result)}`)
+        ),
+      ]);
+      directSwitch = await switched.dispatch({
+        type: "model.set",
+        model: "other-model",
+        modelBaseURL: "https://client.example/v1",
+      });
+    } finally {
+      fs.readFile = originalRead;
+      continueCatalogRead.resolve();
+    }
+    assert.equal(directSwitch.ok, true, directSwitch.error);
+    const stale = await older;
+    assert.equal(stale.ok, false, "an older selection cannot overwrite a newer one");
+    assert.match(stale.error, /changed during model selection/);
+    assert.equal(serverAgent.config.modelBaseURL, "https://client.example/v1");
+    assert.equal(
+      serverAgent.config.modelApiKey,
+      "",
+      "changing address clears the key even when the new model ID is unchanged"
+    );
+    assert.equal(serverAgent.config.modelEntryId, undefined);
+    const directRestore = await switched.dispatch({ type: "session.resume", sessionId: record.id });
+    assert.equal(directRestore.ok, true, directRestore.error);
+    assert.equal(
+      serverAgent.config.modelBaseURL,
+      "https://client.example/v1",
+      "restore retains a client-owned direct connection"
+    );
+    assert.equal(serverAgent.config.modelApiKey, "");
+  } finally {
+    await host.destroy(id);
+  }
 }
 
 // ── 5c. A model named without a USABLE connection is resolved by the server ──
@@ -402,10 +553,10 @@ assert.ok(renamed, `rename must propagate via state channel (got "${session.getS
   });
   assert.equal(
     fromServer.config.modelBaseURL,
-    "https://upstream.example.com/v1",
-    "a default URL with no key is not a connection: the server's own provider wins"
+    "https://other-gateway.example/v1",
+    "a default URL with no key is not a connection: the server's active provider wins"
   );
-  assert.equal(fromServer.config.modelApiKey, "sk-must-not-leak", "…and so does its key");
+  assert.equal(fromServer.config.modelApiKey, "sk-other-must-not-leak", "…and so does its key");
   assert.ok(
     !liveSessionIds.has(fromServer.getSessionData()?.id),
     "and a fresh create gets its own session instead of a live agent's empty one"

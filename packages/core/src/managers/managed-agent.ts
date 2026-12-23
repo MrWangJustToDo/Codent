@@ -121,6 +121,7 @@ import { UsageHistoryService } from "../agent/usage/usage-history-service.js";
 import { UsageStore } from "../agent/usage/usage-store.js";
 import { getEnv } from "../env";
 import { supportsNativeResponsesComputerUse } from "../models/adapter/computer-tools.js";
+import { trimBaseURL, type ModelStyle } from "../models/config/model-connection.js";
 import { offerableReasoningEfforts } from "../models/types.js";
 import { AGENT_EVENT_RUN_ID_PINNED } from "../runtime-types/agent-events.js";
 import { DEFAULT_AGENT_MAX_ITERATIONS } from "../runtime-types/agent-limits.js";
@@ -207,7 +208,6 @@ import type { AgentToolConfig } from "../agent/tools/tool-config.js";
 import type { AgentUIChannel } from "../agent/ui/ui-channel.js";
 import type { ResolvedCoreEnv } from "../env";
 import type { TextAdapterConfig } from "../models/adapter/adapter-factory.js";
-import type { ModelStyle } from "../models/config/model-connection.js";
 import type { ModelInfo } from "../models/types.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import type {
@@ -1589,6 +1589,8 @@ export class ManagedAgent {
       // copy.
       ...(this.run.getRetryState() ? { retry: { ...this.run.getRetryState()! } } : {}),
       model: this.config.model,
+      modelEntryIndex: this.config.modelEntryIndex,
+      modelEntryId: this.config.modelEntryId,
       modelInfo: this.modelInfo,
       reasoningEffort: this.config.reasoningEffort ?? null,
       lastFinishReason: this.run.getLastFinishReason(),
@@ -2172,10 +2174,17 @@ export class ManagedAgent {
    * window unset); `model`/`modelStyle` are what should be recorded on the session, which is the
    * fallback when the persisted id is no longer offered.
    */
-  applyPersistedModel(next: { model: string; modelStyle?: ModelStyle }): {
+  applyPersistedModel(next: {
+    model: string;
+    modelStyle?: ModelStyle;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
+  }): {
     changed: boolean;
     model: string;
     modelStyle?: ModelStyle;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
   } {
     return this.modelFacet.applyPersistedModel(next);
   }
@@ -2265,7 +2274,10 @@ export class ManagedAgent {
       model?: string;
       modelStyle?: ModelStyle;
       modelBaseURL?: string;
+      modelEntryIndex?: number;
+      modelEntryId?: string;
       modelApiKey?: string;
+      providerMode?: AgentConfig["providerMode"];
       modelInfo?: ModelInfo | null;
     },
     options?: {
@@ -2280,8 +2292,27 @@ export class ManagedAgent {
     const updates: Partial<AgentConfig> = {};
     if (next.model !== undefined) updates.model = next.model;
     if (next.modelStyle !== undefined) updates.modelStyle = next.modelStyle;
-    if (next.modelBaseURL !== undefined) updates.modelBaseURL = next.modelBaseURL;
+    if (
+      next.model !== undefined ||
+      next.modelBaseURL !== undefined ||
+      next.modelStyle !== undefined ||
+      next.modelApiKey !== undefined ||
+      next.providerMode !== undefined ||
+      next.modelEntryIndex !== undefined ||
+      next.modelEntryId !== undefined
+    ) {
+      updates.modelEntryIndex = next.modelEntryIndex;
+      updates.modelEntryId = next.modelEntryId;
+    }
+    if (next.modelBaseURL !== undefined) {
+      updates.modelBaseURL = next.modelBaseURL;
+      if (trimBaseURL(next.modelBaseURL.trim()) !== trimBaseURL(this.config.modelBaseURL?.trim() ?? "")) {
+        updates.modelApiKey = "";
+      }
+    }
+    if (next.modelStyle !== undefined && next.modelStyle !== this.config.modelStyle) updates.modelApiKey = "";
     if (next.modelApiKey !== undefined) updates.modelApiKey = next.modelApiKey;
+    if (next.providerMode !== undefined) updates.providerMode = next.providerMode;
     if (Object.keys(updates).length > 0) {
       this.updateConfig(updates);
     }
@@ -2356,13 +2387,15 @@ export class ManagedAgent {
     // literals into the session record, and a later `/resume` adopted them: a remote-session host
     // sends `model` alone (its catalog entry owns the style), so the record became `style: openai`
     // and the resume-facing request used the OpenAI adapter against an Anthropic baseURL.
-    if (updates.model !== undefined || updates.modelStyle !== undefined) {
+    if (updates.model !== undefined || updates.modelStyle !== undefined || "modelEntryIndex" in updates) {
       // `config.modelStyle` is normally resolved at construction; when a host supplied only
       // `modelInfo`, the style lives on the model metadata (`agent-factory` applies the same chain).
       // The `?? "openai"` is the final default for a model with no declared style at all.
       this.session.setModelConfig(
         updates.modelStyle ?? this.config.modelStyle ?? this.modelInfo?.style ?? "openai",
-        updates.model ?? this.config.model
+        updates.model ?? this.config.model,
+        this.config.modelEntryIndex,
+        this.config.modelEntryId
       );
     }
 
@@ -2538,7 +2571,10 @@ export class ManagedAgent {
     return this.memory.getManager();
   }
 
-  setSessionStore(store: SessionStore, sessionConfig: { modelStyle: string; model: string }): void {
+  setSessionStore(
+    store: SessionStore,
+    sessionConfig: { modelStyle: string; model: string; modelEntryIndex?: number; modelEntryId?: string }
+  ): void {
     this.session.setStore(store, sessionConfig);
   }
 
@@ -2764,7 +2800,7 @@ export class ManagedAgent {
         ...(this.config.modelBaseURL ? { baseURL: this.config.modelBaseURL } : {}),
         ...(this.config.modelApiKey ? { apiKey: this.config.modelApiKey } : {}),
       }),
-      getExtensionCatalog: () => this.runtime?.models?.entries,
+      getExtensionCatalog: () => this.runtime?.readModels()?.entries,
       getExtensionSignal: () => this.extensionRunSignal(),
       getExtensionModel: () => this.config.model || this.getModelInfo()?.id,
       getExtensionMaxOutputTokens: () => this.config.extensionLlm?.maxOutputTokens,

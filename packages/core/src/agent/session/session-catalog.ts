@@ -106,7 +106,13 @@ export class SessionCatalog {
     return { id: empty.id, reserved: true };
   }
 
-  create(options: { modelStyle: string; model: string; name?: string }): SessionData {
+  create(options: {
+    modelStyle: string;
+    model: string;
+    name?: string;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
+  }): SessionData {
     return this.store.create(options);
   }
 

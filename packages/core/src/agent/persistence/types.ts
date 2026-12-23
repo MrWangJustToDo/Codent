@@ -199,6 +199,9 @@ export interface SessionData {
    * models is a config-flow concern, not a session-owned setting.
    */
   model: string;
+  /** Selected catalog entry; connection settings and credentials are never persisted here. */
+  modelEntryIndex?: number;
+  modelEntryId?: string;
   /** Full conversation as UIMessages (for client display on resume; includes in-chain summaries) */
   uiMessages: TanStackUIMessage[];
   /** Token usage statistics */

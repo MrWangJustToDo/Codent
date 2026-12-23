@@ -7,7 +7,7 @@
 
 import { lookupModelFromModelsDev } from "../../provider/models-dev/lookup.js";
 
-import type { ModelInfo, ModelStyle } from "../types.js";
+import type { ModelInfo, ModelPricing, ModelStyle } from "../types.js";
 
 export type { ModelStyle } from "../types.js";
 
@@ -43,7 +43,11 @@ export interface ResolveModelConfigInput {
   style?: ModelStyle;
   baseURL?: string;
   apiKey?: string;
-  modelInfo?: ModelInfo;
+  modelInfo?: Pick<ModelInfo, "id"> & Partial<Omit<ModelInfo, "id" | "pricing">> & { pricing?: Partial<ModelPricing> };
+  /** Partial config-file metadata merged after matching caller metadata and models.dev. */
+  modelInfoOverride?: Partial<Omit<ModelInfo, "id" | "style" | "baseURL" | "pricing">> & {
+    pricing?: Partial<ModelPricing>;
+  };
   /** Explicit native hosted computer-tool capability (overrides model metadata). */
   supportsComputerUse?: boolean;
 }
@@ -119,14 +123,23 @@ export function resolveModelConnectionFromEnv(
   env: Record<string, string | undefined>,
   overrides: ModelEnvOverrides = {}
 ): ModelConnection {
-  const connection = resolveModelConnection({
-    model: overrides.model?.trim() || env.MODEL || env.model || "",
-    style: overrides.style ?? parseModelStyle(env.MODEL_STYLE ?? env.STYLE, "openai"),
-    baseURL: overrides.baseURL?.trim() || env.BASE_URL || env.MODEL_BASE_URL || undefined,
-    apiKey: overrides.apiKey || env.API_KEY || "",
-  });
+  const connection = resolveModelConnection(readModelEnvFields(env, overrides));
   const supportsComputerUse = parseEnvBoolean(env.MODEL_SUPPORTS_COMPUTER_USE);
   return supportsComputerUse !== undefined ? { ...connection, supportsComputerUse } : connection;
+}
+
+/** Read only declared connection fields; defaults belong after the startup merge. */
+export function readModelEnvFields(
+  env: Record<string, string | undefined>,
+  overrides: ModelEnvOverrides = {}
+): ModelEnvOverrides {
+  const rawStyle = env.MODEL_STYLE || env.STYLE;
+  return {
+    model: overrides.model?.trim() || env.MODEL?.trim() || env.model?.trim(),
+    style: overrides.style ?? (rawStyle ? parseModelStyle(rawStyle) : undefined),
+    baseURL: overrides.baseURL?.trim() || env.BASE_URL?.trim() || env.MODEL_BASE_URL?.trim(),
+    apiKey: overrides.apiKey ?? env.API_KEY,
+  };
 }
 
 /**
@@ -151,53 +164,50 @@ export function withSupportsComputerUse(
   };
 }
 
-function mergeModelInfo(base: ModelInfo | undefined, override: ModelInfo | undefined): ModelInfo | undefined {
-  if (!base && !override) return undefined;
-  if (!base) return override;
-  if (!override) return base;
-  return {
-    ...base,
-    ...override,
-    // `undefined` on the override means "this side has no capability data", so the base wins.
-    // It does NOT mean "no capabilities": an explicit `[]` is a real declaration (resolved, none
-    // apply) and must be kept, or a caller deliberately describing a text-only model would be
-    // silently upgraded to whatever models.dev says about the same id. The old `length > 0` test
-    // could not tell those two apart.
-    capabilities: override.capabilities !== undefined ? override.capabilities : base.capabilities,
-    pricing: override.pricing ?? base.pricing,
-    reasoningConfig: override.reasoningConfig ?? base.reasoningConfig,
-    supportsComputerUse: override.supportsComputerUse ?? base.supportsComputerUse,
-    baseURL: override.baseURL ?? base.baseURL,
-  };
+/** Ignore undefined fields while preserving false, zero and empty arrays. */
+function definedFields<T extends object>(value: T | undefined): Partial<T> {
+  return Object.fromEntries(Object.entries(value ?? {}).filter(([, field]) => field !== undefined)) as Partial<T>;
 }
 
-/**
- * Resolve connection + model metadata (models.dev lookup + caller modelInfo).
- */
+/** Resolve connection first, then enrich metadata without changing routing. */
 export async function resolveModelConfig(input: ResolveModelConfigInput = {}): Promise<ResolvedModelConfig> {
-  const connection = resolveModelConnection(input);
-
-  let lookedUp: ModelInfo | undefined;
-  if (connection.model) {
-    try {
-      lookedUp = await lookupModelFromModelsDev(connection.model);
-    } catch {
-      lookedUp = undefined;
-    }
-  }
-
-  const mergedInfo = mergeModelInfo(lookedUp, input.modelInfo);
-  // A host/config entry can explicitly enable or disable the native hosted computer tool even
-  // when models.dev has no such field. Apply it after the metadata merge (highest precedence).
-  const modelInfo = withSupportsComputerUse(mergedInfo, {
-    model: connection.model,
-    style: connection.style,
-    supportsComputerUse: input.supportsComputerUse,
-  });
-
-  // `resolveModelConnection` already applied the documented precedence
-  // (`input.baseURL || modelInfo.baseURL || default`). Re-deriving it here with
-  // `modelInfo.baseURL ?? …` silently overruled an explicit `--base-url` / provider override
-  // whenever metadata carried a URL, which is why the remote path had to re-force it afterwards.
-  return { connection, modelInfo };
+  const callerInfo = input.modelInfo?.id === input.model?.trim() ? input.modelInfo : undefined;
+  const connection = resolveModelConnection({ ...input, modelInfo: callerInfo });
+  const { model, style } = connection;
+  const catalog = model ? await lookupModelFromModelsDev(model, style).catch(() => undefined) : undefined;
+  // Public metadata describes the chosen ID; a catalog alias must not change the request ID.
+  const base = catalog && { ...catalog, id: model, style, apiModel: model };
+  const override = input.modelInfoOverride;
+  const pricing = { ...base?.pricing, ...definedFields(callerInfo?.pricing), ...definedFields(override?.pricing) };
+  const reasoning = {
+    ...base?.reasoningConfig,
+    ...definedFields(callerInfo?.reasoningConfig),
+    ...definedFields(override?.reasoningConfig),
+  };
+  const modelInfo: ModelInfo | undefined =
+    model && (base || callerInfo || override)
+      ? {
+          ...base,
+          ...definedFields(callerInfo),
+          ...definedFields(override),
+          id: model,
+          style,
+          name: override?.name ?? callerInfo?.name ?? base?.name ?? model,
+          apiModel: override?.apiModel ?? callerInfo?.apiModel ?? model,
+          baseURL: callerInfo?.baseURL ?? base?.baseURL,
+          pricing:
+            pricing.inputPerM === undefined || pricing.outputPerM === undefined
+              ? undefined
+              : { ...pricing, inputPerM: pricing.inputPerM, outputPerM: pricing.outputPerM },
+          reasoningConfig: Object.keys(reasoning).length ? reasoning : undefined,
+        }
+      : undefined;
+  return {
+    connection,
+    modelInfo: withSupportsComputerUse(modelInfo, {
+      model,
+      style,
+      supportsComputerUse: override?.supportsComputerUse ?? input.supportsComputerUse,
+    }),
+  };
 }

@@ -275,7 +275,8 @@ class BridgeRegistry implements SessionBridgeRegistry {
       // config's active entry. A resumed session whose model is not in that entry (the file changed
       // under it, or another process switched it) keeps `undefined` — the snapshot carries the model
       // id but not the connection, so first-match resolution is the honest fallback there.
-      selectedModelEntryIndex: this.seededModelEntryIndex(session.getSnapshot().model),
+      selectedModelEntryIndex:
+        session.getSnapshot().modelEntryIndex ?? this.seededModelEntryIndex(session.getSnapshot().model),
       lastAdvertisedConfigEntryIndex: undefined,
       lastAdvertisedConfigEffort: undefined,
       replayed: false,
@@ -428,8 +429,10 @@ class BridgeRegistry implements SessionBridgeRegistry {
   }
 
   rebindAfterReplacement(bridge: SessionBridge, command: string): void {
-    const next = bridge.session.getSnapshot().activeSessionId;
+    const snapshot = bridge.session.getSnapshot();
+    const next = snapshot.activeSessionId;
     if (!next || next === bridge.diskSessionId) return;
+    bridge.selectedModelEntryIndex = snapshot.modelEntryIndex;
     bridge.diskSessionId = next;
     bridge.runtime.bind(next);
     bridge.replayed = false;

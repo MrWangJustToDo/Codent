@@ -130,7 +130,7 @@ export class SessionService {
   /** Catalog/lifecycle view over {@link store}; the only path for reserve/list/delete/lock ops. */
   private catalog: SessionCatalog | null = null;
   private data: SessionData | null = null;
-  private config: { modelStyle: string; model: string } | null = null;
+  private config: { modelStyle: string; model: string; modelEntryIndex?: number; modelEntryId?: string } | null = null;
   /**
    * Per-session persist serialization. See {@link persistSession}.
    */
@@ -241,7 +241,10 @@ export class SessionService {
     this.sessionLock.markLost(sessionId, reason);
   }
 
-  setStore(store: SessionStore, config: { modelStyle: string; model: string }): void {
+  setStore(
+    store: SessionStore,
+    config: { modelStyle: string; model: string; modelEntryIndex?: number; modelEntryId?: string }
+  ): void {
     this.store = store;
     this.catalog = SessionCatalog.fromStore(store);
     this.config = config;
@@ -335,10 +338,12 @@ export class SessionService {
   }
 
   /** Update the model used by this session and by new sessions (model switch via `ManagedAgent.setModel`). */
-  setModelConfig(modelStyle: ModelStyle, model: string): void {
+  setModelConfig(modelStyle: ModelStyle, model: string, modelEntryIndex?: number, modelEntryId?: string): void {
     if (this.config) {
       this.config.modelStyle = modelStyle;
       this.config.model = model;
+      this.config.modelEntryIndex = modelEntryIndex;
+      this.config.modelEntryId = modelEntryId;
     }
     // Mirror onto the active session record: previously only `store.create` wrote
     // the model, so a `/models` switch never reached disk and restoring always
@@ -349,6 +354,8 @@ export class SessionService {
     if (this.data && this.persistPaused === 0) {
       this.data.modelStyle = modelStyle;
       this.data.model = model;
+      this.data.modelEntryIndex = modelEntryIndex;
+      this.data.modelEntryId = modelEntryId;
     }
   }
 
@@ -503,6 +510,8 @@ export class SessionService {
     this.data = catalog.create({
       modelStyle: this.config.modelStyle,
       model: this.config.model,
+      modelEntryIndex: this.config.modelEntryIndex,
+      modelEntryId: this.config.modelEntryId,
     });
   }
 

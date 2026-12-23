@@ -251,27 +251,33 @@ export {
   parseModelStyle,
   resolveModelConfig,
   resolveModelConnection,
+  readModelEnvFields,
   resolveModelConnectionFromEnv,
 } from "./models/config/model-connection.js";
 export {
   loadModelEntries,
   loadModels,
   loadModelsConfigFromFile,
+  modelInfoOverrideFor,
   MODELS_CONFIG_DIR,
   MODELS_CONFIG_FILE,
   normalizeGlobalToolConfig,
   normalizeRawGlobalToolConfig,
   parseModelsConfig,
   readModelsConfigFile,
+  createModelProviderForEntry,
   registerModelProviderForEntry,
   resolveModelInfoFromModelsDev,
+  resolveModelEntryId,
   resolveModelsConfig,
   resolveModelsConfigFromProvider,
   saveModelsConfig,
   selectableModelIds,
+  singleModelCatalog,
   supportsComputerUseForModel,
   writeModelsConfigFile,
 } from "./models/config/models-config.js";
+export { resolveDirectStartupModel } from "./models/config/model-startup.js";
 export { selectModel } from "./models/config/model-selection.js";
 
 /**
@@ -291,6 +297,7 @@ export type {
   ModelsConfigActive,
   ModelsConfigEntry,
   ModelsConfigGlobal,
+  ModelInfoOverride,
   ModelsConfigSource,
   RawModelsConfig,
   RemoteProviderConfigEntry,

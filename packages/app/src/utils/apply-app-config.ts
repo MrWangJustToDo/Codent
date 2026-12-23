@@ -7,6 +7,10 @@ import type { AppConfig } from "../adapter/types.js";
  */
 export function applyOptionalAppConfig(target: AppConfig, source: Partial<AppConfig>): void {
   target.modelInfo = source.modelInfo;
+  target.resolveEnvModelInfo = source.resolveEnvModelInfo;
+  target.modelEnvFallback = source.modelEnvFallback;
+  target.modelOverrides = source.modelOverrides;
+  target.modelInfoOverride = source.modelInfoOverride;
   target.supportsComputerUse = source.supportsComputerUse;
   target.providerMode = source.providerMode;
   target.toolConfig = source.toolConfig;
@@ -21,6 +25,10 @@ export function applyOptionalAppConfig(target: AppConfig, source: Partial<AppCon
 /** Drop optional host fields (used by `useConfig.reset`). */
 export function clearOptionalAppConfig(target: AppConfig): void {
   target.modelInfo = undefined;
+  target.resolveEnvModelInfo = undefined;
+  target.modelEnvFallback = undefined;
+  target.modelOverrides = undefined;
+  target.modelInfoOverride = undefined;
   target.supportsComputerUse = undefined;
   target.providerMode = undefined;
   target.toolConfig = undefined;

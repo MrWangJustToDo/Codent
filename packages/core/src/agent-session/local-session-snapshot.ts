@@ -38,6 +38,8 @@ export function readLocalAgentSessionSnapshot(
     lastFinishReason: l1.lastFinishReason,
     lastIteration: l1.lastIteration,
     ...(l1.model ? { model: l1.model } : {}),
+    modelEntryId: managed.config?.modelEntryId,
+    ...(managed.config?.modelEntryIndex !== undefined ? { modelEntryIndex: managed.config.modelEntryIndex } : {}),
     ...(l1.modelInfo ? { modelInfo: l1.modelInfo } : {}),
     ...(l1.reasoningEffort ? { reasoningEffort: l1.reasoningEffort } : {}),
     // A projection, not the channel's internal array: a host that pushes or splices a snapshot

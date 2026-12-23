@@ -509,6 +509,8 @@ export class RemoteSessionClient implements AgentSession {
       pendingApprovalCount: snapshot.pendingApprovalCount,
       retry: snapshot.retry,
       model: snapshot.model,
+      modelEntryIndex: snapshot.modelEntryIndex,
+      modelEntryId: snapshot.modelEntryId,
       modelInfo: snapshot.modelInfo,
       reasoningEffort: snapshot.reasoningEffort,
       lastStreamDurationMs: snapshot.lastStreamDurationMs,

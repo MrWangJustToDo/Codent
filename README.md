@@ -340,12 +340,10 @@ BASE_URL=https://api.deepseek.com
 API_KEY=sk-your-key-here
 MODEL=deepseek-v4-flash
 
-# Optional: unified model config (.agents/config/models.json) replaces the
-# MODEL_* env vars — provider entries + active selection (+ global websearch
-# toolConfig); /models switches the active entry/model at runtime.
-
-# Optional MODEL_* metadata overrides (name, context window, pricing, capabilities, …)
-# See packages/cli/src/model-env.ts
+# Optional: .agents/config/models.json provides model entries and an active selection.
+# Explicit CLI flags override only the fields they set; env fills missing fields.
+# Optional MODEL_* metadata (name, context window, pricing, capabilities, …)
+# See packages/node/src/environment/model-env.ts.
 
 # Native workspace image previews are opt-in, and disabled inside tmux/screen.
 # Supported terminal apps: Ghostty, Kitty, iTerm2. Set to off to keep text previews.
@@ -371,6 +369,34 @@ SANDBOX_ENV=native
 
 SERVER_PORT=3100
 ```
+
+### Model configuration
+
+CLI/TUI and ACP resolve local settings field by field: **explicit flags → active `models.json` entry → environment → public models.dev metadata → defaults**. Public metadata describes the selected model; it does not supply credentials or change the endpoint. An API key from the file or environment does not follow an endpoint change. Supply `--api-key` explicitly for the new endpoint; `--api-key=` disables authentication.
+
+Use `.agents/config/models.json` or `/settings config` to set metadata for individual models:
+
+```json
+{
+  "models": [{
+    "type": "direct",
+    "entryId": "team-gateway",
+    "style": "responses",
+    "baseURL": "https://gateway.example/v1",
+    "models": ["team-model"],
+    "modelInfoOverrides": {
+      "team-model": { "apiModel": "deployment-v2", "contextWindow": 131072, "supportsComputerUse": false }
+    }
+  }],
+  "active": { "entryIndex": 0, "model": "team-model" }
+}
+```
+
+Give `entryId` a unique, non-secret value to keep a saved selection stable through connection edits. Without one, the identity is derived from the entry name, style, and address (or proxy URL), never its API key or model list. Entries with identical identities need distinct `entryId` values for unambiguous remote selection and restore.
+
+`apiModel` changes the model name sent to a direct endpoint, not the catalog ID used by `/models` and saved sessions. Overrides cannot set `id`, `style`, or `baseURL`. Omitted fields fall through; `capabilities: []` explicitly declares no capabilities and `false` is kept. Partial reasoning and pricing objects fill in missing subfields from lower-priority sources; pricing requires both input and output rates before it is used.
+
+With `--remote-provider`, the server supplies the startup model, catalog, and connection; local model flags, file entries, and `MODEL_*` metadata do not override them. `/models` can pick from the server's catalog, and models.dev only fills gaps in server metadata. `--remote-session` is separate: the agent server resolves the model unless the client supplies a usable direct connection.
 
 Runtime data (sessions, usage history, memory, logs, cache, plans, skills, extensions, MCP config, unified model config) lives under a single gitignored **`.agents/`** directory. See [AGENTS.md — Workspace `.agents/` layout](AGENTS.md#workspace-agents-layout).
 

@@ -186,6 +186,8 @@ export async function buildManagedAgent({
       managed.setSessionStore(sessionStore, {
         modelStyle: config.modelStyle ?? resolvedModelInfo?.style ?? "openai",
         model: restConfig.model,
+        modelEntryIndex: config.modelEntryIndex,
+        modelEntryId: config.modelEntryId,
       });
       // Adopt a pre-resolved restore target's id AFTER bootstrap and the log-sink attach. Bootstrap
       // entries already resolve the pre-adoption identity through `initialSessionId` in the event

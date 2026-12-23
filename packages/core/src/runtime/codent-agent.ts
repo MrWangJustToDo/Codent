@@ -31,7 +31,7 @@ import type {
 } from "../agent-session/host-types.js";
 import type { AgentSession } from "../agent-session/types.js";
 import type { CoreEnv, ResolvedCoreEnv } from "../env";
-import type { LoadedModelsState } from "../models/config/models-config.js";
+import type { LoadedModelEntry } from "../models/config/models-config.js";
 import type { ModelStyle } from "../models/types.js";
 import type { ModelProvider } from "../provider/model-provider.js";
 
@@ -42,7 +42,7 @@ import type { ModelProvider } from "../provider/model-provider.js";
  * supplies the list a session chooses from. `config` is deliberately dropped: hosts have no use for the
  * on-disk config, and it carries credentials.
  */
-export type ModelCatalogRead = Pick<LoadedModelsState, "entries">;
+export type ModelCatalogRead = { entries: readonly LoadedModelEntry[] };
 
 /** Workspace identity for validating an injected manager (remote envs can share a rootPath). */
 function sameWorkspaceEnv(runtimeEnv: ResolvedCoreEnv, sourceEnv: CoreEnv, candidate: CoreEnv): boolean {
@@ -133,6 +133,11 @@ export interface CodentAgentOptions {
    * `readModels()` as `undefined` rather than inventing a list.
    */
   models?: ModelCatalogRead;
+  /** Optional host-owned, synchronously readable catalog (e.g. after editing models.json). */
+  readModels?: () => ModelCatalogRead | undefined;
+  /** Only local file catalogs can restore across provider planes. */
+  restoreModelAcrossProviders?: boolean;
+  resolveEnvModelInfo?: AgentRuntimeOptions["resolveEnvModelInfo"];
   /**
    * Whether this runtime owns the env lifecycle (dispose destroys it). Default `false` —
    * pass `true` only when this runtime built a local env; borrowed/remote envs must not be
@@ -161,7 +166,6 @@ export class CodentAgent {
    * shared remote provider owns connections/timers), while the runtime around it may still be ours.
    */
   private readonly ownsProvider: boolean;
-  private readonly models?: ModelCatalogRead;
   /** Agent ids this runtime created, and therefore owns for disposal. */
   private readonly ownedSessionIds = new Set<string>();
   /** Guards {@link dispose} against re-running (double session destroy / env destroy). */
@@ -188,7 +192,6 @@ export class CodentAgent {
     runtime: AgentRuntime,
     host: AgentSessionHost,
     manager: AgentManager | undefined,
-    models: ModelCatalogRead | undefined,
     ownsManager: boolean,
     ownsHost: boolean,
     ownsRuntime: boolean,
@@ -197,7 +200,6 @@ export class CodentAgent {
     this.runtime = runtime;
     this.host = host;
     this.manager = manager;
-    this.models = models;
     this.ownsManager = ownsManager;
     this.ownsHost = ownsHost;
     this.ownsRuntime = ownsRuntime;
@@ -233,10 +235,10 @@ export class CodentAgent {
       ...(provider ? { modelProvider: provider } : {}),
       ...(options.name ? { name: options.name } : {}),
       ...(options.ownsEnv !== undefined ? { ownsEnv: options.ownsEnv } : {}),
-      // The catalog travels with the runtime as well as with this handle: agents consult it when
-      // they adopt a model they did not choose themselves (resume), and `readModels()` stays the
-      // host-facing read of the same value.
-      ...(options.models ? { models: options.models } : {}),
+      models: options.models,
+      readModels: options.readModels,
+      restoreModelAcrossProviders: options.restoreModelAcrossProviders,
+      resolveEnvModelInfo: options.resolveEnvModelInfo,
     };
     // An injected manager already carries the runtime its agents actually use. Reusing it is the
     // only way `getEnv()` / the provider / the model catalog describe the same workspace as the
@@ -272,7 +274,7 @@ export class CodentAgent {
       options.manager?.bindRuntime(runtime);
       manager = options.manager ?? (options.host ? undefined : new AgentManager(runtime));
       const host = options.host ?? createLocalAgentSessionHost({ manager: manager! });
-      return new CodentAgent(runtime, host, manager, options.models, ownsManager, ownsHost, ownsRuntime, ownsProvider);
+      return new CodentAgent(runtime, host, manager, ownsManager, ownsHost, ownsRuntime, ownsProvider);
     } catch (error) {
       // `new AgentManager` starts the log extension and registers a PROCESS-EXIT hook; the runtime may
       // own a provider/env. A throw after either point used to leak both — the same failure the
@@ -325,12 +327,10 @@ export class CodentAgent {
   }
 
   /**
-   * The model catalog this runtime may run: the read it was created with, unchanged (`undefined` when it
-   * was created without one). A host projects it instead of deriving an available-model list of its own;
-   * the selected entry/model is read from the SESSION, never from here.
+   * The runtime's current catalog; the selected entry/model is read from the session.
    */
   readModels(): ModelCatalogRead | undefined {
-    return this.models;
+    return this.runtime.readModels();
   }
 
   /**

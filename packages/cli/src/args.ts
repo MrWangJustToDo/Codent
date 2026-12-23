@@ -1,13 +1,12 @@
 import {
   DEFAULT_AGENT_MAX_ITERATIONS,
   parseModelStyle,
-  resolveModelConnectionFromEnv,
+  readModelEnvFields,
+  resolveDirectStartupModel,
   websearchToolConfigFromEnv,
 } from "@codent/core";
 import { createRequire } from "node:module";
 import { parseArgs, type ParseArgsConfig } from "node:util";
-
-import { parseModelInfoFromEnv } from "./model-env.js";
 
 import type { AppConfig } from "@codent/app";
 import type { ModelStyle } from "@codent/core";
@@ -177,26 +176,24 @@ export function parseCliArgs(argv: string[]): ParsedCliConfig {
 
   const cliStyle = parseCliStyle(getFlagString(values, "", "style"));
   const cliBaseURL = getFlagString(values, "", "base-url", "baseURL", "url");
-  const cliApiKey = getFlagString(values, "", "api-key");
+  const explicitApiKey = getFlag(values, "api-key");
 
   const cliModel = getFlagString(values, "", "model");
 
   // Any explicit model-related flag overrides the "defer to server" default for
   // remote sessions (`.env`-only values are treated as host defaults).
-  const modelExplicit = Boolean(cliModel || cliStyle || cliBaseURL || cliApiKey);
+  const modelExplicit = Boolean(cliModel || cliStyle || cliBaseURL || typeof explicitApiKey === "string");
 
-  // ONE env mapping (core), with the flags as overrides — the same helper the ACP bootstrap and the
-  // agent server use, so `MODEL_STYLE` is parsed identically everywhere.
-  const connection = resolveModelConnectionFromEnv(process.env, {
+  const modelOverrides = {
     ...(cliModel ? { model: cliModel } : {}),
     ...(cliStyle ? { style: cliStyle } : {}),
     ...(cliBaseURL ? { baseURL: cliBaseURL } : {}),
-    ...(cliApiKey ? { apiKey: cliApiKey } : {}),
-  });
+    ...(typeof explicitApiKey === "string" ? { apiKey: explicitApiKey } : {}),
+  };
 
-  const modelInfo = connection.model
-    ? parseModelInfoFromEnv(process.env, connection.model, connection.style)
-    : undefined;
+  const envConnection = readModelEnvFields(process.env);
+  // ONE env mapping (core), with flags as field-level overrides.
+  const connection = resolveDirectStartupModel(modelOverrides, undefined, undefined, envConnection);
 
   // ONE env→toolConfig mapping, shared with the ACP bootstrap (`websearchToolConfigFromEnv`): a
   // host-specific copy is how a key that worked here stayed dead over ACP.
@@ -259,8 +256,14 @@ export function parseCliArgs(argv: string[]): ParsedCliConfig {
     remoteEnv,
     remoteProvider,
     remoteSession,
+    ...(Object.keys(modelOverrides).length > 0 ? { modelOverrides } : {}),
+    modelEnvFallback: {
+      model: envConnection.model,
+      style: envConnection.style,
+      baseURL: envConnection.baseURL,
+      apiKey: envConnection.apiKey,
+    },
     modelExplicit,
-    ...(modelInfo ? { modelInfo } : {}),
     ...(toolConfig ? { toolConfig } : {}),
   };
 }

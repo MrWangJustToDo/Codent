@@ -4,7 +4,10 @@ import {
   buildDefaultSystemPrompt,
   loadModels,
   mergeModelsConfigToolConfig,
+  modelInfoOverrideFor,
   registerModelProviderForEntry,
+  resolveDirectStartupModel,
+  singleModelCatalog,
   supportsComputerUseForModel,
   type CoreEnv,
   type LoadedModelEntry,
@@ -53,7 +56,7 @@ export const useConfig = createState(
       init: async (config: Partial<AppConfig>, env?: CoreEnv) => {
         state.config.model = config.model || "";
         state.config.style = config.style || DEFAULT_STYLE;
-        state.config.baseURL = config.baseURL || DEFAULT_LOCAL_OPENAI_BASE_URL;
+        state.config.baseURL = config.baseURL || (config.remoteSession ? "" : DEFAULT_LOCAL_OPENAI_BASE_URL);
         state.config.systemPrompt =
           config.systemPrompt || (config.remoteSession ? "" : await buildDefaultSystemPrompt(undefined, env));
         state.config.initialPrompt = config.initialPrompt || "";
@@ -80,38 +83,42 @@ export const useConfig = createState(
           ? { kind: "session" as const, serverUrl: config.remoteSession }
           : config.remoteProvider
             ? { kind: "provider" as const, serverUrl: config.remoteProvider }
-            : { kind: "file" as const };
-        // Explicit model flags (`--model` / `--style` / `--base-url` / `--api-key`) isolate
-        // the session from the on-disk `.agents/config/models.json`: the flags are
-        // authoritative and `/models` lists nothing. Remote provider/session hosts keep
-        // their server-owned list (the flags do not apply there).
-        const skipModelsConfig = config.modelExplicit === true && source.kind === "file";
-        try {
-          const loaded = skipModelsConfig ? null : await loadModels(env ? { ...source, env } : source);
-          if (loaded) {
-            if (!config.remoteSession) {
-              // `global` carries `toolConfig` only (see `ModelsConfigGlobal`). Apply it UNDER the
-              // host value (per field): the CLI/env `toolConfig` wins, the file fills the gaps.
-              // Done here (before agent creation / `adapter.initialize`) so `Host.create` sees the
-              // merged result. `codent acp` applies the same block in its bootstrap.
-              const mergedToolConfig = mergeModelsConfigToolConfig(state.config.toolConfig, loaded.config.global);
-              if (mergedToolConfig) state.config.toolConfig = mergedToolConfig;
-
-              await registerModelProviderForEntry(loaded);
-              const entry = loaded.entries[loaded.active.entryIndex];
-              if (entry) {
-                state.config.model = loaded.active.model ?? entry.models[0] ?? state.config.model;
-                state.config.style = entry.style;
-                state.config.baseURL = entry.baseURL;
-                state.config.apiKey = entry.apiKey ?? "";
-                state.config.providerMode = entry.type === "remote" ? "remote" : "direct";
-                state.config.supportsComputerUse = supportsComputerUseForModel(entry, state.config.model);
-              }
-            }
-            state.modelsConfig = loaded;
-          }
-        } catch {
-          // Ignore — fall back to host-provided model defaults.
+            : { kind: "file" as const, modelEnv: config.modelEnvFallback ?? config, modelFlags: config.modelOverrides };
+        state.modelsConfig = null;
+        let loaded = await loadModels(env ? { ...source, env } : source).catch((error: unknown) => {
+          if (source.kind === "provider") throw error;
+          return null;
+        });
+        if (!loaded && source.kind === "file" && config.model?.trim()) {
+          loaded = singleModelCatalog({
+            ...resolveDirectStartupModel(config.modelOverrides, undefined, undefined, source.modelEnv),
+            supportsComputerUse: config.supportsComputerUse,
+          });
+        }
+        state.modelsConfig = loaded;
+        const entry = loaded?.entries[loaded.active.entryIndex];
+        if (loaded && entry && entry.type !== "session") {
+          const mergedTools = mergeModelsConfigToolConfig(state.config.toolConfig, loaded.config.global);
+          if (mergedTools) state.config.toolConfig = mergedTools;
+          const model = loaded.active.model ?? "";
+          Object.assign(state.config, {
+            model,
+            style: entry.style,
+            baseURL: entry.baseURL,
+            apiKey: entry.apiKey ?? "",
+            providerMode: entry.type === "remote" ? "remote" : "direct",
+            modelInfo:
+              entry.type === "direct"
+                ? (config.resolveEnvModelInfo?.(model, entry.style) ??
+                  (config.modelInfo?.id === model ? config.modelInfo : undefined))
+                : undefined,
+            modelInfoOverride: modelInfoOverrideFor(entry, model),
+            supportsComputerUse: supportsComputerUseForModel(entry, model),
+          });
+          await registerModelProviderForEntry(loaded);
+        } else if (source.kind !== "provider") {
+          state.config.modelInfo =
+            config.resolveEnvModelInfo?.(state.config.model, state.config.style) ?? config.modelInfo;
         }
 
         state.initialized = true;
@@ -156,6 +163,30 @@ export const useConfig = createState(
         state.config.apiKey = entry.apiKey ?? "";
         state.config.providerMode = entry.type === "remote" ? "remote" : "direct";
         state.config.supportsComputerUse = supportsComputerUseForModel(entry, model);
+        state.config.modelInfoOverride = modelInfoOverrideFor(entry, model);
+        state.config.modelInfo =
+          entry.type === "direct" ? state.config.resolveEnvModelInfo?.(model, entry.style) : undefined;
+      },
+
+      syncSessionModel: (model: string | undefined, modelEntryIndex: number | undefined, modelEntryId?: string) => {
+        if (!model) return;
+        const loaded = state.modelsConfig;
+        state.config.serverModel = model;
+        if (!loaded) return;
+        const candidates = loaded.entries.flatMap((entry, index) => {
+          const sourceIndex = entry.type === "session" ? entry.sourceEntryIndex : index;
+          return entry.models.includes(model) &&
+            (modelEntryId !== undefined
+              ? entry.entryId === modelEntryId
+              : !entry.entryId && sourceIndex === modelEntryIndex)
+            ? [index]
+            : [];
+        });
+        const index = candidates.length === 1 ? candidates[0] : -1;
+        if (loaded.active.entryIndex === index && loaded.active.model === model) return;
+        // Only project the selection. A catalog edit can change an entry's credentials without
+        // changing the running session, so a state event must not copy its connection fields.
+        state.modelsConfig = { ...loaded, active: { entryIndex: index, model } };
       },
 
       setConfig: <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
@@ -169,7 +200,7 @@ export const useConfig = createState(
        * `useAgentChat`'s rebuild deps-adjacent state and the running session keeps
        * its own connection until the user picks a model with `/models` (which
        * routes through `applyModelSelection`). `modelsConfig` is what `/models`
-       * lists and what the next `relinkSessionModel` resolves against.
+       * lists. The host runtime uses the same catalog for future restores.
        */
       setModelsConfig: (loaded: LoadedModelsState) => {
         state.modelsConfig = loaded;

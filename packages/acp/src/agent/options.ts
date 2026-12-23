@@ -28,6 +28,7 @@ export interface AcpAgentDefaults {
   modelStyle?: ModelStyle;
   modelBaseURL?: string;
   modelApiKey?: string;
+  providerMode?: "direct" | "remote";
   modelInfo?: ModelInfo;
   /** Omit for core's `DEFAULT_AGENT_MAX_ITERATIONS` (the schema default). */
   maxIterations?: number;

@@ -16,7 +16,9 @@ import { basename } from "pathe";
 import { resolveCoreEnv } from "../env";
 
 import type { CoreEnv, ResolvedCoreEnv } from "../env";
+import type { ResolveModelConfigInput } from "../models/config/model-connection.js";
 import type { LoadedModelEntry } from "../models/config/models-config.js";
+import type { ModelStyle } from "../models/types.js";
 import type { ModelProvider } from "../provider/model-provider.js";
 
 export interface AgentRuntimeOptions {
@@ -41,7 +43,13 @@ export interface AgentRuntimeOptions {
    * they did not choose themselves (a resumed session's persisted model). Absent when the runtime
    * has no model plane, which makes such a selection trusted instead of checked.
    */
-  models?: { entries: readonly LoadedModelEntry[] };
+  models?: { entries: readonly LoadedModelEntry[]; restoreDefault?: { entryIndex: number; model: string } };
+  /** Read a host-published catalog snapshot without filesystem or network I/O. */
+  readModels?: () => AgentRuntimeOptions["models"];
+  /** Allow restoring both direct and proxy entries from a local workspace catalog. */
+  restoreModelAcrossProviders?: boolean;
+  /** Host-supplied direct-model metadata fallback (no environment access in core). */
+  resolveEnvModelInfo?: (model: string, style: ModelStyle) => ResolveModelConfigInput["modelInfo"];
 }
 
 export class AgentRuntime {
@@ -58,7 +66,11 @@ export class AgentRuntime {
   /** True when `dispose` may call `env.destroy()`. See {@link AgentRuntimeOptions.ownsEnv}. */
   readonly ownsEnv: boolean;
   /** The model catalog this runtime may run, when the host read one. See {@link AgentRuntimeOptions.models}. */
-  readonly models?: { entries: readonly LoadedModelEntry[] };
+  private readonly initialModels: AgentRuntimeOptions["models"];
+  private readonly readHostModels?: AgentRuntimeOptions["readModels"];
+  readonly restoreModelAcrossProviders: boolean;
+
+  readonly resolveEnvModelInfo?: AgentRuntimeOptions["resolveEnvModelInfo"];
 
   constructor(options: AgentRuntimeOptions) {
     // Resolve defaults once so tools read a fully-formed env off the runtime.
@@ -70,6 +82,13 @@ export class AgentRuntime {
     this.rootPath = this.env.rootPath;
     this.name = options.name?.trim() || basename(this.rootPath) || "agent";
     this.ownsEnv = options.ownsEnv ?? false;
-    this.models = options.models;
+    this.initialModels = options.models;
+    this.readHostModels = options.readModels;
+    this.restoreModelAcrossProviders = options.restoreModelAcrossProviders ?? false;
+    this.resolveEnvModelInfo = options.resolveEnvModelInfo;
+  }
+
+  readModels(): AgentRuntimeOptions["models"] {
+    return this.readHostModels ? this.readHostModels() : this.initialModels;
   }
 }

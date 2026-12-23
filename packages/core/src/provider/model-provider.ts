@@ -38,6 +38,8 @@ export interface ModelProviderConnection {
    * `selectModel`); `model` remains the fallback for a request the list does not offer.
    */
   models?: readonly string[];
+  /** Metadata declared by the provider, keyed by its advertised model IDs. */
+  modelInfoOverrides?: Readonly<Record<string, NonNullable<ResolveModelConfigInput["modelInfoOverride"]>>>;
   /** Explicit native hosted computer-tool capability from the provider's model config. */
   supportsComputerUse?: boolean;
 }

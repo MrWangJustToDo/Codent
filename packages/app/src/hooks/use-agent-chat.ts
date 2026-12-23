@@ -8,7 +8,6 @@ import { clearExtensionCommands } from "../commands/utils/registry.js";
 import { syncExtensionCommands } from "../commands/utils/sync-extension-commands.js";
 import { useAdapter } from "../context/adapter-context.js";
 import { useCoreEnv } from "../context/core-env-context.js";
-import { relinkSessionModel } from "../utils/apply-model-selection.js";
 import {
   consumeRuntimeSuspend,
   isRuntimeSuspended,
@@ -214,16 +213,6 @@ export function useAgentChat(config: AppConfig): UseAgentChatReturn {
     activeSessionIdRef.current = nextSessionId;
   }, []);
 
-  // Last model seen on the session/state channels that has been relinked — dedupes
-  // the state-channel watcher against the session-switch effect and repeated
-  // state events for the same model. The CATALOG identity is tracked too: a model
-  // missing from models.json fails the first link, and a later edit must be retried
-  // instead of being suppressed forever by the model string alone.
-  const relinkedModelRef = useRef<string | null>(null);
-  const relinkedModelsConfigRef = useRef<unknown>(null);
-  /** Model whose link is currently in flight; prevents a burst of state frames from starting several. */
-  const relinkInFlightRef = useRef<string | null>(null);
-
   useEffect(() => {
     const currentInitId = ++initIdRef.current;
 
@@ -308,6 +297,7 @@ export function useAgentChat(config: AppConfig): UseAgentChatReturn {
     // setting the same snapshot here as well applied every bind/switch twice.
     const snap = session.getSnapshot();
     noteSessionIdentity(snap.activeSessionId ?? null);
+    useConfig.getActions().syncSessionModel(snap.model, snap.modelEntryIndex, snap.modelEntryId);
   }, [noteSessionIdentity, session]);
 
   useEffect(() => {
@@ -343,30 +333,9 @@ export function useAgentChat(config: AppConfig): UseAgentChatReturn {
           setStatus(event.payload.status);
           setAgentError(event.payload.error);
           setAgentStatus(event.payload.status);
-          // In-place resume (`session.resume`) swaps the disk session without
-          // changing the agent session identity, so the [session] effect never
-          // re-runs. The state channel re-emits the adopted model on every resume
-          // (refreshState), so watch it here to re-link the model connection.
-          // relinkSessionModel is idempotent (skips non-session entries already
-          // linked in the live config), so an echoed /models switch is a no-op.
-          const model = event.payload.model;
-          const modelsConfig = useConfig.getReadonlyState().modelsConfig;
-          const catalogChanged = modelsConfig !== relinkedModelsConfigRef.current;
-          if (model && relinkInFlightRef.current !== model && (model !== relinkedModelRef.current || catalogChanged)) {
-            relinkedModelRef.current = model;
-            relinkInFlightRef.current = model;
-            void relinkSessionModel(session, model, { force: catalogChanged })
-              .catch(() => false)
-              .then(() => {
-                // Record the catalog AFTER the link. `applyModelSelection` calls `selectModel`, which
-                // replaces `modelsConfig`; recording the pre-link identity made every later state frame
-                // look like a catalog change (remote hosts would POST `model.set` forever).
-                relinkedModelsConfigRef.current = useConfig.getReadonlyState().modelsConfig;
-              })
-              .finally(() => {
-                if (relinkInFlightRef.current === model) relinkInFlightRef.current = null;
-              });
-          }
+          useConfig
+            .getActions()
+            .syncSessionModel(event.payload.model, event.payload.modelEntryIndex, event.payload.modelEntryId);
           return;
         }
         if (event.channel === "todos") {

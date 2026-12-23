@@ -74,8 +74,11 @@ function parseFlags(argv: string[]): {
     const value = values[key];
     return typeof value === "string" ? value : undefined;
   };
-  const remoteProvider = get("remote-provider") || process.env.REMOTE_PROVIDER;
+  const remoteProvider = get("remote-provider") ?? process.env.REMOTE_PROVIDER;
   const model = get("model");
+  const style = get("style");
+  const baseURL = get("base-url") ?? get("url");
+  const apiKey = get("api-key");
   const systemPrompt = get("system");
   const rawIterations = get("max-iterations");
   const maxIterations = rawIterations !== undefined ? Number(rawIterations) : undefined;
@@ -88,13 +91,13 @@ function parseFlags(argv: string[]): {
   const mcpConfigPath = get("mcp-config");
   const sandbox = get("sandbox");
   return {
-    ...(model || remoteProvider
+    ...(model || remoteProvider || style || baseURL || apiKey !== undefined
       ? {
           model: {
             ...(model ? { model } : {}),
-            style: parseModelStyle(get("style")),
-            baseURL: get("base-url") ?? get("url"),
-            apiKey: get("api-key"),
+            style: style ? parseModelStyle(style) : undefined,
+            baseURL,
+            apiKey,
             ...(remoteProvider ? { remoteProvider } : {}),
           },
         }

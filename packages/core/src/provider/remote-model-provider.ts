@@ -10,7 +10,7 @@
  */
 
 import type { ModelProvider } from "./model-provider.js";
-import type { ModelsConfig } from "../models/config/models-config.js";
+import type { ModelInfoOverride, ModelsConfig } from "../models/config/models-config.js";
 import type { ModelStyle } from "../models/types.js";
 
 /** Placeholder apiKey for remote provider adapters (the server injects the real key). */
@@ -25,6 +25,7 @@ export interface ProviderInfoResponse {
   supportsComputerUse?: boolean;
   /** The server's sanitized models.json — selectable ids live in the entries plus the active pick. */
   config?: ModelsConfig;
+  modelInfoOverrides?: Record<string, ModelInfoOverride>;
 }
 
 /**
@@ -91,6 +92,7 @@ export async function createRemoteProvider(serverUrl: string, fetcher: typeof fe
       baseURL: `${baseUrl}${info.basePath}`,
       apiKey: REMOTE_PROVIDER_API_KEY,
       models: serverAdvertisedModels(info),
+      modelInfoOverrides: info.modelInfoOverrides,
       ...(info.supportsComputerUse !== undefined ? { supportsComputerUse: info.supportsComputerUse } : {}),
     }),
   };

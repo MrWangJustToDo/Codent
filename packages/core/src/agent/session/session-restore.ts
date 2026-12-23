@@ -407,6 +407,8 @@ export async function restoreManagedSession(
     const appliedModel = host.applyPersistedModel?.({
       model: session.model,
       ...(session.modelStyle ? { modelStyle: session.modelStyle } : {}),
+      modelEntryIndex: session.modelEntryIndex,
+      modelEntryId: session.modelEntryId,
     });
     const modelChanged = appliedModel?.changed ?? false;
     // The persisted id was not adopted (the catalog did not offer it). Recorded on `session:restore`
@@ -423,9 +425,13 @@ export async function restoreManagedSession(
     const modelRecordCorrected =
       appliedModel !== undefined &&
       (session.model !== appliedModel.model ||
+        session.modelEntryIndex !== appliedModel.modelEntryIndex ||
+        session.modelEntryId !== appliedModel.modelEntryId ||
         (appliedModel.modelStyle !== undefined && session.modelStyle !== appliedModel.modelStyle));
     if (modelRecordCorrected && appliedModel) {
       session.model = appliedModel.model;
+      session.modelEntryIndex = appliedModel.modelEntryIndex;
+      session.modelEntryId = appliedModel.modelEntryId;
       if (appliedModel.modelStyle) session.modelStyle = appliedModel.modelStyle;
     }
 
@@ -565,7 +571,7 @@ export async function restoreManagedSession(
         }
       };
       let effortCorrectionPending = false;
-      if (modelChanged && host.refreshModelMetadata) {
+      if ((modelChanged || appliedModel?.modelEntryIndex !== undefined) && host.refreshModelMetadata) {
         const refresh = host.refreshModelMetadata();
         const settled = await settlesWithin(refresh, MODEL_METADATA_SWITCH_BUDGET_MS);
         if (settled) {

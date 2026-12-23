@@ -49,9 +49,7 @@ export const ConfigEditorOverlay = () => {
             ? `Saved on disk — reloading failed: ${result.reloadError}\nRestart to reload the catalog.`
             : selectedMode === "append"
               ? "Existing entries and active selection kept — run /models to select the new configuration."
-              : result.model
-                ? `Live model: ${result.model} — run /models to re-pick if the new list dropped it.`
-                : "No model id in the entry — add one to select a model.",
+              : "Catalog updated. Run /models to apply the edited connection to the current session.",
         ].join("\n")
       );
     });

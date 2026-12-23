@@ -7,11 +7,10 @@ import { z } from "zod";
 
 import type {
   ModelCapability,
-  ModelInfo,
-  ModelPricing,
   ModelStyle,
   ReasoningConfig,
   ReasoningEffort,
+  ResolveModelConfigInput,
 } from "@codent/core";
 
 /**
@@ -26,7 +25,7 @@ import type {
 const capabilitySchema = z.string().transform((val, ctx): ModelCapability => {
   if (!(MODEL_CAPABILITIES as readonly string[]).includes(val)) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       message: `Unknown capability "${val}". Known: ${MODEL_CAPABILITIES.join(", ")}`,
     });
     return z.NEVER;
@@ -38,8 +37,8 @@ const capabilitySchema = z.string().transform((val, ctx): ModelCapability => {
  * Zod schema for pricing configuration (USD per 1M tokens).
  */
 const pricingSchema = z.object({
-  inputPerM: z.number().nonnegative(),
-  outputPerM: z.number().nonnegative(),
+  inputPerM: z.number().nonnegative().optional(),
+  outputPerM: z.number().nonnegative().optional(),
   cacheWritePerM: z.number().nonnegative().optional(),
   cacheReadPerM: z.number().nonnegative().optional(),
 });
@@ -86,12 +85,11 @@ export const ModelEnvConfigSchema = z.object({
 export type ModelEnvConfig = z.infer<typeof ModelEnvConfigSchema>;
 
 /**
- * Set of MODEL_* environment variable names consumed by {@link parseModelInfoFromEnv}.
+ * Set of MODEL_* environment variable names consumed by {@link resolveStartupEnvModelInfo}.
  * Centralized so hosts (CLI, server, extension) can document or validate them.
  */
 export const MODEL_ENV_KEYS = [
   "MODEL_NAME",
-  "MODEL_STYLE",
   "MODEL_API_NAME",
   "MODEL_CONTEXT_WINDOW",
   "MODEL_MAX_OUTPUT",
@@ -168,22 +166,13 @@ export function parseModelEnvConfig(env: Record<string, string | undefined>): Mo
   const capabilitiesRaw = env.MODEL_CAPABILITIES;
   const capabilities = capabilitiesRaw ? parseCapabilitiesList(capabilitiesRaw) : undefined;
 
-  // Build pricing only if any price field is present
-  const inputPerM = parseNumber(env.MODEL_PRICE_INPUT);
-  const outputPerM = parseNumber(env.MODEL_PRICE_OUTPUT);
-  let pricing: z.infer<typeof pricingSchema> | undefined;
-  if (inputPerM !== undefined || outputPerM !== undefined) {
-    pricing = {
-      inputPerM: inputPerM ?? 0,
-      outputPerM: outputPerM ?? 0,
-      ...(parseNumber(env.MODEL_PRICE_CACHE_WRITE) !== undefined
-        ? { cacheWritePerM: parseNumber(env.MODEL_PRICE_CACHE_WRITE) }
-        : {}),
-      ...(parseNumber(env.MODEL_PRICE_CACHE_READ) !== undefined
-        ? { cacheReadPerM: parseNumber(env.MODEL_PRICE_CACHE_READ) }
-        : {}),
-    };
-  }
+  const rates = {
+    inputPerM: parseNumber(env.MODEL_PRICE_INPUT),
+    outputPerM: parseNumber(env.MODEL_PRICE_OUTPUT),
+    cacheWritePerM: parseNumber(env.MODEL_PRICE_CACHE_WRITE),
+    cacheReadPerM: parseNumber(env.MODEL_PRICE_CACHE_READ),
+  };
+  const pricing = Object.values(rates).some((rate) => rate !== undefined) ? rates : undefined;
 
   const raw = {
     ...(env.MODEL_NAME ? { name: env.MODEL_NAME } : {}),
@@ -219,31 +208,13 @@ export function parseModelEnvConfig(env: Record<string, string | undefined>): Mo
   return parsed.data;
 }
 
-/**
- * Resolve a complete {@link ModelInfo} from env config + the active model id.
- *
- * - If `envConfig` is undefined, returns undefined (no override).
- * - `modelId` is the active MODEL value (used as id / apiModel / name fallbacks).
- * - `fallbackStyle` is used when neither env nor models.dev can supply a style.
- *
- * The `multimodal: true` flag automatically adds the "vision" and "document"
- * capabilities unless `capabilities` is explicitly provided.
- *
- * @example
- * ```typescript
- * const envCfg = parseModelEnvConfig(process.env);
- * const info = resolveModelInfoFromEnv(envCfg, process.env.MODEL);
- * if (info) registerModel(info);
- * ```
- */
-export function resolveModelInfoFromEnv(
+/** Read only explicitly declared metadata for the active model; core fills missing fields. */
+function resolveModelInfoFromEnv(
   envConfig: ModelEnvConfig | undefined,
   modelId: string,
-  fallbackStyle?: ModelStyle
-): ModelInfo | undefined {
+  style: ModelStyle
+): ResolveModelConfigInput["modelInfo"] {
   if (!envConfig) return undefined;
-
-  const style = envConfig.style ?? fallbackStyle ?? "openai";
 
   // Merge capabilities: explicit list > [multimodal ? vision+document] > unknown.
   //
@@ -279,27 +250,17 @@ export function resolveModelInfoFromEnv(
     };
   }
 
-  let pricing: ModelPricing | undefined;
-  if (envConfig.pricing) {
-    pricing = {
-      inputPerM: envConfig.pricing.inputPerM,
-      outputPerM: envConfig.pricing.outputPerM,
-      ...(envConfig.pricing.cacheWritePerM !== undefined ? { cacheWritePerM: envConfig.pricing.cacheWritePerM } : {}),
-      ...(envConfig.pricing.cacheReadPerM !== undefined ? { cacheReadPerM: envConfig.pricing.cacheReadPerM } : {}),
-    };
-  }
-
   return {
     id: modelId,
-    name: envConfig.name ?? modelId,
     style,
-    apiModel: envConfig.apiModel ?? modelId,
+    ...(envConfig.name !== undefined ? { name: envConfig.name } : {}),
+    ...(envConfig.apiModel !== undefined ? { apiModel: envConfig.apiModel } : {}),
     // No default fallbacks — if env doesn't provide these, the caller should
     // fetch from models.dev or fail with a clear error. Assuming wrong values
     // (e.g. 128k context for a 1M model) causes silent compaction bugs.
     ...(envConfig.contextWindow !== undefined ? { contextWindow: envConfig.contextWindow } : {}),
     ...(envConfig.defaultMaxTokens !== undefined ? { defaultMaxTokens: envConfig.defaultMaxTokens } : {}),
-    ...(pricing ? { pricing } : {}),
+    ...(envConfig.pricing ? { pricing: envConfig.pricing } : {}),
     // Omitted entirely when unknown, matching the spread-guarded fields around it: an explicit
     // `capabilities: undefined` and an absent key mean the same thing here, and the spread keeps
     // the object shape honest about what env actually declared.
@@ -310,19 +271,14 @@ export function resolveModelInfoFromEnv(
   };
 }
 
-/**
- * Convenience: read env → config → ModelInfo in one call.
- *
- * @example
- * ```typescript
- * const info = parseModelInfoFromEnv(process.env, "qwen2.5-coder:7b");
- * ```
- */
-export function parseModelInfoFromEnv(
+/** Environment metadata describes the env model, or the selected model if env names none. */
+export function resolveStartupEnvModelInfo(
   env: Record<string, string | undefined>,
-  modelId: string,
-  fallbackStyle?: ModelStyle
-): ModelInfo | undefined {
-  const cfg = parseModelEnvConfig(env);
-  return resolveModelInfoFromEnv(cfg, modelId, fallbackStyle);
+  model: string,
+  style: ModelStyle
+): ResolveModelConfigInput["modelInfo"] {
+  const envModel = (env.MODEL?.trim() || env.model)?.trim();
+  return model && (!envModel || envModel === model)
+    ? resolveModelInfoFromEnv(parseModelEnvConfig(env), model, style)
+    : undefined;
 }

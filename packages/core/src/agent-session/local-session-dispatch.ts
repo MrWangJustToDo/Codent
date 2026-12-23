@@ -487,7 +487,10 @@ export async function dispatchLocalAgentSessionCommand(
           model: command.model,
           modelStyle: command.modelStyle,
           modelBaseURL: command.modelBaseURL,
+          modelEntryIndex: command.modelEntryIndex,
+          modelEntryId: command.modelEntryId,
           modelApiKey: command.modelApiKey,
+          providerMode: command.providerMode,
           modelInfo: command.modelInfo,
         });
         const { config } = managed;

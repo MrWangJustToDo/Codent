@@ -3,7 +3,6 @@ import {
   encodeModelChoice,
   offerableReasoningEfforts,
   parseModelsCommand,
-  resolveModelInfoFromModelsDev,
   supportedReasoningEfforts,
   type AgentSession,
   type LoadedModelsState,
@@ -11,7 +10,12 @@ import {
   type ReasoningEffort,
 } from "@codent/core";
 
-import { applyModelSelection, findModelEntry, getLoadedModelsState } from "../utils/apply-model-selection.js";
+import {
+  applyModelSelection,
+  findModelEntry,
+  getLoadedModelsState,
+  resolveEntryModelInfo,
+} from "../utils/apply-model-selection.js";
 import { getActiveSession } from "../utils/session-resolve.js";
 
 import { registerBuiltinCommand } from "./utils/registry.js";
@@ -57,7 +61,7 @@ async function modelInfoFor(
   const entry = state.entries[entryIndex];
   if (!entry) return undefined;
   try {
-    return await resolveModelInfoFromModelsDev(model, entry.style);
+    return await resolveEntryModelInfo(entry, model);
   } catch {
     return undefined;
   }

@@ -1,5 +1,5 @@
 import { useConfig } from "@codent/app";
-import { CodentAgent } from "@codent/core";
+import { createModelProviderForEntry, CodentAgent } from "@codent/core";
 
 import type { AgentAdapter, AppConfig, ClipboardImageResult, EditorTarget, InitResult } from "@codent/app";
 import type { AgentSessionHost, CoreEnv, LoadedModelsState, ModelProvider } from "@codent/core";
@@ -97,10 +97,14 @@ export class LocalAgentAdapter implements AgentAdapter {
       // the persisted DEFAULT, already applied to `config.model`/style/baseURL/apiKey above; the running
       // session's own model lives on the session.
       const loaded = useConfig.getReadonlyState().modelsConfig as LoadedModelsState | null;
+      const activeEntry = loaded?.entries[loaded.active.entryIndex];
+      const provider = activeEntry ? createModelProviderForEntry(activeEntry, config.model) : this._provider;
       agent = await CodentAgent.create({
         env: this._env,
-        ...(this._provider ? { provider: this._provider } : {}),
-        ...(loaded ? { models: { entries: loaded.entries } } : {}),
+        ...(provider ? { provider } : {}),
+        readModels: () => (useConfig.getReadonlyState().modelsConfig as LoadedModelsState | null) ?? undefined,
+        restoreModelAcrossProviders: !config.remoteProvider,
+        resolveEnvModelInfo: config.resolveEnvModelInfo,
         ...(this._ownsEnv ? { ownsEnv: true } : {}),
       });
     }

@@ -1,4 +1,11 @@
-import type { AgentSession, AgentSessionHost, AgentToolConfig, ModelInfo, ModelStyle } from "@codent/core";
+import type {
+  AgentSession,
+  AgentSessionHost,
+  AgentToolConfig,
+  ModelInfoOverride,
+  ModelStyle,
+  ResolveModelConfigInput,
+} from "@codent/core";
 import type { UIMessage } from "@tanstack/ai";
 import type { ReactNode } from "react";
 
@@ -75,19 +82,24 @@ export interface AppConfig {
    * When set, hosts may bind {@link AgentSession} via RemoteSessionClient.
    */
   remoteSession?: string;
-  /** Optional model metadata override (hosts may parse MODEL_* env vars) */
-  modelInfo?: ModelInfo;
+  /** Values read from env before CLI/config overlays; used as the fallback when switching entries. */
+  modelEnvFallback?: Partial<Pick<AppConfig, "model" | "style" | "baseURL" | "apiKey">>;
+  /** Explicit model fields supplied on the CLI; omitted fields remain eligible for config/env fallback. */
+  modelOverrides?: Partial<Pick<AppConfig, "model" | "style" | "baseURL" | "apiKey">>;
+  /** Optional model metadata override (hosts may parse MODEL_* env vars). */
+  modelInfo?: ResolveModelConfigInput["modelInfo"];
+  /** Host-supplied fallback, evaluated only after choosing a direct model. */
+  resolveEnvModelInfo?: (model: string, style: ModelStyle) => ResolveModelConfigInput["modelInfo"];
+  /** Per-model metadata overrides from the active direct models.json entry. */
+  modelInfoOverride?: ModelInfoOverride;
   /**
    * Explicit native hosted computer-tool capability from the active `models.json` entry.
    * `undefined` leaves the auto inference / host `modelInfo` value in charge.
    */
   supportsComputerUse?: boolean;
   /**
-   * Set by the CLI bootstrap when any explicit model flag (`--model` / `--style` /
-   * `--base-url` / `--api-key`) was passed. It makes the session **isolated from the
-   * on-disk `.agents/config/models.json`**: the flags are authoritative, `initConfig`
-   * does not load the file, and `/models` lists nothing. Also why the first-run config
-   * editor is skipped (an explicit model counts as configured).
+   * Whether any explicit model flag was passed. Used for remote-session's defer-to-server rule;
+   * local models.json is always merged field-by-field with explicit flags above it.
    */
   modelExplicit?: boolean;
   /**

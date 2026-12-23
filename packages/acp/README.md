@@ -22,7 +22,7 @@ codent --acp            # alias
 # or the standalone bin (build this package from source; it is not published on its own)
 codent-acp
 
-# configure the model directly (authoritative; skips .agents/config/models.json)
+# override individual model settings at startup
 codent acp --model anthropic/claude-3.5-sonnet --base-url https://openrouter.ai/api/v1 --api-key sk-or-...
 codent-acp --model anthropic/claude-3.5-sonnet --base-url https://openrouter.ai/api/v1 --api-key sk-or-...
 ```
@@ -48,15 +48,15 @@ and `session/list` follow the session's workspace. The process `cwd` is only the
 
 ## Model resolution
 
-Four sources, read through **one pipeline** (`loadModels`) and carried on the runtime:
+For local providers, explicit model flags override only the fields they set. The active
+`.agents/config/models.json` entry fills the remaining fields before the process environment.
+An inherited key is never sent to a different endpoint. Per-model `modelInfoOverrides` take
+precedence over matching `MODEL_*` metadata and public models.dev results. The file catalog
+remains available even when flags are supplied.
 
-1. explicit `--model` / `--style` / `--base-url` / `--api-key` flags — **authoritative**, the
-   on-disk `models.json` is skipped entirely (the same isolation as the TUI's `--model`);
-2. `.agents/config/models.json` (read through core's `loadModels({ kind: "file" })`);
-3. `--remote-provider` / `REMOTE_PROVIDER` (`loadModels({ kind: "provider" })` — the provider server
-   supplies the connection **and** its selectable list: its `models.json` ids, its active model, and the
-   model it serves);
-4. `.env` — `MODEL` / `MODEL_STYLE` / `BASE_URL` / `API_KEY`.
+With `--remote-provider` / `REMOTE_PROVIDER`, the server supplies the startup model, connection,
+catalog, and metadata. Local model flags, config, and env metadata do not apply. The client can
+switch within the advertised catalog; models.dev only fills missing metadata.
 
 With no model from any of them the process exits with a clear error rather than starting a session
 that cannot run.

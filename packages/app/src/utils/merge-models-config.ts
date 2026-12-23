@@ -65,6 +65,7 @@ const WIZARD_ENTRY_KEYS = [
   "models",
   "url",
   "supportsComputerUse",
+  "modelInfoOverrides",
 ] as const;
 
 /** Overlay the draft's connection onto an entry, keeping the entry's own keys. */

@@ -15,11 +15,16 @@ import { compress } from "hono/compress";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 
-import { loadServerModelsConfig } from "../load-models-config.js";
 import { createMessagesDeltaWriter } from "../messages-delta.js";
-import { getServerEnv, getServerManager } from "../server-runtime.js";
+import {
+  getServerEnv,
+  getServerManager,
+  refreshSessionModelCatalog,
+  withSessionModelCatalog,
+} from "../server-runtime.js";
+import { publicSessionModels, resolveSessionModel, type SessionModelCatalog } from "../session-model-catalog.js";
 
-import { collectAllowedModels, modelNotAllowedMessage, readServerModelEnv } from "./provider.js";
+import { modelNotAllowedMessage } from "./provider.js";
 
 import type {
   AgentSession,
@@ -28,7 +33,6 @@ import type {
   AgentSessionCreateOptions,
   McpServerConfig,
   ModelInfo,
-  ModelsConfigEntry,
   ModelStyle,
 } from "@codent/core";
 
@@ -55,6 +59,7 @@ interface SessionWithErasedSnapshot extends Omit<AgentSession, "getSnapshot"> {
 }
 
 const sessions = new Map<string, SessionWithErasedSnapshot>();
+const modelSelections = new WeakMap<SessionWithErasedSnapshot, object>();
 
 /**
  * Drop cache entries whose agent no longer exists in the manager. The map is only pruned by the
@@ -121,6 +126,8 @@ const createBodySchema = z.object({
   // Optional: when omitted (or empty), the server falls back to its own `.env`
   // provider so a `--remote-session` client needs no local keys or model.
   model: z.string().optional(),
+  modelEntryIndex: z.number().int().nonnegative().optional(),
+  modelEntryId: z.string().min(1).optional(),
   style: z.string().optional(),
   baseURL: z.string().optional(),
   apiKey: z.string().optional(),
@@ -217,73 +224,20 @@ function isModelStyle(value: unknown): value is ModelStyle {
   return typeof value === "string" && Object.hasOwn(MODEL_STYLE_GUARD, value);
 }
 
-/**
- * Resolve a model against the **server's** own connection.
- *
- * `--remote-session` clients never send upstream credentials — the server picks the connection from
- * its own models.json (the direct entry containing the model) or falls back to its `.env` provider.
- *
- * Shared by session creation and `model.set`, which used to disagree: creation trusted whatever
- * connection the request carried, so `--model X` alone (no `--base-url` / `--api-key`) sent the
- * client's resolved defaults — `https://api.openai.com/v1` with an empty key — and overrode the
- * server's provider. That is a 401 at best and the client's own key in plaintext at worst, and it is
- * the exact inverse of what `model.set` documented.
- */
-async function resolveServerModelConnection(model: string, style?: ModelStyle) {
-  const { resolveModelConfig, resolveModelConnection } = await loadCore();
-  const config = await loadServerModelsConfig();
-  const envConnection = readServerModelEnv();
-  const entry = (config?.models ?? []).find(
-    (e): e is Extract<ModelsConfigEntry, { type: "direct" }> => e.type === "direct" && !!e.models?.includes(model)
-  );
-  if (entry) {
-    const supportsComputerUse = entry.supportsComputerUse ?? envConnection.supportsComputerUse;
-    return await resolveModelConfig({
-      model,
-      style: entry.style,
-      baseURL: entry.baseURL,
-      apiKey: entry.apiKey,
-      ...(supportsComputerUse !== undefined ? { supportsComputerUse } : {}),
-    });
-  }
-  // The model is not in any models.json entry. Falling back to the server's `.env` connection is the
-  // documented default, but it must not become a way to run an ARBITRARY id on the server's key:
-  // the proxy plane refuses ids outside the allowlist, and this plane runs the same credential.
-  const allowed = collectAllowedModels(config, envConnection);
-  // Only enforce the allowlist when there is something to protect: a configured credential, a
-  // configured endpoint/model, or a models.json entry. With NO server-side connection at all there is
-  // nothing to spend and the client is simply naming the model it will supply itself (a bare create
-  // still succeeds, as the HTTP parity harness relies on). A keyless `BASE_URL` (Ollama/vLLM/gateway)
-  // still counts as a configured server endpoint.
-  const defaultEnvBaseURL = resolveModelConnection({
-    style: envConnection.style ?? "openai",
-    model: envConnection.model ?? "",
-  }).baseURL;
-  const explicitEnvBaseURL =
-    Boolean(envConnection.baseURL) &&
-    (envConnection.baseURL ?? "").replace(/\/+$/, "") !== (defaultEnvBaseURL ?? "").replace(/\/+$/, "");
-  const hasServerCredential =
-    Boolean(envConnection.apiKey?.trim()) ||
-    Boolean(envConnection.model?.trim()) ||
-    explicitEnvBaseURL ||
-    (config?.models?.length ?? 0) > 0;
-  if (hasServerCredential && !allowed.has(model)) return { error: modelNotAllowedMessage(model, allowed) };
-  return await resolveModelConfig({ ...envConnection, model, ...(style ? { style } : {}) });
-}
-
-/**
- * Client-supplied modelInfo wins for display metadata (models.dev labels), but the server's
- * resolved connection owns an explicit `supportsComputerUse` from its models.json entry/env — the
- * client's models.dev lookup never carries that field and must not erase the server's flag.
- */
-function preferServerComputerUse(
-  clientInfo: ModelInfo | null | undefined,
-  serverInfo: ModelInfo | undefined
-): ModelInfo | undefined {
-  const base = clientInfo ?? serverInfo;
-  if (!base) return undefined;
-  if (serverInfo?.supportsComputerUse === undefined) return base;
-  return { ...base, supportsComputerUse: serverInfo.supportsComputerUse };
+async function resolveServerModelConnection(
+  catalog: SessionModelCatalog,
+  model?: string,
+  entryIndex?: number,
+  entryId?: string
+) {
+  const resolved = await resolveSessionModel(catalog, model, entryIndex, entryId);
+  if (resolved) return resolved;
+  return {
+    error:
+      entryIndex !== undefined || entryId !== undefined
+        ? "The selected server entry no longer offers this model."
+        : modelNotAllowedMessage(model ?? "", new Set(catalog.entries.flatMap((entry) => entry.models))),
+  };
 }
 
 async function resolveServerModelSetCommand(
@@ -294,20 +248,41 @@ async function resolveServerModelSetCommand(
   if (command.type !== "model.set" || typeof command.model !== "string" || !command.model.trim()) {
     return { command };
   }
-  if (command.modelBaseURL || command.modelApiKey) return { command };
+  if (
+    (typeof command.modelBaseURL === "string" && command.modelBaseURL.trim()) ||
+    (typeof command.modelApiKey === "string" && command.modelApiKey.trim())
+  ) {
+    return {
+      command: {
+        ...command,
+        model: command.model.trim(),
+        providerMode: "direct",
+        modelEntryIndex: undefined,
+        modelEntryId: undefined,
+      },
+    };
+  }
 
-  const style = isModelStyle(command.modelStyle) ? command.modelStyle : undefined;
-  const resolution = await resolveServerModelConnection(command.model, style);
+  const catalog = await refreshSessionModelCatalog();
+  const resolution = await resolveServerModelConnection(
+    catalog,
+    command.model.trim(),
+    command.modelEntryIndex,
+    command.modelEntryId
+  );
   if ("error" in resolution) return { error: resolution.error };
   const { connection, modelInfo } = resolution;
-  if (!connection.baseURL) return { command };
   return {
     command: {
       ...command,
+      model: connection.model,
+      providerMode: "direct",
       modelStyle: connection.style,
       modelBaseURL: connection.baseURL,
-      ...(connection.apiKey ? { modelApiKey: connection.apiKey } : {}),
-      modelInfo: preferServerComputerUse(command.modelInfo, modelInfo) ?? null,
+      modelApiKey: connection.apiKey,
+      modelEntryIndex: resolution.modelEntryIndex,
+      modelEntryId: resolution.modelEntryId,
+      modelInfo: modelInfo ?? null,
     },
   };
 }
@@ -389,54 +364,7 @@ export const agentSessionRoutes = new Hono()
   // Mirrors the sanitized `/api/provider/info` contract: styles + model ids
   // only — upstream baseURL/apiKey never leave the server, because `model.set`
   // resolution happens server-side (resolveServerModelSetCommand).
-  .get("/models", async (c) => {
-    const config = await loadServerModelsConfig();
-    const envConnection = readServerModelEnv();
-    const sourceEntries = config?.models ?? [];
-    const entries: Array<{ style: ModelStyle; models: string[] }> = [];
-    // Remember which ORIGINAL entry each filtered row came from: `config.active.entryIndex` indexes
-    // `config.models`, and returning a filtered list while echoing that index made the client point
-    // at the wrong row (or past the end) whenever a non-direct entry preceded the active one.
-    const sourceIndexByEntry: number[] = [];
-    for (let index = 0; index < sourceEntries.length; index += 1) {
-      const entry = sourceEntries[index];
-      if (entry.type !== "direct") continue;
-      entries.push({ style: entry.style, models: entry.models ?? [] });
-      sourceIndexByEntry.push(index);
-    }
-    // The server's own default — its `.env` model, the connection `POST /api/agent`
-    // resolves when a client names none — must always be offered. It used to be offered
-    // only when models.json was absent, so a models.json listing other ids advertised a
-    // list in which a session could not select the model it would actually run.
-    const envModel = envConnection.model?.trim();
-    if (envModel && !entries.some((e) => e.models.includes(envModel))) {
-      entries.push({ style: envConnection.style, models: [envModel] });
-      sourceIndexByEntry.push(-1);
-    }
-    const active = (() => {
-      const recordedIndex = config?.active?.entryIndex;
-      const mappedIndex = recordedIndex === undefined ? -1 : sourceIndexByEntry.indexOf(recordedIndex);
-      const entryIndex =
-        mappedIndex >= 0
-          ? mappedIndex
-          : // No usable recorded selection: the server's own model is what a session started now
-            // would use, so that is what the client should show as current.
-            envModel
-            ? Math.max(
-                0,
-                entries.findIndex((e) => e.models.includes(envModel))
-              )
-            : 0;
-      const activeModels = entries[entryIndex]?.models ?? [];
-      const requested = config?.active?.model ?? envModel;
-      // Same rule as `loadModels`' file branch: a selection the entry does not offer is reported as
-      // the entry's served model, so the client's "current" marker names what it will actually send.
-      const healed =
-        requested && activeModels.length > 0 && !activeModels.includes(requested) ? activeModels[0] : requested;
-      return healed ? { entryIndex, model: healed } : { entryIndex };
-    })();
-    return c.json({ entries, active });
-  })
+  .get("/models", async (c) => c.json(publicSessionModels(await refreshSessionModelCatalog())))
   .post("/", async (c) => {
     const body = createBodySchema.parse(await c.req.json());
     const {
@@ -463,9 +391,9 @@ export const agentSessionRoutes = new Hono()
     //      connection the user made, it is the client's env default. Trusting it produced a 401 on
     //      the first request and overrode the server's own provider;
     //   3. the server's `.env` provider when the client named no model at all.
-    const explicitModel = body.model?.trim();
+    const explicitModel = body.model?.trim() || undefined;
     const clientStyle = isModelStyle(body.style) ? body.style : undefined;
-    const clientBaseURL = body.baseURL?.trim();
+    const clientBaseURL = body.baseURL?.trim() || undefined;
     // The default for the client's style, read from core's one env→connection mapping rather than a
     // copied URL table, so a new provider default cannot silently become "user-supplied".
     const defaultBaseURL = clientBaseURL
@@ -473,17 +401,21 @@ export const agentSessionRoutes = new Hono()
       : undefined;
     const clientBaseURLKey = clientBaseURL?.replace(/\/+$/, "");
     const clientSuppliedConnection =
-      Boolean(body.apiKey?.trim()) || (clientBaseURLKey !== undefined && clientBaseURLKey !== defaultBaseURL);
-    const resolvedConnection = !explicitModel
-      ? await resolveModelConfig(readServerModelEnv())
-      : clientSuppliedConnection
-        ? await resolveModelConfig({
-            model: body.model,
-            style: clientStyle,
-            baseURL: body.baseURL,
-            apiKey: body.apiKey,
-          })
-        : await resolveServerModelConnection(explicitModel, clientStyle);
+      Boolean(body.apiKey?.trim()) || (Boolean(clientBaseURLKey) && clientBaseURLKey !== defaultBaseURL);
+    const catalog = await refreshSessionModelCatalog();
+    const resolvedConnection =
+      explicitModel && clientSuppliedConnection
+        ? {
+            modelEntryIndex: undefined,
+            modelEntryId: undefined,
+            ...(await resolveModelConfig({
+              model: body.model,
+              style: clientStyle,
+              baseURL: body.baseURL,
+              apiKey: body.apiKey,
+            })),
+          }
+        : await resolveServerModelConnection(catalog, explicitModel, body.modelEntryIndex, body.modelEntryId);
     if ("error" in resolvedConnection) {
       return c.json({ error: true, code: "model_not_allowed", message: resolvedConnection.error }, 400);
     }
@@ -516,47 +448,53 @@ export const agentSessionRoutes = new Hono()
     // Annotated deliberately: `host.create()` returns the real `AgentSession`, and leaving that
     // inferred would make this route object's type unnameable without `@tanstack/ai`
     // (see SessionWithErasedSnapshot).
-    const { session }: { session: SessionWithErasedSnapshot } = await host.create({
-      name: body.name || "remote",
-      model: connection.model,
-      // Every session setting comes from the REQUEST body or the built-in default. The server's
-      // own `.agents/config/models.json` supplies provider entries (via `loadServerModelsConfig`,
-      // for the `/models` plane) — not session config: a server serves many clients, so its file
-      // must not decide their prompts or budgets.
-      systemPrompt: body.systemPrompt || (await buildDefaultSystemPrompt(undefined, getServerEnv())),
-      // No `providerMode` in the body: the server owns the connection, so `applyPersistedModel`
-      // takes the non-remote branch and adopts a resumed session's persisted model — which the
-      // server itself wrote through `model.set`, so that is the intended choice.
-      maxIterations: body.maxIterations,
-      ...(body.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: body.maxConcurrentTasks } : {}),
-      ...(body.streamStallTimeoutMs !== undefined ? { streamStallTimeoutMs: body.streamStallTimeoutMs } : {}),
-      mcpConfigPath: body.mcpConfigPath,
-      ...(body.mcpServers ? { mcpServers: body.mcpServers as Record<string, McpServerConfig> } : {}),
-      extensionDirs: body.extensionDirs,
-      ...(body.builtins ? { builtins: body.builtins } : {}),
-      modelStyle: connection.style,
-      modelBaseURL: connection.baseURL,
-      modelApiKey: connection.apiKey,
-      modelInfo: preferServerComputerUse(body.modelInfo as ModelInfo | undefined, modelInfo),
-      continueSession: body.continueSession,
-      resumeSessionId: body.resumeSessionId,
-      ...(toolConfig ? { toolConfig } : {}),
-      ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
-      ...(body.maxTokens !== undefined ? { maxTokens: body.maxTokens } : {}),
-      ...(body.reasoningEffort
-        ? { reasoningEffort: body.reasoningEffort as AgentSessionCreateOptions["reasoningEffort"] }
-        : {}),
-      ...(body.compaction
-        ? { compaction: body.compaction as NonNullable<AgentSessionCreateOptions["compaction"]> }
-        : {}),
-      ...(body.skillDirs ? { skillDirs: body.skillDirs } : {}),
-      ...(body.lazyToolsConfig
-        ? { lazyToolsConfig: body.lazyToolsConfig as NonNullable<AgentSessionCreateOptions["lazyToolsConfig"]> }
-        : {}),
-      ...(body.agentDocFilenames ? { agentDocFilenames: body.agentDocFilenames } : {}),
-      ...(body.agentDocLoadOverride !== undefined ? { agentDocLoadOverride: body.agentDocLoadOverride } : {}),
-      ...(body.extensionLlm ? { extensionLlm: body.extensionLlm } : {}),
-    });
+    const { session }: { session: SessionWithErasedSnapshot } = await withSessionModelCatalog(catalog, async () =>
+      host.create({
+        name: body.name || "remote",
+        model: connection.model,
+        // Every session setting comes from the REQUEST body or the built-in default. The server's
+        // own `.agents/config/models.json` supplies provider entries (via `loadServerModelsConfig`,
+        // for the `/models` plane) — not session config: a server serves many clients, so its file
+        // must not decide their prompts or budgets.
+        systemPrompt: body.systemPrompt || (await buildDefaultSystemPrompt(undefined, getServerEnv())),
+        // No `providerMode` in the body: the server owns the connection, so `applyPersistedModel`
+        // takes the non-remote branch and adopts a resumed session's persisted model — which the
+        // server itself wrote through `model.set`, so that is the intended choice.
+        maxIterations: body.maxIterations,
+        ...(body.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: body.maxConcurrentTasks } : {}),
+        ...(body.streamStallTimeoutMs !== undefined ? { streamStallTimeoutMs: body.streamStallTimeoutMs } : {}),
+        mcpConfigPath: body.mcpConfigPath,
+        ...(body.mcpServers ? { mcpServers: body.mcpServers as Record<string, McpServerConfig> } : {}),
+        extensionDirs: body.extensionDirs,
+        ...(body.builtins ? { builtins: body.builtins } : {}),
+        modelStyle: connection.style,
+        modelBaseURL: connection.baseURL,
+        modelApiKey: connection.apiKey,
+        modelEntryIndex: resolvedConnection.modelEntryIndex,
+        modelEntryId: resolvedConnection.modelEntryId,
+        ...(clientSuppliedConnection && explicitModel && body.modelInfo?.id === connection.model
+          ? { modelInfo: body.modelInfo as unknown as ModelInfo }
+          : { modelInfo }),
+        continueSession: body.continueSession,
+        resumeSessionId: body.resumeSessionId,
+        ...(toolConfig ? { toolConfig } : {}),
+        ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+        ...(body.maxTokens !== undefined ? { maxTokens: body.maxTokens } : {}),
+        ...(body.reasoningEffort
+          ? { reasoningEffort: body.reasoningEffort as AgentSessionCreateOptions["reasoningEffort"] }
+          : {}),
+        ...(body.compaction
+          ? { compaction: body.compaction as NonNullable<AgentSessionCreateOptions["compaction"]> }
+          : {}),
+        ...(body.skillDirs ? { skillDirs: body.skillDirs } : {}),
+        ...(body.lazyToolsConfig
+          ? { lazyToolsConfig: body.lazyToolsConfig as NonNullable<AgentSessionCreateOptions["lazyToolsConfig"]> }
+          : {}),
+        ...(body.agentDocFilenames ? { agentDocFilenames: body.agentDocFilenames } : {}),
+        ...(body.agentDocLoadOverride !== undefined ? { agentDocLoadOverride: body.agentDocLoadOverride } : {}),
+        ...(body.extensionLlm ? { extensionLlm: body.extensionLlm } : {}),
+      })
+    );
     sessions.set(session.id, session);
     // Redact secrets: `body` now carries toolConfig (websearch API keys) alongside the model
     // apiKey, so never stringify the whole payload — only its non-secret shape.
@@ -611,7 +549,23 @@ export const agentSessionRoutes = new Hono()
       return c.json({ error: true, message: "Invalid command body: expected an object with a string `type`." }, 400);
     }
     const command = parsed.data as AgentSessionCommand;
+    if (
+      command.type === "session.resume" ||
+      command.type === "session.new" ||
+      command.type === "session.clone" ||
+      command.type === "session.fork"
+    ) {
+      const catalog = await refreshSessionModelCatalog();
+      return c.json(await withSessionModelCatalog(catalog, () => session.dispatch(command)));
+    }
+    if (command.type !== "model.set") return c.json(await session.dispatch(command));
+    const epoch = getServerManager().getAgent(id)?.captureEpoch();
+    if (!epoch?.isScopeCurrent()) return c.json({ ok: false, code: "failed", error: "Session is switching." });
+    const selection = {};
+    modelSelections.set(session, selection);
     const resolved = await resolveServerModelSetCommand(command);
+    if (!epoch.isScopeCurrent() || modelSelections.get(session) !== selection)
+      return c.json({ ok: false, code: "failed", error: "Session changed during model selection." });
     if ("error" in resolved) {
       return c.json({ ok: false, code: "failed", error: resolved.error });
     }

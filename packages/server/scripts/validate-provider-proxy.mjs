@@ -14,10 +14,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { TEMP_RM_OPTIONS } from "../../core/scripts/helpers/temp-cleanup.mjs";
-import {
+
+const workspace = mkdtempSync(join(tmpdir(), "provider-proxy-"));
+process.env.ROOT_PATH = workspace;
+const {
   REMOTE_PROVIDER_API_KEY,
   anthropicProxyBasePath,
-  app as serverApp,
+  app: serverApp,
   filterSensitiveVars,
   mapProviderPathToUpstream,
   mapRootAliasToUpstream,
@@ -26,7 +29,7 @@ import {
   providerRoutes,
   rootProviderFamily,
   rootProviderRoutes,
-} from "../dist/index.mjs";
+} = await import("../dist/index.mjs");
 
 // --- path helpers ---
 
@@ -280,10 +283,20 @@ assert.equal(info.basePath, "/api/provider/openai/v1");
       models: [
         {
           type: "direct",
+          entryId: "other-gateway",
           style: "anthropic",
           baseURL: "https://upstream.example.com/v1",
           apiKey: "sk-must-not-leak",
-          models: ["other-a", "other-b"],
+          models: ["other-b"],
+          modelInfoOverrides: { "other-b": { contextWindow: 1234 } },
+        },
+        {
+          type: "direct",
+          entryId: "served-gateway",
+          models: ["other-a"],
+          modelInfoOverrides: {
+            "other-a": { contextWindow: 8192, capabilities: [], supportsComputerUse: false, apiModel: "private-alias" },
+          },
         },
       ],
     })
@@ -297,10 +310,14 @@ assert.equal(info.basePath, "/api/provider/openai/v1");
 
   assert.deepEqual(
     directModels,
-    ["mock-model", "other-a", "other-b"],
+    ["mock-model", "other-b", "other-a"],
     "the served model must be advertised first, without duplicating a models.json id"
   );
   assert.equal(advertised.config.models[0].style, "openai", "advertised under the connection's own style");
+  assert.deepEqual(
+    advertised.config.models.slice(1).map((entry) => entry.entryId),
+    ["other-gateway", "served-gateway"]
+  );
   assert.deepEqual(advertised.config.active, { entryIndex: 0, model: "mock-model" });
   assert.ok(
     advertised.config.models[advertised.config.active.entryIndex].models.includes(advertised.config.active.model),
@@ -311,10 +328,18 @@ assert.equal(info.basePath, "/api/provider/openai/v1");
   // `global.toolConfig` holds websearch keys — a server secret like a direct entry's apiKey.
   // No client consumes it, so it must not appear in the sanitized payload at all.
   assert.equal(advertised.config.global, undefined, "global.toolConfig must be stripped from /api/provider/info");
+  assert.deepEqual(
+    advertised.modelInfoOverrides,
+    {
+      "other-a": { contextWindow: 8192, capabilities: [], supportsComputerUse: false },
+    },
+    "the proxy advertises per-model metadata, without publishing a direct request alias"
+  );
   for (const key of ["brave-must-not-leak", "exa-must-not-leak", "parallel-must-not-leak", "tavily-must-not-leak"]) {
     assert.ok(!JSON.stringify(advertised).includes(key), `websearch key ${key} must not leave the server`);
   }
 
+  registerCoreEnv(createNodeEnv({ rootPath: workspace }));
   rmSync(root, TEMP_RM_OPTIONS);
 }
 
@@ -343,4 +368,5 @@ assert.equal(typeof failBody.error, "object");
 assert.equal(failBody.error.code, "upstream_fetch_failed");
 assert.match(String(failBody.error.message), /Upstream provider error:/);
 
+rmSync(workspace, TEMP_RM_OPTIONS);
 console.log("provider-proxy validation passed");

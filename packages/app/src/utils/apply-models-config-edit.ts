@@ -11,8 +11,7 @@
  *    schema does not declare;
  * 2. re-read the **written file** through `loadModels({ kind: "file" })` — not the
  *    in-memory draft — so the live provider is exactly what the next start reads;
- * 3. register the matching provider for an edit (append leaves the current provider alone);
- * 4. update the config store's entry list (`modelsConfig`). The connection fields
+ * 3. update the config store's entry list (`modelsConfig`). The connection fields
  *    (`config.model` / `style` / `baseURL` / `apiKey`) are deliberately NOT written:
  *    the running session keeps its own connection, and re-picking the model is
  *    `/models`' job (`applyModelSelection`).
@@ -20,25 +19,23 @@
  * The running session is deliberately not torn down: `useAgentChat` does not
  * depend on the connection fields, and `/models` already switches a live session
  * through `session.dispatch({ type: "model.set" })`. Editing the connection of
- * the running entry therefore applies on the next message, and the user can
- * re-pick with `/models` if the new list drops the current model.
+ * the running entry therefore takes effect once the user re-picks it with `/models`.
  */
 
 import {
   loadModels,
   readModelsConfigFile,
-  registerModelProviderForEntry,
   normalizeRawGlobalToolConfig,
   writeModelsConfigFile,
   type LoadedModelsState,
   type ModelsConfig,
-  type ModelsConfigEntry,
   type RawModelsConfig,
   type CoreEnv,
   errorMessage,
 } from "@codent/core";
 import { toRaw } from "reactivity-store";
 
+import { useAgent } from "../hooks/use-agent.js";
 import { useConfig } from "../hooks/use-config.js";
 
 import { mergeModelsConfig } from "./merge-models-config.js";
@@ -62,7 +59,6 @@ export type ApplyModelsConfigEditResult =
       entryIndex: number;
       /** Reloaded pipeline state, or `null` when the reload failed (see `reloadError`). */
       loaded: LoadedModelsState | null;
-      model?: string;
       /**
        * The file was written, but the live pipeline could not be rebuilt — e.g. a
        * sibling `remote-provider` entry whose server is unreachable (`loadModels`
@@ -110,21 +106,32 @@ export async function applyModelsConfigEdit(
     // already durable, so a reload failure must NOT be reported as a failed edit
     // and must not be rolled back: it degrades to "restart to apply".
     try {
-      let loaded = await loadModels({ kind: "file", env: options.env });
+      const loaded = await loadModels({
+        kind: "file",
+        env: options.env,
+        modelEnv: useConfig.getReadonlyState().config.modelEnvFallback,
+      });
       if (loaded) {
-        if (options.mode === "append") {
-          // `/models` can have a live selection different from the file's startup default.
-          // Adding a catalog row must not re-register a provider or reset that live selection.
-          const current = toRaw(useConfig.getReadonlyState().modelsConfig);
-          if (current && loaded.entries[current.active.entryIndex]) {
-            loaded = { ...loaded, active: { ...current.active } };
-          }
-        } else {
-          await registerModelProviderForEntry(loaded);
+        const snapshot = useAgent.getReadonlyState().session?.getSnapshot();
+        const current = toRaw(useConfig.getReadonlyState().modelsConfig);
+        const actions = useConfig.getActions();
+        actions.setModelsConfig(loaded);
+        if (snapshot) {
+          actions.syncSessionModel(snapshot.model, snapshot.modelEntryIndex, snapshot.modelEntryId);
+        } else if (current?.active.model) {
+          actions.syncSessionModel(
+            current.active.model,
+            current.active.entryIndex,
+            current.entries[current.active.entryIndex]?.entryId
+          );
         }
-        useConfig.getActions().setModelsConfig(loaded);
       }
-      return { ok: true, config: merged, entryIndex, loaded, model: loaded?.active.model };
+      return {
+        ok: true,
+        config: merged,
+        entryIndex,
+        loaded,
+      };
     } catch (reloadFailure) {
       return {
         ok: true,
@@ -137,25 +144,6 @@ export async function applyModelsConfigEdit(
   } catch (error) {
     return { ok: false, error: errorMessage(error) };
   }
-}
-
-/**
- * The `models.json` entry a mid-session re-edit should start from: the active one, or none.
- *
- * Unwrapped with `toRaw` (the store hands out readonly proxies) and deep-cloned, because the
- * editor seeds React state from it — a shared reference would let the draft mutate the live
- * store mid-edit. A `remote-provider` entry has no connection fields, so the editor falls back
- * to a blank draft for it.
- *
- * Lives beside {@link applyModelsConfigEdit} because it is the read half of the same edit: it
- * answers "what am I editing", that one answers "what happens when I save".
- */
-export function selectEditedEntry(): { entry: ModelsConfigEntry | undefined; entryIndex: number } {
-  const loaded = toRaw(useConfig.getReadonlyState().modelsConfig) as LoadedModelsState | null;
-  const entryIndex = loaded?.active.entryIndex ?? 0;
-  const raw = loaded?.config.models[entryIndex] as ModelsConfigEntry | undefined;
-  const entry = raw ? (JSON.parse(JSON.stringify(raw)) as ModelsConfigEntry) : undefined;
-  return { entry, entryIndex };
 }
 
 /**

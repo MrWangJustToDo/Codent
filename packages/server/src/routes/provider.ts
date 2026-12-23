@@ -7,13 +7,18 @@
  */
 
 import {
+  modelInfoOverrideFor,
   parseModelStyle,
+  readModelEnvFields,
+  resolveDirectStartupModel,
   resolveModelConnectionFromEnv,
   type ModelConnection,
+  type ModelInfoOverride,
   type ModelsConfig,
   type ModelsConfigEntry,
   type ModelStyle,
 } from "@codent/core";
+import { resolveStartupEnvModelInfo } from "@codent/node";
 import { Hono } from "hono";
 
 import { loadServerModelsConfig } from "../load-models-config.js";
@@ -46,7 +51,8 @@ function sanitizeConfigForClient(config: ModelsConfig, connection: ModelConnecti
     // the proxy injects baseURL/apiKey server-side.
     return {
       type: entry.type,
-      style: entry.style,
+      ...(entry.entryId ? { entryId: entry.entryId } : {}),
+      style: entry.style ?? connection.style,
       models: entry.models,
       ...(entry.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
     };
@@ -432,7 +438,7 @@ async function proxyStream(
  */
 export type SanitizedProviderConfig = Omit<ModelsConfig, "models" | "global"> & {
   models: Array<
-    | { type: "direct"; style: string; models?: string[]; supportsComputerUse?: boolean }
+    | { type: "direct"; entryId?: string; style: string; models?: string[]; supportsComputerUse?: boolean }
     | { type: "remote-provider"; url: string }
   >;
 };
@@ -447,6 +453,7 @@ export interface ProviderInfoResponse {
   supportsComputerUse?: boolean;
   /** Server's own models.json (sanitized) — lets clients resolve the list. */
   config?: SanitizedProviderConfig;
+  modelInfoOverrides?: Record<string, ModelInfoOverride>;
 }
 
 /**
@@ -471,13 +478,49 @@ export const providerRoutes = new Hono()
     const basePath =
       style === "anthropic" ? anthropicProxyBasePath(connection.baseURL) : openaiProxyBasePath(connection.baseURL);
     const serverConfig = await loadServerModelsConfig();
-    const servedEntry = serverConfig?.models.find(
-      (entry): entry is Extract<ModelsConfigEntry, { type: "direct" }> =>
-        entry.type === "direct" && (entry.models ?? []).includes(connection.model)
+    const envFields = readModelEnvFields(process.env);
+    const entries = (serverConfig?.models ?? []).filter(
+      (entry): entry is Extract<ModelsConfigEntry, { type: "direct" }> => {
+        if (entry.type !== "direct") return false;
+        const candidate = resolveDirectStartupModel({}, { ...entry, models: entry.models ?? [] }, undefined, envFields);
+        return (
+          candidate.style === connection.style &&
+          candidate.baseURL === connection.baseURL &&
+          candidate.apiKey === connection.apiKey
+        );
+      }
     );
-    const supportsComputerUse = servedEntry?.supportsComputerUse ?? connection.supportsComputerUse;
+    const modelInfoOverrides: Record<string, ModelInfoOverride> = Object.fromEntries(
+      [...collectAllowedModels(serverConfig, connection)].flatMap((model) => {
+        const entry = entries.find((entry) => entry.models?.includes(model));
+        const envInfo = model === connection.model ? resolveStartupEnvModelInfo(process.env, model, style) : undefined;
+        const {
+          id: _id,
+          style: _style,
+          baseURL: _baseURL,
+          apiModel: _envAlias,
+          ...envOverride
+        }: Partial<NonNullable<typeof envInfo>> = envInfo ?? {};
+        const { apiModel: _fileAlias, ...fileOverride }: ModelInfoOverride = modelInfoOverrideFor(entry, model) ?? {};
+        const override = {
+          ...envOverride,
+          ...(entry?.supportsComputerUse !== undefined ? { supportsComputerUse: entry.supportsComputerUse } : {}),
+          ...fileOverride,
+          ...(envOverride.pricing || fileOverride.pricing
+            ? { pricing: { ...envOverride.pricing, ...fileOverride.pricing } }
+            : {}),
+          ...(envOverride.reasoningConfig || fileOverride.reasoningConfig
+            ? { reasoningConfig: { ...envOverride.reasoningConfig, ...fileOverride.reasoningConfig } }
+            : {}),
+        };
+        return Object.keys(override).length ? [[model, override]] : [];
+      })
+    );
+    const supportsComputerUse =
+      modelInfoOverrides[connection.model]?.supportsComputerUse ?? connection.supportsComputerUse;
     const body: ProviderInfoResponse = {
       mode: "remote",
+      ...(Object.keys(modelInfoOverrides).length ? { modelInfoOverrides } : {}),
       style,
       model: connection.model,
       basePath,

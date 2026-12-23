@@ -22,19 +22,21 @@ import {
   buildDefaultSystemPrompt,
   CodentAgent,
   createDirectModelProvider,
-  getModelProvider,
+  createModelProviderForEntry,
   loadModels,
   MAX_AGENT_ITERATIONS,
   mergeModelsConfigToolConfig,
+  modelInfoOverrideFor,
   registerCoreEnv,
   registerModelProvider,
-  registerModelProviderForEntry,
   resolveModelConfig,
   resolveModelConfigFromProvider,
-  resolveModelConnectionFromEnv,
+  readModelEnvFields,
+  resolveDirectStartupModel,
+  singleModelCatalog,
   websearchToolConfigFromEnv,
 } from "@codent/core";
-import { createNodeEnv } from "@codent/node";
+import { createNodeEnv, resolveStartupEnvModelInfo } from "@codent/node";
 import { stat as statPath } from "node:fs/promises";
 
 import { createAcpClientEnv } from "./client-env/environment.js";
@@ -46,19 +48,11 @@ import type {
   AcpSessionRuntime,
   AcpClientEnvFactoryContext,
 } from "./agent/options.js";
-import type {
-  AgentSessionHost,
-  ModelProvider,
-  ModelStyle,
-  ModelCatalogRead,
-  LoadedModelEntry,
-  SessionMeta,
-} from "@codent/core";
+import type { AgentSessionHost, ModelProvider, ModelStyle, ModelCatalogRead, SessionMeta } from "@codent/core";
 
 /**
- * Explicit model connection for a directly-configured launch
- * (`codent acp --model … --base-url … --api-key …`). When `model` is set it is
- * authoritative and the on-disk `.agents/config/models.json` is skipped.
+ * Explicit model connection fields override matching fields from models.json; unspecified fields
+ * still inherit from the active file entry and then `.env`.
  */
 export interface AcpModelOverride {
   model?: string;
@@ -139,191 +133,47 @@ export async function bootstrapLocalAcp(
   let baseURL: string | undefined;
   let apiKey: string | undefined;
   let modelInfo: AcpAgentDefaults["modelInfo"];
+  const modelEnv = { ...process.env };
+  const resolveEnvModelInfo = (model: string, style: ModelStyle) => resolveStartupEnvModelInfo(modelEnv, model, style);
   // Websearch secrets come from BOTH planes, exactly as in the TUI: `.env` (mapped once, in
   // core) wins per field, and the workspace file's `global.toolConfig` fills the gaps. Keeping the
   // raw `global` block here lets the shared merge helper read it at the end of this function.
   let fileToolGlobal: { toolConfig?: { provider?: string; [key: string]: unknown } } | undefined;
-  // The flags path deliberately skips `models.json`, and both it and the `.env` plane resolve ONE
-  // connection — so neither can offer a choice, and both record a single-entry catalog below.
   /** The one model CATALOG every plane produces; carried by the runtime and projected by the host. */
   let models: ModelCatalogRead | undefined;
-  /** The entry that plane's DEFAULT model came from — a seed for a new session, not a selection. */
-  let modelsDefaultEntryIndex: number | undefined;
-  /** The runtime's read is the catalog; `loaded.active` is only the default a new session is seeded with. */
-  const catalogOf = (loaded: { entries: LoadedModelEntry[] }): ModelCatalogRead => ({ entries: loaded.entries });
-  /**
-   * The flags / `.env` planes: the model is decided outside `models.json`, so the read is ONE entry naming
-   * it. That is what lets both model surfaces exist (single fixed value) instead of vanishing.
-   */
-  const singleModelRead = (c: {
-    model: string;
-    style: ModelStyle;
-    baseURL?: string;
-    apiKey?: string;
-    supportsComputerUse?: boolean;
-  }): ModelCatalogRead => ({
-    entries: [
-      {
-        type: "direct",
-        style: c.style,
-        baseURL: c.baseURL ?? "",
-        ...(c.apiKey ? { apiKey: c.apiKey } : {}),
-        models: [c.model],
-        ...(c.supportsComputerUse !== undefined ? { supportsComputerUse: c.supportsComputerUse } : {}),
-      },
-    ],
-  });
-
-  if (options.model?.remoteProvider) {
-    // Remote provider plane: the server holds the keys and supplies the model,
-    // so no explicit `--model` is needed. Mirrors the TUI's remote-provider
-    // branch in the release host — CoreEnv stays local, only the provider is
-    // remote. `createRemoteProvider` lives in core (global fetch only).
-    // ONE pipeline: `loadModels({ kind: "provider" })` asks `/api/provider/info` and builds the entry the
-    // client needs (proxy baseURL + sentinel key) *with its selectable list*. The previous branch called
-    // `createRemoteProvider` directly, got a connection and no list — which is why this plane had no model
-    // selector at all until the host grew a fallback.
-    const loaded = await loadModels({ kind: "provider", serverUrl: options.model.remoteProvider });
-    if (!loaded) throw new Error(`The provider server at ${options.model.remoteProvider} returned no model info`);
-    await registerModelProviderForEntry(loaded);
-    provider = getModelProvider();
-    const fromProvider = await resolveModelConfigFromProvider({}, provider);
-    models = catalogOf(loaded);
-    modelsDefaultEntryIndex = loaded.active.entryIndex;
-    model = fromProvider.connection.model;
-    style = fromProvider.connection.style;
-    baseURL = fromProvider.connection.baseURL;
-    apiKey = fromProvider.connection.apiKey;
-    modelInfo = fromProvider.modelInfo;
-  } else if (
-    // ANY explicit model flag isolates this session from models.json — the TUI's `modelExplicit`
-    // rule. Testing only `model` meant `codent acp --api-key sk-XXX` (or `--base-url`, `--style`)
-    // silently fell into the file branch and lost the flag, while the same command in the TUI
-    // honoured it. A flag that cannot take effect is worse than one that errors.
-    options.model?.model?.trim() ||
-    options.model?.style ||
-    options.model?.baseURL ||
-    options.model?.apiKey
-  ) {
-    // Explicit CLI override: the flags are authoritative and the on-disk models.json is
-    // skipped — same isolation as the TUI's `--model` startup.
-    //
-    // A flag OVERRIDES the environment, it does not replace it: `--api-key` alone keeps `MODEL` from
-    // `.env`. `resolveModelConfig` reads no environment, so the merge happens through the ONE
-    // resolver that already encodes that precedence — otherwise a flags-only call resolved an empty
-    // model and the process died on "requires a model" even though `.env` named one.
-    const envConnection = resolveModelConnectionFromEnv(process.env, {
-      model: options.model?.model,
-      style: options.model?.style,
-      baseURL: options.model?.baseURL,
-      apiKey: options.model?.apiKey,
-    });
-    const { connection, modelInfo: resolvedInfo } = await resolveModelConfig({
-      model: envConnection.model,
-      style: envConnection.style,
-      baseURL: envConnection.baseURL,
-      apiKey: envConnection.apiKey,
-      ...(envConnection.supportsComputerUse !== undefined
-        ? { supportsComputerUse: envConnection.supportsComputerUse }
-        : {}),
-    });
-    modelInfo = resolvedInfo;
-    provider = createDirectModelProvider({
-      model: connection.model,
-      style: connection.style,
-      baseURL: connection.baseURL,
-      apiKey: connection.apiKey,
-      ...(envConnection.supportsComputerUse !== undefined
-        ? { supportsComputerUse: envConnection.supportsComputerUse }
-        : {}),
-    });
-    registerModelProvider(provider);
-    model = connection.model;
-    style = connection.style;
-    baseURL = connection.baseURL;
-    apiKey = connection.apiKey;
-    models = singleModelRead({
-      model: connection.model,
-      style: connection.style,
-      baseURL: connection.baseURL,
-      apiKey: connection.apiKey,
-      ...(envConnection.supportsComputerUse !== undefined
-        ? { supportsComputerUse: envConnection.supportsComputerUse }
-        : {}),
-    });
-    modelsDefaultEntryIndex = 0;
-  } else {
-    try {
-      const loaded = await loadModels({ kind: "file", env });
-      if (loaded) {
-        // The file's `global.toolConfig` fills the gaps left by `.env` (see the merge below), the
-        // same precedence the TUI applies. Runtime knobs are NOT in the file (see
-        // `ModelsConfigGlobal`): the prompt comes from `--system`, the budget from
-        // `--max-iterations`.
-        if (loaded.config.global?.toolConfig) fileToolGlobal = loaded.config.global;
-        const entry = loaded.entries[loaded.active.entryIndex];
-        const activeModel = loaded.active.model ?? entry?.models[0] ?? "";
-        if (entry && activeModel) {
-          await registerModelProviderForEntry(loaded);
-          provider = getModelProvider();
-          const fromProvider = await resolveModelConfigFromProvider({}, provider);
-          model = fromProvider.connection.model;
-          style = fromProvider.connection.style;
-          baseURL = fromProvider.connection.baseURL;
-          apiKey = fromProvider.connection.apiKey;
-          modelInfo = fromProvider.modelInfo;
-          models = catalogOf(loaded);
-          modelsDefaultEntryIndex = loaded.active.entryIndex;
-        }
-      }
-    } catch {
-      // Corrupt/unreadable models.json — fall back to `.env`.
-    }
-
-    if (!model) {
-      // Same mapping as the TUI: core parses `MODEL_STYLE` (trim + lowercase) instead of this file's
-      // old exact-match copy, which turned `Anthropic` into the default `openai` here only.
-      const connection = resolveModelConnectionFromEnv(process.env);
-      if (connection.model?.trim()) {
-        const resolved = await resolveModelConfig({
-          model: connection.model,
-          style: connection.style,
-          baseURL: connection.baseURL,
-          apiKey: connection.apiKey,
-          ...(connection.supportsComputerUse !== undefined
-            ? { supportsComputerUse: connection.supportsComputerUse }
-            : {}),
-        });
-        modelInfo = resolved.modelInfo;
-        provider = createDirectModelProvider({
-          model: connection.model,
-          style: connection.style,
-          baseURL: connection.baseURL,
-          apiKey: connection.apiKey,
-          ...(connection.supportsComputerUse !== undefined
-            ? { supportsComputerUse: connection.supportsComputerUse }
-            : {}),
-        });
-        registerModelProvider(provider);
-        model = connection.model;
-        style = connection.style;
-        baseURL = connection.baseURL;
-        apiKey = connection.apiKey;
-        models = singleModelRead({
-          model: connection.model,
-          style: connection.style,
-          baseURL: connection.baseURL,
-          apiKey: connection.apiKey,
-          ...(connection.supportsComputerUse !== undefined
-            ? { supportsComputerUse: connection.supportsComputerUse }
-            : {}),
-        });
-        // Same single entry as the flag plane: record it, or a session can only first-match a
-        // duplicated model id when it advertises the selector.
-        modelsDefaultEntryIndex = 0;
-      }
-    }
+  const envConnection = readModelEnvFields(modelEnv);
+  const remoteProvider = options.model?.remoteProvider;
+  const loaded = remoteProvider
+    ? await loadModels({ kind: "provider", serverUrl: remoteProvider })
+    : await loadModels({ kind: "file", env, modelEnv: envConnection, modelFlags: options.model }).catch(() => null);
+  if (loaded && !remoteProvider) {
+    fileToolGlobal = loaded.config.global;
   }
+  const entry = loaded?.entries[loaded.active.entryIndex];
+  if (entry?.type === "remote") {
+    provider = createModelProviderForEntry(entry, loaded?.active.model);
+    const resolved = await resolveModelConfigFromProvider({ model: loaded?.active.model }, provider);
+    ({ model, style, baseURL, apiKey } = resolved.connection);
+    modelInfo = resolved.modelInfo;
+  } else {
+    const connection = entry
+      ? { model: loaded?.active.model ?? "", style: entry.style, baseURL: entry.baseURL, apiKey: entry.apiKey ?? "" }
+      : resolveDirectStartupModel(options.model, undefined, undefined, envConnection);
+    const supportsComputerUse = entry?.supportsComputerUse;
+    const resolved = await resolveModelConfig({
+      ...connection,
+      supportsComputerUse,
+      modelInfoOverride: modelInfoOverrideFor(entry, connection.model),
+      modelInfo: resolveEnvModelInfo(connection.model, connection.style),
+    });
+    ({ model, style, baseURL, apiKey } = resolved.connection);
+    modelInfo = resolved.modelInfo;
+    provider = createDirectModelProvider({ ...connection, supportsComputerUse });
+    if (!loaded) models = { entries: singleModelCatalog({ ...connection, supportsComputerUse }).entries };
+  }
+  if (loaded) models = { entries: loaded.entries };
+  const modelsDefaultEntryIndex = loaded?.active.entryIndex ?? 0;
+  registerModelProvider(provider);
 
   if (!model?.trim()) {
     throw new Error(
@@ -344,6 +194,8 @@ export async function bootstrapLocalAcp(
     env,
     ...(provider ? { provider } : {}),
     ...(models ? { models } : {}),
+    resolveEnvModelInfo,
+    restoreModelAcrossProviders: !!loaded && !remoteProvider,
     ownsEnv: true,
   });
 
@@ -381,6 +233,8 @@ export async function bootstrapLocalAcp(
             env: createNodeEnv({ rootPath: context.rootPath, mode: sandboxEnvMode }),
             ...(provider ? { provider } : {}),
             ...(models ? { models } : {}),
+            resolveEnvModelInfo,
+            restoreModelAcrossProviders: !!loaded && !remoteProvider,
             ownsEnv: true,
           });
 
@@ -421,6 +275,8 @@ export async function bootstrapLocalAcp(
       env: clientEnv,
       ...(provider ? { provider } : {}),
       ...(models ? { models } : {}),
+      resolveEnvModelInfo,
+      restoreModelAcrossProviders: !!loaded && !remoteProvider,
       // The client-backed env borrows its fallback: disposing this runtime must not tear down an
       // env another session (or the boot runtime) still depends on. `localAgent` is ours.
       ownsEnv: false,
@@ -446,6 +302,8 @@ export async function bootstrapLocalAcp(
       env: rootEnv,
       ...(provider ? { provider } : {}),
       ...(models ? { models } : {}),
+      resolveEnvModelInfo,
+      restoreModelAcrossProviders: !!loaded && !remoteProvider,
       ownsEnv: true,
     });
     try {
@@ -468,12 +326,13 @@ export async function bootstrapLocalAcp(
   // Websearch config for every session: `.env` (per-field winner) over the workspace file.
   const toolConfig = mergeModelsConfigToolConfig(websearchToolConfigFromEnv(process.env), fileToolGlobal);
 
+  const catalog = agent.readModels();
   return {
     host: agent.host,
     rootPath,
     // Read back from the runtime: the ONE source, not the local variable that fed it.
-    ...(agent.readModels() ? { models: agent.readModels()! } : {}),
-    ...(modelsDefaultEntryIndex !== undefined ? { modelsDefaultEntryIndex } : {}),
+    ...(catalog ? { models: catalog } : {}),
+    modelsDefaultEntryIndex,
     createSessionHost,
     ...(listPersistedSessionsAt ? { listPersistedSessionsAt } : {}),
     ...(deleteSessionAt ? { deleteSessionAt } : {}),
@@ -481,7 +340,8 @@ export async function bootstrapLocalAcp(
       model,
       ...(style ? { modelStyle: style } : {}),
       ...(baseURL ? { modelBaseURL: baseURL } : {}),
-      ...(apiKey ? { modelApiKey: apiKey } : {}),
+      ...(apiKey !== undefined ? { modelApiKey: apiKey } : {}),
+      ...(provider ? { providerMode: (await provider.getConnection()).mode } : {}),
       ...(modelInfo ? { modelInfo } : {}),
       ...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
       ...(options.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: options.maxConcurrentTasks } : {}),

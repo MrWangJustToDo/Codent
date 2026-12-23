@@ -9,6 +9,7 @@
 import { withSupportsComputerUse } from "../models/config/model-connection.js";
 import { selectModel } from "../models/config/model-selection.js";
 import {
+  modelInfoOverrideFor,
   resolveModelInfoFromModelsDev,
   selectableModelIds,
   supportsComputerUseForModel,
@@ -21,6 +22,7 @@ import type { AgentConfig } from "./agent-config.js";
 import type { UsageTracker } from "./telemetry/usage-tracker.js";
 import type { CompactionConfig } from "../agent/compaction/types.js";
 import type { ModelStyle } from "../models/config/model-connection.js";
+import type { LoadedModelEntry } from "../models/config/models-config.js";
 import type { ModelInfo } from "../models/types.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 
@@ -36,8 +38,11 @@ export interface ModelFacetHost {
       model?: string;
       modelStyle?: ModelStyle;
       modelBaseURL?: string;
+      modelEntryIndex?: number;
+      modelEntryId?: string;
       modelApiKey?: string;
       modelInfo?: ModelInfo | null;
+      providerMode?: AgentConfig["providerMode"];
     },
     options?: { emitChange?: boolean }
   ): void;
@@ -55,6 +60,8 @@ export interface ModelFacetHost {
 }
 
 export class ModelFacet {
+  private metadataRevision = 0;
+
   constructor(private readonly host: ModelFacetHost) {}
 
   /**
@@ -63,18 +70,77 @@ export class ModelFacet {
    * A persisted style belongs to the model it was saved with, so it is not carried onto a model
    * the runtime kept. A no-op when the effective model already matches the live config.
    */
-  applyPersistedModel(next: { model: string; modelStyle?: ModelStyle }): {
+  applyPersistedModel(next: {
+    model: string;
+    modelStyle?: ModelStyle;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
+  }): {
     changed: boolean;
     model: string;
     modelStyle?: ModelStyle;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
   } {
-    const remote = this.host.config.providerMode === "remote";
-    const selection = selectModel({
-      requested: next.model,
-      fallback: this.host.config.model,
-      allowed: selectableModelIds(this.host.runtime?.models),
-    });
+    const current = this.host.config;
+    const remote = current.providerMode === "remote";
+    const catalog = this.host.runtime?.readModels();
+    const entries = catalog?.entries ?? [];
+    const serverOwned = catalog?.restoreDefault !== undefined;
+    // A remote-session client supplying its own connection never adopts server credentials.
+    if (serverOwned && current.modelEntryIndex === undefined && current.modelEntryId === undefined) {
+      return this.effectivePersistedModel(false);
+    }
+    const eligible = (entry: LoadedModelEntry) =>
+      entry.type !== "session" &&
+      (this.host.runtime?.restoreModelAcrossProviders ||
+        (remote ? entry.type === "remote" && entry.baseURL === current.modelBaseURL : entry.type === "direct"));
+    const findEntry = (id: string | undefined, index: number | undefined, model: string) => {
+      const candidates = entries.flatMap((entry, i) =>
+        eligible(entry) && (id !== undefined ? entry.entryId === id : index === i && entry.entryId === undefined)
+          ? [i]
+          : []
+      );
+      return candidates.length === 1 && entries[candidates[0]].models.includes(model) ? candidates[0] : undefined;
+    };
+    const savedIndex = findEntry(next.modelEntryId, next.modelEntryIndex, next.model);
+    const currentIndex = findEntry(current.modelEntryId, current.modelEntryIndex, current.model);
+    const defaultIndex = catalog?.restoreDefault?.entryIndex;
+    const defaultModel = catalog?.restoreDefault?.model;
+    const fallbackIndex = currentIndex ?? defaultIndex;
+    const fallback = serverOwned && currentIndex === undefined ? defaultModel : current.model;
+    const proxyEntries = entries.filter((entry) => entry.type === "remote");
+    const remoteEntries = proxyEntries.filter((entry) => entry.baseURL === current.modelBaseURL);
+    const identityMissing =
+      (next.modelEntryId !== undefined || next.modelEntryIndex !== undefined) &&
+      savedIndex === undefined &&
+      (!remote || this.host.runtime?.restoreModelAcrossProviders);
+    const selection =
+      identityMissing || (serverOwned && savedIndex === undefined && currentIndex === undefined)
+        ? { model: fallback ?? "", fallback: { requested: next.model, model: fallback ?? "" } }
+        : selectModel({
+            requested: next.model,
+            fallback,
+            allowed:
+              savedIndex !== undefined
+                ? entries[savedIndex].models
+                : selectableModelIds({
+                    entries: remote
+                      ? remoteEntries.length
+                        ? remoteEntries
+                        : proxyEntries
+                      : entries.filter((entry) => entry.type === "direct"),
+                  }),
+          });
+    if (!selection.model) throw new Error("No configured model is available to restore this session");
 
+    if (identityMissing) {
+      this.host.emitDiagnostic(
+        "model",
+        "Saved model entry is unavailable or ambiguous; using the current or default connection",
+        { level: "warn" }
+      );
+    }
     if (selection.fallback) {
       this.host.emitEvent("model:change", {
         from: selection.fallback.requested,
@@ -85,10 +151,38 @@ export class ModelFacet {
       });
     }
 
-    const style = remote || selection.fallback ? this.host.config.modelStyle : next.modelStyle;
-    const sameModel = selection.model === this.host.config.model;
-    const sameStyle = !style || style === this.host.config.modelStyle;
-    if (sameModel && sameStyle) return this.effectivePersistedModel(false);
+    const style = remote || selection.fallback ? current.modelStyle : next.modelStyle;
+    const sameModel = selection.model === current.model;
+    const adoptIndex = selection.fallback ? (serverOwned ? fallbackIndex : undefined) : savedIndex;
+    const entry = adoptIndex === undefined ? undefined : entries[adoptIndex];
+    const adopted = entry
+      ? {
+          index: adoptIndex,
+          entryId: entry.entryId,
+          type: entry.type,
+          style: entry.style,
+          baseURL: entry.baseURL,
+          apiKey: entry.apiKey ?? "",
+        }
+      : !remote && !selection.fallback && (!sameModel || (style && style !== current.modelStyle))
+        ? this.connectionOfAdvertisingEntry(selection.model, style, entries)
+        : undefined;
+    const finalStyle = adopted?.style ?? style;
+    const finalIndex = adopted ? adopted.index : sameModel || remote ? current.modelEntryIndex : undefined;
+    const finalId = adopted ? adopted.entryId : sameModel || remote ? current.modelEntryId : undefined;
+    const providerMode = adopted?.type === "remote" ? "remote" : adopted ? "direct" : current.providerMode;
+    if (
+      sameModel &&
+      (!finalStyle || finalStyle === current.modelStyle) &&
+      finalIndex === current.modelEntryIndex &&
+      finalId === current.modelEntryId &&
+      (!adopted ||
+        (adopted.baseURL === current.modelBaseURL &&
+          (adopted.apiKey === undefined || adopted.apiKey === current.modelApiKey) &&
+          (providerMode ?? "direct") === (current.providerMode ?? "direct")))
+    ) {
+      return this.effectivePersistedModel(false);
+    }
 
     if (!selection.fallback && !sameModel) {
       this.host.emitEvent("model:change", {
@@ -105,7 +199,7 @@ export class ModelFacet {
       AgentConfigSchema.parse({
         ...this.host.config,
         model: selection.model,
-        ...(style ? { modelStyle: style } : {}),
+        ...(finalStyle ? { modelStyle: finalStyle } : {}),
       });
     } catch (error) {
       this.host.emitDiagnostic("model", "Persisted model could not be applied; keeping the current model", {
@@ -116,21 +210,12 @@ export class ModelFacet {
       return this.effectivePersistedModel(false);
     }
 
-    // Adopt the connection of the entry that ADVERTISES this model, not the bootstrap one.
-    //
-    // `selectableModelIds` is the union across entries, so a persisted model can belong to entry B
-    // while the live config still holds entry A's baseURL/key: the id was in the catalog, so
-    // `selectModel` accepted it, and the request then went to A with a model A never advertised
-    // (404, or worse, silently served by a gateway under A's pricing). The TUI relinks the session
-    // model after a `/models` pick; a host without that path (ACP) had nothing to repair it.
-    // Skipped under a remote provider: there the server owns the connection.
-    const adopted = this.connectionOfAdvertisingEntry(selection.model, style);
-    // The adopted entry's style wins: a persisted style belongs to the model it was saved with, but
-    // the connection that serves that model has its own (a gateway's style is not a preference).
-    const finalStyle = adopted?.style ?? style;
     this.host.setModel(
       {
         model: selection.model,
+        modelEntryIndex: finalIndex,
+        modelEntryId: finalId,
+        providerMode,
         ...(finalStyle ? { modelStyle: finalStyle } : {}),
         ...(adopted
           ? {
@@ -155,22 +240,40 @@ export class ModelFacet {
     // Report the style that was actually WRITTEN. Returning the requested one made the caller (the
     // restore path) "correct" the session record back to a style the adopted connection does not use,
     // so every later resume re-applied the adoption and rewrote the same wrong value.
-    return { changed: true, model: selection.model, ...(finalStyle ? { modelStyle: finalStyle } : {}) };
+    return this.effectivePersistedModel(true);
   }
 
-  /**
-   * Explicit native computer-tool capability the runtime's model catalog attaches to `model`.
-   *
-   * Direct entries apply their flag to the ids they advertise; a remote entry only to the server's
-   * served model. A model the catalog does not advertise keeps auto inference (`undefined`).
-   */
-  resolveEntrySupportsComputerUse(model: string, style?: ModelStyle, baseURL?: string): boolean | undefined {
-    const entries = this.host.runtime?.models?.entries ?? [];
-    const advertisers = entries.filter((entry) => entry.models.includes(model));
-    if (advertisers.length === 0) return undefined;
-    const exact = advertisers.find((entry) => entry.baseURL === baseURL && entry.style === style);
-    const matched = exact ?? advertisers.find((entry) => entry.style === style) ?? advertisers[0]!;
-    return supportsComputerUseForModel(matched, model);
+  private metadataEntry(model: string, style?: ModelStyle, baseURL?: string) {
+    const catalog = this.host.runtime?.readModels();
+    const entries = catalog?.entries ?? [];
+    const plane = this.host.config.providerMode === "remote" ? "remote" : "direct";
+    const index = this.host.config.modelEntryIndex;
+    const id = this.host.config.modelEntryId;
+    if (catalog?.restoreDefault && index === undefined && id === undefined) return undefined;
+    const active = index === undefined ? undefined : entries[index];
+    if (
+      active?.type === plane &&
+      active.entryId === id &&
+      active.models.includes(model) &&
+      active.baseURL === baseURL &&
+      active.style === style
+    ) {
+      return active;
+    }
+    const matches = entries.filter(
+      (entry) =>
+        (id === undefined || entry.entryId === id) &&
+        entry.type === plane &&
+        entry.models.includes(model) &&
+        (!baseURL || entry.baseURL === baseURL) &&
+        (!style || entry.style === style)
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  private resolveEntrySupportsComputerUse(model: string, style?: ModelStyle, baseURL?: string): boolean | undefined {
+    const entry = this.metadataEntry(model, style, baseURL);
+    return entry && supportsComputerUseForModel(entry, model);
   }
 
   /**
@@ -209,39 +312,37 @@ export class ModelFacet {
     );
   }
 
-  /**
-   * The catalog entry that advertises `model` with a DIFFERENT connection than the live config.
-   *
-   * `undefined` means "nothing to change": the model is unknown to the catalog, the current entry
-   * already advertises it, the entry is not a direct connection, or the provider is remote (which
-   * owns the connection itself).
-   */
+  /** Prefer the live entry for legacy records without an explicit entry index. */
   private connectionOfAdvertisingEntry(
     model: string,
-    persistedStyle?: ModelStyle
-  ): { style: ModelStyle; baseURL: string; apiKey?: string; sameHost: boolean } | undefined {
-    if (this.host.config.providerMode === "remote") return undefined;
-    const entries = this.host.runtime?.models?.entries ?? [];
-    const advertisers = entries.filter((entry) => entry.type === "direct" && entry.models.includes(model));
-    if (advertisers.length === 0) return undefined;
-    const alreadyServed = advertisers.some(
-      (entry) => entry.baseURL === this.host.config.modelBaseURL && entry.style === this.host.config.modelStyle
+    style: ModelStyle | undefined,
+    entries: readonly LoadedModelEntry[]
+  ) {
+    const current = this.host.config;
+    const advertisers = entries.flatMap((entry, index) =>
+      entry.type === "direct" && entry.models.includes(model) ? [{ entry, index }] : []
     );
-    if (alreadyServed) return undefined;
-    // Several entries can advertise one id (two gateways, or the same model under two styles). The
-    // persisted style is the only per-session fact that tells them apart, so prefer the advertiser
-    // that matches it — otherwise file order would silently override a style the user chose.
-    const entry = advertisers.find((candidate) => candidate.style === persistedStyle) ?? advertisers[0]!;
-    const sameHost = entry.baseURL === this.host.config.modelBaseURL;
-    // A key belongs to the HOST it authenticates. Adopting an entry that carries none while the
-    // live config still holds another host's key sent that secret to the new host; on a different
-    // host the key is cleared instead (`""` = no auth, which is what a keyless entry means).
-    const apiKey = entry.apiKey !== undefined ? entry.apiKey : sameHost ? undefined : "";
+    const selected =
+      advertisers.find(
+        ({ index, entry }) => index === current.modelEntryIndex && entry.entryId === current.modelEntryId
+      ) ??
+      advertisers.find(
+        ({ entry }) =>
+          entry.baseURL === current.modelBaseURL &&
+          entry.style === current.modelStyle &&
+          (entry.apiKey ?? "") === (current.modelApiKey ?? "")
+      ) ??
+      advertisers.find(({ entry }) => entry.style === style) ??
+      advertisers[0];
+    if (!selected) return undefined;
+    const { entry, index } = selected;
     return {
+      index,
+      entryId: entry.entryId,
+      type: entry.type,
       style: entry.style,
       baseURL: entry.baseURL,
-      ...(apiKey !== undefined ? { apiKey } : {}),
-      sameHost,
+      apiKey: entry.apiKey ?? "",
     };
   }
 
@@ -256,12 +357,34 @@ export class ModelFacet {
     const modelStyle = this.host.config.modelStyle;
     if (!model) return;
 
-    const info = await resolveModelInfoFromModelsDev(model, modelStyle).catch(() => undefined);
+    const { modelBaseURL, providerMode, modelEntryIndex, modelEntryId, modelApiKey } = this.host.config;
+    const revision = ++this.metadataRevision;
+    const entry = this.metadataEntry(model, modelStyle, modelBaseURL);
+    const envInfo =
+      providerMode !== "remote" ? this.host.runtime?.resolveEnvModelInfo?.(model, modelStyle ?? "openai") : undefined;
+    const info = await resolveModelInfoFromModelsDev(
+      model,
+      modelStyle,
+      entry && supportsComputerUseForModel(entry, model),
+      modelInfoOverrideFor(entry, model),
+      envInfo
+    ).catch(() => undefined);
     // A `/models` switch can land while models.dev is resolving; the late response describes the
     // PREVIOUS model and must not overwrite the new model's metadata / invalidate its runner.
-    if (this.host.config.model !== model || this.host.config.modelStyle !== modelStyle) return;
+    const currentConfig = this.host.config;
+    if (
+      this.metadataRevision !== revision ||
+      currentConfig.model !== model ||
+      currentConfig.modelStyle !== modelStyle ||
+      currentConfig.modelBaseURL !== modelBaseURL ||
+      currentConfig.providerMode !== providerMode ||
+      currentConfig.modelEntryIndex !== modelEntryIndex ||
+      currentConfig.modelEntryId !== modelEntryId ||
+      currentConfig.modelApiKey !== modelApiKey
+    )
+      return;
     if (info) {
-      this.setModelInfo(info);
+      this.setModelInfo(providerMode === "remote" ? { ...info, baseURL: undefined } : info);
       this.host.usage.setPricing(info.pricing ?? null);
       this.host.usage.setCapabilities(info.capabilities);
       return;
@@ -277,6 +400,7 @@ export class ModelFacet {
 
   /** Replace the model metadata. Pass `null` to clear it (unknown model). */
   setModelInfo(info: ModelInfo | null): void {
+    this.metadataRevision++;
     this.host.applyModelInfo(info);
     // `defaultMaxTokens` and the default reasoning effort are folded into the cached runner at
     // build time. Late metadata (a background models.dev lookup finishing after the first message)
@@ -309,10 +433,18 @@ export class ModelFacet {
     this.host.usage.setTokenLimit(window ? Math.min(config.tokenThreshold, window) : config.tokenThreshold);
   }
 
-  private effectivePersistedModel(changed: boolean): { changed: boolean; model: string; modelStyle?: ModelStyle } {
+  private effectivePersistedModel(changed: boolean): {
+    changed: boolean;
+    model: string;
+    modelStyle?: ModelStyle;
+    modelEntryIndex?: number;
+    modelEntryId?: string;
+  } {
     return {
       changed,
       model: this.host.config.model,
+      modelEntryIndex: this.host.config.modelEntryIndex,
+      modelEntryId: this.host.config.modelEntryId,
       ...(this.host.config.modelStyle ? { modelStyle: this.host.config.modelStyle } : {}),
     };
   }

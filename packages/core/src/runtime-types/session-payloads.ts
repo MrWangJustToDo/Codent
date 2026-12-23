@@ -48,6 +48,8 @@ export interface AgentL1State {
   retry?: AgentRetryState | null;
   /** Active model id (informational; lets remote clients track model switches via the state channel). */
   model: string;
+  modelEntryIndex?: number;
+  modelEntryId?: string;
   /** Model metadata (incl. `reasoningConfig` / effort options) for UI display. */
   modelInfo: ModelInfo | null;
   /** Current reasoning-effort level (null = model default). */

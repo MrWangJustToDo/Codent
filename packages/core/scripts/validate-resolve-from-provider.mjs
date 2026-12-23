@@ -59,6 +59,8 @@ assert.equal(implicit.modelFallback, undefined);
 // models.dev / MODEL_* metadata must not clobber the proxy baseURL
 const proxiedMeta = await resolveModelConfigFromProvider({
   model: "other-model",
+  supportsComputerUse: true,
+  modelInfoOverride: { name: "local override", apiModel: "local-alias" },
   modelInfo: {
     id: "other-model",
     name: "other-model",
@@ -71,6 +73,8 @@ const proxiedMeta = await resolveModelConfigFromProvider({
 assert.equal(proxiedMeta.connection.baseURL, REMOTE_BASE, "metadata cannot reroute the request");
 assert.equal(proxiedMeta.connection.model, "other-model");
 assert.equal(proxiedMeta.modelInfo?.baseURL, undefined);
+assert.equal(proxiedMeta.modelInfo?.supportsComputerUse, undefined);
+assert.notEqual(proxiedMeta.modelInfo?.name, "local override");
 
 // A provider that advertises no catalog cannot be checked against, so the request is trusted.
 clearModelProvider();
@@ -109,15 +113,16 @@ assert.equal(direct.connection.model, "gpt-test");
 assert.equal(direct.connection.baseURL, "https://api.openai.com/v1");
 assert.equal(direct.connection.apiKey, "sk-local");
 
-// An EMPTY override is "not set", not "set to nothing". `AppConfig` carries these fields as strings a
-// host may leave empty, and `??` kept the empty one: the provider's gateway was replaced by "" and
-// `resolveModelConnection` then filled in `https://api.openai.com/v1` with an empty key — the provider
-// was bypassed by the defaults. The server's create route already treats "" as absent; this is the
-// same rule one layer down.
+// A blank endpoint is unset; an explicit blank key disables authentication.
 const blankOverrides = await resolveModelConfigFromProvider({ baseURL: "", apiKey: "", model: "  " });
 assert.equal(blankOverrides.connection.model, "local-model", "a blank model keeps the provider's");
 assert.equal(blankOverrides.connection.baseURL, "http://localhost:11434/v1", "a blank baseURL keeps the provider's");
-assert.equal(blankOverrides.connection.apiKey, "local-key", "a blank key keeps the provider's");
+assert.equal(blankOverrides.connection.apiKey, "", "an explicit empty key disables credentials");
+assert.equal(
+  (await resolveModelConfigFromProvider({ baseURL: "https://other.example/v1" })).connection.apiKey,
+  "",
+  "a provider key never follows a caller to a different endpoint"
+);
 assert.equal(direct.providerMode, "direct");
 
 clearModelProvider();

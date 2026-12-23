@@ -81,7 +81,10 @@ export function resolveTextAdapterForManaged(managed: ManagedAgent): TextAdapter
 
   const adapter = createTextAdapter({
     style,
-    model: config.model,
+    model:
+      config.providerMode !== "remote" && modelInfo?.id === config.model
+        ? modelInfo.apiModel?.trim() || config.model
+        : config.model,
     baseURL: config.modelBaseURL ?? DEFAULT_BASE_URLS[style],
     apiKey: config.modelApiKey,
     modelInfo,

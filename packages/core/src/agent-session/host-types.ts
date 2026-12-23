@@ -75,6 +75,8 @@ type ForwardedSessionOption = Pick<
   | "model"
   | "modelStyle"
   | "modelBaseURL"
+  | "modelEntryIndex"
+  | "modelEntryId"
   | "modelApiKey"
   | "modelInfo"
   | "providerMode"
