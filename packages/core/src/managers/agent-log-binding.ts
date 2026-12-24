@@ -94,6 +94,23 @@ function reportUnboundLogDrop(
   return info;
 }
 
+/**
+ * Attempt the unbound-drop report; a throwing delivery callback leaves the buffer for retry and
+ * returns true (the caller must then skip `log.close()` on that pass).
+ */
+function reportUnboundDropForTeardown(
+  log: AgentLog,
+  onEntriesDropped: AgentLogBindingDeps["onEntriesDropped"],
+  everBound: boolean | undefined
+): boolean {
+  try {
+    reportUnboundLogDrop(log, onEntriesDropped, everBound === undefined ? {} : { everBound });
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export interface DisposeRetainedAgentLogsOptions {
   /** Channel-backed report for a retained log that never bound a sink. */
   onEntriesDropped?: (log: AgentLog, info: AgentLogDropInfo) => void;
@@ -118,15 +135,11 @@ export async function disposeRetainedAgentLogs(
     await flushLogBounded(log);
   }
   for (const log of pending) {
-    let reportFailed = false;
-    try {
-      reportUnboundLogDrop(log, (info) => {
-        if (options.onEntriesDropped) options.onEntriesDropped(log, info);
-      });
-    } catch {
-      // Delivery failed: keep the log's pending buffer for a retry; still detach/unregister below.
-      reportFailed = true;
-    }
+    const reportFailed = reportUnboundDropForTeardown(
+      log,
+      options.onEntriesDropped ? (info) => options.onEntriesDropped?.(log, info) : undefined,
+      undefined
+    );
     if (!reportFailed) {
       try {
         log.close();
@@ -209,6 +222,53 @@ export class AgentLogBinding {
     return attempt;
   }
 
+  /** Set when a failed unbound-drop callback keeps the buffer for retry (see closeAfterTeardown). */
+  private closeReportFailed = false;
+  /** In-flight phase-1 flush, awaited by phase 2 so close/detach never race a timed-out flush. */
+  private flushBeforePromise?: Promise<void>;
+
+  /**
+   * Teardown phase 1: land buffered entries and report a never-bound buffer, but KEEP the sink bound
+   * and the seam open. Later teardown steps (lease release, ownership) emit their failure diagnostics
+   * after the flush; closing here used to drop exactly those lines.
+   */
+  flushBeforeTeardown(): Promise<void> {
+    const attempt = (async (): Promise<void> => {
+      const log = this.deps.getLog();
+      log.flushSync();
+      await flushLogBounded(log);
+      // Report AFTER the async flush await so entries emitted while it was in flight are included
+      // in the pending count instead of being registered too early and missed. A build that failed
+      // before the factory bound the sink drops its pending buffer with the object; that buffer is
+      // exactly the bootstrap diagnostics the buffer exists for. `everBound` is part of the
+      // condition: a log that DID have a sink is the shared case, reported by
+      // `closeAfterTeardown()` instead. Delivery failure keeps the buffer for retry but still
+      // releases the sink/detach in phase 2.
+      this.closeReportFailed = reportUnboundDropForTeardown(log, this.deps.onEntriesDropped, this.everBound);
+    })();
+    this.flushBeforePromise = attempt;
+    return attempt;
+  }
+
+  /** Teardown phase 2: close the seam, release the sink reference, unregister the guard. */
+  closeAfterTeardown(): Promise<void> {
+    const pendingFlush = this.flushBeforePromise;
+    this.flushBeforePromise = undefined;
+    return (async (): Promise<void> => {
+      // A timed-out outer step does not cancel the flush; wait for it before closing the seam so
+      // phase 2 never races phase 1's still-in-flight flush/closeReportFailed write.
+      if (pendingFlush) await pendingFlush.catch(() => undefined);
+      const log = this.deps.getLog();
+      // A failed callback delivery keeps the buffer for a retry; do not close it away on this pass.
+      if (!this.closeReportFailed) log.close();
+      // AWAIT detach: on a remote CoreEnv the shared sink lands its final batch asynchronously, and
+      // firing detach without awaiting lost that tail on process exit. Bounded so a hung remote fs
+      // cannot hold dispose() open forever.
+      await detachLogBounded(this.detach());
+      unregisterActiveAgentLog(log);
+    })();
+  }
+
   /**
    * Destroy-time: land buffered entries, release the reference, then unregister the guard.
    *
@@ -216,34 +276,7 @@ export class AgentLogBinding {
    * asynchronously, so the caller must await this before the process exits.
    */
   async flushOnDestroy(): Promise<void> {
-    const log = this.deps.getLog();
-    log.flushSync();
-    await flushLogBounded(log);
-    // Report AFTER the async flush await so entries emitted while it was in flight are included in
-    // the pending count instead of being registered too early and missed.
-    //
-    // A build that failed before the factory bound the sink drops its pending buffer with the
-    // object. That buffer is exactly the bootstrap diagnostics the buffer exists for, so the loss
-    // must at least be visible.
-    //
-    // `everBound` is part of the condition: a log that DID have a sink is the shared case, and its
-    // leftover buffer is reported by `log.close()` below ("late entries could not be written") with
-    // the count that method consumes. Reporting it here as well produced two contradictory lines for
-    // one batch (and `stage: "unbound"` was false for it). The shared helper also makes the report
-    // one-shot across `agent-log-binding.ts`'s teardown and `agent-manager.ts`'s retained dispose.
-    let reportFailed = false;
-    try {
-      reportUnboundLogDrop(log, this.deps.onEntriesDropped, { everBound: this.everBound });
-    } catch {
-      // Delivery failed: leave the buffer for a retry; still release the sink/detach below.
-      reportFailed = true;
-    }
-    // A failed callback delivery keeps the buffer for a retry; do not close it away on this pass.
-    if (!reportFailed) log.close();
-    // AWAIT detach: on a remote CoreEnv the shared sink lands its final batch asynchronously, and
-    // firing detach without awaiting lost that tail on process exit. Bounded so a hung remote fs
-    // cannot hold dispose() open forever.
-    await detachLogBounded(this.detach());
-    unregisterActiveAgentLog(log);
+    await this.flushBeforeTeardown();
+    await this.closeAfterTeardown();
   }
 }

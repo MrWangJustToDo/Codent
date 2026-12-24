@@ -111,9 +111,9 @@ function queuedContentText(content: QueuedMessageContent): string {
  * background completion look delivered). Both refuse rather than rewrite what the user typed.
  *
  * Returns the refusal reason instead of throwing. A throw here leaves the four entry points as
- * rejected promises, and the layers above have no receipt for that: the command plane never sets
- * `promptRefusal`, and `POST /api/agent/:id/command` awaits the same promise — a user pasting a
- * reserved marker got a 500 (or an unhandled rejection in the TUI) instead of "reword the message".
+ * rejected promises, and the layers above have no receipt for that: the command plane awaits the
+ * same promise — a user pasting a reserved marker got a 500 (or an unhandled rejection in the TUI)
+ * instead of "reword the message".
  */
 function admitUserInput(content: string | ContentPart[]): string | null {
   try {
@@ -176,6 +176,11 @@ interface RunIntent {
    */
   source: RunSource;
   turn: RunTurn;
+}
+
+/** Per-call refusal receipt, so concurrent admissions cannot read each other's hook verdict. */
+export interface PromptRefusalReceipt {
+  refusal?: string;
 }
 
 /**
@@ -455,7 +460,10 @@ export class AgentChatController {
       if (activity.parked) {
         // Esc also drops queued input, matching the normal abort path.
         this.clearQueuedMessages();
-        this.managed.statusController.clearUnbackedWait();
+        // `!activity.pump` is a precondition of this branch, so no pump is live: a parked turn
+        // whose wait lost its transcript backing converges to `reset` instead of a pump-less
+        // `running`.
+        this.managed.statusController.clearUnbackedWait("any", { livePump: false });
         return;
       }
     }
@@ -625,6 +633,11 @@ export class AgentChatController {
    * Invalidates the run token so the old pump exits without double-finalizing.
    */
   private interruptCurrentRun(reason: string, options: { keepQueue?: boolean; userCancel?: boolean } = {}): void {
+    // Snapshot BEFORE `advanceLifecycleEpoch()` clears `pendingRunEpoch`: a pump that is QUEUED but
+    // has not started still has no run of its own. Aborting the coordinator's controller there
+    // would reach the PREVIOUS completed turn's controller — whose signal is still held by
+    // finalize-time memory extraction — and cancel work the user did not stop.
+    const queuedOnly = this.pumpDepth === 0 && this.runPending();
     // A plain abort DROPS pending input (the footer hint says so); force-submit interrupts the run to send
     // something NOW, which must not discard what the user queued before it — that is the `keepQueue` case,
     // and the cleared snapshot would otherwise be thrown away.
@@ -641,7 +654,7 @@ export class AgentChatController {
     // pump skips its own outcome path, so this is what keeps an Esc a first-class turn outcome with
     // its `turn:summary`). Reading them after the abort was the regression.
     const baselines = this.pumpBaselines;
-    this.managed.abort(reason, { userCancel: options.userCancel ?? true });
+    this.managed.abort(reason, { userCancel: options.userCancel ?? true, skipSignalAbort: queuedOnly });
     this.managed.statusController.onUserCancel();
     // The same idempotent helper the host-facing `abort()` calls (the call above already ran it):
     // token invalidation and the depth reset cannot split, whether the stop starts here or in
@@ -837,13 +850,14 @@ export class AgentChatController {
    * `steer` is kept for programmatic use where you want the message to be
    * delivered within the same turn (before the next LLM call).
    */
-  async steer(content: QueuedMessageContent): Promise<boolean> {
+  async steer(content: QueuedMessageContent, options: { receipt?: PromptRefusalReceipt } = {}): Promise<boolean> {
     this.promptRefusal = undefined;
     // Same integrity rule as follow-up / force-submit: a forged checkpoint marker would make the
     // next compaction treat a user message as the summary of the window.
     const reserved = admitUserInput(content);
     if (reserved !== null) {
       this.promptRefusal = reserved;
+      if (options.receipt) options.receipt.refusal = reserved;
       return false;
     }
     // The message belongs to the transcript that is being replaced. Do not queue it: the unload
@@ -853,7 +867,13 @@ export class AgentChatController {
     if (!this.shouldDeferQueue()) {
       // Await the direct-send path (without waiting for the turn): `sendMessage` runs the same
       // admission gate, so a refusal must reach the caller instead of being discarded by `void`.
-      return (await this.sendMessage(content, { awaitTurn: false })) !== "dropped";
+      // The receipt travels with it so concurrent commands never fall back to a shared slot.
+      return (
+        (await this.sendMessage(content, {
+          awaitTurn: false,
+          ...(options.receipt ? { receipt: options.receipt } : {}),
+        })) !== "dropped"
+      );
     }
     // Admission happens BEFORE the queue, not at the drain: the drain runs synchronously (it is
     // reached from the pump's continuation phase and from finalize), so it cannot await a hook, and
@@ -861,7 +881,10 @@ export class AgentChatController {
     // every path into the transcript with one rule instead of three.
     const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
-    if (refusal !== null) return false;
+    if (refusal !== null) {
+      if (options.receipt) options.receipt.refusal = refusal;
+      return false;
+    }
     // The gate awaited a shell command; a switch OR teardown that started in that window owns the
     // state now. A destroyed agent must not enqueue input for a queue nothing can drain. The
     // captured epoch — not the instantaneous switch flag — also covers a switch that started AND
@@ -883,13 +906,14 @@ export class AgentChatController {
    * the message is delivered only after the current turn completes, then
    * starts a new LLM turn.
    */
-  async followUp(content: QueuedMessageContent): Promise<boolean> {
+  async followUp(content: QueuedMessageContent, options: { receipt?: PromptRefusalReceipt } = {}): Promise<boolean> {
     this.promptRefusal = undefined;
     // Reject forged compaction markers before they can be queued or land on
     // the channel (marker matching drives compaction checkpoint detection).
     const reserved = admitUserInput(content);
     if (reserved !== null) {
       this.promptRefusal = reserved;
+      if (options.receipt) options.receipt.refusal = reserved;
       return false;
     }
     // Same policy as `steer`: input offered mid-switch is dropped, not queued for a transcript
@@ -897,13 +921,21 @@ export class AgentChatController {
     if (this.dropIfSwitching("follow-up")) return false;
     if (!this.shouldDeferQueue()) {
       // Same rule as `steer`: the idle path is a direct send and its gate verdict is the receipt.
-      return (await this.sendMessage(content, { awaitTurn: false })) !== "dropped";
+      return (
+        (await this.sendMessage(content, {
+          awaitTurn: false,
+          ...(options.receipt ? { receipt: options.receipt } : {}),
+        })) !== "dropped"
+      );
     }
     // Same admission rule as `steer` (see the note there): the queue is not the transcript, and the
     // drain that releases it cannot await a hook.
     const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
-    if (refusal !== null) return false;
+    if (refusal !== null) {
+      if (options.receipt) options.receipt.refusal = refusal;
+      return false;
+    }
     if (this.managed.isDestroyed()) return false;
     if (this.dropIfStale(epoch, "follow-up")) return false;
     this.enqueueFollowUp(content);
@@ -938,10 +970,14 @@ export class AgentChatController {
    * (manual compact, pending question) nothing is interrupted, so the message joins the FIFO behind
    * whatever was already queued.
    */
-  async forceSubmit(content: string | ContentPart[]): Promise<boolean> {
+  async forceSubmit(
+    content: string | ContentPart[],
+    options: { receipt?: PromptRefusalReceipt } = {}
+  ): Promise<boolean> {
     const reserved = admitUserInput(content);
     if (reserved !== null) {
       this.promptRefusal = reserved;
+      if (options.receipt) options.receipt.refusal = reserved;
       return false;
     }
     // Clear before any early return: a switch rejection must not consume a previous refusal reason.
@@ -959,14 +995,17 @@ export class AgentChatController {
     // there the interrupt is exactly what the user asked for (`isRunActive()` below handles it).
     if (this.managed.compactions.ownsManual()) {
       // Awaited: `followUp` now runs the `prompt:submit` gate, so the receipt must reflect it.
-      return this.followUp(content);
+      return this.followUp(content, options);
     }
     // Gate the NEW message before the interrupt: a refusal must not also abort the run the user is
     // watching (and the app restores the text). The degrade path above gates too — it awaits
     // `followUp`, which admits before queueing.
     const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
-    if (refusal !== null) return false;
+    if (refusal !== null) {
+      if (options.receipt) options.receipt.refusal = refusal;
+      return false;
+    }
     // The gate awaits a shell command; a switch that started (or completed) in that window owns
     // the transcript now. Same rule as the pre-await `dropIfSwitching` the check below already
     // enforced, plus the two states that can have changed while waiting: a manual `/compact` may
@@ -1014,7 +1053,7 @@ export class AgentChatController {
    */
   async sendMessage(
     content: string | ContentPart[],
-    options: { awaitTurn?: boolean } = {}
+    options: { awaitTurn?: boolean; receipt?: PromptRefusalReceipt } = {}
   ): Promise<SendMessageOutcome> {
     // Clear before any early return, same rule as `forceSubmit`; the reserved-input rules then
     // report a refusal through the same channel a `prompt:submit` veto uses.
@@ -1024,13 +1063,14 @@ export class AgentChatController {
     const reserved = admitUserInput(content);
     if (reserved !== null) {
       this.promptRefusal = reserved;
+      if (options.receipt) options.receipt.refusal = reserved;
       return "dropped";
     }
     if (this.managed.isDestroyed()) return "dropped";
     // A stale QUESTION with no transcript backing must not swallow the input into a queue nothing
     // will drain. Scoped to `question`: an approval wait is set from the engine batch and the part
     // may not be in the transcript yet, so clearing that here would race the approval request.
-    this.managed.statusController.clearUnbackedWait("question");
+    this.managed.statusController.clearUnbackedWait("question", { livePump: this.pumpDepth > 0 });
     // A resume/new is unload → load. Input offered inside that window belongs to neither session:
     // writing it would target the one being left, and replaying it into the target would attach a
     // message to a transcript the user has not seen yet. Report the refusal — a host that only
@@ -1039,14 +1079,17 @@ export class AgentChatController {
     if (this.shouldDeferQueue()) {
       // `steer` now runs the admission gate, so a refusal reported here is the same one a direct
       // send would report — the message never reaches the queue.
-      if (!(await this.steer(content))) return "dropped";
+      if (!(await this.steer(content, options))) return "dropped";
       return "queued";
     }
     // Gate the incoming message BEFORE draining the older queue: a refusal must not leave those
     // already-accepted messages in the transcript with no pump to answer them.
     const epoch = this.managed.captureEpoch();
     const refusal = await this.admitPrompt(content);
-    if (refusal !== null) return "dropped";
+    if (refusal !== null) {
+      if (options.receipt) options.receipt.refusal = refusal;
+      return "dropped";
+    }
     // The gate awaits a shell command; a switch that started (or completed) in that window owns
     // the transcript now.
     if (this.managed.isDestroyed()) return "dropped";
@@ -1396,8 +1439,8 @@ export class AgentChatController {
     // it is non-empty, and `reconcileAfterRun` / `forceDetachedTerminal` / the finalizer read it).
     // Writing it here let a hook that vetoed a mid-run steer turn a healthy in-flight turn into a
     // failed one — the tool rows parked beside it were then settled as "run interrupted" and the
-    // model's answer was discarded. The receipt names the refusal instead (`consumePromptRefusal`),
-    // which is the channel the command plane actually reads.
+    // model's answer was discarded. The per-call `receipt` names the refusal to the command plane;
+    // `this.promptRefusal` stays as the legacy one-shot read for direct controller callers.
     this.managed.emitDiagnostic?.("session", `prompt blocked: ${reason}`);
     return reason;
   }
@@ -1405,9 +1448,8 @@ export class AgentChatController {
   /**
    * The reason the most recent direct admission was refused, consumed once.
    *
-   * `sendMessage` returns `"dropped"` for both "session switching" and "a hook refused", and the
-   * command receipt must name the real cause instead of telling the user to retry a switch that is
-   * not happening.
+   * Legacy read for direct controller callers/tests; the session command plane uses the per-call
+   * `PromptRefusalReceipt` so concurrent commands cannot read each other's verdict.
    */
   consumePromptRefusal(): string | undefined {
     const reason = this.promptRefusal;
@@ -1437,6 +1479,17 @@ export class AgentChatController {
     this.persistMessages("user-message");
     this.emitQueuedPromptRows(items);
     return true;
+  }
+
+  /**
+   * Release queued input after a settled turn that will not chain a pump (error / settled-waiting).
+   * Skips a pending interaction so a question/approval owning the resume is not bypassed.
+   */
+  private drainQueuedInputAfterTurnEnd(): void {
+    if (hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) return;
+    if (this.drainQueuedInputIntoChannel()) {
+      this.admitRunDetached({ source: "queue-drain", turn: "prompt" });
+    }
   }
 
   /**
@@ -1752,15 +1805,20 @@ export class AgentChatController {
         // An `error` outcome is a failed run, not an operator stop: the held calls were never run
         // and nobody cancelled them, so they take the run-ended notice. `aborted` keeps the cancel
         // text (a user stop or a session switch ended the turn).
-        if (outcomeKind !== "waiting" && !waitingForUser) {
+        // `settledWaiting` (a waiting verdict whose transcript has no pending interaction any more)
+        // is finalized as `finished` below, so it is a settled turn too: leaving its held calls
+        // behind let the next turn execute them. Only a real park (`waitingForUser`) keeps them.
+        if (!waitingForUser) {
           this.applyCancelledIncompleteTools(true, {
             cause: "turn-end",
-            ...(outcomeKind === "error" ? { interrupted: true, reason: TOOL_RUN_ENDED_MESSAGE } : {}),
+            ...(outcomeKind === "error" || outcomeKind === "waiting"
+              ? { interrupted: true, reason: TOOL_RUN_ENDED_MESSAGE }
+              : {}),
           });
           messages = this.channel.getMessages();
         }
 
-        this.managed.runFinalizer.finalizeChat({
+        const effectiveKind = this.managed.runFinalizer.finalizeChat({
           kind: outcomeKind,
           messages,
           waitingForUser,
@@ -1773,16 +1831,13 @@ export class AgentChatController {
         });
         finalized = true;
 
-        // A queued follow-up written during a FAILED run must not wait for the user to type again.
-        // The error ended the pump, and nothing else drains the queue: `wakeForBackgroundCompletion`
-        // deliberately leaves an errored run alone, and `interruptCurrentRun` (the abort path) clears
-        // its queue instead. Deliver each message once; if the next run fails too the queue is already
-        // empty, so this cannot loop.
-        if (outcomeKind === "error" && !hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) {
-          if (this.drainQueuedInputIntoChannel()) {
-            this.admitRunDetached({ source: "queue-drain", turn: "prompt" });
-          }
-        }
+        // A queued follow-up written during a FAILED run (or a settled-waiting turn finalized as
+        // finished) must not wait for the user to type again. The pump ended, and nothing else
+        // drains the queue: `wakeForBackgroundCompletion` deliberately leaves an errored run alone,
+        // and `interruptCurrentRun` (the abort path) clears its queue instead. Deliver each message
+        // once; if the next run fails too the queue is already empty, so this cannot loop.
+        const settledFailureLike = effectiveKind === "error" || (outcomeKind === "waiting" && !waitingForUser);
+        if (settledFailureLike) this.drainQueuedInputAfterTurnEnd();
       }
     } catch (error) {
       // The loop's steps are not all pure bookkeeping: `applyCommandSafetyPolicy` awaits the
@@ -1830,6 +1885,10 @@ export class AgentChatController {
               toolCallsBefore: toolCallsAtStart,
               persist: () => this.persistMessages("pump-complete"),
             });
+            // Same handoff as the normal error tail: a queued follow-up must not wait for the user
+            // to type again after an internal failure. Without it the message sat in the queue while
+            // the session showed `error` (not wakeable) until another input arrived.
+            if (!stillWaiting) this.drainQueuedInputAfterTurnEnd();
           }
         } catch {
           // Teardown is already failing; one more failure must not escape the pump.
@@ -1913,12 +1972,12 @@ export class AgentChatController {
       // `finalizeChat` persisted the turn — rows the session file never received.
       isStale: () => !token.isCurrent,
       onAbort: applyAbortFallback,
-      onAbortError: (message) => {
+      onAbortError: (message, error) => {
         if (isStaleSession() || !token.isCurrent || this.managed.getStatus() === "aborted") return;
         // Abort-shaped does NOT mean the user aborted: `isAbortedNow` already ruled out our
         // signal/status, so this turn failed and must finalize as `error` (no memory extraction).
         // The rows follow the same verdict: run-ended notice, never `Cancelled by user.`.
-        this.managed.statusController.onExternalError(message);
+        this.managed.statusController.onExternalError(message, error?.stack);
         settleInterruptedFallback(true);
       },
       onEmpty: (message) => {

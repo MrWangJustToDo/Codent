@@ -78,6 +78,16 @@ assert.equal(compaction.getMaxReactiveCompactRetries() > 0, true);
   assert.equal(status, "aborted");
   assert.equal(runController.signal.aborted, true);
   assert.equal(pending.signal.aborted, true);
+  assert.equal(coordinator.getAbortReason(), "user-cancelled");
+}
+
+{
+  const queued = new RunCoordinator();
+  queued.setupAbortController(undefined, { onAborted: () => {} });
+  const controller = queued.currentAbortController;
+  queued.recordAbortReason("queued-cancelled");
+  assert.equal(queued.getAbortReason(), "queued-cancelled", "reason is recorded without aborting");
+  assert.equal(controller.signal.aborted, false, "recording the reason leaves the previous controller alone");
 }
 
 // An abort that lands in a LATER task must target the run it belongs to. The timer used to read

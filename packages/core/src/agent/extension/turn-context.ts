@@ -348,6 +348,8 @@ export class ExtensionTurnContext {
     custom: string | undefined,
     sectionNotices: ReadonlyArray<readonly [string, string]>
   ): void {
+    // Documented contract (validate:extension-disable-notice): an empty/whitespace-only custom body
+    // opts out entirely — `setDisabledNotice("")` deletes the generic notice too.
     const notice = custom === undefined ? genericNotice : custom.trim();
     if (notice !== genericNotice) this.setDisabledNotice(extensionId, notice);
     for (const [name, body] of sectionNotices) this.setSectionNotice(extensionId, name, body);
@@ -409,8 +411,13 @@ export class ExtensionTurnContext {
     // session that the notice parser cannot recover — so the notice is dropped, the disable is not.
     if (!isExtensionId(extensionId)) return;
     const trimmed = boundSectionContent(notice);
-    if (trimmed) this.statusNotices.set(extensionId, trimmed);
-    else this.statusNotices.delete(extensionId);
+    if (trimmed) {
+      this.statusNotices.set(extensionId, trimmed);
+      this.disabledNoticeIds.add(extensionId);
+    } else {
+      this.statusNotices.delete(extensionId);
+      this.disabledNoticeIds.delete(extensionId);
+    }
   }
 
   /**
@@ -425,12 +432,14 @@ export class ExtensionTurnContext {
     if (!isExtensionId(extensionId)) return;
     const trimmed = boundSectionContent(notice);
     if (trimmed) this.statusNotices.set(extensionId, trimmed);
+    this.disabledNoticeIds.delete(extensionId);
     for (const name of sectionNames) {
       const key = this.sectionKind(extensionId, name);
       this.sectionNotices.set(key, {
         extensionId,
         content: `The "${name}" section of extension "${extensionId}" is enabled again; ignore its earlier disabled notice.`,
       });
+      this.disabledSectionOwners.get(extensionId)?.delete(name);
     }
   }
 
@@ -441,12 +450,29 @@ export class ExtensionTurnContext {
     // `normalizeSections` (the producer-side validation) rather than a second source of it.
     if (!isExtensionId(extensionId) || !SECTION_NAME_RE.test(sectionName)) return;
     const trimmed = boundSectionContent(content);
-    if (trimmed) this.sectionNotices.set(this.sectionKind(extensionId, sectionName), { extensionId, content: trimmed });
+    if (!trimmed) return;
+    this.sectionNotices.set(this.sectionKind(extensionId, sectionName), { extensionId, content: trimmed });
+    let names = this.disabledSectionOwners.get(extensionId);
+    if (!names) {
+      names = new Set();
+      this.disabledSectionOwners.set(extensionId, names);
+    }
+    names.add(sectionName);
+  }
+
+  private disabledNoticeIds = new Set<string>();
+  private disabledSectionOwners = new Map<string, Set<string>>();
+
+  /** Whether any disabled notice (base status or named section) is stored for this extension. */
+  hasDisabledNotice(extensionId: string): boolean {
+    return this.disabledNoticeIds.has(extensionId) || (this.disabledSectionOwners.get(extensionId)?.size ?? 0) > 0;
   }
 
   /** Drop every notice belonging to one extension (re-enable / duplicate replacement). */
   clearNotices(extensionId: string): void {
     this.statusNotices.delete(extensionId);
+    this.disabledNoticeIds.delete(extensionId);
+    this.disabledSectionOwners.delete(extensionId);
     for (const [key, entry] of this.sectionNotices) {
       if (entry.extensionId === extensionId) this.sectionNotices.delete(key);
     }
@@ -456,6 +482,8 @@ export class ExtensionTurnContext {
   clearAllNotices(): void {
     this.statusNotices.clear();
     this.sectionNotices.clear();
+    this.disabledNoticeIds.clear();
+    this.disabledSectionOwners.clear();
   }
 
   /** Full teardown (provider registrations included). */
@@ -463,6 +491,8 @@ export class ExtensionTurnContext {
     this.providers.clear();
     this.statusNotices.clear();
     this.sectionNotices.clear();
+    this.disabledNoticeIds.clear();
+    this.disabledSectionOwners.clear();
   }
 
   // ==========================================================================

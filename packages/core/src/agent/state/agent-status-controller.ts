@@ -292,6 +292,11 @@ export class AgentStatusController {
   }
 
   onRunError(message: string, stack?: string): void {
+    this.failWithStreamError(message, stack);
+  }
+
+  /** Terminal failure + its one `agent:stream-error` event (both stream and external faults). */
+  private failWithStreamError(message: string, stack?: string): void {
     // Batched: `setError` publishes a frame on its own (the signature includes the text), so the
     // parent/ACP/SSE consumers read `running|thinking` beside the new fault before the terminal
     // frame arrives — the same flicker the detached-abort branch below avoids by batching.
@@ -327,11 +332,10 @@ export class AgentStatusController {
    * `reconcileAfterRun` flip the status to `error` from the leftover text — two conclusions for
    * one run.
    */
-  onExternalError(message: string): void {
-    this.withStateBatch(() => {
-      this.deps.setError(message);
-      this.dispatch({ type: "fail", error: message });
-    });
+  onExternalError(message: string, stack?: string): void {
+    // Same failure shape/event as `onRunError`; the external abort-shaped fault arrives with an
+    // Error, so its stack travels when present.
+    this.failWithStreamError(message, stack);
   }
 
   onUserCancel(): void {
@@ -467,7 +471,7 @@ export class AgentStatusController {
    * that wait: input queues forever, `stop()` finds no pending interaction, and `interrupt` keeps a
    * question by design. Resolving it on the next input / Esc is the escape hatch.
    */
-  clearUnbackedWait(kind: "question" | "any" = "any"): void {
+  clearUnbackedWait(kind: "question" | "any" = "any", options?: { livePump?: boolean }): void {
     const status = this.deps.getStatus();
     // `any` means "whichever wait is standing", so it asks the derived predicate; `question` names
     // ONE wait and stays a literal.
@@ -488,11 +492,13 @@ export class AgentStatusController {
       // (`setClientToolWaiting(true)`); resetting would clear `run`/`stream` underneath a streaming
       // turn. `resume` clears only the wait there.
       //
-      // `run !== "idle"` is a proxy for "a pump is live", not an exact one. Today every finalize
-      // path records a verdict, so "non-idle run + no verdict" cannot arise; if that ever changes,
-      // this branch would leave a `running` projection where the old code settled `completed`.
+      // `run !== "idle"` is a last-resort proxy for "a pump is live": a turn parked on a wait also
+      // keeps `run` non-idle while no pump exists. Callers that know the pump state (ChatController)
+      // pass it explicitly so a parked turn whose wait lost its transcript backing converges to
+      // `reset` instead of projecting a pump-less `running`.
       const state = this.deps.getAgentState?.();
-      if (state && state.run !== "idle") {
+      const livePump = options?.livePump ?? (state !== undefined && state.run !== "idle");
+      if (livePump) {
         this.dispatch({ type: "resume" });
         return;
       }

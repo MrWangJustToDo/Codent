@@ -253,7 +253,7 @@ export function finalizeManagedAgentRun(
 export function abortManagedAgentRun(
   host: RunLifecycleHost,
   reason?: string,
-  options: { hadLiveRun?: boolean } = {}
+  options: { hadLiveRun?: boolean; skipSignalAbort?: boolean } = {}
 ): void {
   // "(no reason)" when the caller stated none. `RunCoordinator.abort` now forwards the
   // reason to the controller, so it reaches child subagent signals, which read it to say
@@ -284,7 +284,12 @@ export function abortManagedAgentRun(
   // rather than the turn that was running before it.
   const hadRun = options.hadLiveRun ?? (!alreadySettled && isActiveStatus(host.getStatus()));
   if (hadRun) host.emitEvent("agent:abort", { cause: effectiveReason });
-  host.run.abort(effectiveReason);
+  // A queued-only pump has no controller of its own: the coordinator still holds the previous
+  // completed turn's controller, whose signal write-in-flight extraction is using. Skip the signal
+  // abort there so cancelling the queued turn does not cancel unrelated post-run work, but still
+  // record the reason so agent:stop carries this turn's cause.
+  if (!options.skipSignalAbort) host.run.abort(effectiveReason);
+  else host.run.recordAbortReason(effectiveReason);
   // The status flip normally already happened in the abort listener above (it fires
   // synchronously inside `run.abort()`). This remainder covers the no-controller path: an
   // agent that never prepared a run has no listener to fire, so an explicit abort still

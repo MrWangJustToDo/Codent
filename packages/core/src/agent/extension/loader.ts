@@ -24,6 +24,44 @@ export interface DiscoveredExtensionFile {
 }
 
 /**
+ * Fill the optional identity defaults. Mutates when the object is extensible (preserving class
+ * prototypes/private-field access — spreading a class instance would drop prototype methods);
+ * frozen namespace objects fall back to a copy, which is the shape ES module exports arrive in.
+ */
+export function normalizeExtensionApi(api: ExtensionAPI, fallbackId: string): ExtensionAPI {
+  if (!api || typeof api !== "object") {
+    throw new Error(`Extension "${fallbackId || "unknown"}" factory must return an ExtensionAPI object`);
+  }
+  if (Object.isExtensible(api)) {
+    try {
+      if (!api.id) api.id = fallbackId;
+      if (!api.name) api.name = fallbackId;
+      if (!api.version) api.version = "0.0.0";
+      if (!api.description) api.description = "";
+      return api;
+    } catch {
+      // Exotic object rejected assignment — fall through to a copy.
+    }
+  }
+  // Non-extensible object: copy property descriptors onto an object with the same prototype so
+  // class prototype methods/getters survive (a plain spread drops prototype methods), then fill
+  // missing identity defaults on the copy. A frozen own falsy property stays as-is.
+  const copy = Object.create(Object.getPrototypeOf(api) as object | null) as ExtensionAPI;
+  Object.defineProperties(copy, Object.getOwnPropertyDescriptors(api));
+  const fill = <K extends "id" | "name" | "version" | "description">(key: K, fallback: ExtensionAPI[K]): void => {
+    if (copy[key]) return;
+    const descriptor = Object.getOwnPropertyDescriptor(copy, key);
+    if (descriptor && descriptor.writable === false) return;
+    copy[key] = fallback;
+  };
+  fill("id", fallbackId);
+  fill("name", fallbackId);
+  fill("version", "0.0.0");
+  fill("description", "");
+  return copy;
+}
+
+/**
  * Normalize a module's default export into an {@link ExtensionAPI}.
  * Supports ExtensionAPI objects, ExtensionFactory, or `activate(ctx)` functions.
  */
@@ -34,18 +72,11 @@ export async function normalizeExtensionExport(moduleExport: unknown, fallbackId
       : moduleExport;
 
   if (raw && typeof raw === "object" && typeof (raw as ExtensionFactory).create === "function") {
-    return (raw as ExtensionFactory).create();
+    return normalizeExtensionApi(await (raw as ExtensionFactory).create(), fallbackId);
   }
 
   if (raw && typeof raw === "object" && typeof (raw as ExtensionAPI).activate === "function") {
-    const api = raw as ExtensionAPI;
-    return {
-      ...api,
-      id: api.id || fallbackId,
-      name: api.name || fallbackId,
-      version: api.version || "0.0.0",
-      description: api.description || "",
-    };
+    return normalizeExtensionApi(raw as ExtensionAPI, fallbackId);
   }
 
   if (typeof raw === "function") {

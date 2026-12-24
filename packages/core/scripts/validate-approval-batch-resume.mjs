@@ -388,8 +388,8 @@ assert.ok(
   );
   assert.match(
     controllerSrc,
-    /if \(outcomeKind !== "waiting" && !waitingForUser\) \{\s*this\.applyCancelledIncompleteTools\(true, \{\s*cause: "turn-end",\s*\.\.\.\(outcomeKind === "error" \? \{ interrupted: true, reason: TOOL_RUN_ENDED_MESSAGE \} : \{\}\),\s*\}\)/,
-    "every non-waiting terminal (error/aborted too) settles the calls the engine could not run"
+    /if \(!waitingForUser\) \{\s*this\.applyCancelledIncompleteTools\(true, \{\s*cause: "turn-end",\s*\.\.\.\(outcomeKind === "error" \|\| outcomeKind === "waiting"\s*\?\s*\{ interrupted: true, reason: TOOL_RUN_ENDED_MESSAGE \}\s*:\s*\{\}\),\s*\}\)/,
+    "every non-waiting terminal (error/aborted/settled-waiting too) settles the calls the engine could not run"
   );
   // A run that failed is not a user cancel: the turn-end `error` branch above and the abort-shaped
   // failure path must settle the rows with the interruption marker, not `Cancelled by user.`.

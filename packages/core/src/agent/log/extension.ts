@@ -36,6 +36,7 @@
  * the per-file sink and reuses it across every agent.
  */
 
+import { envIdentity } from "../../utils/env-identity.js";
 import { createAgentEventBus } from "../agent-event-bus";
 import { registerExtensionExitFlush } from "../agent-log/lifecycle-guards.js";
 import { configuredLogLevel } from "../agent-log/log-level-env.js";
@@ -64,7 +65,12 @@ interface SharedSinkEntry {
    * of N identical `session:save-error` events.
    */
   reporters: Map<AgentLog, { group: symbol; report: (info: LogPersistErrorInfo) => void }>;
+  /** Every live log bound to this shared sink (for process-level level propagation). */
+  logs: Set<AgentLog>;
 }
+
+/** Workspace keys this process already found unwritable (process-wide, like the sink registry). */
+const workspaceUnavailableSinks = new Set<string>();
 
 /**
  * Process-wide sink registry: one physical sink per workspace FILE, not per manager.
@@ -74,8 +80,6 @@ interface SharedSinkEntry {
  * file; the registry keys the sink by workspace identity so rotation has a single writer.
  */
 const workspaceSinks = new Map<string, SharedSinkEntry>();
-const envSinkIds = new WeakMap<object, number>();
-let nextEnvSinkId = 0;
 
 function sinkKey(options: AgentLogFileSinkOptions): string {
   const file = `${options.dir}\0${options.filename ?? DEFAULT_LOG_FILENAME}`;
@@ -84,14 +88,14 @@ function sinkKey(options: AgentLogFileSinkOptions): string {
   if (env.remote === true) {
     // A remote env is one connection: two servers may report the same `rootPath` while being
     // different filesystems, so identity is the only safe discriminator.
-    let id = envSinkIds.get(env);
-    if (id === undefined) {
-      id = ++nextEnvSinkId;
-      envSinkIds.set(env, id);
-    }
-    return `remote:${id}:${file}`;
+    return `remote:${envIdentity(env)}:${file}`;
   }
   return `local:${env.rootPath}:${file}`;
+}
+
+/** Cache key for "this env already proved unwritable" — per env, not per shared sink file. */
+function unavailableSinkKey(options: AgentLogFileSinkOptions): string {
+  return options.env ? `${sinkKey(options)}\0${envIdentity(options.env)}` : sinkKey(options);
 }
 
 export interface LogExtensionOptions {
@@ -184,13 +188,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
   // instance so a disposed extension never runs on `exit`.
   let unregisterExitFlush: (() => void) | null = null;
   let started = false;
-  /**
-   * Workspace keys this process already found unwritable.
-   *
-   * Without it every agent's bind re-runs `createJsonlFileSink` (still null) and re-reports the
-   * same "cannot append" failure. A workspace does not become writable mid-process.
-   */
-  const unavailableSinks = new Set<string>();
+
   /** Identity for this extension instance's persist-error group (one manager owns one group). */
   const reporterGroup = Symbol("log-extension-reporter-group");
 
@@ -213,20 +211,38 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
       // Apply the process-level level here: the sink is the first point at which a log is bound to
       // persisted output, and the seam is shared by every agent in the process.
       const level = configuredLogLevel();
+      const key = sinkKey(sinkOptions);
       if (level) {
         log.applyEnvMinLevel(level);
-        // A host may load `.env` AFTER the root agent was constructed. The first bind already
-        // froze the previous level into every attached log; apply the current one to all of them,
-        // or the main session keeps logging at the default level for the whole process. `apply`
-        // (not `set`) keeps an explicit host level winning, as documented on the seam.
-        for (const existing of sinks.keys()) existing.applyEnvMinLevel(level);
+        // A host may load `.env` AFTER the root agent was constructed. The first bind froze the
+        // previous level into every attached log; apply the current one to ALL logs bound to THIS
+        // workspace's shared sink (another runtime/manager may own some of them), never to another
+        // workspace's logs. `apply` (not `set`) keeps an explicit host level winning.
+        const sharedEntry = workspaceSinks.get(key);
+        if (sharedEntry) {
+          for (const existing of sharedEntry.logs) existing.applyEnvMinLevel(level);
+        }
       }
 
-      const key = sinkKey(sinkOptions);
+      const unavailableKey = unavailableSinkKey(sinkOptions);
       // Check the unavailable cache BEFORE resolving/creating anything or releasing an existing
       // binding: a log bound to a writable workspace must keep that binding if a later attach
-      // names a workspace this process already found unwritable.
-      if (unavailableSinks.has(key)) return async () => {};
+      // names a workspace this process already found unwritable. The warning stays one-shot, but
+      // each manager/extension's reporter still gets its own open failure (a silent no-op here
+      // made a second manager look healthy with no log file).
+      if (workspaceUnavailableSinks.has(unavailableKey)) {
+        try {
+          options.onPersistError?.(log, {
+            stage: "open",
+            error: "this CoreEnv cannot append to the agent log",
+            dropped: 0,
+            consecutiveFailures: 1,
+          });
+        } catch {
+          // A throwing reporter must not make attach fail.
+        }
+        return async () => {};
+      }
 
       let entry = workspaceSinks.get(key);
       let createdEntry = false;
@@ -239,6 +255,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
           sink: undefined as unknown as LogFileSink,
           refs: 0,
           reporters: new Map(),
+          logs: new Set(),
         };
         const created = createJsonlFileSink({
           ...sinkOptions,
@@ -271,7 +288,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
         // unbound (and any previous binding intact) so the entries stay buffered and the destroy-time
         // warning can fire.
         if (!created) {
-          unavailableSinks.add(key);
+          workspaceUnavailableSinks.add(unavailableKey);
           // The host reporter resolves the owning agent from the registry, but the FIRST bind
           // happens during construction (the agent is not registered yet), so the diagnostic can
           // be dropped. A console line is the seam's documented last resort for exactly this case.
@@ -306,6 +323,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
       }
       if (createdEntry) workspaceSinks.set(key, entry);
       if (!includesNewRef) entry.refs += 1;
+      entry.logs.add(log);
       if (options.onPersistError) {
         const reporter = (info: LogPersistErrorInfo): void => options.onPersistError?.(log, info);
         entry.reporters.set(log, { group: reporterGroup, report: reporter });
@@ -317,6 +335,7 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
         sinks.delete(log);
         bindingKeys.delete(log);
         shared.reporters.delete(log);
+        shared.logs.delete(log);
         log.detachSink(shared.sink.handleEntry);
         shared.refs -= 1;
         if (shared.refs <= 0) {

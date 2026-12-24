@@ -386,6 +386,8 @@ registerCoreEnv(makeEnv());
   assert.equal(isWithinSearchPath(`${repo}/src/a.ts`, `${repo}/src`, repo), true);
 
   assert.equal(searchWorkspaceRelativePath("/x/src/a.ts", "/"), "x/src/a.ts", "root '/' strips the slash");
+  assert.equal(searchWorkspaceRelativePath("/", "/"), ".", "the root itself is '.'");
+  assert.equal(searchWorkspaceRelativePath("c:/repo", "C:/Repo"), ".", "equal roots fold Windows case");
   assert.deepEqual(searchPathSegments("/x/src", "/"), ["x", "src"]);
   assert.equal(normalizeSearchPath("/x/src/a.ts", { rootPath: "/" }), "x/src/a.ts");
 

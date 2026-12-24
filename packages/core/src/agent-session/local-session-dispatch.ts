@@ -16,6 +16,7 @@ import {
 } from "./session-lifecycle-commands.js";
 
 import type { AgentSessionCommand, AgentSessionCommandResult } from "./types.js";
+import type { PromptRefusalReceipt } from "../agent/run/chat-controller.js";
 import type { ManagedAgent } from "../managers/managed-agent.js";
 
 /**
@@ -141,25 +142,41 @@ export async function dispatchLocalAgentSessionCommand(
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
         // `awaitTurn: false`: the command receipt is "accepted". The resumed pump streams over the
         // session channels; awaiting it here made a remote `POST /command` hang until the turn ended.
-        const outcome = await chat.sendMessage(command.content, { awaitTurn: false });
+        const receipt: PromptRefusalReceipt = {};
+        const outcome = await chat.sendMessage(command.content, { awaitTurn: false, receipt });
         if (outcome === "dropped") {
-          // "dropped" covers both a switch and a prompt-hook refusal; name the real cause.
-          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+          // "dropped" covers both a switch and a prompt-hook refusal; name the real cause. The
+          // per-call receipt keeps concurrent commands from reading each other's verdict.
+          return {
+            ok: false,
+            code: "failed",
+            error: receipt.refusal ?? SESSION_SWITCHING_ERROR,
+          };
         }
         return { ok: true };
       }
       case "steer": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (!(await chat.steer(command.content))) {
+        const receipt: PromptRefusalReceipt = {};
+        if (!(await chat.steer(command.content, { receipt }))) {
           // "false" covers a switch AND a prompt-hook refusal; name the real cause.
-          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+          return {
+            ok: false,
+            code: "failed",
+            error: receipt.refusal ?? SESSION_SWITCHING_ERROR,
+          };
         }
         return { ok: true };
       }
       case "followUp": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (!(await chat.followUp(command.content))) {
-          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+        const receipt: PromptRefusalReceipt = {};
+        if (!(await chat.followUp(command.content, { receipt }))) {
+          return {
+            ok: false,
+            code: "failed",
+            error: receipt.refusal ?? SESSION_SWITCHING_ERROR,
+          };
         }
         return { ok: true };
       }
@@ -169,8 +186,13 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "forceSubmit": {
         if (!chat) return { ok: false, code: "failed", error: "Chat controller not initialized" };
-        if (!(await chat.forceSubmit(command.content))) {
-          return { ok: false, code: "failed", error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR };
+        const receipt: PromptRefusalReceipt = {};
+        if (!(await chat.forceSubmit(command.content, { receipt }))) {
+          return {
+            ok: false,
+            code: "failed",
+            error: receipt.refusal ?? SESSION_SWITCHING_ERROR,
+          };
         }
         return { ok: true };
       }
@@ -290,10 +312,13 @@ export async function dispatchLocalAgentSessionCommand(
         return result.ok ? { ok: true } : { ok: false, code: "failed", error: result.error ?? "Cannot complete plan" };
       }
       case "mcp.refresh": {
-        const mcp = managed.getMcpManager();
         // `configSourceKind` is optional on the summary, so "no MCP manager" is a bare server list
-        // rather than a made-up source.
-        const payload = mcp?.getStatusPayload() ?? { servers: [] };
+        // rather than a made-up source. Publish through the owner so payload construction and any
+        // future dedupe/field policy stay in one place (structural session doubles fall back).
+        if (typeof managed.publishMcpState === "function") {
+          return { ok: true, data: managed.publishMcpState() };
+        }
+        const payload = managed.getMcpManager()?.getStatusPayload() ?? { servers: [] };
         managed.getEventBus()?.emit("session:mcp", payload);
         return { ok: true, data: payload };
       }
@@ -371,14 +396,15 @@ export async function dispatchLocalAgentSessionCommand(
             // Same acceptance contract as the `send` command: the injected turn streams through the
             // session channels; awaiting it here made `/skill` / `/remember` over a remote session
             // block for the whole agent loop (and hit the HTTP header timeout the receipt fix removed).
-            if ((await chat.sendMessage(inject, { awaitTurn: false })) === "dropped") {
+            const receipt: PromptRefusalReceipt = {};
+            if ((await chat.sendMessage(inject, { awaitTurn: false, receipt })) === "dropped") {
               // Name the real cause: the message can be dropped by the switch guard OR by a
               // `prompt:submit` veto (including a reserved `<ctx>` shell), and the refusal is the
               // only place that reason exists.
               return {
                 ok: false,
                 code: "failed",
-                error: chat.consumePromptRefusal?.() ?? SESSION_SWITCHING_ERROR,
+                error: receipt.refusal ?? SESSION_SWITCHING_ERROR,
               };
             }
           }

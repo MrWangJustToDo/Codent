@@ -79,6 +79,28 @@ assert.equal(status, "error", "the pump's onRunError is what records a failed tu
 assert.equal(events.at(-1)?.type, "agent:stream-error");
 assert.equal(events.at(-1)?.data?.error, "provider exploded");
 
+// External abort-shaped faults produce the same failure event (with stack when supplied).
+{
+  let externalStatus = "running";
+  const externalEvents = [];
+  const external = new AgentStatusController({
+    getStatus: () => externalStatus,
+    setStatus: (next) => {
+      externalStatus = next;
+    },
+    getError: () => "",
+    setError: () => {},
+    setPendingApprovalCount: () => {},
+    emitEvent: (type, data) => externalEvents.push({ type, data }),
+  });
+  external.onExternalError("external abort-shaped fault", "Error: external\n    at test");
+  assert.equal(externalStatus, "error");
+  assert.equal(externalEvents.length, 1);
+  assert.equal(externalEvents[0].type, "agent:stream-error");
+  assert.equal(externalEvents[0].data.error, "external abort-shaped fault");
+  assert.equal(externalEvents[0].data.stack, "Error: external\n    at test", "external fault keeps its stack");
+}
+
 // ---------------------------------------------------------------------------
 // A late duplicate finish must not overwrite the reason of an already-completed turn
 // ---------------------------------------------------------------------------

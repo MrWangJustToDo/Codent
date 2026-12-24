@@ -168,6 +168,9 @@ export class CodentAgent {
   private readonly ownsProvider: boolean;
   /** Agent ids this runtime created, and therefore owns for disposal. */
   private readonly ownedSessionIds = new Set<string>();
+  /** Retry bookkeeping: a failed `dispose()` must not destroy an already-released provider/env again. */
+  private providerReleased = false;
+  private envReleased = false;
   /** Guards {@link dispose} against re-running (double session destroy / env destroy). */
   private disposePromise: Promise<void> | undefined;
   /**
@@ -457,9 +460,10 @@ export class CodentAgent {
     // defaulting to "this call built it and attached it to this runtime", while `ownsRuntime`/
     // `ownsEnv` govern the workspace. Nested release here made `ownsProvider: true` inert whenever
     // the runtime was borrowed.
-    if (this.ownsProvider) {
+    if (this.ownsProvider && !this.providerReleased) {
       try {
         await this.runtime.modelProvider?.destroy?.();
+        this.providerReleased = true;
       } catch (error) {
         firstError ??= error;
       }
@@ -482,7 +486,7 @@ export class CodentAgent {
       // Best-effort: never turn a telemetry flush into a teardown failure.
     }
 
-    if (this.ownsRuntime && this.runtime.ownsEnv) {
+    if (this.ownsRuntime && this.runtime.ownsEnv && !this.envReleased) {
       try {
         // A host that followed the bootstrap sequence also called `registerCoreEnv(env)`.
         // Destroying the env without clearing the registry left `getEnv()` handing out a
@@ -491,6 +495,7 @@ export class CodentAgent {
         // object, so an identity check against it never matched (dead code).
         if (peekCoreEnv() === this.runtime.sourceEnv) clearCoreEnv();
         await this.runtime.env.destroy?.();
+        this.envReleased = true;
       } catch (error) {
         firstError ??= error;
       }

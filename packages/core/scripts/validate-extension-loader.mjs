@@ -49,6 +49,33 @@ const asFactory = await normalizeExtensionExport(
 );
 assert.equal(asFactory.id, "from-factory");
 
+const asPartial = await normalizeExtensionExport(
+  { default: { create: async () => ({ activate: async () => {} }) } },
+  "partial-id"
+);
+assert.equal(asPartial.id, "partial-id", "factory result missing id falls back to the module id");
+assert.equal(asPartial.name, "partial-id");
+assert.equal(asPartial.version, "0.0.0");
+assert.equal(asPartial.description, "");
+assert.equal(typeof asPartial.activate, "function");
+
+class ClassExtension {
+  activate() {}
+}
+const frozenClass = new ClassExtension();
+frozenClass.id = "frozen-id";
+frozenClass.name = "Frozen";
+frozenClass.version = "1.0.0";
+frozenClass.description = "";
+Object.freeze(frozenClass);
+const asFrozen = await normalizeExtensionExport({ default: { create: async () => frozenClass } }, "fallback");
+assert.equal(asFrozen.id, "frozen-id");
+assert.equal(typeof asFrozen.activate, "function", "frozen class instance keeps prototype methods");
+await assert.rejects(
+  () => normalizeExtensionExport({ default: { create: async () => null } }, "bad-factory"),
+  /must return an ExtensionAPI/
+);
+
 let activated = false;
 const asFn = await normalizeExtensionExport(
   {

@@ -35,6 +35,14 @@ const ALLOWLIST = new Map([
     "Persistence orchestration: write coalescing, lock handover and the restore/adopt transaction are one ordered protocol over the same SessionStore. The next extraction seam is the restore/adopt path.",
   ],
   [
+    "core/agent/extension/extension-lifecycle.ts",
+    "Extension lifecycle state machine (load/replace/toggle/revoke/destroy). Lease/incarnation guards, replacement retraction and destroy-state fencing share one ordering contract; extracted pieces are extension-teardown.ts, registration-ledger.ts, registration-stacks.ts, turn-context.ts and loader.ts.",
+  ],
+  [
+    "core/agent/ui/ui-channel.ts",
+    "UI transcript channel: stream chunk processing, approval/tool result projection, retained bus wiring and turn-start marking all write the same chronological message SoT; extracted pieces are duplicate-tool-calls.ts, turn-start-marker.ts, channel-write.ts and the stream/* helpers.",
+  ],
+  [
     "core/agent/log/event-log-rules.ts",
     "One exhaustive table: every telemetry event's log level/category/formatter plus the projection suppressions. Splitting it would let a new event land without a decision.",
   ],

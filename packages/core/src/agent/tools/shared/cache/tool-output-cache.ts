@@ -456,10 +456,8 @@ export async function cleanupOrphanedToolCache(
   const minAgeMs = options?.minAgeMs ?? TOOL_OUTPUT_ORPHAN_GRACE_MS;
   const pathsToDelete = new Set<string>();
 
-  for (let i = 0; i < Math.min(compactIndex, messages.length); i++) {
-    const msg = messages[i];
-    if (msg.role !== "tool") continue;
-
+  const collectPaths = (msg: ModelMessage, target: Set<string>): void => {
+    if (msg.role !== "tool") return;
     // `msg.content` is a JSON string or an array of text parts on the model wire; the walker
     // handles both (and a UI tool-result part, for callers that pass those).
     const found = new Set<string>();
@@ -467,8 +465,23 @@ export async function cleanupOrphanedToolCache(
     // Only cache-owned files: the field name is shared with background job logs.
     for (const path of found) {
       const normalized = normalizeToolOutputCachePath(path);
-      if (normalized) pathsToDelete.add(normalized);
+      if (normalized) target.add(normalized);
     }
+  };
+
+  for (let i = 0; i < Math.min(compactIndex, messages.length); i++) {
+    collectPaths(messages[i], pathsToDelete);
+  }
+
+  // A path can be referenced by BOTH a summarized-away message and a still-retained one (e.g. the
+  // same tool-output spill path repeated in a kept result). Never delete a file the kept window
+  // still points at.
+  if (pathsToDelete.size > 0) {
+    const retainedPaths = new Set<string>();
+    for (let i = Math.max(0, compactIndex); i < messages.length; i++) {
+      collectPaths(messages[i], retainedPaths);
+    }
+    for (const path of retainedPaths) pathsToDelete.delete(path);
   }
 
   if (pathsToDelete.size === 0) return;

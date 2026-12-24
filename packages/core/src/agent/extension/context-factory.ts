@@ -376,11 +376,10 @@ export function createExtensionContext(
       on: (type, handler) => registerInterceptorLease(type, handler, "events.on"),
       off: (type, handler) => {
         // A retained `ctx` from a previous incarnation must not unregister the handler a NEW
-        // incarnation just registered (the wrapper memo is keyed by handler identity).
-        if (!host.isLive(context)) {
-          host.refuse(context, "events.off");
-          return;
-        }
+        // incarnation just registered (the wrapper memo is keyed by handler identity). This is
+        // cleanup, not a new registration, so it is silently inert after a revoke (like every
+        // disposer) — reporting a "refused registration" warn on teardown cleanup was noise.
+        if (!host.isLive(context)) return;
         const removed = host.offInterceptor(api.id, type, handler);
         if (removed) detachRegistration(registrations?.unsubInterceptors, removed);
       },

@@ -21,8 +21,8 @@
 
 import { truncateToUtf8Bytes } from "../../utils/bytes.js";
 import { extractToolCommand, extractToolPath } from "../../utils/parse-tool-arguments.js";
-import { toPosixPath } from "../../utils/posix-path.js";
 import { truncateText } from "../../utils/text-truncation.js";
+import { workspaceRelativePathForTarget } from "../../utils/workspace-relative-path.js";
 
 import { HOOK_PAYLOAD_MAX_BYTES } from "./types.js";
 
@@ -61,11 +61,7 @@ export interface HookMatchInput {
  * match what the tool was asked to touch.
  */
 export function workspaceRelativePath(path: CoreEnvPath, rootPath: string, target: string): string {
-  const root = toPosixPath(path.normalize(rootPath)).replace(/\/+$/, "");
-  const absolute = toPosixPath(path.resolve(rootPath, target));
-  if (absolute === root) return ".";
-  if (absolute.startsWith(`${root}/`)) return absolute.slice(root.length + 1);
-  return toPosixPath(target);
+  return workspaceRelativePathForTarget(path, rootPath, target);
 }
 
 /** Tool-name matching: exact, or a trailing `*` as a prefix. */

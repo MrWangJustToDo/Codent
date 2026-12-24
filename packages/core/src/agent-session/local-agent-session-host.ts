@@ -168,6 +168,7 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
     );
     const targetSessionId = target?.id;
     let managed: ManagedAgent | undefined;
+    let adoptedReservation = false;
     try {
       managed = await this.manager.createManagedAgent(
         {
@@ -179,6 +180,9 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
         undefined,
         { deferBootstrapEvents: true }
       );
+      // Snapshot BEFORE any await: a concurrent teardown releases the lease (which clears its
+      // `reserved` flag) and later code would misread "never adopted" and release a second time.
+      adoptedReservation = managed.sessionLease?.isReserved?.() === true;
       // Full disk restore — same `restoreSession` path as `session.resume`
       // (queues cleared + approval/ask_user reconciled inside restore).
       const restored = targetSessionId ? await managed.restoreSession(targetSessionId) : undefined;
@@ -240,18 +244,20 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
       // Once createManagedAgent returns, the agent is registered and holds its
       // session claim/log sink. A later restore/chat/bootstrap failure must not
       // leave that half-live agent visible to the manager or owning the session.
+      // The session lease releases the startup reservation (it knows whether THIS agent made it).
+      // A lease that never adopted the reservation (claim refused before setting `reserved`) leaves
+      // it on disk, so release only in that case. Pass the stamp we wrote so a fresh reservation
+      // written meanwhile by another process is never cleared.
       if (managed) {
         try {
           await this.destroy(managed.id);
         } catch {
           // Preserve the original construction error; teardown is best-effort.
         }
-      } else if (target?.reserved) {
-        // The empty-session reservation was written before `createManagedAgent`; a create that
-        // failed before it claimed the id would leave this file reserved (and skipped by the next
-        // `getLatestEmpty()`) until its TTL expires.
+      }
+      if (target?.reserved && !adoptedReservation) {
         try {
-          await catalog.releaseReservation(target.id);
+          await catalog.releaseReservation(target.id, target.reservedAt);
         } catch {
           // Best-effort, same as the reservation itself.
         }

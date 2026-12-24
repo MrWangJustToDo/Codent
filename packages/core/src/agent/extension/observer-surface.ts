@@ -51,7 +51,7 @@ export interface ObserverSurfaceDeps {
    */
   isLive?: () => boolean;
   /** Called once when a registration is refused (the runner logs a single warning per revoke). */
-  onRefused?: () => void;
+  onRefused?: (operation: string) => void;
   /**
    * Called when a subscription names an event outside the declared observable set.
    *
@@ -91,9 +91,9 @@ export function createObserverSurface(
   };
 
   /** Refuse a post-disable registration before it reaches the bus. */
-  const refused = (): boolean => {
+  const refused = (operation: string): boolean => {
     if (!deps.isLive || deps.isLive()) return false;
-    deps.onRefused?.();
+    deps.onRefused?.(operation);
     return true;
   };
 
@@ -125,7 +125,7 @@ export function createObserverSurface(
 
   return {
     observe: (type, handler, options) => {
-      if (refused() || refusesType(type)) return () => {};
+      if (refused("events.observe") || refusesType(type)) return () => {};
       return track(
         deps.bus.on(type, contained(handler) as AgentEventListener<typeof type>, {
           replay: options?.replay ?? defaultReplay("observe", options),
@@ -133,7 +133,7 @@ export function createObserverSurface(
       );
     },
     observeAny: (handler, options) => {
-      if (refused()) return () => {};
+      if (refused("events.observeAny")) return () => {};
       const listener = contained(handler);
       // No `"*"`: expand the declared observable set so internal events are not delivered and
       // the wildcard-consumer invariant holds.
@@ -146,7 +146,7 @@ export function createObserverSurface(
         for (const unsub of unsubs) unsub();
       });
     },
-    retained: (type) => (refused() || refusesType(type) ? undefined : deps.bus.retainedValue(type)),
+    retained: (type) => (refused("events.retained") || refusesType(type) ? undefined : deps.bus.retainedValue(type)),
   };
 }
 

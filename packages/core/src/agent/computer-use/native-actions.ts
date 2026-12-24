@@ -1,3 +1,5 @@
+import { isRecord } from "../../utils/is-record.js";
+
 import { computerActionSchema } from "./actions.js";
 
 import type { ComputerActionEntry, ComputerActionInput } from "./actions.js";
@@ -198,9 +200,6 @@ export function needsComputerCursor(input: unknown): boolean {
   );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 function numberField(value: Record<string, unknown>, key: string): number {
   const result = value[key];
   if (typeof result !== "number" || !Number.isFinite(result))

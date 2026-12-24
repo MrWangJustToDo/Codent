@@ -473,6 +473,9 @@ export async function restoreManagedSession(
     // that "one commit = one advance" is built on.
     if (host.getUI) {
       const ui = host.getUI();
+      // A restore/adopt is a new transcript boundary: an armed wake-turn mark from the old run must
+      // not stamp the first assistant message of the replaced transcript.
+      ui?.clearPendingTurnStart();
       ui?.setMessages(uiMessages);
     }
     applyRestoredSessionChatState(host, uiMessages);

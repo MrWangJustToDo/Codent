@@ -466,7 +466,8 @@ export function applyEdits(content: string, edits: readonly EditOperation[]): Ap
       // indented line. Re-apply that indentation to the replacement's first line when the model
       // supplied none — otherwise `"  return 1;"` → `"return 2;"` silently un-indents code.
       const lineIndent = mode === "exact" || mode === "unicode" ? "" : leadingWhitespaceAt(content, occurrence.start);
-      const prefix = lineIndent && !needleIndent && !/^[ \t]/.test(resolvedNew) ? lineIndent : "";
+      const prefix =
+        lineIndent && !needleIndent && resolvedNew.length > 0 && !/^[ \t]/.test(resolvedNew) ? lineIndent : "";
       ranges.push({ start: occurrence.start, end: occurrence.end, replacement: prefix + resolvedNew, index });
     }
     operations.push({

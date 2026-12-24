@@ -297,6 +297,28 @@ const STALE_AGE = TOOL_OUTPUT_MAX_AGE_MS + 60_000;
 }
 
 // ---------------------------------------------------------------------------
+// 4b-2. A spill file referenced by BOTH an orphaned and a kept message survives
+// ---------------------------------------------------------------------------
+{
+  const shared = await writeEntry("call_shared-stdout.txt");
+  const messages = [
+    {
+      role: "tool",
+      toolCallId: "call_shared_old",
+      content: JSON.stringify({ success: true, cachedOutputPath: shared }),
+    },
+    {
+      role: "tool",
+      toolCallId: "call_shared_kept",
+      content: JSON.stringify({ success: true, cachedOutputPath: shared }),
+    },
+  ];
+  await cleanupOrphanedToolCache(getEnv(), messages, 1, { minAgeMs: 0 });
+  assert.equal(await exists(shared), true, "a path still referenced by the kept window is never deleted");
+  console.log("compaction reference GC OK (shared path kept when the retained window still references it)");
+}
+
+// ---------------------------------------------------------------------------
 // 4c. A `cachedOutputPath` outside the cache dir is not collectable
 //
 // Background command results use the SAME field for their durable job log

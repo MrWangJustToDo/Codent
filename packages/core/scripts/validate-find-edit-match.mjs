@@ -156,6 +156,9 @@ for (const literal of ["$$", "$&", "$`", "$'", "$1", "$<name>"]) {
     "if (x) {\n    return 2;\n}\n",
     "a needle without indentation inherits the matched line's indentation"
   );
+  const removed = apply(file, [{ oldString: "return 1;\n", newString: "" }]);
+  assert.equal(removed.ok, true);
+  assert.equal(removed.content, "if (x) {\n}\n", "an empty replacement does not leave the line indentation behind");
 }
 
 // ---------------------------------------------------------------------------

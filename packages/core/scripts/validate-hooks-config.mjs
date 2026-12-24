@@ -314,6 +314,8 @@ const pass = (name) => console.log(`  ✓ ${name}`);
     "/elsewhere/a.ts",
     "an out-of-root path keeps its posix form"
   );
+  assert.equal(workspaceRelativePath(defaultPath, "/", "/"), ".", "the root itself is '.'");
+  assert.equal(workspaceRelativePath(defaultPath, "C:\\Repo", "c:/repo"), ".", "equal roots fold Windows case");
   pass("workspace-relative paths are portable and never silently dropped");
 }
 
@@ -866,15 +868,15 @@ async function activateWith(hooks, { runCommand } = {}) {
     );
     assert.match(
       body,
-      /await this\.sendMessage\(content, \{ awaitTurn: false \}\)/,
-      `${method} must await the idle direct-send path, so a refusal is the receipt`
+      /await this\.sendMessage\(content,\s*\{\s*awaitTurn: false,[\s\S]{0,200}receipt: options\.receipt/,
+      `${method} must await the idle direct-send path and forward the per-call receipt`
     );
     assert.doesNotMatch(body, /void this\.sendMessage/, `${method} must not discard the gate verdict`);
   }
   const dispatch = await readFile(new URL("../src/agent-session/local-session-dispatch.ts", import.meta.url), "utf8");
   assert.match(dispatch, /await chat\.steer\(/, "the dispatch awaits the now-async steer");
   assert.match(dispatch, /await chat\.followUp\(/, "the dispatch awaits the now-async followUp");
-  assert.match(dispatch, /consumePromptRefusal/, "a refusal names the hook's reason, not session switching");
+  assert.match(dispatch, /receipt\.refusal/, "a refusal names the hook's reason, not session switching");
   pass("the steer / follow-up queues are admitted before they are queued");
 }
 

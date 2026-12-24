@@ -604,8 +604,10 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
   "tool:phase": {
     level: "debug",
     category: "tool",
-    // Scalars only: the ref arrays are named in the message above, and summarizing them again was the
-    // single largest per-row cost in a debug session (this row is emitted on every pump).
+    // Scalar counts only: the held/approved/needsApproval/needsClient names are expanded in the
+    // message; pending/executed stay counts (their full lists are recoverable from the surrounding
+    // tool rows). Summarizing arrays here was the single largest per-row cost in a debug session
+    // (this row is emitted on every pump).
     data: (event) => {
       const d = p(event);
       return {

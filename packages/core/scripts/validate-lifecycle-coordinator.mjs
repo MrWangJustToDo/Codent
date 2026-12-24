@@ -45,6 +45,8 @@ function fakeAgent(id, parentId) {
       close: async () => events.push(`close:${id}`),
       awaitPersistIdle: async () => events.push(`persist:${id}`),
     },
+    flushLogBeforeTeardown: async () => events.push(`flush:${id}`),
+    closeLogAfterTeardown: async () => events.push(`close-log:${id}`),
     flushLogOnDestroy: () => events.push(`flush:${id}`),
     emitEvent: (type, data) => events.push(`event:${id}:${type}:${data.subagentId}`),
     log: { tag: `log-${id}` },
@@ -112,17 +114,21 @@ for (const id of ["root", "child", "grandchild"]) {
   const persist = events.indexOf(`persist:${id}`);
   const flush = events.indexOf(`flush:${id}`);
   const leaseRelease = events.indexOf(`lease-release:${id}`);
+  const closeLog = events.indexOf(`close-log:${id}`);
   assert.ok(
     shutdown >= 0 && destroyAll > shutdown && jobs > destroyAll && close > jobs && persist > close && flush > persist,
     `${id} teardown order`
   );
   assert.ok(leaseRelease > flush, `${id} lease released after the log flush`);
+  assert.ok(closeLog > leaseRelease, `${id} log seam closes only after the lease release`);
 }
 
 for (const id of ["root", "child", "grandchild"]) {
   const flush = events.indexOf(`flush:${id}`);
+  const closeLog = events.indexOf(`close-log:${id}`);
   const release = events.indexOf(`release:${id}`);
-  assert.ok(release > flush, `${id} log released only after its final flush`);
+  assert.ok(closeLog > flush, `${id} log close follows its phase-1 flush`);
+  assert.ok(release > closeLog, `${id} log released only after its final close/detach`);
 }
 
 // A missing id is a no-op, and settle still resolves.

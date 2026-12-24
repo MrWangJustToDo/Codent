@@ -1,3 +1,8 @@
+/* eslint-disable max-lines -- UI transcript channel: stream chunk processing, approval/tool result
+   projection, retained bus wiring and turn-start marking all write the same chronological message
+   SoT and share its ordering rules. Extracted pieces: duplicate-tool-calls.ts (reused-id result
+   targeting), turn-start-marker.ts (wake turn mark), channel-write.ts (shared channel mutations),
+   stream/* (chunk/text/suppression helpers). */
 /**
  * TanStack StreamProcessor wrapper for subagent preview and non-useChat consumers.
  */
@@ -16,7 +21,7 @@ import { shouldSuppressMessagesSnapshot } from "../stream/suppress-messages-snap
 import { shouldSuppressReplayedToolChunk } from "../stream/suppress-replayed-tool-chunks.js";
 import { shouldSuppressStaleTextChunk } from "../stream/suppress-stale-text-chunks.js";
 import { agentStreamKey, type AgentStreamHub } from "../stream-hub";
-import { BEGIN_SUMMARY_TOOL_NAME } from "../subagent/begin-summary-tool.js";
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { getBuiltinToolPresentation } from "../tools/presentation/builtin.js";
 import { computeToolDisplay } from "../tools/presentation/compute-display.js";
 import { isContextUIMessage } from "../turn-context/turn-context-message.js";
@@ -102,9 +107,14 @@ function readToolCallName(chunk: StreamChunk): string | undefined {
  * parts. `undefined` when no tool call carries `approvalId`.
  */
 function findApprovalDecisionTime(messages: TanStackUIMessage[], approvalId: string): number | undefined {
-  for (const message of messages) {
+  // Approval ids are request-scoped (`call_0` is reused across turns), so scan from the END and
+  // read the live part. Starting at the first match stamped a NEW decision with an old turn's
+  // timestamp (or dropped the caller's `decidedAt` when that old part had none).
+  for (let m = messages.length - 1; m >= 0; m -= 1) {
+    const message = messages[m];
     if (message.role !== "assistant") continue;
-    for (const part of message.parts) {
+    for (let p = message.parts.length - 1; p >= 0; p -= 1) {
+      const part = message.parts[p];
       if (!isToolCallPart(part) || part.approval?.id !== approvalId) continue;
       return approvalStamp(part.approval);
     }
@@ -264,6 +274,11 @@ export class AgentUIChannel {
     this.historicalMessageIds = new Set(messages.map((message) => message.id));
   }
 
+  /** Clear an armed wake-turn mark at a transcript restore/adopt boundary (never on mid-run patches). */
+  clearPendingTurnStart(): void {
+    this.pendingTurnStart = false;
+  }
+
   /** Copy-on-write processor patch that does NOT refresh the run-boundary snapshot (`historicalMessageIds`). */
   patchMessages(messages: TanStackUIMessage[]): void {
     this.processor.setMessages(messages);
@@ -274,6 +289,7 @@ export class AgentUIChannel {
     // and advancing in both places would make the generation skip a value.
     this.processor.clearMessages();
     this.historicalMessageIds = new Set();
+    this.pendingTurnStart = false;
   }
 
   addUserMessage(content: string | ContentPart[], id?: string): TanStackUIMessage {
@@ -768,7 +784,7 @@ export class AgentUIChannel {
     if (!this.summaryGenerationCurrent()) return;
 
     const toolName = readToolCallName(chunk);
-    if (toolName !== BEGIN_SUMMARY_TOOL_NAME) return;
+    if (toolName !== BUILTIN_TOOL_NAMES.beginSummary) return;
 
     this.summaryStreamState = { summaryPhaseUnlocked: true };
     this.summaryHub.reset({

@@ -112,6 +112,15 @@ export class AgentCommandService implements AgentCommandPort, BackgroundWorkSour
       );
     }
     const job = registry.create(command, toolCallId);
+    // The header write can be real IO on a remote env; bound it so a hung fs cannot hang the tool
+    // forever (logging degrades, the command still starts).
+    await withCallbackTimeout(registry.waitForLogReady(job.id), "job log header", 5_000).catch(() => undefined);
+    // The header write can be real async IO on a remote env; the session may have closed while it
+    // was in flight. Check before spawning so a dead session never starts a child process.
+    if (this.closing || registry.get(job.id) === undefined) {
+      await registry.forget(job.id).catch(() => undefined);
+      throw new Error("Background command was cancelled because its session closed.");
+    }
     registry.claimUnownedJobs();
     let handleKill: (() => Promise<void>) | undefined;
 

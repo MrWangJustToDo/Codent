@@ -159,6 +159,28 @@ function makeFinalizer({ status = "running", error = "", total } = {}) {
   assert.equal("outcome" in ctrl.calls[2].data, false, "waiting summary carries no outcome");
 }
 
+{
+  const ctrl = makeFinalizer();
+  const effectiveKind = ctrl.finalizer.finalizeChat({
+    kind: "waiting",
+    messages,
+    waitingForUser: false,
+    phases: 1,
+    turnStartedAt: Date.now(),
+    ...FROM_ZERO,
+    persist: () => ctrl.calls.push({ op: "persist" }),
+  });
+  assert.equal(effectiveKind, "finished", "a waiting verdict with no pending interaction settles as finished");
+  assert.deepEqual(
+    ctrl.calls.map((call) => call.op),
+    ["discard", "apply", "persist", "finalize", "event"],
+    "settled-waiting is a terminal turn (discard, persist, finalize, summary)"
+  );
+  assert.equal(ctrl.calls[3].reason, "finished");
+  assert.equal(ctrl.calls[4].data.outcome, "finished");
+  assert.equal("paused" in ctrl.calls[4].data, false, "settled-waiting summary is not a paused marker");
+}
+
 // ---------------------------------------------------------------------------
 // 2a. `toolCalls` counts tools that REACHED AN OUTCOME in this pump
 // ---------------------------------------------------------------------------

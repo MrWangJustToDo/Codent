@@ -7,8 +7,14 @@
  */
 
 import { toPosixPath } from "../../../../../utils/posix-path.js";
+import {
+  foldWorkspacePathCase as foldPathCase,
+  workspaceRelativePathValue,
+} from "../../../../../utils/workspace-relative-path.js";
 
 import type { CoreEnv } from "../../../../../env";
+
+export { isWindowsRootPath } from "../../../../../utils/workspace-relative-path.js";
 
 /**
  * Hard ceiling on ONE brace expansion, independent of the caller's own limit.
@@ -143,17 +149,6 @@ export function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${source}$`);
 }
 
-/** Whether a workspace root uses Windows path semantics (backslashes or a drive letter). */
-export function isWindowsRootPath(rootPath?: string): boolean {
-  if (!rootPath) return false;
-  return rootPath.includes("\\") || /^[A-Za-z]:[\\/]/.test(rootPath);
-}
-
-/** Fold path case only on a Windows workspace root. */
-function foldPathCase(rootPath: string | undefined, value: string): string {
-  return isWindowsRootPath(rootPath) ? value.toLowerCase() : value;
-}
-
 /** Normalize a command-output path to the part relative to the search root. */
 function relativeToSearchPath(file: string, searchPath: string, rootPath?: string): string {
   let normalized = workspaceRelativePath(file, rootPath);
@@ -174,20 +169,7 @@ function relativeToSearchPath(file: string, searchPath: string, rootPath?: strin
  * calculation: each previously re-implemented the prefix strip and drifted on Windows/root edge cases.
  */
 export function workspaceRelativePath(value: string, rootPath?: string): string {
-  const normalize = (v: string): string => toPosixPath(v).replace(/\/+$/, "").replace(/^\.\//, "");
-  let normalized = normalize(value);
-  if (!rootPath) return normalized;
-  const workspaceRoot = normalize(rootPath);
-  const fold = (v: string) => foldPathCase(rootPath, v);
-  if (workspaceRoot === "") {
-    // Root is "/" — every absolute path is workspace-relative.
-    return normalized.startsWith("/") ? normalized.slice(1) : normalized;
-  }
-  if (fold(normalized) === fold(workspaceRoot)) return ".";
-  if (fold(normalized).startsWith(`${fold(workspaceRoot)}/`)) {
-    normalized = normalized.slice(workspaceRoot.length + 1);
-  }
-  return normalized;
+  return workspaceRelativePathValue(value, rootPath);
 }
 
 /**

@@ -218,8 +218,7 @@ export class ExtensionRunner {
       getSessionId: () => this.options.getRuntime?.()?.sessionId() ?? null,
       getContext: (extensionId) => this.lifecycle.contextFor(extensionId),
       emitBeforeAgentStart: async (event) => {
-        // Awaited, not fired-and-forgotten: a handler that warms an index or reads the transcript
-        // must finish before the first model call. Rejections are contained by the bus.
+        // Awaited: handler warmup finishes before the first model call; rejections are contained.
         await this.eventBus.intercept(event);
       },
       reportFailure: (extensionId, phase, error) =>
@@ -355,6 +354,7 @@ export class ExtensionRunner {
       setDisabledNotice: (extensionId, notice) => this.turnContextSections.setDisabledNotice(extensionId, notice),
       setEnabledNotice: (extensionId, notice, sectionNames) =>
         this.turnContextSections.setEnabledNotice(extensionId, notice, sectionNames),
+      hasDisabledNotice: (extensionId) => this.turnContextSections.hasDisabledNotice(extensionId),
       snapshotDisabledNotices: (extensionId) => this.turnContextSections.snapshotDisabledNotices(extensionId),
       captureDisabledNotices: (extensionId, snapshot) =>
         this.turnContextSections.captureDisabledNotices(extensionId, snapshot),
@@ -462,7 +462,7 @@ export class ExtensionRunner {
         ...(getContext
           ? {
               isLive: () => this.lifecycle.isContextLive(getContext()),
-              onRefused: () => this.refuseRegistration(getContext(), "events.observe"),
+              onRefused: (operation) => this.refuseRegistration(getContext(), operation),
             }
           : {}),
       },
@@ -775,7 +775,7 @@ export class ExtensionRunner {
     message: string;
     category?: LogCategory;
   }): void {
-    if (!this.options.eventBus) {
+    if (!this.options.emitEvent && !this.options.eventBus) {
       const label =
         payload.source === "lifecycle"
           ? `lifecycle:${payload.hook ?? "hook"}`

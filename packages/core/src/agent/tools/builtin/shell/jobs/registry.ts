@@ -604,10 +604,20 @@ export class CommandJobRegistry {
     liveRegistries.add(this);
     const id = generateId("job");
     const startedAt = Date.now();
-    // A write failure disables logging for this job — stop advertising the path.
+    // A write failure disables logging for this job — stop advertising the path, persist the
+    // corrected record and notify, so a later read cannot reopen a file that was never created.
     const stopAdvertising = () => {
-      const current = this.jobs.get(id);
-      if (current) current.logPath = null;
+      try {
+        const current = this.jobs.get(id);
+        if (!current || current.logPath === null) return;
+        current.logPath = null;
+        // Keep the (now stopped) writer in `logs` so `disposeLog()` still deletes any file that
+        // was partially created before the failure; `append*`/`finalize` are no-ops once stopped.
+        void this.persist(current);
+        this.notifyChange();
+      } catch {
+        // Reporting a logging failure must never throw out of the writer/registry callback.
+      }
     };
     const log = createCommandJobLogWriter({
       jobId: id,
@@ -640,6 +650,14 @@ export class CommandJobRegistry {
     void this.persist(record);
     this.notifyChange();
     return record;
+  }
+
+  /**
+   * Wait until a job's log header write settled (sync hosts resolve immediately). A host with only
+   * async fs primitives otherwise returned a `cachedOutputPath` before the file existed.
+   */
+  async waitForLogReady(jobId: string): Promise<void> {
+    await this.logs.get(jobId)?.whenReady?.();
   }
 
   get(jobId: string): CommandJobRecord | undefined {

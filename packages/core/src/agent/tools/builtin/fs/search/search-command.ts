@@ -30,6 +30,29 @@ export function searchProcessFailure(
   return null;
 }
 
+/**
+ * Legacy (`runCommand`) counterpart of {@link searchProcessFailure}: `CommandResult` carries no
+ * `killed`/`truncated` flags, so the signals available are the run signal and a missing / negative
+ * / timeout exit status. A partial stdout from that state must not be returned as a complete answer.
+ * `missing` is checked before the null-exit timeout because a launch failure (`spawn … ENOENT`)
+ * may report `exitCode: null` with stderr evidence; that must fall through to the next candidate.
+ */
+export function legacySearchProcessFailure(
+  binary: string,
+  result: { exitCode: number | null | undefined },
+  signal?: AbortSignal,
+  options: { missing?: boolean } = {}
+): ExecutionError | null {
+  if (signal?.aborted) {
+    return new ExecutionError("aborted", `"${binary}" was stopped with the run`);
+  }
+  if (options.missing === true) return null;
+  if (result.exitCode == null || result.exitCode < 0 || result.exitCode === 124) {
+    return new ExecutionError("timeout", `${binary} was killed before it produced a complete result`);
+  }
+  return null;
+}
+
 /** Default command timeout in ms */
 export const SEARCH_COMMAND_TIMEOUT = 30_000;
 
@@ -72,15 +95,19 @@ export function isCommandNotFound(exitCode: number | null | undefined): boolean 
  * - a shell's own report: `sh: 1: rg: not found`, `rg: command not found`,
  *   `'rg' is not recognized as an internal or external command`
  */
+const MISSING_BINARY_EVIDENCE =
+  /\b(ENOENT|EACCES)\b|command not found|is not recognized as an internal or external|:\s*not found\b/i;
+
 export function looksLikeMissingBinary(exitCode: number | null | undefined, stderr: string): boolean {
-  // `null` means "no exit status", which is a kill or a failure to launch — never evidence that
-  // a *different* binary is missing. Treating it as missing would turn a killed search into a
-  // silent fallthrough, hiding the real cause.
-  if (exitCode === null || exitCode === undefined) return false;
+  // `null` means "no exit status" (a kill or a failed launch). Only explicit binary-absence evidence
+  // in stderr (e.g. `spawn rg ENOENT`) counts; a bare null stays a killed/unknown run, never a
+  // silent fallthrough.
+  if (exitCode === null || exitCode === undefined) return MISSING_BINARY_EVIDENCE.test(stderr);
   if (isCommandNotFound(exitCode)) return true;
-  return /\b(ENOENT|EACCES)\b|command not found|is not recognized as an internal or external|:\s*not found\b/i.test(
-    stderr
-  );
+  // A successful process is not a missing binary, whatever its stderr mentions (a tool may print
+  // a warning containing "not found" about an input path). Only a failed launch is evidence.
+  if (exitCode === 0) return false;
+  return MISSING_BINARY_EVIDENCE.test(stderr);
 }
 
 /**

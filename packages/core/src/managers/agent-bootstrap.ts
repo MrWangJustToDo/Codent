@@ -16,6 +16,7 @@ import { createComputerUseExtension } from "../agent/computer-use/extension.js";
 import { ExtensionLoader, ExtensionRunner, getDefaultExtensionDirs } from "../agent/extension";
 import { markBuiltinExtension } from "../agent/extension/builtin-origin.js";
 import { readExtensionSummary } from "../agent/extension/extension-summary.js";
+import { normalizeExtensionApi } from "../agent/extension/loader.js";
 import { createHooksExtension, HOOKS_EXTENSION_ID } from "../agent/hooks/extension.js";
 import { createImageGenerationExtension, IMAGE_GENERATION_EXTENSION_ID } from "../agent/image-generation/extension.js";
 import { createJobsExtension } from "../agent/jobs/extension.js";
@@ -460,7 +461,8 @@ export class AgentBootstrap {
     if (config.extensions && config.extensions.length > 0) {
       for (const factory of config.extensions) {
         try {
-          const api = await factory.create();
+          const created = await factory.create();
+          const api = normalizeExtensionApi(created, created?.id ?? "");
           // `ExtensionFactory.env` is the extension's own config map, and `ExtensionConfig` exposes
           // it as `config` (`ctx.env`). Writing `{ env }` here was silently dropped by the
           // structural type (the object literal is spread-built, so excess-property checking never

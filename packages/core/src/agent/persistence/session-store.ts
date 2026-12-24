@@ -410,11 +410,13 @@ export class SessionStore {
    * self-healing if the reserving process crashes. No-op when the session is
    * no longer empty (then it is simply never selected again).
    */
-  async reserveSession(id: string): Promise<void> {
+  async reserveSession(id: string): Promise<number | undefined> {
     const session = await this.load(id);
-    if (!session || session.uiMessages.some((m) => m.role === "user")) return;
-    session.reservedAt = Date.now();
+    if (!session || session.uiMessages.some((m) => m.role === "user")) return undefined;
+    const reservedAt = Date.now();
+    session.reservedAt = reservedAt;
     await this.save(session);
+    return reservedAt;
   }
 
   /**
@@ -424,10 +426,14 @@ export class SessionStore {
    * No-op when the session is no longer empty (it is never selected again) or
    * was never reserved.
    */
-  async releaseReservation(id: string): Promise<void> {
+  async releaseReservation(id: string, expectedReservedAt?: number): Promise<void> {
     const session = await this.load(id);
     if (!session || session.uiMessages.some((m) => m.role === "user")) return;
     if (session.reservedAt === undefined) return;
+    // With a token, release only the reservation we wrote: another process may have re-reserved
+    // the same empty session since ours was released, and clearing its stamp would let two
+    // processes adopt one id.
+    if (expectedReservedAt !== undefined && session.reservedAt !== expectedReservedAt) return;
     delete session.reservedAt;
     await this.save(session);
   }

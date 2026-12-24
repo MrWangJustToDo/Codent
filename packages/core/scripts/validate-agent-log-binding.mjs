@@ -79,6 +79,33 @@ function makeBinding({ log, attachViaManager, onEntriesDropped }) {
 }
 
 // ---------------------------------------------------------------------------
+// 2b. Teardown phases are split: flush keeps the sink open, close detaches it
+// ---------------------------------------------------------------------------
+{
+  const log = makeLog();
+  const binding = makeBinding({
+    log,
+    attachViaManager: () => {
+      log.calls.push({ op: "manager-attach" });
+      return () => log.calls.push({ op: "detach" });
+    },
+  });
+  binding.bind();
+  await binding.flushBeforeTeardown();
+  assert.deepEqual(
+    log.calls.map((call) => call.op),
+    ["manager-attach", "flushSync", "flush"],
+    "phase 1 flushes but does not close or detach the sink"
+  );
+  await binding.closeAfterTeardown();
+  assert.deepEqual(
+    log.calls.map((call) => call.op),
+    ["manager-attach", "flushSync", "flush", "close", "detach"],
+    "phase 2 closes the seam and detaches after the lease-release window"
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 3. Destroy order: flush, then release; idempotent
 // ---------------------------------------------------------------------------
 {

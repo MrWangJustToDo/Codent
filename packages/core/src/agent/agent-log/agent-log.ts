@@ -411,9 +411,13 @@ export class AgentLog {
       // disagree with the first id that actually survived. The marker is a `warn` like any other
       // entry, so the level knob applies to it (writing it unfiltered put a warn line in a file the
       // operator asked to contain only errors); when it is filtered out, no slot is consumed.
-      const markerSlot = retained.length > 0 ? 1 : 0;
-      const lostTotal = dropped + markerSlot;
+      let markerSlot = 0;
       if (dropped > 0 && this.shouldLog("warn")) {
+        // Only a surviving entry that WOULD have been written is actually lost to the marker slot;
+        // the oldest entry being below the level filter was not going to land anyway, so it must
+        // not inflate `dropped`, and it needs no shift (the drain loop below skips it by level).
+        if (retained.length > 0 && this.shouldLog(retained[0].level)) markerSlot = 1;
+        const lostTotal = dropped + markerSlot;
         this.safeHandle(sink.handleEntry, {
           scope: { ...this.scope },
           id: generateLogId(),
@@ -426,7 +430,7 @@ export class AgentLog {
           data: { dropped: lostTotal, cap: MAX_PENDING_LOG_ENTRIES },
           tags: ["log-buffer"],
         });
-        if (markerSlot > 0) retained.shift();
+        if (markerSlot === 1 && retained.length > 0) retained.shift();
       }
       // The level is applied by whoever binds the persisted sink (the log extension calls
       // `setMinLevel` immediately before this), so the drain must honour it too: entries accepted

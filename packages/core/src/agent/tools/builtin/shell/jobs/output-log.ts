@@ -80,6 +80,8 @@ export interface CommandJobLogWriter {
    * synchronous fs primitives.
    */
   flushSync?(): void;
+  /** Resolves when the initial header write settled (success or failure). */
+  whenReady?(): Promise<void>;
 }
 
 export interface CommandJobLogWriterOptions {
@@ -113,6 +115,8 @@ class FileJobLogWriter implements CommandJobLogWriter {
   private outputAtLineStart = true;
   /** Removes this writer's process-exit flush (see `flushSync`). */
   private exitFlushDisposer: (() => void) | undefined;
+  /** Settles after the initial header write (sync or async). */
+  private readonly headerReady: Promise<void>;
 
   constructor(options: CommandJobLogWriterOptions & { fs: CoreEnvFs }) {
     this.fs = options.fs;
@@ -130,6 +134,49 @@ class FileJobLogWriter implements CommandJobLogWriter {
     this.exitFlushDisposer = registerExtensionExitFlush(() => this.flushSync(), {
       ownerId: `job-log:${this.path}`,
     });
+    // The path is advertised as soon as the job is created, so the header must exist by then too
+    // ("header on creation" contract): a silent running job (dev server) would otherwise return a
+    // `cachedOutputPath` that `read_file` cannot open until the first chunk's 250ms flush.
+    this.headerReady = this.writeInitialHeader();
+  }
+
+  whenReady(): Promise<void> {
+    return this.headerReady;
+  }
+
+  /** First-create guard shared by the initial header write and the batched flush. */
+  private async ensureCreatedAsync(): Promise<void> {
+    if (this.created || this.stopped) return;
+    await this.fs.mkdir(COMMAND_JOB_CACHE_DIR);
+    // Re-check after the await: an exit-path `flushSync` may have created and written the
+    // file while we were waiting for mkdir. Truncating then would erase its batch.
+    if (this.created || this.stopped) return;
+    await this.fs.writeFile(this.path, this.header);
+    this.created = true;
+  }
+
+  /** Synchronously create the file when the host supports it, else queue an async header write. */
+  private writeInitialHeader(): Promise<void> {
+    if (this.canSyncWrite()) {
+      if (!this.trySyncWrite([])) this.stopSilently();
+      return Promise.resolve();
+    }
+    this.chain = this.chain
+      .then(async () => {
+        if (this.stopped || this.created) return;
+        try {
+          await this.ensureCreatedAsync();
+        } catch {
+          this.stopSilently();
+        }
+      })
+      .catch(() => this.stopSilently());
+    return this.chain;
+  }
+
+  /** Whether the writer still accepts writes (false when creation failed). */
+  isActive(): boolean {
+    return !this.stopped;
   }
 
   appendStdout(chunk: string): void {
@@ -293,15 +340,7 @@ class FileJobLogWriter implements CommandJobLogWriter {
       .then(async () => {
         if (this.stopped) return;
         try {
-          if (!this.created) {
-            await this.fs.mkdir(COMMAND_JOB_CACHE_DIR);
-            // Re-check after the await: an exit-path `flushSync` may have created and written the
-            // file while we were waiting for mkdir. Truncating then would erase its batch.
-            if (!this.created) {
-              await this.fs.writeFile(this.path, this.header);
-              this.created = true;
-            }
-          }
+          await this.ensureCreatedAsync();
           if (batch.length > 0) {
             await this.appendFile(this.path, batch.join(""));
           }
@@ -338,7 +377,8 @@ export function createCommandJobLogWriter(options: CommandJobLogWriterOptions): 
     return null; // CoreEnv not registered (validators, teardown) — degrade
   }
   if (!fs.appendFile) return null;
-  return new FileJobLogWriter({ ...options, fs });
+  const writer = new FileJobLogWriter({ ...options, fs });
+  return writer.isActive() ? writer : null;
 }
 
 /** Best-effort delete of a job log. */

@@ -419,6 +419,9 @@ export function formatToolOutput(
     }
   }
 
+  // Name-keyed built-in formatters are for core's own implementations; hosts gate shadowing
+  // extensions by implementation identity before calling this (app `isBuiltinTool`, ACP
+  // `formattedResultText`) because a foreign output shape has no built-in fields.
   if (toolName && typeof output === "object") {
     const out = output as Record<string, unknown>;
 

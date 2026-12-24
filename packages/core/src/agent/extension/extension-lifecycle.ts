@@ -1,3 +1,8 @@
+/* eslint-disable max-lines -- Extension lifecycle state machine (load/replace/toggle/revoke/destroy).
+   Lease/incarnation guards, replacement retraction and destroy-state fencing share one ordering
+   contract. Extracted pieces: extension-teardown.ts (flush/revoke gate/teardown), registration-
+   ledger.ts + registration-stacks.ts (per-incarnation artifacts), turn-context.ts (notices),
+   loader.ts (normalization); this file keeps the ordering over them. */
 /**
  * Extension lifecycle state machine.
  *
@@ -57,6 +62,7 @@ export interface ExtensionLifecycleHost extends ExtensionTeardownHost {
   onExtensionEnabled(extensionId: string): void;
   onToolRegistrationBatchComplete(): void;
   setEnabledNotice(extensionId: string, notice: string, sectionNames: readonly string[]): void;
+  hasDisabledNotice(extensionId: string): boolean;
   snapshotDisabledNotices(extensionId: string): DisabledNoticeSnapshot;
   captureDisabledNotices(extensionId: string, snapshot: DisabledNoticeSnapshot): Promise<DisabledNoticeCapture>;
   applyDisabledNotices(
@@ -98,7 +104,11 @@ export class ExtensionLifecycle {
   /** Latest incarnation created for this instance (the target of `destroyExtension`). */
   latest!: ExtensionIncarnation;
   /** Non-reentrant runtime toggle (enable/disable), with a settle promise for replacements. */
-  toggle?: { token: symbol; done: Promise<void>; release: () => void };
+  toggle?: { done: Promise<void>; release: () => void };
+  /** True while `destroyExtension` is tearing this lifecycle down (rejects runtime toggles). */
+  destroying?: boolean;
+  /** Monotonic counter bumped by every `destroyExtension` (cancels stale `applyEnabled` resumes). */
+  destroyEpoch = 0;
   /** In-flight duplicate replacement; serializes concurrent loads of the same id. */
   replacing?: Promise<void>;
   /** In-flight revoke of an activating incarnation. */
@@ -215,6 +225,12 @@ export class ExtensionLifecycleEngine {
   ): Promise<ExtensionInstance> {
     const duplicate = existing.instance;
     const duplicateWasActive = duplicate.state === "active";
+    // An inactive/disabled duplicate with a disabled notice on the wire needs its replacement to
+    // retract (or refresh) that notice when it activates/fails. Named-section notices are cleared
+    // from the runner without a retraction: a stale section kind must vanish (the reloaded
+    // definition no longer owns it); any copy already on the wire is superseded only when the new
+    // provider emits that kind again or compaction drops it.
+    const previousHadDisabledNotice = this.host.hasDisabledNotice(api.id);
     // Snapshot the old provider's disabled-content producers BEFORE teardown unsubscribes them,
     // so replacing with a disabled (or failed) instance keeps the same custom/section notices a
     // normal runtime disable would announce.
@@ -254,6 +270,7 @@ export class ExtensionLifecycleEngine {
       wasActive: duplicateWasActive,
       announcedNotice: replacementNotice,
       ...(noticeSnapshot ? { noticeSnapshot } : {}),
+      ...(previousHadDisabledNotice ? { previousHadDisabledNotice: true } : {}),
     });
   }
 
@@ -312,7 +329,12 @@ export class ExtensionLifecycleEngine {
   private async installExtension(
     api: ExtensionAPI,
     config?: ExtensionConfig,
-    replacement?: { wasActive: boolean; noticeSnapshot?: DisabledNoticeSnapshot; announcedNotice?: string }
+    replacement?: {
+      wasActive: boolean;
+      noticeSnapshot?: DisabledNoticeSnapshot;
+      announcedNotice?: string;
+      previousHadDisabledNotice?: boolean;
+    }
   ): Promise<ExtensionInstance> {
     if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
     const registrations = createExtensionRegistrations(api.id);
@@ -336,8 +358,8 @@ export class ExtensionLifecycleEngine {
       return instance;
     }
     if (config?.enabled === false) {
+      const genericNotice = `Extension "${api.name ?? api.id}" is disabled — its tools and commands are unavailable.`;
       if (replacement?.wasActive) {
-        const genericNotice = `Extension "${api.name ?? api.id}" is disabled — its tools and commands are unavailable.`;
         if (replacement.noticeSnapshot) {
           const applied = await this.applyReplacementDisabledNotices(
             lifecycle,
@@ -351,6 +373,8 @@ export class ExtensionLifecycleEngine {
         } else {
           this.host.setDisabledNotice(api.id, genericNotice);
         }
+      } else if (replacement?.previousHadDisabledNotice) {
+        this.host.setDisabledNotice(api.id, genericNotice);
       }
       this.notifyStateChanged(api.id);
       return instance;
@@ -389,6 +413,21 @@ export class ExtensionLifecycleEngine {
       );
       if (this.destroyed) throw new Error("ExtensionRunner has been destroyed");
       if (!applied) return instance;
+    } else if (outcome.kind === "active" && replacement?.previousHadDisabledNotice) {
+      // The old inactive/disabled duplicate's notice was cleared above; retract it explicitly so a
+      // model wire that still carries the old `<ctx kind="ext:...">` notice learns the extension is
+      // back (the normal re-enable path writes this same retraction).
+      this.host.setEnabledNotice(api.id, extensionEnabledNotice(api, true), []);
+    } else if (outcome.kind === "inactive" && replacement?.previousHadDisabledNotice && !replacement.wasActive) {
+      this.host.setDisabledNotice(
+        api.id,
+        `Extension "${api.name ?? api.id}" is loaded but inactive: ${outcome.reason} — its tools and commands are unavailable.`
+      );
+    } else if (outcome.kind === "failed" && replacement?.previousHadDisabledNotice && !replacement.wasActive) {
+      this.host.setDisabledNotice(
+        api.id,
+        `Extension "${api.name ?? api.id}" failed to activate (${outcome.error.message}); its tools and commands are unavailable.`
+      );
     }
     if (outcome.kind !== "revoked") this.notifyStateChanged(api.id);
     return instance;
@@ -454,6 +493,9 @@ export class ExtensionLifecycleEngine {
   async setEnabled(extensionId: string, enabled: boolean): Promise<ToggleResult> {
     if (this.destroyed) return { ok: false, message: "ExtensionRunner has been destroyed" };
     const lifecycle = this.findLifecycle(extensionId);
+    if (lifecycle?.destroying) {
+      return { ok: false, message: `Extension "${extensionId}" is being destroyed` };
+    }
     if (lifecycle?.revoke || lifecycle?.replacing) {
       return { ok: false, message: `Extension "${extensionId}" is already being toggled` };
     }
@@ -467,19 +509,23 @@ export class ExtensionLifecycleEngine {
     if (lifecycle.toggle) {
       return { ok: false, message: `Extension "${extensionId}" is already being toggled` };
     }
-    const token = Symbol(extensionId);
-    let release!: () => void;
-    const done = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const toggle = { token, done, release };
+    const toggle = this.createToggleGuard();
     lifecycle.toggle = toggle;
     try {
       return await this.applyEnabled(lifecycle, enabled);
     } finally {
       if (lifecycle.toggle === toggle) lifecycle.toggle = undefined;
-      release();
+      toggle.release();
     }
+  }
+
+  /** One non-reentrant toggle guard shape, shared by runtime toggles and single-extension destroy. */
+  private createToggleGuard(): { done: Promise<void>; release: () => void } {
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { done, release };
   }
 
   private releaseToggle(lifecycle: ExtensionLifecycle): void {
@@ -523,10 +569,12 @@ export class ExtensionLifecycleEngine {
         teardownError = error;
         this.host.emitExtensionError(instance.api.id, "teardown", errorMessage(error));
       }
-      const { custom, sectionNotices } = await this.host.captureDisabledNotices(lifecycle.id, noticeSnapshot);
-      if (!this.destroyed && instance.context === incarnation.context && this.lifecycles.includes(lifecycle)) {
-        this.host.applyDisabledNotices(lifecycle.id, revokedNotice, custom, sectionNotices);
-        this.publishFinalDisabledNotice(lifecycle.id, revokedNotice, custom);
+      if (!this.destroyed) {
+        const { custom, sectionNotices } = await this.host.captureDisabledNotices(lifecycle.id, noticeSnapshot);
+        if (!this.destroyed && instance.context === incarnation.context && this.lifecycles.includes(lifecycle)) {
+          this.host.applyDisabledNotices(lifecycle.id, revokedNotice, custom, sectionNotices);
+          this.publishFinalDisabledNotice(lifecycle.id, revokedNotice, custom);
+        }
       }
       return this.disabledResult(
         incarnation,
@@ -544,8 +592,13 @@ export class ExtensionLifecycleEngine {
   private async applyEnabled(lifecycle: ExtensionLifecycle, enabled: boolean): Promise<ToggleResult> {
     const instance = lifecycle.instance;
     const id = lifecycle.id;
+    const destroyEpoch = lifecycle.destroyEpoch;
 
-    const already = instance.state === "active";
+    const already =
+      instance.state === "active" &&
+      lifecycle.lease !== undefined &&
+      !lifecycle.lease.revoked &&
+      lifecycle.revoke === undefined;
     if (enabled && already) return { ok: true, message: `Extension "${id}" already enabled` };
     if (!enabled && instance.state === "inactive" && !this.hasLiveArtifacts(lifecycle)) {
       return this.disabledResult(lifecycle.latest, `Extension "${id}" already disabled`);
@@ -564,10 +617,16 @@ export class ExtensionLifecycleEngine {
         return { ok: false, message: `Failed to clean up "${id}" before enabling: ${errorMessage(error)}` };
       }
       if (this.destroyed) return { ok: false, message: "ExtensionRunner has been destroyed" };
+      if (lifecycle.destroyEpoch !== destroyEpoch) {
+        return { ok: false, message: `Extension "${id}" was destroyed while enabling` };
+      }
     }
 
     if (enabled) {
       if (this.destroyed) return { ok: false, message: "ExtensionRunner has been destroyed" };
+      if (lifecycle.destroyEpoch !== destroyEpoch) {
+        return { ok: false, message: `Extension "${id}" was destroyed while enabling` };
+      }
       const registrations = createExtensionRegistrations(instance.api.id);
       const context = this.host.createContext(instance.api, instance.config, registrations);
       const incarnation = new ExtensionIncarnation(lifecycle, context, registrations);
@@ -586,9 +645,7 @@ export class ExtensionLifecycleEngine {
       if (outcome.kind === "active") {
         this.host.setEnabledNotice(
           id,
-          wasActivated
-            ? `Extension "${instance.api.name ?? id}" is enabled again — its tools and commands are available.`
-            : `Extension "${instance.api.name ?? id}" is enabled — its tools and commands are available.`,
+          extensionEnabledNotice(instance.api, wasActivated),
           instance.disabledSections ?? []
         );
         instance.disabledSections = undefined;
@@ -775,10 +832,22 @@ export class ExtensionLifecycleEngine {
     const incarnation = lifecycle.latest;
     if (!incarnation) return;
     const wasActivating = lifecycle.activating === incarnation;
+    // Serialize against runtime toggles like every other revoke path. Without this guard a
+    // `setEnabled(true)` arriving while teardown awaits flush/deactivate saw `state === "active"`
+    // and returned "already enabled" for an instance that was being destroyed. `destroying` also
+    // rejects the early `activating` disable path while this revoke is in flight.
+    lifecycle.destroying = true;
+    lifecycle.destroyEpoch += 1;
+    const guard = lifecycle.toggle ? undefined : this.createToggleGuard();
+    if (guard) lifecycle.toggle = guard;
+    // Fence the incarnation synchronously so the `already` check cannot pass once destroy began.
+    incarnation.revoked = true;
     try {
       await this.teardown.runExternalRevoke(lifecycle, incarnation, hooks);
     } finally {
       if (wasActivating) this.abandonActivation(lifecycle, incarnation);
+      if (guard && lifecycle.toggle === guard) this.releaseToggle(lifecycle);
+      lifecycle.destroying = false;
     }
   }
 
@@ -847,6 +916,10 @@ export class ExtensionLifecycleEngine {
       extensionId
     );
   }
+}
+
+function extensionEnabledNotice(api: Pick<ExtensionAPI, "id" | "name">, again: boolean): string {
+  return `Extension "${api.name ?? api.id}" is ${again ? "enabled again" : "enabled"} — its tools and commands are available.`;
 }
 
 function invalidIdError(id: string): Error {

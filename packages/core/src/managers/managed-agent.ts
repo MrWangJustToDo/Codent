@@ -471,6 +471,9 @@ function statusError(status: AgentStatus, error: string): { error?: string } {
   return status === "error" && error.length > 0 ? { error } : {};
 }
 
+/** Options for {@link ManagedAgent.abort}. */
+type ManagedAgentAbortOptions = { userCancel?: boolean; hadLiveRun?: boolean; skipSignalAbort?: boolean };
+
 /**
  * Central runtime object. Owns composed services and orchestrates cross-service calls.
  * Individual services ({@link MemoryService}, {@link SessionService}, {@link RunCoordinator})
@@ -2047,9 +2050,7 @@ export class ManagedAgent {
     this.retainedDisposers.push(
       bus.retain("session:tool-presentation", () => ({ descriptors: this.getToolPresentationCatalog() }))
     );
-    this.retainedDisposers.push(
-      bus.retain("session:mcp", () => this.getMcpManager()?.getStatusPayload() ?? { servers: [] })
-    );
+    this.retainedDisposers.push(bus.retain("session:mcp", () => this.readMcpStatusPayload()));
     this.retainedDisposers.push(bus.retain("session:interaction", () => this.readInteractions()));
     this.retainedDisposers.push(bus.retain("agent:iteration", () => this.readIteration()));
     this.retainedDisposers.push(bus.retain("session:jobs", () => this.readJobs()));
@@ -2437,7 +2438,10 @@ export class ManagedAgent {
       );
     }
 
-    const channel = this.getUI();
+    // Teardown detaches the UI channel before extension `session:shutdown` / `deactivate` run, so
+    // fall back to the chat controller's channel: it is the SAME transcript and it survives until
+    // the chat controller is disposed (without this, `ctx.getMessages()` read `[]` during shutdown).
+    const channel = this.getUI() ?? this.getChatController()?.getUIChannel();
     if (!channel) return [];
 
     return projectWireFromChannel(
@@ -2485,8 +2489,14 @@ export class ManagedAgent {
    * registry of built-in extension ids, the payload is a small retained snapshot, and one redundant
    * frame is cheaper than a row that lies about a capability that is gone.
    */
-  publishMcpState(): void {
-    this.getEventBus()?.emit("session:mcp", this.getMcpManager()?.getStatusPayload() ?? { servers: [] });
+  publishMcpState(): ReturnType<ManagedAgent["readMcpStatusPayload"]> {
+    const payload = this.readMcpStatusPayload();
+    this.getEventBus()?.emit("session:mcp", payload);
+    return payload;
+  }
+
+  private readMcpStatusPayload() {
+    return this.getMcpManager()?.getStatusPayload() ?? { servers: [] };
   }
 
   setLog(c: AgentLog): void {
@@ -2498,12 +2508,44 @@ export class ManagedAgent {
     this.bootstrapEvents = events;
   }
 
+  private bootstrapEventsStarted = false;
+  private bootstrapEventsEmitted = false;
+
+  /** @internal Record that `session:bootstrap` began (a destroy during it still needs shutdown). */
+  markBootstrapEventsStarted(): void {
+    this.bootstrapEventsStarted = true;
+  }
+
+  /** @internal Record that `session:bootstrap` ran, so teardown pairs `session:shutdown`. */
+  markBootstrapEventsEmitted(): void {
+    this.bootstrapEventsStarted = true;
+    this.bootstrapEventsEmitted = true;
+  }
+
+  /** Whether `session:bootstrap` has been emitted (or started) for this agent. */
+  hasEmittedBootstrapEvents(): boolean {
+    return this.bootstrapEventsEmitted || this.bootstrapEventsStarted;
+  }
+
   /** @internal Emit bootstrap telemetry exactly once, after host restore. */
   async emitBootstrapEvents(): Promise<void> {
     const events = this.bootstrapEvents;
     if (!events) return;
     this.bootstrapEvents = undefined;
+    // `emitSessionBootstrapEvents` marks start/emitted after the interception; marking start here
+    // too covers a custom deferred closure and a destroy landing during the awaited interception.
+    this.markBootstrapEventsStarted();
     await events();
+  }
+
+  /**
+   * Pair `session:shutdown` with an emitted `session:bootstrap` (a session whose bootstrap never
+   * ran gets no shutdown edge). Returns undefined when nothing should be emitted.
+   * @internal
+   */
+  emitSessionShutdownIfBootstrapped(runner = this.getExtensionRunner()): Promise<void> | undefined {
+    if (!this.hasEmittedBootstrapEvents() || !runner) return undefined;
+    return runner.emitSessionShutdown(this.id);
   }
 
   getLog(): AgentLog {
@@ -2550,6 +2592,16 @@ export class ManagedAgent {
   /** Land buffered entries, release this agent's sink reference, then unregister the guard. */
   async flushLogOnDestroy(): Promise<void> {
     await this.logBinding.flushOnDestroy();
+  }
+
+  /** Teardown phase 1 (keep the sink open so lease-release diagnostics can still be written). */
+  async flushLogBeforeTeardown(): Promise<void> {
+    await this.logBinding.flushBeforeTeardown();
+  }
+
+  /** Teardown phase 2: close the seam and detach the sink (after ownership release). */
+  async closeLogAfterTeardown(): Promise<void> {
+    await this.logBinding.closeAfterTeardown();
   }
 
   getTodoManager(): TodoManager | null {
@@ -3151,7 +3203,18 @@ export class ManagedAgent {
       // Best-effort teardown.
     }
     try {
+      // Pair the bootstrap edge: only an agent that emitted `session:bootstrap` gets a shutdown
+      // edge.
+      const shutdown = this.emitSessionShutdownIfBootstrapped();
+      if (shutdown) await shutdown;
       await this.getExtensionRunner()?.destroyAll();
+    } catch {
+      // Best-effort teardown.
+    }
+    try {
+      // Extensions are gone: release the session-facing UI surface that their shutdown/deactivate
+      // hooks still needed to read (`ctx.getMessages()` / retained channels).
+      this.releaseSessionSurface();
     } catch {
       // Best-effort teardown.
     }
@@ -3181,8 +3244,8 @@ export class ManagedAgent {
       // Best-effort teardown.
     }
     try {
-      // Flush and unregister the active log guard, not just detach the seam: a
-      // half-released binding leaves the process-exit flush pointing at a dead sink.
+      // Flush AND close/detach: unregistered build cleanup has no later lease-release phase that
+      // would need the sink to stay open.
       await this.flushLogOnDestroy();
     } catch {
       // Best-effort teardown.
@@ -3669,7 +3732,7 @@ export class ManagedAgent {
    * (the same identity wired into TanStack `chat` by {@link prepareForRun}) and
    * any pending tool controllers.
    */
-  abort(reason?: string, options: { userCancel?: boolean; hadLiveRun?: boolean } = {}): void {
+  abort(reason?: string, options: ManagedAgentAbortOptions = {}): void {
     // Snapshot "was there a run to interrupt" BEFORE the compaction branch writes the verdict:
     // `abortForUserCancel` records `aborted` for an auto/reactive lease, and the shared abort path
     // would then read a settled turn and drop the `agent:abort` row — the signal `agent:abort`
@@ -3682,7 +3745,7 @@ export class ManagedAgent {
     // because no run remains to publish one.
     if (options.userCancel) this.compactions.abortForUserCancel(reason ?? "user-cancelled");
     else this.compactions.abortForTeardown(reason ?? "aborted");
-    abortManagedAgentRun(this, reason, { hadLiveRun });
+    abortManagedAgentRun(this, reason, { hadLiveRun, skipSignalAbort: options.skipSignalAbort });
     // A stopped run must not keep pumping: `pumpToolPhases` only checks `token.isCurrent` after
     // the stream, so without this an aborted/destroyed agent still ran plan sync, auto-approve and
     // the command-safety round trip (a real CoreEnv call on a remote workspace), and could enter
@@ -3952,14 +4015,21 @@ export class ManagedAgent {
     // A destroyed runtime has no in-flight retry to report: the terminal-status branch of
     // `applyStatus` is unreachable here (teardown projects `idle`), so clear it explicitly.
     this.run.setRetryState(null);
-    // Release bus-retained providers so a scoped bus still referenced by a session subscriber does
-    // not keep this destroyed agent graph alive (and cannot replay its snapshots to late readers).
-    try {
-      this.disposeRetainedProviders();
-      this.getUI()?.detachEventBus();
-    } catch {
-      // Best-effort teardown; the coordinator detaches the channel again below.
-    }
+  }
+
+  /**
+   * Release the bus-retained providers (and any remaining UI channel binding).
+   *
+   * Deliberately separate from {@link markDestroyed}: extension `session:shutdown` / `deactivate`
+   * read the transcript through `ctx.getMessages()`, and retained channels stay replayable until
+   * extension teardown finishes. The registered teardown clears the channel early (extension
+   * transcript reads go through the chat-controller fallback); retained providers are still live
+   * until this runs after `destroyAll()`. `setUIChannel(undefined)` is idempotent and also covers
+   * the unregistered build-cleanup path.
+   */
+  releaseSessionSurface(): void {
+    this.disposeRetainedProviders();
+    this.setUIChannel(undefined);
   }
 
   /** Whether {@link markDestroyed} ran. */

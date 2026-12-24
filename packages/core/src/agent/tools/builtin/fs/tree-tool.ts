@@ -15,7 +15,8 @@ import { withDuration } from "../../shared/tool-result.js";
 import { canExecArgs, execArgs } from "../shell/exec-args.js";
 
 import {
-  isCommandNotFound,
+  legacySearchProcessFailure,
+  looksLikeMissingBinary,
   quoteForShell,
   resolveSearchPath,
   SEARCH_COMMAND_TIMEOUT,
@@ -280,13 +281,16 @@ export const createTreeTool = () => {
               timeout: SEARCH_COMMAND_TIMEOUT,
               signal: abortSignal,
             });
+            if (abortSignal?.aborted) return cancelledOutput();
+            const missing = looksLikeMissingBinary(envResult.exitCode, envResult.stderr);
+            const legacyError = legacySearchProcessFailure("tree", envResult, abortSignal, { missing });
             result = {
               stdout: envResult.stdout,
               stderr: envResult.stderr,
-              missing: isCommandNotFound(envResult.exitCode),
+              missing,
               // `runCommand` reports a timeout as a thrown ExecutionError on the Node host; the
-              // host's own "not finished" sentinel (-1, e.g. a safety kill) is still a killed run.
-              killed: envResult.exitCode === -1,
+              // host's own "not finished" sentinel (-1, e.g. a safety kill) and 124 are killed runs.
+              killed: legacyError !== null,
             };
           } catch (err) {
             if (isAbortError(err, abortSignal)) return cancelledOutput();

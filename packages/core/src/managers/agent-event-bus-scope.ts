@@ -159,9 +159,11 @@ export class AgentEventBusScope {
 
   /** Scoped bus for one agent; subagents are scoped under their parent and up-flow. */
   of(agentId: string, parentId?: string): AgentEventBus {
-    // Teardown paths may still ask for a scope (a late producer unwinding). Hand back a detached
-    // bus instead of caching a new scope nobody will ever delete.
-    if (this.disposed) return createAgentEventBus(`disposed:${agentId}`);
+    // Teardown paths may still ask for a scope (a late producer unwinding). Hand back an
+    // UN-CACHED child of the root instead of caching a new scope nobody will ever delete. It is
+    // still the same bus pipeline (shared error sink + meta resolver, parented to the root so its
+    // events up-flow and retain the original agent id) — a standalone bus dropped all of that.
+    if (this.disposed) return this.root.scope(agentId);
     const cached = this.scopes.get(agentId);
     if (cached) {
       const existingParent = this.parents.get(agentId);

@@ -66,5 +66,9 @@ export async function emitSessionBootstrapEvents(
 
   // Fire the interceptable per-agent session:bootstrap on the ExtensionEventBus.
   // Distinct from the unified-bus telemetry above (fire-and-forget, not interceptable).
+  // Start is marked BEFORE the await: a destroy landing while an interceptor is awaited still
+  // pairs `session:shutdown` (the extension was told the session started).
+  managed.markBootstrapEventsStarted();
   await managed.getExtensionRunner()?.emitSessionBootstrap(context.cwd, managed.id);
+  managed.markBootstrapEventsEmitted();
 }

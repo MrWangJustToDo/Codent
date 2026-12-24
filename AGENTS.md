@@ -480,8 +480,9 @@ Rules that keep `packages/core` internally consistent. Deviations need a reason 
   be paired with a written justification naming what the file composes and which parts were
   extracted instead — the current members are `managers/managed-agent.ts`,
   `agent/run/chat-controller.ts`, `managers/services/session-service.ts`,
-  `agent/log/event-log-rules.ts`, `agent/session/session-lifecycle-service.ts` and
-  `agent/tools/builtin/shell/jobs/registry.ts`, and
+  `agent/log/event-log-rules.ts`, `agent/session/session-lifecycle-service.ts`,
+  `agent/tools/builtin/shell/jobs/registry.ts`, `agent/extension/extension-lifecycle.ts` and
+  `agent/ui/ui-channel.ts`, and
   their headers name what was split out — and `validate:file-size` fails an allowlisted file that
   drops back under the ceiling so the list cannot go stale. The guard scans **every** package's
   source with the same metric as ESLint (non-blank lines) — `src` when the package has one, the

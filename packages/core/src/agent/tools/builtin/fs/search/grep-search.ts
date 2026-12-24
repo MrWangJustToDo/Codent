@@ -17,7 +17,8 @@ import { formatGrepCount } from "../../../shared/grep-matches.js";
 import { canExecArgs, execArgs } from "../../shell/exec-args.js";
 
 import {
-  isCommandNotFound,
+  legacySearchProcessFailure,
+  looksLikeMissingBinary,
   quoteForShell,
   SEARCH_COMMAND_TIMEOUT,
   searchProcessFailure,
@@ -389,7 +390,10 @@ export async function runGrepSearch(
     cwd: env.rootPath,
     signal: options.signal,
   });
-  if (!isCommandNotFound(rgResult.exitCode)) {
+  const rgMissing = looksLikeMissingBinary(rgResult.exitCode, rgResult.stderr);
+  const rgProcessError = legacySearchProcessFailure("rg", rgResult, options.signal, { missing: rgMissing });
+  if (rgProcessError) throw rgProcessError;
+  if (!rgMissing) {
     const error = failure("rg", { code: rgResult.exitCode ?? null, stderr: rgResult.stderr, stdout: rgResult.stdout });
     if (error) throw error;
     return truncateLines(rgResult.stdout, lineCap);
@@ -400,6 +404,13 @@ export async function runGrepSearch(
     cwd: env.rootPath,
     signal: options.signal,
   });
+  const grepMissing = looksLikeMissingBinary(grepResult.exitCode, grepResult.stderr);
+  const grepProcessError = legacySearchProcessFailure("grep", grepResult, options.signal, { missing: grepMissing });
+  if (grepProcessError) throw grepProcessError;
+  if (grepMissing) {
+    // Neither binary is available — an empty result is the honest answer.
+    return "";
+  }
   const error = failure("grep", {
     code: grepResult.exitCode ?? null,
     stderr: grepResult.stderr,

@@ -27,6 +27,8 @@ export interface BootstrapSessionTarget {
   id: string;
   /** Whether THIS catalog call wrote the empty-session reservation. */
   reserved: boolean;
+  /** Stamp of the reservation this call wrote (token for owner-safe release). */
+  reservedAt?: number;
 }
 
 /** Live-agent hooks for a delete that tears the owning agent down before removing the log. */
@@ -77,12 +79,12 @@ export class SessionCatalog {
     return this.store.getLatestEmpty();
   }
 
-  async reserveSession(id: string): Promise<void> {
-    await this.store.reserveSession(id);
+  async reserveSession(id: string): Promise<number | undefined> {
+    return await this.store.reserveSession(id);
   }
 
-  async releaseReservation(id: string): Promise<void> {
-    await this.store.releaseReservation(id);
+  async releaseReservation(id: string, expectedReservedAt?: number): Promise<void> {
+    await this.store.releaseReservation(id, expectedReservedAt);
   }
 
   /**
@@ -102,8 +104,8 @@ export class SessionCatalog {
     }
     const empty = await this.getLatestEmpty();
     if (!empty || isTaken(empty.id)) return undefined;
-    await this.reserveSession(empty.id);
-    return { id: empty.id, reserved: true };
+    const reservedAt = await this.reserveSession(empty.id);
+    return { id: empty.id, reserved: true, ...(reservedAt !== undefined ? { reservedAt } : {}) };
   }
 
   create(options: {

@@ -15,7 +15,8 @@ import { expandBraceGlobs, filterGlobOutput, findPathPattern, normalizeExcludePa
 import {
   formatSearchModelOutput,
   SEARCH_COMMAND_TIMEOUT,
-  isCommandNotFound,
+  legacySearchProcessFailure,
+  looksLikeMissingBinary,
   quoteForShell,
   resolveSearchPath,
   searchProcessFailure,
@@ -316,7 +317,10 @@ async function runGlobSearch(
       cwd: env.rootPath,
       signal: options.signal,
     });
-    if (!isCommandNotFound(result.exitCode)) {
+    const missing = looksLikeMissingBinary(result.exitCode, result.stderr);
+    const processError = legacySearchProcessFailure(binary, result, options.signal, { missing });
+    if (processError) throw processError;
+    if (!missing) {
       if (result.exitCode !== 0 && !result.stdout && result.stderr) continue;
       return filterGlobOutput(result.stdout, pattern, searchPath, options.fetchCount, env, options.exclude);
     }
@@ -327,7 +331,10 @@ async function runGlobSearch(
     cwd: env.rootPath,
     signal: options.signal,
   });
-  if (isCommandNotFound(findResult.exitCode)) return "";
+  const findMissing = looksLikeMissingBinary(findResult.exitCode, findResult.stderr);
+  const findProcessError = legacySearchProcessFailure("find", findResult, options.signal, { missing: findMissing });
+  if (findProcessError) throw findProcessError;
+  if (findMissing) return "";
   if (findResult.exitCode !== 0 && !findResult.stdout) {
     throw new ExecutionError(
       "unknown",

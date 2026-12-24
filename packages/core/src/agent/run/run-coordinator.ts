@@ -105,6 +105,12 @@ export class RunCoordinator {
     this.pendingAbortControllers = this.pendingAbortControllers.filter((ac) => ac !== abortController);
   }
 
+  /** Record the current turn's abort reason without touching the signal. */
+  recordAbortReason(reason?: unknown): void {
+    const effective = typeof reason === "string" && reason.length > 0 ? reason : undefined;
+    if (effective !== undefined) this.lastAbortReason = effective;
+  }
+
   /**
    * Abort the active controller and any pending tool controllers, carrying the reason.
    *
@@ -116,7 +122,7 @@ export class RunCoordinator {
    */
   abort(reason?: unknown): void {
     const effective = typeof reason === "string" && reason.length > 0 ? reason : undefined;
-    if (effective !== undefined) this.lastAbortReason = effective;
+    this.recordAbortReason(reason);
     let pending = this.pendingAbortControllers.pop();
     while (pending) {
       pending.abort(effective);

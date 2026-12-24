@@ -2,7 +2,7 @@
  * Extract assistant text and task-summary stream helpers from UIMessage snapshots.
  */
 
-import { BEGIN_SUMMARY_TOOL_NAME } from "../subagent/begin-summary-tool.js";
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 
 import { isToolPart } from "./message-parts.js";
 
@@ -163,7 +163,7 @@ function textWithoutCommentary(message: UIMessage, startPart: number, endPart: n
   return hasFinalAnswer && removedCommentary ? spans.join("").trim() : undefined;
 }
 
-/** Tracks whether {@link BEGIN_SUMMARY_TOOL_NAME} has unlocked summary streaming. */
+/** Tracks whether {@link BUILTIN_TOOL_NAMES.beginSummary} has unlocked summary streaming. */
 export interface TaskSummaryStreamState {
   summaryPhaseUnlocked: boolean;
 }
@@ -172,7 +172,7 @@ export interface TaskSummaryStreamState {
  * Text from the last text-only step (final summary), excluding exploration narration
  * from earlier steps that also had leading text before tool calls.
  *
- * When {@link BEGIN_SUMMARY_TOOL_NAME} was called, only text **after** that tool is used
+ * When {@link BUILTIN_TOOL_NAMES.beginSummary} was called, only text **after** that tool is used
  * (matches the explore subagent contract). Summary callers can opt out of provider commentary;
  * ordinary consumers (e.g. plan completion markers) still receive the complete selected step.
  */
@@ -181,7 +181,7 @@ export function extractAssistantText(messages: UIMessage[], options: { omitComme
   if (!lastAssistant) return "";
 
   const beginSummaryIndex = lastAssistant.parts.findIndex(
-    (part) => part.type === "tool-call" && "name" in part && part.name === BEGIN_SUMMARY_TOOL_NAME
+    (part) => part.type === "tool-call" && "name" in part && part.name === BUILTIN_TOOL_NAMES.beginSummary
   );
   const scopedParts = beginSummaryIndex >= 0 ? lastAssistant.parts.slice(beginSummaryIndex + 1) : lastAssistant.parts;
 

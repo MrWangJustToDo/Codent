@@ -14,6 +14,8 @@
  * file, and vice versa, even if the directories are ever merged.
  */
 
+import { envIdentity } from "../../../../utils/env-identity.js";
+
 import type { ResolvedCoreEnv } from "../../../../env";
 
 // ============================================================================
@@ -91,13 +93,19 @@ export function createStaleFileSweeper(spec: StaleFileSweepSpec): StaleFileSweep
   /** One running pass per root: parallel first writes share it instead of walking the dir N times. */
   const inFlight = new Map<string, Promise<number>>();
 
+  // Same rule as `search-policy.ts`: `rootPath` alone is not unique across runtimes (a remote env
+  // and a local env can both answer `/workspace`), so the once-per-process guard includes the env
+  // identity or one runtime's successful sweep suppresses the other's for the whole process.
+  const keyFor = (env: ResolvedCoreEnv | undefined): string =>
+    env ? `${env.rootPath ?? ""}\0${envIdentity(env)}` : "";
+
   return {
     reset(): void {
       sweptRoots.clear();
     },
 
     async sweep(env: ResolvedCoreEnv, options?: StaleSweepOptions): Promise<number> {
-      const rootKey = env?.rootPath ?? "";
+      const rootKey = keyFor(env);
       if (sweptRoots.has(rootKey) && !options?.force) return 0;
 
       // Concurrent first writes (parallel tool calls) share one pass. Registering the root only

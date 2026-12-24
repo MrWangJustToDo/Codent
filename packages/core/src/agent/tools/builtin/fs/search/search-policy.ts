@@ -21,6 +21,7 @@
  * {@link searchTargetBypassesIgnore}. Ignoring is a default, not a cage.
  */
 
+import { envIdentity } from "../../../../../utils/env-identity.js";
 import { AGENT_DATA_DIR } from "../../../../../utils/workspace-paths.js";
 import { execArgs } from "../../shell/exec-args.js";
 
@@ -125,15 +126,8 @@ const gitWorkTreeCache = new Map<
  * `/workspace`, and their `execArgs` capability differs. Keying the 30s memo by string alone let
  * one runtime's answer decide the other's ignore policy.
  */
-const envIdentities = new WeakMap<object, number>();
-let nextEnvIdentity = 0;
 function envCacheKey(env: CoreEnv): string {
-  let id = envIdentities.get(env);
-  if (id === undefined) {
-    id = ++nextEnvIdentity;
-    envIdentities.set(env, id);
-  }
-  return `${env.rootPath}\0${id}`;
+  return `${env.rootPath}\0${envIdentity(env)}`;
 }
 
 /**

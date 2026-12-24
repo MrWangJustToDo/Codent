@@ -90,11 +90,10 @@ export class LifecycleCoordinator {
     attempt(() => managedAgent.denyPendingApprovalsForTeardown?.());
     attempt(() => this.deps.clearAgentScope(id));
     // Detach the UI channel AFTER `settle()`'s synchronous prefix advanced the generation;
-    // `setUIChannel(undefined)` snapshots that final generation onto the agent. Keeping the channel
-    // bound just so `captureEpoch` could read its generation retained the approval subscription and
-    // the bus-retained provider (the old agent graph) for the life of the process. `captureEpoch`
-    // now reads the agent's saved generation (and returns a non-comparable NaN once destroyed), so
-    // the channel can be released here. Structural test fakes may omit the method.
+    // `setUIChannel(undefined)` snapshots that final generation onto the agent. Branch state still
+    // returns `undefined` for `getUI()` immediately after destroy; extension `session:shutdown` /
+    // `deactivate` hooks read the transcript through the chat controller fallback in
+    // `getMessagesForLLM`, and the bus-retained providers stay until `releaseSessionSurface` below.
     attempt(() => managedAgent.setUIChannel?.(undefined));
     // The stream hub holds a reference to the scoped bus (`clearAgentScope` just deleted it) plus
     // the retained command/task buffers. Releasing it here also advances its generation, so a
@@ -227,7 +226,21 @@ export class LifecycleCoordinator {
           // `EXTENSION_CALLBACK_TIMEOUT_MS`, equal to this wrapper's budget, so a single outer
           // `settleStep` could time out first and skip `destroyAll()` entirely — leaking every
           // extension's tools, interceptors and lease for the life of the process.
-          await settleStep("extension shutdown", () => runner.emitSessionShutdown(id));
+          //
+          // Pair the lifecycle edge: a session whose `session:bootstrap` never ran (a create that
+          // failed before its deferred bootstrap, or a structural fake without the accessor) gets no
+          // shutdown edge either.
+          const emitShutdown = (): Promise<void> | undefined => {
+            if (typeof managedAgent.emitSessionShutdownIfBootstrapped === "function") {
+              return managedAgent.emitSessionShutdownIfBootstrapped(runner);
+            }
+            const bootstrapEmitted =
+              typeof managedAgent.hasEmittedBootstrapEvents === "function"
+                ? managedAgent.hasEmittedBootstrapEvents()
+                : true;
+            return bootstrapEmitted ? runner.emitSessionShutdown(id) : undefined;
+          };
+          await settleStep("extension shutdown", emitShutdown);
           // `destroyAll` tears extensions down SEQUENTIALLY, each with TWO bounded callbacks (flush +
           // deactivate). A fixed 60s outer bound would cut off the 2nd..Nth deactivate and let the
           // resource release below run while they are still shutting down; budget two callbacks per
@@ -242,6 +255,12 @@ export class LifecycleCoordinator {
       } catch {
         // Teardown failures are reported per phase on the bus; continue to cleanup.
       }
+
+      // Extensions are gone unless the bounded extension-teardown wait timed out (`settleStep`
+      // stops waiting, it does not cancel). Release the bus-retained session providers now so a
+      // hung extension cannot pin the agent graph for the life of the process; transcript reads
+      // during shutdown/deactivate use the chat-controller fallback instead of the UI channel.
+      attempt(() => managedAgent.releaseSessionSurface?.());
 
       // Land a debounced memory-index refresh before the manager is disposed: `dispose()` cancels
       // the timer, so without this a write made in the last 100ms before teardown never reached
@@ -274,31 +293,39 @@ export class LifecycleCoordinator {
       attempt(() => forceKillChildProcesses(managedAgent));
 
       try {
-        // Land buffered teardown/abort entries before the sink is dropped. Bounded: on a remote
-        // CoreEnv the final batch is a real HTTP call, and an unbounded flush hung `dispose()`.
-        await settleStep("log flush", () => managedAgent.flushLogOnDestroy());
+        // Phase 1: land buffered teardown/abort entries but keep the sink open — lease release and
+        // ownership release below may still emit failure diagnostics that must reach this log.
+        // Bounded: on a remote CoreEnv the final batch is a real HTTP call, and an unbounded flush
+        // hung `dispose()`. Structural fakes only implement `flushLogOnDestroy` (which also closes).
+        await settleStep(
+          "log flush",
+          () => managedAgent.flushLogBeforeTeardown?.() ?? managedAgent.flushLogOnDestroy()
+        );
       } finally {
-        // Release ownership only after producers stopped, writes drained, and the log
-        // flushed. Releasing at the top let a new resume claim the id while this
-        // teardown was still writing to it. The lease is the owner (and releases the
-        // empty-session reservation it created); `releaseAllFor` stays as the stale-claim backstop.
-        //
-        // Bounded like every other external step: `releaseReservation` does a load+save through
-        // CoreEnv (an HTTP round trip on a remote workspace), and this was the one unbounded await
-        // left in the teardown — a hung fs could keep `dispose()` from ever resolving.
+        // Release ownership only after producers stopped, writes drained, and the log flushed.
+        // Releasing at the top let a new resume claim the id while this teardown was still writing
+        // to it. The lease is the owner (and releases the empty-session reservation it created);
+        // `releaseAllFor` stays as the stale-claim backstop. Bounded like every other external
+        // step: `releaseReservation` does a load+save through CoreEnv (an HTTP round trip on a
+        // remote workspace), and this was the one unbounded await left in the teardown — a hung fs
+        // could keep `dispose()` from ever resolving.
         await settleStep("session lease release", () => managedAgent.releaseSessionLease());
         // The tail is best-effort by construction: `trackTeardown` swallows a rejection and
         // `settleTeardowns` uses `allSettled`, and every reporting channel (log sink, bus scope,
         // registry entry) is already gone here — so a throw must not reject the teardown it can no
         // longer describe. Contain each step instead of dropping the rest of the cleanup.
         attempt(() => this.deps.ownership.releaseAllFor(id));
-        attempt(() => this.deps.releaseLog?.(id));
         // Idempotent backstop: the synchronous kill at the top of `destroy` already covered a host
         // that exits before teardowns settle; the pass above covers this teardown's own window. This
         // third call covers a child registered by a late async producer (an LSP restart timer, a
         // FileSync poll), and is a no-op when the maps are empty. Same list as the first pass — MCP
         // AND LSP.
         attempt(() => forceKillChildProcesses(managedAgent));
+        // Phase 2: close the seam and detach the sink now that no later step writes diagnostics.
+        await settleStep("log close", () => managedAgent.closeLogAfterTeardown?.());
+        // Release the retained log only after its final detach/flush settled (persist errors from
+        // the close batch still resolve through it until here).
+        attempt(() => this.deps.releaseLog?.(id));
       }
     })();
     this.trackTeardown(teardown);

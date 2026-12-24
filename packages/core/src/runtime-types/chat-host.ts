@@ -72,7 +72,7 @@ export interface AgentChatHost {
   isSessionSwitching(): boolean;
   /** Set by `ManagedAgent.markDestroyed`; late async continuations must not start work. */
   isDestroyed(): boolean;
-  abort(reason?: string, options?: { userCancel?: boolean }): void;
+  abort(reason?: string, options?: { userCancel?: boolean; skipSignalAbort?: boolean }): void;
   emitEvent: EmitAgentTelemetryFn;
   emitDiagnostic(
     area: SessionDiagnosticArea,
