@@ -127,7 +127,7 @@ const ALLOWED_EDGES = {
     ],
   },
   "agent → runtime-types": { mode: "allow", reason: "shared status + payload types" },
-  "agent → utils": { mode: "allow", reason: "ids, emitters" },
+  "agent → utils": { mode: "allow", reason: "shared ids, helpers, path/workspace utilities" },
   "agent → env": { mode: "allow", reason: "CoreEnv access" },
   "agent → agent-session": {
     mode: "type-only",
@@ -138,7 +138,7 @@ const ALLOWED_EDGES = {
 
   // models is the LLM plane: config, adapter factories, prompt cache, pricing.
   "models → runtime-types": { mode: "allow", reason: "TokenUsage / pricing helpers" },
-  "models → utils": { mode: "allow", reason: "ids" },
+  "models → utils": { mode: "allow", reason: "shared helpers (errors, paths, atomic write, data-url)" },
   "models → env": { mode: "allow", reason: "CoreEnv access" },
   //
   // `side-text-query` reuses two leaf modules that live under `agent/`: the stream
@@ -226,7 +226,7 @@ const ALLOWED_EDGES = {
   // transport port (hosts implement `createLspConnection`) but must not reach up.
   // (`env → runtime-types` was an unused grant: env types itself. It is deliberately
   // NOT here — a declared edge with no importer is what the dead-grant check rejects.)
-  "env → utils": { mode: "allow", reason: "ids" },
+  "env → utils": { mode: "allow", reason: "shared helpers (bytes, teardown)" },
 
   // agent-session is the host-facing control surface. It is a host layer: it holds
   // `ManagedAgent` and `AgentManager` by design (the session protocol is defined in

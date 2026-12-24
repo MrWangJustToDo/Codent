@@ -26,11 +26,12 @@ const DEFINITION = "core/src/utils/posix-path.ts";
 /**
  * A backslash-to-slash substitution, in the shapes it is actually written in.
  *
- * Matches `replace(/\\/g, "/")` and the same call spelled with a single-quoted replacement or
- * an escaped forward slash. Deliberately tight: matching any `replace` would flag unrelated
- * code and the check would be disabled rather than fixed.
+ * Matches `replace(/\\/g, "/")` and `replaceAll("\\", "/")` (the same call spelled with a
+ * single-quoted replacement or an escaped forward slash). Deliberately tight: matching any
+ * `replace` would flag unrelated code and the check would be disabled rather than fixed.
  */
-export const INLINE_SUBSTITUTION = /\.replace\(\s*\/\\{1,2}\/g\s*,\s*["']\/["']\s*\)/;
+export const INLINE_SUBSTITUTION =
+  /(?:\.replace\(\s*\/\\{1,2}\/g\s*,\s*["']\/["']\s*\)|\.replaceAll\(\s*["']\\\\+["']\s*,\s*["']\/["']\s*\))/;
 
 /**
  * Whether a path relative to `packages/`, in **either** separator flavour, is the definition.

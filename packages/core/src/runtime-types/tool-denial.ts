@@ -7,6 +7,27 @@
  */
 export const DENIED_TOOL_MESSAGE = "Denied by an extension.";
 
+/** Default reason carried by a denial marker before any formatter adds its prefix. */
+export const EXTENSION_DENIED_REASON = "Tool denied by extension";
+
+/**
+ * The one constructor for the framework's extension/plan refusal output.
+ *
+ * `plan-mode-middleware`, `extensions-middleware` and the authorization pipeline each wrote the
+ * same `{ success, cancelled, denied, error }` marker by hand; the key set must match
+ * {@link isExtensionDeniedOutput}'s exclusive list, so a missing/renamed field would silently turn a
+ * refusal into a successful-looking result. Callers supply the reason; the default sentence is
+ * shared with the authorization pipeline's hook verdict.
+ */
+export function deniedToolOutput(reason?: string): {
+  success: false;
+  cancelled: false;
+  denied: true;
+  error: string;
+} {
+  return { success: false, cancelled: false, denied: true, error: reason ?? EXTENSION_DENIED_REASON };
+}
+
 /**
  * The exact keys a denial marker may carry.
  *

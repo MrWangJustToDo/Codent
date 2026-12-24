@@ -9,7 +9,9 @@
 
 import { resolveCoreEnv } from "../../env";
 import { isAbortError } from "../../runtime-types/abort.js";
+import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { errorMessage } from "../../utils/errors.js";
+import { generateShortId } from "../../utils/generate-id.js";
 import { HOOK_PAYLOAD_CACHE_DIR } from "../../utils/workspace-paths.js";
 import { sweepWorkspaceCache } from "../tools/shared/cache/workspace-cache.js";
 
@@ -53,15 +55,12 @@ export async function executeHook(
   if (signal?.aborted) return abortedHookResult(hook);
   const payload = buildHookPayload(context);
   const payloadDir = path.join(env.rootPath, HOOK_PAYLOAD_CACHE_DIR);
-  const payloadPath = path.join(
-    payloadDir,
-    `${Date.now()}-${hook.index}-${Math.random().toString(36).slice(2, 8)}.json`
-  );
+  const payloadPath = path.join(payloadDir, `${Date.now()}-${hook.index}-${generateShortId()}.json`);
 
   let wrote = false;
   try {
     await env.fs.mkdir(payloadDir);
-    await env.fs.writeFile(payloadPath, `${JSON.stringify(payload, null, 2)}\n`);
+    await writeFileAtomic(env.fs, payloadPath, `${JSON.stringify(payload, null, 2)}\n`);
     wrote = true;
     // The sweep is once per workspace root per process (guarded), so this is a single `readdir`
     // for the whole run — and it is the ONLY trigger this cache has. Without it the orphan left by

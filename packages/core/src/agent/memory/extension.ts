@@ -29,6 +29,8 @@ import { DISCOVERY_TOOL_NAME } from "@tanstack/ai";
 
 import { headDisplayLines } from "../../utils/display-lines.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { isProjectedModelContent } from "../tools/runtime/projected-model-content.js";
 
 import { formatMemoryBlock } from "./memory-xml.js";
@@ -84,7 +86,7 @@ export interface CreateMemoryExtensionOptions {
 export function createMemoryExtension(options: CreateMemoryExtensionOptions): ExtensionAPI {
   const { memoryManager, selection, config } = options;
   return {
-    id: "codent-memory",
+    id: BUILTIN_EXTENSION_IDS.memory,
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
     // same-name tool to a user extension. Loading last must not mean "runs last, wins".
     order: BUILTIN_EXTENSION_ORDER,
@@ -161,7 +163,7 @@ async function activateMemory(
 
   if (config?.toolsDisabled !== true) {
     ctx.registerTool({
-      name: "memory_list",
+      name: BUILTIN_TOOL_NAMES.memoryList,
       present: { category: "searches" as const, text: formatMemoryListDisplay },
       // Lazy: the <memory_index> in turn context already carries name + type +
       // description for every memory, so the eager schema was ~471 bytes of prompt
@@ -210,7 +212,7 @@ This is a lazy tool: discover it via ${DISCOVERY_TOOL_NAME} before calling.`,
     });
 
     ctx.registerTool({
-      name: "memory_read",
+      name: BUILTIN_TOOL_NAMES.memoryRead,
       present: { category: "reads" as const, text: formatMemoryReadDisplay },
       description: `Read the full content of a memory by name or filename.
 
@@ -255,7 +257,7 @@ memory. Returns the memory wrapped in <memory> tags.`,
     });
 
     ctx.registerTool({
-      name: "memory_write",
+      name: BUILTIN_TOOL_NAMES.memoryWrite,
       present: { category: "edits" as const, text: formatMemoryWriteDisplay },
       description: `Write a durable memory to persist knowledge across sessions.
 

@@ -178,9 +178,10 @@ export class CompactionController {
       this.active = null;
       return null;
     }
-    // A status observer that ran during the transition may have claimed its own lease. Never
-    // overwrite that live owner with this claim; the phase it owns is already the one we wanted.
-    if (this.active !== null && this.active.lease !== lease) return this.active.lease;
+    // A status observer that ran during the transition may have claimed its own lease. Never hand
+    // that live owner's lease to this caller: two producers sharing one lease identity would both
+    // pass `isCurrent`, emit/apply with the wrong kind, and end each other's summarizer early.
+    if (this.active === null || this.active.lease !== lease) return null;
     if (kind === "auto") {
       this.deps.emitEvent(
         "compaction:auto-start",

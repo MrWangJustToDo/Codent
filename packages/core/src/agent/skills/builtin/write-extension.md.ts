@@ -342,9 +342,9 @@ ctx.registerContextProvider({
 \`\`\`
 
 Section names must be slugs (\`[A-Za-z][A-Za-z0-9._-]*\`) — the name becomes part of the
-\`<ctx kind=…>\` tag. A section without \`disabledContent\` is simply absent while the
-extension is disabled; a throwing producer is skipped and reported without affecting the
-other sections.
+\`<ctx kind=…>\` tag. A section without \`disabledContent\` gets a default retraction notice on
+disable (so its old wire block is superseded); a function returning an empty/whitespace string
+opts out. A throwing producer is skipped and reported without affecting the other sections.
 
 **\`disabledContent\` runs AFTER teardown**: the registrations are already gone, \`deactivate()\`
 has run, and the context lease is revoked when the producer is called. Read state you captured

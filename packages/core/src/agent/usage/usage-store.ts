@@ -177,7 +177,8 @@ export class UsageStore {
       await fs.mkdir(USAGE_DIR);
     }
     if (!(await fs.exists(path))) {
-      await fs.writeFile(path, "");
+      // Append (not writeFile) creates the file without truncating a concurrent writer's first line.
+      await fs.appendFile(path, "");
     }
     const line: UsageRecord = { v: USAGE_RECORD_VERSION, ...record };
     await fs.appendFile(path, JSON.stringify(line) + "\n");

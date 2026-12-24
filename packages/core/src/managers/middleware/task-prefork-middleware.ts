@@ -46,6 +46,9 @@ import { countToolCallOccurrences } from "../../agent/ui/duplicate-tool-calls.js
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
 import { generateId } from "../../utils/generate-id.js";
 
+import { createStreamRunFence } from "./stream-run-fence.js";
+
+import type { RunToken } from "../../agent/run/run-coordinator.js";
 import type { ToolRunContext } from "../../agent/runner/run-context.js";
 import type {
   PreforkDiscard,
@@ -61,6 +64,8 @@ import type { ChatMiddleware } from "@tanstack/ai";
 export interface TaskPreforkMiddlewareDeps {
   getManagedAgent: () => ManagedAgent | undefined;
   manager: AgentManager;
+  /** Run currency: a superseded stream must not spawn/discard pre-forks for the new run. */
+  getRunToken?: () => RunToken | null;
   /** Emits `agent:tool-start` when a queued run acquires a slot. */
   emitEvent?: EmitAgentTelemetryFn;
   /** Mirrors finished pre-forked results into the UI before the executor joins them. */
@@ -101,6 +106,7 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
    * session — a joined or discarded call drops out the next time the queue is published.
    */
   const descriptions = new Map<string, string>();
+  const fence = createStreamRunFence(deps.getRunToken);
 
   /**
    * Publish the whole queue (see `subagent:queue`).
@@ -171,7 +177,11 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
 
   return defineMiddleware("tools", {
     name: "task-prefork",
-    onChunk: (_ctx, chunk) => {
+    onStart: (ctx) => {
+      fence.capture(ctx);
+    },
+    onChunk: (ctx, chunk) => {
+      if (fence.isSuperseded(ctx)) return chunk;
       const managed = deps.getManagedAgent();
       if (!managed) return chunk;
 
@@ -240,7 +250,8 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
 
       return chunk;
     },
-    onFinish: async () => {
+    onFinish: async (ctx) => {
+      if (fence.isSuperseded(ctx)) return;
       const managed = deps.getManagedAgent();
       pendingCalls = new Map();
       if (!managed) return;
@@ -274,7 +285,8 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
     // `info.ok` cannot stand in for that — a skip settles through @tanstack/ai's
     // `pushResultAndRunAfterHook` with `ok: true` and `duration: 0`, i.e. indistinguishable from a
     // successful call by its result.
-    onAfterToolCall: async (_ctx, info) => {
+    onAfterToolCall: async (ctx, info) => {
+      if (fence.isSuperseded(ctx)) return;
       if (info.toolName !== BUILTIN_TOOL_NAMES.task) return;
       const managed = deps.getManagedAgent();
       if (!managed) return;
@@ -287,7 +299,8 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
     },
     // Abandonment boundaries discard UNCONDITIONALLY: an abort or an error means the pump that would
     // have joined these pre-forks is not coming, whatever the message state happens to say.
-    onAbort: async () => {
+    onAbort: async (ctx) => {
+      if (fence.isSuperseded(ctx)) return;
       const managed = deps.getManagedAgent();
       pendingCalls = new Map();
       if (managed) discardRegistered(managed, "run-abort");
@@ -295,7 +308,8 @@ export function createTaskPreforkMiddleware(deps: TaskPreforkMiddlewareDeps): Ch
     // A run that ends in an error ends the same way as a clean one: the tool phase that
     // would have joined the registered pre-forks is not coming, so they would keep running
     // unobserved. Without this the error path was the one boundary that leaked.
-    onError: async () => {
+    onError: async (ctx) => {
+      if (fence.isSuperseded(ctx)) return;
       const managed = deps.getManagedAgent();
       pendingCalls = new Map();
       if (managed) discardRegistered(managed, "run-error");
@@ -428,6 +442,7 @@ async function runPreForked(
 ): ReturnType<typeof runSubagent> {
   // The parent's own `ManagedAgent` — also the handle on the run's abort surface below.
   const managed = deps.getManagedAgent?.();
+  const spawnEpoch = managed?.captureEpoch?.();
   try {
     // Pre-allocate the id so the coordinator can record it before the run starts: a spawn
     // that is discarded while queued never reaches `runSubagent`, and one discarded right
@@ -477,7 +492,9 @@ async function runPreForked(
     //
     // A background run writes its own result (`task-background.ts`), with the disk-cache preview and
     // the final display payload; mirroring here as well would publish a second, poorer shape first.
-    if (!result.aborted && cascadeAbort) {
+    // A session switch replaces the live channel, so a pre-fork that resolves afterwards must not
+    // patch the target transcript.
+    if (!result.aborted && cascadeAbort && spawnEpoch?.isCurrent() !== false && !managed?.isDestroyed?.()) {
       const channel = deps.getUIChannel?.();
       const env = deps.getCoreEnv?.();
       if (channel && env) {

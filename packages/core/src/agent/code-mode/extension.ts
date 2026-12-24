@@ -28,9 +28,10 @@ import { abortError } from "../../runtime-types/abort.js";
 import { errorMessage } from "../../utils/errors.js";
 import { resolveApprovalRequirement } from "../approval/approval-requirement.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
 
 import { normalizeBindingName, renameCodeModeTools } from "./binding-names.js";
-import { projectCodeModeModelOutput } from "./model-output.js";
+import { projectCodeModeModelOutput, projectDiscoveryModelOutput } from "./model-output.js";
 
 import type { ExtensionAPI, ExtensionToolDefinition, ToolCallResult } from "../extension/types.js";
 import type { AnyServerTool, LazyToolsConfig, SchemaInput } from "@tanstack/ai";
@@ -167,7 +168,7 @@ function toExtensionTool(tool: AnyServerTool): ExtensionToolDefinition {
  */
 export function createCodeModeExtension(options: CodeModeExtensionConfig = {}): ExtensionAPI {
   return {
-    id: "codent-code-mode",
+    id: BUILTIN_EXTENSION_IDS.codeMode,
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
     // same-name tool to a user extension. Loading last must not mean "runs last, wins".
     order: BUILTIN_EXTENSION_ORDER,
@@ -298,6 +299,7 @@ export function createCodeModeExtension(options: CodeModeExtensionConfig = {}): 
         ctx.registerTool({
           ...toExtensionTool(discoveryTool),
           present: { category: "searches" },
+          toModelOutput: projectDiscoveryModelOutput,
         });
       }
 

@@ -14,6 +14,7 @@
  * directory target. The grammar-less fallback shares the same analyzer pass.
  */
 
+import { hasParentTraversal, joinUnnormalizedPath, pathIsWithin } from "../../../../../utils/path-containment.js";
 import { toPosixPathKey } from "../../../../../utils/posix-path.js";
 
 import { canonicalizeCommandName, commandName, commandPrefix } from "./command-arity.js";
@@ -119,7 +120,7 @@ function homeExpand(text: string, ctx: CommandAnalysisContext): HomeExpansion {
   if (text === "~") return { value: ctx.home, unresolvable: false };
   if (text === "~/") return { value: ctx.home, unresolvable: false };
   if (text.startsWith("~/") || text.startsWith("~\\")) {
-    return { value: concatRawPath(ctx, ctx.home, text.slice(2)), unresolvable: false };
+    return { value: joinUnnormalizedPath(ctx.home, text.slice(2), ctx.path.getSep()), unresolvable: false };
   }
   return { value: text, unresolvable: true };
 }
@@ -192,20 +193,6 @@ function hasGlobMeta(text: string): boolean {
   return /[?*[]/.test(text);
 }
 
-/** True when a decoded path contains a `..` segment (which must be resolved before normalization). */
-function hasParentTraversal(text: string): boolean {
-  return /(^|[\\/])\.\.([\\/]|$)/.test(text);
-}
-
-/** Join without normalizing, preserving `..` and symlink resolution semantics for realpath. */
-function concatRawPath(ctx: CommandAnalysisContext, base: string, text: string): string {
-  if (text === "") return base;
-  if (base === "") return text;
-  const sep = ctx.path.getSep();
-  const baseEnds = base.endsWith("/") || base.endsWith("\\");
-  return baseEnds ? `${base}${text}` : `${base}${sep}${text}`;
-}
-
 /**
  * Detect shell constructs that expand one word into other paths and are not resolved by the static
  * analyzer: unquoted brace expansion (`{a,b}`, `{1..9}`) and extglob (`@(a|b)`, `!(...)`, …).
@@ -266,27 +253,6 @@ function hasUnquotedShellExpansion(raw: string): boolean {
     }
   }
   return braceDepth > 0 && braceHasExpansion;
-}
-
-/**
- * Whether `child` resolves inside `parent`.
- *
- * Both sides are compared in a canonical forward-slash form. That is deliberate: the host's
- * `path.normalize` and its separator can disagree — `pathe` normalizes `C:\repo` to `C:/repo`
- * while reporting `\` as its separator — so building a prefix from a normalized path and a
- * separator of a different flavour produced a false "outside the root" verdict for Windows
- * paths. Comparing in one canonical form is immune to which flavour produced the values, and
- * it is the shared path rule rather than a convention re-stated here.
- *
- * The host's own `normalize` is still used, so a Windows env resolves `C:\a\..\b` correctly;
- * only the separator used for the comparison is fixed.
- */
-function containsPath(parent: string, child: string, path: CoreEnvPath): boolean {
-  const canonical = (p: string) => toPosixPathKey(path.normalize(p));
-  const normalizedParent = canonical(parent);
-  const normalizedChild = canonical(child);
-  if (normalizedChild === normalizedParent) return true;
-  return normalizedChild.startsWith(`${normalizedParent}/`);
 }
 
 /**
@@ -499,7 +465,9 @@ function globBase(text: string, ctx: CommandAnalysisContext, cwd: string): GlobB
   const parentText = prefixEndsWithSeparator ? prefix : ctx.path.dirname(prefix);
   const parentResolved = resolveAgainst(ctx, cwd, parentText);
   const resolvedPrefix = resolveAgainst(ctx, cwd, prefix);
-  const parentRaw = isAbsolutePathLike(ctx, parentText) ? parentText : concatRawPath(ctx, cwd, parentText || ".");
+  const parentRaw = isAbsolutePathLike(ctx, parentText)
+    ? parentText
+    : joinUnnormalizedPath(cwd, parentText || ".", ctx.path.getSep());
   const rootAmbiguous =
     !prefixEndsWithSeparator &&
     toPosixPathKey(ctx.path.normalize(resolvedPrefix)) === toPosixPathKey(ctx.path.normalize(ctx.rootPath));
@@ -537,17 +505,17 @@ async function resolvePathArgument(
       return { unresolvable: true, rawArg };
     }
     const external = parentHasDotDot
-      ? parentReal.escaped || !containsPath(realRoot, parentReal.path, ctx.path)
-      : !containsPath(ctx.rootPath, base.parentResolved, ctx.path) ||
+      ? parentReal.escaped || !pathIsWithin(realRoot, parentReal.path, ctx.path)
+      : !pathIsWithin(ctx.rootPath, base.parentResolved, ctx.path) ||
         parentReal.escaped ||
-        !containsPath(realRoot, parentReal.path, ctx.path);
+        !pathIsWithin(realRoot, parentReal.path, ctx.path);
     return { unresolvable: false, rawArg, resolvedPath: base.resolvedPrefix, external };
   }
 
   // Judge the REAL target, not the name: an absolute symlink committed in the repo
   // (`leak -> /etc/shadow`) is lexical-inside and would otherwise auto-approve its read.
   if (hasParentTraversal(value)) {
-    const rawTarget = isAbsolutePathLike(ctx, value) ? value : concatRawPath(ctx, cwd, value);
+    const rawTarget = isAbsolutePathLike(ctx, value) ? value : joinUnnormalizedPath(cwd, value, ctx.path.getSep());
     const real = await realPathOf(ctx, rawTarget);
     if (real.unsupported || real.missing || real.escaped) return { unresolvable: true, rawArg };
     const resolvedPath = ctx.path.normalize(real.path);
@@ -555,7 +523,7 @@ async function resolvePathArgument(
       unresolvable: false,
       rawArg,
       resolvedPath,
-      external: !containsPath(realRoot, real.path, ctx.path),
+      external: !pathIsWithin(realRoot, real.path, ctx.path),
     };
   }
   const resolvedPath = isAbsolutePathLike(ctx, value) ? ctx.path.normalize(value) : ctx.path.resolve(cwd, value);
@@ -565,7 +533,7 @@ async function resolvePathArgument(
     unresolvable: false,
     rawArg,
     resolvedPath,
-    external: real.escaped || !containsPath(realRoot, real.path, ctx.path),
+    external: real.escaped || !pathIsWithin(realRoot, real.path, ctx.path),
   };
 }
 
@@ -646,7 +614,7 @@ async function analyzeParsedCommands(
   const pathCapabilityUnavailable = realRootProbe.unsupported === true || realCwdProbe?.unsupported === true;
   if (
     realCwdProbe &&
-    (realCwdProbe.unsupported === true || realCwdProbe.escaped || !containsPath(realRoot, realCwdProbe.path, ctx.path))
+    (realCwdProbe.unsupported === true || realCwdProbe.escaped || !pathIsWithin(realRoot, realCwdProbe.path, ctx.path))
   ) {
     anyExternalDir = true;
   }

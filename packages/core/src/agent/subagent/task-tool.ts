@@ -22,6 +22,7 @@ import { z } from "zod";
 import { AGENT_PROFILE_IDS } from "../../runtime-types/agent-profile.js";
 import { generateId } from "../../utils/generate-id.js";
 import { truncateText } from "../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../tools/runtime/define-tool.js";
 import { toolOutputBaseSchema } from "../tools/shared/schemas.js";
 import { withDuration } from "../tools/shared/tool-result.js";
@@ -141,7 +142,7 @@ export type TaskOutput = z.infer<typeof taskOutputSchema>;
  */
 export const createTaskTool = ({ parentAgentId, manager }: TaskToolConfig) => {
   return defineServerTool({
-    name: "task",
+    name: BUILTIN_TOOL_NAMES.task,
     present: {
       category: "tasks",
       detailed: true,

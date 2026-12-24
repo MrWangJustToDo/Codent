@@ -191,7 +191,7 @@ persisted auto flag.
 | --- | --- | --- | --- | --- |
 | agent id | `ManagedAgent` (`init.id ?? generateId("agent")`) | `agent_…` | **One process**; re-minted on restart | `AgentManager.agents` catalog · event-bus scope (`of(agentId, parentId)`) · **AgentSession addressing** · remote `/api/agent/:id` · `parentId` · timeline `scope` |
 | disk session | `SessionStore` | `ses_…` | **Across restarts** | `.agents/sessions/<id>.jsonl` · `session.resume` · `AgentSessionSnapshot.activeSessionId` · session-ownership claims |
-| `task` subagent ids | `generateId("subagent")` | `subagent_…` | One process | task rows / panel · that agent's log file name |
+| `task` subagent ids | `generateId("subagent")` | `subagent_…` | One process | task rows / panel · that agent's `scope` in the workspace log |
 
 `AgentSession` is **not** a fourth id: a handle is addressed by `agentId` (`host.create()`,
 `host.connect(agentId)`, `/api/agent/:id`) and *carries* the disk session it is attached to.
@@ -204,8 +204,8 @@ Today's contract:
 - The app/UI layer is session-only and **conventionally** binds one live root per runtime (a second
   conversation is a second app runtime). The underlying `AgentManager`/server catalog can hold
   multiple roots, addressed by agent id.
-- A subagent has **no** disk session, but does have its own log file under the root agent's session
-  directory — the directory is keyed by the disk session, the file name by the agent.
+- A subagent has **no** disk session, but its `AgentLog` binds to the same workspace timeline
+  (`.agents/logs/agent.log`) with its own `scope`/`sessionId` attribution.
 - `parentId` always references an **agent id**, never a session.
 - One disk session is held by one live agent at a time (`SessionOwnership`).
 - `/resume` **re-binds** the existing agent instance to another disk session (it does not create a

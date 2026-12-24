@@ -3,6 +3,7 @@
  */
 
 import { truncateText } from "../../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { resolveSymbolPosition } from "../shared/resolve-position.js";
 import { insertDot, shouldSyntheticTrigger, syntheticDotLocks } from "../shared/synthetic-dot.js";
 import { SYNTHETIC_DOT_SETTLE_DELAY_MS } from "../shared/timing.js";
@@ -104,7 +105,7 @@ export interface CompletionsToolDeps {
 
 export function createCompletionsTool(deps: CompletionsToolDeps) {
   return {
-    name: "lsp_completions",
+    name: BUILTIN_TOOL_NAMES.lspCompletions,
     present: { category: "searches" as const },
     description:
       'Get completion suggestions at a position (1-indexed line/character, or query). Returns methods, properties, and symbols available at that point. When trigger is "auto" (default), a dot is temporarily inserted at the end of identifiers to enable member completion.',

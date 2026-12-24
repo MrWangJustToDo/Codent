@@ -105,7 +105,11 @@ export class SessionCatalog {
     const empty = await this.getLatestEmpty();
     if (!empty || isTaken(empty.id)) return undefined;
     const reservedAt = await this.reserveSession(empty.id);
-    return { id: empty.id, reserved: true, ...(reservedAt !== undefined ? { reservedAt } : {}) };
+    // A concurrent process/message may have claimed the empty session between selection and
+    // reservation; `reserveSession` returns undefined without writing. Reporting it as reserved
+    // here would adopt a session this call never owned.
+    if (reservedAt === undefined) return undefined;
+    return { id: empty.id, reserved: true, reservedAt };
   }
 
   create(options: {

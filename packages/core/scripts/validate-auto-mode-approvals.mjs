@@ -78,7 +78,7 @@ const pendingMessages = () => [
         id: "tc1",
         type: "tool-call",
         name: "run_command",
-        arguments: JSON.stringify({ command: "npm run build" }),
+        arguments: JSON.stringify({ command: "pwd" }),
         state: "approval-requested",
         approval: { id: "ap1", needsApproval: true },
       },

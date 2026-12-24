@@ -16,7 +16,7 @@
 import { z } from "zod";
 
 import { MODEL_STYLES } from "../../models/types.js";
-import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
+import { AGENT_LOG_DIR, SESSION_DIR } from "../../utils/workspace-paths.js";
 
 import type { ModelStyle, ReasoningEffort } from "../../models/types.js";
 import type { TokenUsage } from "../../runtime-types/token-usage.js";
@@ -24,20 +24,18 @@ import type { PlanModeState } from "../plan/plan-mode-controller.js";
 import type { TodoItem } from "../todo";
 import type { UIMessage as TanStackUIMessage } from "@tanstack/ai";
 
+export { AGENT_LOG_DIR, SESSION_DIR };
+
 // ============================================================================
 // Constants
 // ============================================================================
 
 /** v6: one append-only message log per session; no snapshot file. v7: message timestamps. */
 export const SESSION_VERSION = 7;
-export const SESSION_DIR = `${AGENT_DATA_DIR}/sessions`;
 /** Append-only message log suffix; the single source of truth per session. */
 export const SESSION_LOG_SUFFIX = ".session.jsonl";
 /** Log line kind: one message + the full non-message state snapshot at that point. */
 export const SESSION_LOG_MESSAGE = "message";
-
-/** Workspace timeline root: `.agents/logs/` (one `agent.log`, size-rotated). */
-export const AGENT_LOG_DIR = `${AGENT_DATA_DIR}/logs`;
 
 /**
  * Whether a session id is safe to interpolate into a path.

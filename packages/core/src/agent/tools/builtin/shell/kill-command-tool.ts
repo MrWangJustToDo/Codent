@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { killCommandOutputSchema } from "../../shared/schemas.js";
 
@@ -8,7 +9,7 @@ import type { KillCommandOutput } from "../../shared/schemas.js";
 
 export const createKillCommandTool = ({ context }: { context?: AgentToolContext } = {}) => {
   return defineServerTool({
-    name: "kill_command",
+    name: BUILTIN_TOOL_NAMES.killCommand,
     present: {
       category: "commands",
       detailed: true,

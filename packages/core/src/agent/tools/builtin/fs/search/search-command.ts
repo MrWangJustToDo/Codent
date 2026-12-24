@@ -1,7 +1,7 @@
 import { defaultPath } from "../../../../../env";
 import { ExecutionError, FileError } from "../../../../../env/types.js";
 import { splitDisplayLines } from "../../../../../utils/display-lines.js";
-import { toPosixPathKey } from "../../../../../utils/posix-path.js";
+import { hasParentTraversal, joinUnnormalizedPath, pathIsWithin } from "../../../../../utils/path-containment.js";
 
 import type { CoreEnv } from "../../../../../env";
 
@@ -150,8 +150,8 @@ export function quoteForShell(arg: string): string {
  * Resolution is anchored to {@link CoreEnv.rootPath}, never `process.cwd()`: on a host whose
  * cwd differs from the workspace root (server `ROOT_PATH`, `codent acp --cwd`, a remote env) a
  * default `"."` must mean the workspace root, not wherever the process happens to be. The
- * comparison folds to a canonical forward-slash key ({@link toPosixPathKey}) so a Windows
- * separator cannot produce a false verdict — the same rule `containsPath` uses.
+ * comparison uses the shared {@link pathIsWithin} rule (canonical forward-slash keys plus Windows
+ * case folding) so a separator or drive-case difference cannot produce a false verdict.
  *
  * Returns the caller's original path string (relative stays relative), so the binary's output
  * paths remain root-relative exactly as before; only the `cwd` handed to the spawn anchors
@@ -162,93 +162,66 @@ export function quoteForShell(arg: string): string {
  */
 export async function resolveSearchPath(coreEnv: CoreEnv, inputPath: string | undefined): Promise<string> {
   const path = coreEnv.path ?? defaultPath;
+  const traversalError = (raw: string, detail: string): FileError =>
+    new FileError("permission_denied", `Path traversal blocked: "${raw}" ${detail}`, raw);
   // Keep a legitimate path whose name starts/ends with a space; only fall back to the
   // workspace root when the value is missing or contains no non-whitespace characters.
   const raw = inputPath && inputPath.trim().length > 0 ? inputPath : ".";
   const resolved = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(coreEnv.rootPath, raw);
-  // A Windows host compares paths case-insensitively, so a case-only difference from the root is
-  // the same place rather than an escape. The separator is the one synchronous platform signal a
-  // `CoreEnvPath` exposes (`pathe`/POSIX report "/"), and it mirrors the fold in `@codent/node`'s
-  // fs gate. Folding is permissive only for this guard: the value returned — and searched — stays
-  // the caller's own string.
-  const foldCase = path.getSep() === "\\" ? (p: string) => p.toLowerCase() : (p: string) => p;
-  const rootKey = foldCase(toPosixPathKey(path.normalize(coreEnv.rootPath)));
-  const resolvedKey = foldCase(toPosixPathKey(resolved));
 
   // A raw path containing `..` must be resolved by realpath BEFORE lexical normalization: `link/..`
   // follows the symlink first, so normalizing `link/../x` to `x` hides an escape. No realpath
   // capability (or a failed/missing target) fails closed for such paths.
-  const hasParentTraversal = /(^|[\\/])\.\.([\\/]|$)/.test(raw);
-  if (hasParentTraversal) {
+  if (hasParentTraversal(raw)) {
     const fsRealpath = coreEnv.fs.realpath;
-    if (!fsRealpath) {
-      throw new FileError(
-        "permission_denied",
-        `Path traversal blocked: "${raw}" cannot be verified (realpath unavailable)`,
-        raw
-      );
-    }
-    const sep = path.getSep();
-    const rawAbsolute = path.isAbsolute(raw)
-      ? raw
-      : coreEnv.rootPath.endsWith("/") || coreEnv.rootPath.endsWith("\\")
-        ? `${coreEnv.rootPath}${raw}`
-        : `${coreEnv.rootPath}${sep}${raw}`;
+    if (!fsRealpath) throw traversalError(raw, "cannot be verified (realpath unavailable)");
+    const rawAbsolute = path.isAbsolute(raw) ? raw : joinUnnormalizedPath(coreEnv.rootPath, raw, path.getSep());
     let realRaw: string;
     let realRootRaw: string;
     try {
       realRaw = await fsRealpath(rawAbsolute);
       realRootRaw = await fsRealpath(path.normalize(coreEnv.rootPath));
     } catch {
-      throw new FileError("permission_denied", `Path traversal blocked: "${raw}" cannot be resolved`, raw);
+      throw traversalError(raw, "cannot be resolved");
     }
     if (!path.isAbsolute(realRaw) || !path.isAbsolute(realRootRaw)) {
-      throw new FileError("permission_denied", `Path traversal blocked: "${raw}" cannot be verified`, raw);
+      throw traversalError(raw, "cannot be verified");
     }
-    const realKey = foldCase(toPosixPathKey(path.normalize(realRaw)));
-    const realRootKey = foldCase(toPosixPathKey(path.normalize(realRootRaw)));
-    const realRootPrefix = realRootKey.endsWith("/") ? realRootKey : `${realRootKey}/`;
-    if (realKey !== realRootKey && !realKey.startsWith(realRootPrefix)) {
-      throw new FileError("permission_denied", `Path traversal blocked: "${raw}" resolves outside workspace root`, raw);
+    if (!pathIsWithin(realRootRaw, realRaw, path)) {
+      throw traversalError(raw, "resolves outside workspace root");
     }
   }
 
-  if (resolvedKey === rootKey || resolvedKey.startsWith(`${rootKey}/`)) {
-    // Normalize only for the spawn/filter path (`packages/core//src` → `packages/core/src`).
-    // Path.normalize preserves leading/trailing spaces in individual segments, and keeps
-    // a trailing separator — which makes grep emit `dir//file` and defeats the result
-    // filter; strip it except when the value is a filesystem root.
-    const normalized = path.normalize(raw);
-    if (/^[A-Za-z]:[\\/]$/.test(normalized)) return normalized;
+  if (!pathIsWithin(coreEnv.rootPath, resolved, path)) {
+    throw traversalError(raw, "resolves outside workspace root");
+  }
+
+  // Normalize only for the spawn/filter path (`packages/core//src` → `packages/core/src`).
+  // Path.normalize preserves leading/trailing spaces in individual segments, and keeps
+  // a trailing separator — which makes grep emit `dir//file` and defeats the result
+  // filter; strip it except when the value is a filesystem root.
+  const normalized = path.normalize(raw);
+  let result: string;
+  if (/^[A-Za-z]:[\\/]$/.test(normalized)) result = normalized;
+  else {
     const trailing = path.getSep() === "\\" ? /\\+$/ : /\/+$/;
-    const result = normalized.length > 1 ? normalized.replace(trailing, "") : normalized;
-
-    // The lexical check above cannot see symlinks. Search binaries bypass CoreEnv.fs, so
-    // resolve the real path here when the host exposes the capability and require it to
-    // remain inside the real workspace root.
-    if (coreEnv.fs.realpath) {
-      const realPath = path.normalize(await coreEnv.fs.realpath(result));
-      const realRoot = path.normalize(await coreEnv.fs.realpath(path.normalize(coreEnv.rootPath)));
-      // A pre-capability remote server answers 404 with the lexical path, which may be
-      // relative ("."). Only compare when both sides are real absolute paths; the client
-      // itself already degrades a missing route to the lexical path.
-      if (path.isAbsolute(realPath) && path.isAbsolute(realRoot)) {
-        const realPathKey = foldCase(toPosixPathKey(realPath));
-        const realRootKey = foldCase(toPosixPathKey(realRoot));
-        const rootPrefix = realRootKey.endsWith("/") ? realRootKey : `${realRootKey}/`;
-        if (realPathKey !== realRootKey && !realPathKey.startsWith(rootPrefix)) {
-          throw new FileError(
-            "permission_denied",
-            `Path traversal blocked: "${raw}" resolves outside workspace root`,
-            raw
-          );
-        }
-      }
-    }
-    return result;
+    result = normalized.length > 1 ? normalized.replace(trailing, "") : normalized;
   }
 
-  throw new FileError("permission_denied", `Path traversal blocked: "${raw}" resolves outside workspace root`, raw);
+  // The lexical check above cannot see symlinks. Search binaries bypass CoreEnv.fs, so
+  // resolve the real path here when the host exposes the capability and require it to
+  // remain inside the real workspace root.
+  if (coreEnv.fs.realpath) {
+    const realPath = path.normalize(await coreEnv.fs.realpath(result));
+    const realRoot = path.normalize(await coreEnv.fs.realpath(path.normalize(coreEnv.rootPath)));
+    // A pre-capability remote server answers 404 with the lexical path, which may be
+    // relative ("."). Only compare when both sides are real absolute paths; the client
+    // itself already degrades a missing route to the lexical path.
+    if (path.isAbsolute(realPath) && path.isAbsolute(realRoot) && !pathIsWithin(realRoot, realPath, path)) {
+      throw traversalError(raw, "resolves outside workspace root");
+    }
+  }
+  return result;
 }
 
 /**

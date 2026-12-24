@@ -14,6 +14,7 @@ import { FileError } from "../../../../env/types.js";
 import { isAbortError } from "../../../../runtime-types/abort.js";
 import { headDisplayLines } from "../../../../utils/display-lines.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
@@ -96,7 +97,7 @@ export type SessionReadOutput = z.infer<typeof sessionReadOutputSchema>;
  */
 export const createSessionReadTool = () => {
   return defineServerTool({
-    name: "session_read",
+    name: BUILTIN_TOOL_NAMES.sessionRead,
     present: { category: "reads", text: formatSessionReadDisplay },
     description: `Read a past session's messages as text, one window at a time.
 

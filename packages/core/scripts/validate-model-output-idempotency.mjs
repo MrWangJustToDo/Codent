@@ -9,8 +9,8 @@
  * `agent/mcp/prefer-multimodal-content.ts`) any result whose value is an ARRAY, which TanStack
  * `normalize-stream-chunk` turns into the JSON text of a `ContentPart[]` before the projection ever
  * sees it. `read_file` and the MCP resolver both open with an idempotency check for exactly that
- * reason; this asserts the same of every one of the thirteen registered projections, and that a new
- * one cannot be added without it.
+ * reason; this asserts the same of every registered projection in the roster, and that a new one
+ * cannot be added without it.
  *
  * Two halves, because either alone can pass vacuously:
  *
@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   createBeginSummaryTool,
+  createDeleteFileTool,
   createEditFileTool,
   createGetCommandOutputTool,
   createGlobTool,
@@ -143,6 +144,7 @@ const PROJECTIONS = [
     raw: { title: "T", items: [], source: "plan" },
   },
   { name: "edit_file", make: () => createEditFileTool(), raw: { path: "a.ts", replacements: 1 } },
+  { name: "delete_file", make: () => createDeleteFileTool(), raw: { path: "a.ts", deleted: true } },
   // Its projection ignores the output entirely, so the guard passes the input straight back — the
   // two are the same constant either way, and the guard keeps the rule uniform.
   { name: "begin_summary", make: () => createBeginSummaryTool(), raw: {} },
@@ -185,8 +187,9 @@ for (const { name, make, raw } of PROJECTIONS) {
 // `defineServerTool` / `registerTool` option can take) against guard call sites per file, so a new
 // projection — or a site that drops the guard — fails here even when it cannot be instantiated.
 //
-// `read_file` is the one indirection: its projection delegates to the shared formatter, which owns
+// `read_file` is one indirection: its projection delegates to the shared formatter, which owns
 // the guard. Listed explicitly so the exception stays visible instead of being a silent allowlist.
+// `projectDiscoveryModelOutput` is tested behaviorally in `validate-code-mode-model-output`.
 const DELEGATES = [
   {
     file: "agent/tools/builtin/fs/read-file-tool.ts",

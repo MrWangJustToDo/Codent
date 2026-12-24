@@ -6,6 +6,7 @@ import { type UIMessage as TanStackUIMessage, type ModelMessage } from "@tanstac
 
 import { isFaultOutcome } from "../../runtime-types/agent-state.js";
 import { isActiveStatus } from "../../runtime-types/agent-status.js";
+import { generateId } from "../../utils/generate-id.js";
 import { isToolContinuationPrepare } from "../stream/tool-phase-utils.js";
 import { lastGenuineUserText } from "../turn-context/turn-context-message.js";
 
@@ -101,7 +102,7 @@ export async function prepareManagedAgentForRun(
     // re-scoped every later LLM/tool row of the same child run to a second id, so those two rows
     // could never be sliced with the run they explain.
     if (!host.parentId) {
-      const runId = Math.random().toString(36).slice(2, 10);
+      const runId = generateId("run");
       host.setCurrentRunId(runId);
       // Emitted AFTER the id exists: a wake turn has no `prompt:submit`, so this row is the only
       // explanation of why the agent is working, and it has to slice with the run it explains.

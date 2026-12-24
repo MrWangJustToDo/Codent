@@ -8,17 +8,15 @@
  */
 
 import { CODE_MODE_LAZY_TOOL_NAMES, CODE_MODE_TOOL_NAMES, createCodeModeExtension } from "../agent/code-mode";
-import {
-  COMMIT_ATTRIBUTION_EXTENSION_ID,
-  createCommitAttributionExtension,
-} from "../agent/commit-attribution/extension.js";
+import { createCommitAttributionExtension } from "../agent/commit-attribution/extension.js";
 import { createComputerUseExtension } from "../agent/computer-use/extension.js";
 import { ExtensionLoader, ExtensionRunner, getDefaultExtensionDirs } from "../agent/extension";
+import { BUILTIN_EXTENSION_IDS } from "../agent/extension/builtin-ids.js";
 import { markBuiltinExtension } from "../agent/extension/builtin-origin.js";
 import { readExtensionSummary } from "../agent/extension/extension-summary.js";
 import { normalizeExtensionApi } from "../agent/extension/loader.js";
-import { createHooksExtension, HOOKS_EXTENSION_ID } from "../agent/hooks/extension.js";
-import { createImageGenerationExtension, IMAGE_GENERATION_EXTENSION_ID } from "../agent/image-generation/extension.js";
+import { createHooksExtension } from "../agent/hooks/extension.js";
+import { createImageGenerationExtension } from "../agent/image-generation/extension.js";
 import { createJobsExtension } from "../agent/jobs/extension.js";
 import { createLspExtension } from "../agent/lsp";
 import { createMcpExtension, mcpConfigFromServers, type McpElicitHook, type McpExtensionConfig } from "../agent/mcp";
@@ -126,6 +124,8 @@ export interface AgentBootstrapOptions {
    * MCP client advertises no `elicitation` capability, which is the truth for a host with no UI.
    */
   mcpElicit?: McpElicitHook;
+  /** Manager teardown check (a disposed manager cancels further bootstrap side effects). */
+  isCancelled?: () => boolean;
 }
 
 /**
@@ -179,9 +179,15 @@ export class AgentBootstrap {
     });
   }
 
+  private assertNotCancelled(): void {
+    if (this.deps.isCancelled?.() === true) throw new Error("Agent build cancelled: its manager was disposed");
+  }
+
   async bootstrapRoot(): Promise<BootstrapReport> {
     const report = createBootstrapReport();
+    this.assertNotCancelled();
     await this.loadDocumentation(report);
+    this.assertNotCancelled();
     // Base tools exist independently of any resource or extension: `task` was seeded by the skills
     // loader, which made a core delegation tool look like it depended on `config.skills`.
     this.seedBaseTools();
@@ -317,6 +323,7 @@ export class AgentBootstrap {
 
   private async loadExtensions(report: BootstrapReport): Promise<void> {
     const { managed, config, env, rootPath, manager } = this.deps;
+    this.assertNotCancelled();
     /**
      * True only while this startup load is running.
      *
@@ -369,6 +376,7 @@ export class AgentBootstrap {
           enabled: info.enabled,
           state: info.state,
           ...(info.inactiveReason ? { reason: info.inactiveReason } : {}),
+          ...(info.error ? { error: info.error } : {}),
           // Startup load is already in `session:bootstrap-summary`; the policy drops these rows and
           // keeps the timeline row for runtime transitions. The flag (not "registered yet") is what
           // keeps a teardown-time transition from being misclassified as startup.
@@ -435,12 +443,14 @@ export class AgentBootstrap {
         });
 
         const fromDisk = await extensionLoader.loadFromDirectories(extensionDirs);
+        this.assertNotCancelled();
         for (const err of fromDisk.errors) {
           recordExtensionError(report, "disk", err);
           // No instance exists for a module that failed to import, so the runner cannot report it.
           this.extensionError("disk", err.message);
         }
         for (const api of fromDisk.loaded) {
+          this.assertNotCancelled();
           // The runner emits `agent:extension-error` when `activate` throws; bootstrap only accounts.
           // The event is visible now because the log is bound before bootstrap (bindConstructionLog).
           //
@@ -460,8 +470,10 @@ export class AgentBootstrap {
 
     if (config.extensions && config.extensions.length > 0) {
       for (const factory of config.extensions) {
+        this.assertNotCancelled();
         try {
           const created = await factory.create();
+          this.assertNotCancelled();
           const api = normalizeExtensionApi(created, created?.id ?? "");
           // `ExtensionFactory.env` is the extension's own config map, and `ExtensionConfig` exposes
           // it as `config` (`ctx.env`). Writing `{ env }` here was silently dropped by the
@@ -485,6 +497,7 @@ export class AgentBootstrap {
 
     // Built-in LSP extension (enabled unless explicitly disabled).
     if (config.lsp !== false) {
+      this.assertNotCancelled();
       try {
         // The manager is also handed to the agent: teardown kills language servers synchronously
         // (a host that exits without settling the async teardown must not orphan them), and only the
@@ -499,12 +512,12 @@ export class AgentBootstrap {
         };
         recordExtensionResult(
           report,
-          "codent-lsp",
+          BUILTIN_EXTENSION_IDS.lsp,
           await extensionRunner.loadExtension(markBuiltinExtension(createLspExtension(lspOptions)))
         );
       } catch (err) {
-        recordExtensionError(report, "codent-lsp", err);
-        this.extensionError("config", errorMessage(err), "codent-lsp");
+        recordExtensionError(report, BUILTIN_EXTENSION_IDS.lsp, err);
+        this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.lsp);
       }
     }
 
@@ -515,7 +528,7 @@ export class AgentBootstrap {
         const skillsConfig = configObject(config.skills);
         recordExtensionResult(
           report,
-          "codent-skills",
+          BUILTIN_EXTENSION_IDS.skills,
           await extensionRunner.loadExtension(
             markBuiltinExtension(
               createSkillsExtension({ skillRegistry: await this.createSkillRegistry(report), config: skillsConfig })
@@ -523,8 +536,8 @@ export class AgentBootstrap {
           )
         );
       } catch (err) {
-        recordExtensionError(report, "codent-skills", err);
-        this.extensionError("config", errorMessage(err), "codent-skills");
+        recordExtensionError(report, BUILTIN_EXTENSION_IDS.skills, err);
+        this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.skills);
       }
     }
 
@@ -538,7 +551,7 @@ export class AgentBootstrap {
           const memoryConfig = configObject(config.memory);
           recordExtensionResult(
             report,
-            "codent-memory",
+            BUILTIN_EXTENSION_IDS.memory,
             await extensionRunner.loadExtension(
               markBuiltinExtension(
                 createMemoryExtension({
@@ -552,8 +565,8 @@ export class AgentBootstrap {
             )
           );
         } catch (err) {
-          recordExtensionError(report, "codent-memory", err);
-          this.extensionError("config", errorMessage(err), "codent-memory");
+          recordExtensionError(report, BUILTIN_EXTENSION_IDS.memory, err);
+          this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.memory);
         }
       }
     } else {
@@ -568,12 +581,12 @@ export class AgentBootstrap {
     try {
       recordExtensionResult(
         report,
-        "codent-jobs",
+        BUILTIN_EXTENSION_IDS.jobs,
         await extensionRunner.loadExtension(markBuiltinExtension(createJobsExtension()))
       );
     } catch (err) {
-      recordExtensionError(report, "codent-jobs", err);
-      this.extensionError("config", errorMessage(err), "codent-jobs");
+      recordExtensionError(report, BUILTIN_EXTENSION_IDS.jobs, err);
+      this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.jobs);
     }
 
     // Built-in MCP extension (enabled unless explicitly disabled). The client registry is
@@ -584,7 +597,7 @@ export class AgentBootstrap {
         const mcpConfig: McpExtensionConfig | undefined = configObject(config.mcp);
         recordExtensionResult(
           report,
-          "codent-mcp",
+          BUILTIN_EXTENSION_IDS.mcp,
           await extensionRunner.loadExtension(
             markBuiltinExtension(
               createMcpExtension({
@@ -597,18 +610,19 @@ export class AgentBootstrap {
           )
         );
       } catch (err) {
-        recordExtensionError(report, "codent-mcp", err);
-        this.extensionError("config", errorMessage(err), "codent-mcp");
+        recordExtensionError(report, BUILTIN_EXTENSION_IDS.mcp, err);
+        this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.mcp);
       }
     }
 
     // Built-in Code Mode extension (enabled unless explicitly disabled).
     if (config.codeMode !== false) {
+      this.assertNotCancelled();
       try {
         const codeModeConfig = configObject(config.codeMode);
         recordExtensionResult(
           report,
-          "codent-code-mode",
+          BUILTIN_EXTENSION_IDS.codeMode,
           await extensionRunner.loadExtension(
             markBuiltinExtension(
               createCodeModeExtension({
@@ -626,8 +640,8 @@ export class AgentBootstrap {
           )
         );
       } catch (err) {
-        recordExtensionError(report, "codent-code-mode", err);
-        this.extensionError("config", errorMessage(err), "codent-code-mode");
+        recordExtensionError(report, BUILTIN_EXTENSION_IDS.codeMode, err);
+        this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.codeMode);
       }
     }
 
@@ -636,24 +650,25 @@ export class AgentBootstrap {
     // cannot actually see or drive is worse than no screen tools at all. `computerUse: false`
     // refuses it even on a capable host.
     if (config.computerUse !== false && env.computer) {
+      this.assertNotCancelled();
       try {
         const computerUseConfig = configObject(config.computerUse);
         recordExtensionResult(
           report,
-          "codent-computer-use",
+          BUILTIN_EXTENSION_IDS.computerUse,
           await extensionRunner.loadExtension(
             markBuiltinExtension(createComputerUseExtension(env.computer, computerUseConfig))
           )
         );
       } catch (err) {
-        recordExtensionError(report, "codent-computer-use", err);
-        this.extensionError("config", errorMessage(err), "codent-computer-use");
+        recordExtensionError(report, BUILTIN_EXTENSION_IDS.computerUse, err);
+        this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.computerUse);
       }
     }
     try {
       recordExtensionResult(
         report,
-        IMAGE_GENERATION_EXTENSION_ID,
+        BUILTIN_EXTENSION_IDS.imageGeneration,
         await extensionRunner.loadExtension(
           markBuiltinExtension(
             createImageGenerationExtension({
@@ -665,8 +680,8 @@ export class AgentBootstrap {
         )
       );
     } catch (err) {
-      recordExtensionError(report, IMAGE_GENERATION_EXTENSION_ID, err);
-      this.extensionError("config", errorMessage(err), IMAGE_GENERATION_EXTENSION_ID);
+      recordExtensionError(report, BUILTIN_EXTENSION_IDS.imageGeneration, err);
+      this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.imageGeneration);
     }
 
     // Built-in hooks extension (enabled unless explicitly disabled). The config is read inside
@@ -677,14 +692,14 @@ export class AgentBootstrap {
         const hooksOptions = configObject(config.hooks);
         recordExtensionResult(
           report,
-          HOOKS_EXTENSION_ID,
+          BUILTIN_EXTENSION_IDS.hooks,
           await extensionRunner.loadExtension(
             markBuiltinExtension(createHooksExtension(hooksOptions ? { ...hooksOptions } : {}))
           )
         );
       } catch (err) {
-        recordExtensionError(report, HOOKS_EXTENSION_ID, err);
-        this.extensionError("config", errorMessage(err), HOOKS_EXTENSION_ID);
+        recordExtensionError(report, BUILTIN_EXTENSION_IDS.hooks, err);
+        this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.hooks);
       }
     }
 
@@ -694,12 +709,12 @@ export class AgentBootstrap {
       try {
         recordExtensionResult(
           report,
-          COMMIT_ATTRIBUTION_EXTENSION_ID,
+          BUILTIN_EXTENSION_IDS.commitAttribution,
           await extensionRunner.loadExtension(markBuiltinExtension(createCommitAttributionExtension()))
         );
       } catch (err) {
-        recordExtensionError(report, COMMIT_ATTRIBUTION_EXTENSION_ID, err);
-        this.extensionError("config", errorMessage(err), COMMIT_ATTRIBUTION_EXTENSION_ID);
+        recordExtensionError(report, BUILTIN_EXTENSION_IDS.commitAttribution, err);
+        this.extensionError("config", errorMessage(err), BUILTIN_EXTENSION_IDS.commitAttribution);
       }
     }
 

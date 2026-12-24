@@ -495,7 +495,7 @@ export class ExtensionRunner {
   }
 
   private reportObserverFailure(extensionId: string, err: unknown, eventType?: string): void {
-    const message = errorMessage(err);
+    const message = eventType ? `${eventType}: ${errorMessage(err)}` : errorMessage(err);
     if (eventType === "agent:extension-error" || this.reportingObserverFailure) {
       this.writeExtensionLog("warn", extensionId, `event observer failed: ${message}`);
       return;

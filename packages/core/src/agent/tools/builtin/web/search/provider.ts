@@ -3,6 +3,7 @@
  */
 
 import { ExecutionError } from "../../../../../env/types.js";
+import { abortError } from "../../../../../runtime-types/abort.js";
 import { toError } from "../../../../../utils/errors.js";
 
 import { PROVIDER_KEY_FIELDS } from "./key-fields.js";
@@ -52,20 +53,67 @@ export class ProviderManager {
   /**
    * Run `fn` with exclusive access to this manager, so a configure+search pair cannot be
    * interleaved by another caller. `fn` receives this manager; any rejection releases the
-   * lock.
+   * lock. `signal` cancels only the lock wait: an aborted waiter rejects immediately while the
+   * mutex chain still waits for the current owner before handing the slot to the next caller.
    */
-  async runExclusive<T>(fn: (manager: ProviderManager) => Promise<T>): Promise<T> {
+  async runExclusive<T>(fn: (manager: ProviderManager) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const previous = this.mutex;
     let release!: () => void;
-    this.mutex = new Promise<void>((resolve) => {
+    const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await previous.catch(() => {});
+    this.mutex = gate;
+    let acquired = false;
+    let released = false;
+    const releaseOnce = (): void => {
+      if (released) return;
+      released = true;
+      release();
+    };
     try {
+      await this.waitForTurn(previous, signal);
+      acquired = true;
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError("Search aborted.");
       return await fn(this);
     } finally {
-      release();
+      if (acquired) releaseOnce();
+      // A waiter that aborted before its turn must not release the gate ahead of the owner:
+      // connect our gate to the previous owner's settlement so later callers keep FIFO order.
+      else void previous.then(releaseOnce, releaseOnce);
     }
+  }
+
+  private async waitForTurn(previous: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+    if (!signal) {
+      await previous.catch(() => {});
+      return;
+    }
+    if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : abortError("Search aborted.");
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => signal.removeEventListener("abort", onAbort);
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(signal.reason instanceof Error ? signal.reason : abortError("Search aborted."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      previous.then(
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      );
+    });
   }
 
   /**

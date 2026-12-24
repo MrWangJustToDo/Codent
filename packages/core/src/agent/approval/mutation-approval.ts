@@ -23,8 +23,9 @@
  */
 
 import { defaultPath, getEnv, hasCoreEnv } from "../../env";
-import { toPosixPath } from "../../utils/posix-path.js";
-import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
+import { hasParentTraversal, joinUnnormalizedPath, pathIsWithin } from "../../utils/path-containment.js";
+import { toPosixPath, toPosixPathKey } from "../../utils/posix-path.js";
+import { MODELS_CONFIG_PATH } from "../../utils/workspace-paths.js";
 import { DEFAULT_EXTENSION_DIR } from "../extension/paths.js";
 import { PROJECT_HOOKS_PATH, USER_HOOKS_PATH } from "../hooks/config.js";
 import { DEFAULT_MCP_CONFIG_PATH } from "../mcp/config.js";
@@ -51,9 +52,6 @@ const MUTATION_TOOL_NAMES: ReadonlySet<string> = new Set([
   BUILTIN_TOOL_NAMES.writeFile,
   BUILTIN_TOOL_NAMES.deleteFile,
 ]);
-
-/** `.agents/config/models.json` — composed from the shared data-dir constant (see below). */
-const MODELS_CONFIG_PATH = `${AGENT_DATA_DIR}/config/models.json`;
 
 /**
  * Authoritative paths for trust-sensitive config files/directories.
@@ -169,50 +167,72 @@ async function resolveRealMutationTarget(
   env: ResolvedCoreEnv | undefined
 ): Promise<ResolvedRealTarget> {
   if (!env?.fs?.realpath) return { failed: false, unsupported: true };
-  const realpath = env.fs.realpath;
+  // Bind once: some hosts' realpath reads `this`, and the old destructured call lost it.
+  const realpath = env.fs.realpath.bind(env.fs);
   const path = env.path ?? defaultPath;
   const rootPath = env.rootPath;
   if (typeof rootPath !== "string" || rootPath.length === 0) return { failed: false, unsupported: true };
 
+  // Resolve the workspace root through realpath too (a workspace opened through a symlink must
+  // still match its real children) and reuse the same containment rule for every real target.
+  const resolveReal = async (target: string): Promise<string | undefined> => {
+    try {
+      const value = await realpath(target);
+      if (typeof value !== "string" || !path.isAbsolute(value)) return undefined;
+      return path.normalize(value);
+    } catch {
+      return undefined;
+    }
+  };
+  // Resolve the workspace root through realpath lazily: only a candidate outside the lexical root
+  // needs the real-root comparison (a workspace opened through a symlink still matches its real
+  // children), so the common case costs one realpath call.
+  let realRoot: string | undefined;
+  const containment = async (candidate: string): Promise<ResolvedRealTarget> => {
+    const normalized = path.normalize(candidate);
+    if (pathIsWithin(rootPath, normalized, path)) return { path: normalized, failed: false, unsupported: false };
+    realRoot ??= (await resolveReal(rootPath)) ?? path.normalize(rootPath);
+    return pathIsWithin(realRoot, normalized, path)
+      ? { path: normalized, failed: false, unsupported: false }
+      : { failed: true, unsupported: false };
+  };
+
   const absolute = path.isAbsolute(inputPath) ? path.normalize(inputPath) : path.resolve(rootPath, inputPath);
-  const absoluteKey = toPosixPath(absolute);
-  const rootKey = toPosixPath(path.normalize(rootPath));
-  const rootPrefix = rootKey.endsWith("/") ? rootKey : `${rootKey}/`;
-  const insideRoot = absoluteKey === rootKey || absoluteKey.startsWith(rootPrefix);
-  if (!insideRoot) return { failed: true, unsupported: false };
+  if (!pathIsWithin(rootPath, absolute, path)) return { failed: true, unsupported: false };
+  const rootKey = toPosixPathKey(path.normalize(rootPath));
+  const absoluteKey = toPosixPathKey(absolute);
 
   // `..` after a symlink (`link/../secret`) must be realpath-resolved from the RAW spelling:
   // lexical normalization drops `link/..` and can miss the symlink's real target. Any failure
   // (including a missing target) fails closed.
-  if (/(^|[\\/])\.\.([\\/]|$)/.test(toPosixPath(inputPath))) {
-    const sep = path.getSep();
+  if (hasParentTraversal(inputPath)) {
     const rawAbsolute = path.isAbsolute(inputPath)
       ? inputPath
-      : rootPath.endsWith("/") || rootPath.endsWith("\\")
-        ? `${rootPath}${inputPath}`
-        : `${rootPath}${sep}${inputPath}`;
-    const fsRealpath = realpath;
+      : joinUnnormalizedPath(rootPath, inputPath, path.getSep());
+    let rawReal: string | undefined;
     try {
-      const rawReal = await fsRealpath(rawAbsolute);
-      if (typeof rawReal !== "string" || !path.isAbsolute(rawReal)) {
-        return { failed: false, unsupported: true };
-      }
-      return { path: path.normalize(rawReal), failed: false, unsupported: false };
+      rawReal = await realpath(rawAbsolute);
     } catch {
       return { failed: true, unsupported: false };
     }
+    if (typeof rawReal !== "string" || !path.isAbsolute(rawReal)) {
+      return { failed: false, unsupported: true };
+    }
+    return containment(rawReal);
   }
 
   // Probe with a workspace-relative spelling first: a pre-capability remote server echoes its input
   // back unchanged, so a relative probe comes back relative (detectable degradation); a working host
   // resolves it to an absolute path.
-  const relativeProbe = absoluteKey === rootKey ? "." : absoluteKey.slice(rootPrefix.length);
+  const relativeProbe = absoluteKey === rootKey ? "." : absoluteKey.slice(rootKey.length + 1);
   try {
     const first = await realpath(relativeProbe);
     if (typeof first !== "string" || !path.isAbsolute(first)) {
       return { failed: false, unsupported: true };
     }
-    return { path: path.normalize(first), failed: false, unsupported: false };
+    // A workspace-internal symlink pointing outside the workspace is an escape: the mutation
+    // policy must ask rather than relying on the fs layer to refuse the write later.
+    return containment(first);
   } catch (error) {
     const code = (error as { code?: unknown } | null | undefined)?.code;
     if (code !== "not_found" && code !== "ENOENT") return { failed: true, unsupported: false };
@@ -227,11 +247,8 @@ async function resolveRealMutationTarget(
         return { failed: false, unsupported: true };
       }
       const real = path.normalize(raw);
-      return {
-        path: missing.length === 0 ? real : path.join(real, ...missing.slice().reverse()),
-        failed: false,
-        unsupported: false,
-      };
+      const target = missing.length === 0 ? real : path.join(real, ...missing.slice().reverse());
+      return containment(target);
     } catch (error) {
       const code = (error as { code?: unknown } | null | undefined)?.code;
       if (code === "not_found" || code === "ENOENT") {

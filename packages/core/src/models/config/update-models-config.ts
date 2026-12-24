@@ -1,17 +1,19 @@
 import { getEnv, resolveCoreEnv, type CoreEnv } from "../../env";
+import { workspaceIdentityKey } from "../../utils/env-identity.js";
+import { createKeyedSerializer } from "../../utils/keyed-serializer.js";
 
 import { MODELS_CONFIG_DIR, MODELS_CONFIG_FILE, readModelsConfigFile, writeModelsConfigFile } from "./models-config.js";
 
 import type { RawModelsConfig } from "./models-config.js";
 
-const pendingWrites = new Map<string, Promise<unknown>>();
+const pendingWrites = createKeyedSerializer();
 
 /** Identify a config file consistently across workspace symlinks, including new files. */
 export async function modelsConfigFileKey(env: CoreEnv): Promise<string> {
   const resolved = resolveCoreEnv(env);
   let path = resolved.path.resolve(resolved.rootPath, MODELS_CONFIG_DIR, MODELS_CONFIG_FILE);
   if (resolved.fs.realpath) path = await resolved.fs.realpath(path).catch(() => path);
-  return `${resolved.remote ? `remote:${resolved.remoteKey ?? ""}` : "local"}\0${path}`;
+  return `${workspaceIdentityKey(resolved)}\0${path}`;
 }
 
 /**
@@ -28,9 +30,7 @@ export async function updateModelsConfigFile<T>(
 ): Promise<T> {
   const resolved = env ? resolveCoreEnv(env) : getEnv();
   const key = await modelsConfigFileKey(resolved);
-  const previous = pendingWrites.get(key);
-  const write = (async () => {
-    await previous?.catch(() => undefined);
+  return pendingWrites.run(key, async () => {
     let raw: RawModelsConfig | null;
     try {
       raw = await readModelsConfigFile(undefined, resolved);
@@ -41,11 +41,5 @@ export async function updateModelsConfigFile<T>(
     const { config, result } = transform(raw);
     await writeModelsConfigFile(config, undefined, resolved, strict ? { onError: "throw", mode: 0o600 } : undefined);
     return result;
-  })();
-  pendingWrites.set(key, write);
-  try {
-    return await write;
-  } finally {
-    if (pendingWrites.get(key) === write) pendingWrites.delete(key);
-  }
+  });
 }

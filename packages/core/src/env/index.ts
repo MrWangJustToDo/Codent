@@ -17,6 +17,7 @@
 import * as pathe from "pathe";
 
 import { utf8ByteLength } from "../utils/bytes.js";
+import { CORE_ENV_SOURCE } from "../utils/env-identity.js";
 
 import { runEnvTeardownHooks } from "./teardown.js";
 
@@ -30,6 +31,8 @@ import type {
   StartCommandOptions,
 } from "./types.js";
 import type { IsolateDriver } from "@tanstack/ai-code-mode";
+
+export { CORE_ENV_SOURCE };
 
 // ============================================================================
 // Path Utilities (synchronous — pure computation, no I/O)
@@ -67,7 +70,7 @@ export const defaultPath: CoreEnvPath = {
 // Encoding Utilities (synchronous — pure computation, no I/O)
 // ============================================================================
 
-/** Byte length of a UTF-8 string using TextEncoder. */
+/** Byte length of a UTF-8 string (uses the shared code-unit counter, no TextEncoder allocation). */
 export function defaultByteLength(str: string, _encoding?: string): number {
   return utf8ByteLength(str);
 }
@@ -410,7 +413,11 @@ export interface CoreEnvComputer {
   validatePress?(keys: string[]): void | Promise<void>;
   /** Type text as a user does. */
   type(text: string, options?: CoreEnvComputerActionOptions): Promise<void>;
-  /** Release anything the host holds for this capability (called on session teardown). */
+  /**
+   * Release anything the host holds for this capability. Called when the CoreEnv itself is
+   * destroyed (`env.destroy()`), not per agent/session — a shared env's input state belongs to
+   * the host, not to one conversation.
+   */
   destroy?(): Promise<void> | void;
 }
 
@@ -530,7 +537,7 @@ export interface CoreEnv {
 
   /**
    * Byte length of a string (synchronous, pure computation).
-   * Defaults to `defaultByteLength` (TextEncoder-based) if not provided.
+   * Defaults to `defaultByteLength` (UTF-8 code-unit counter) if not provided.
    */
   byteLength?: (str: string, encoding?: string) => number;
 
@@ -723,13 +730,7 @@ export interface ResolvedCoreEnv extends CoreEnv {
   cwd: () => Promise<string>;
 }
 
-/**
- * The raw env a resolved wrapper came from — the identity used by process-scoped teardown.
- *
- * `rootPath` is not enough: two runtimes may own the same workspace, and reaping one must not kill
- * the other's running background commands. @internal
- */
-export const CORE_ENV_SOURCE: unique symbol = Symbol("codent.coreEnv.source");
+/** Raw-env identity token; definition lives beside {@link envIdentity} in `utils/env-identity.ts`. */
 
 /**
  * Register the runtime environment for @codent/core.

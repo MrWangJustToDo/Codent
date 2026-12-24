@@ -21,7 +21,7 @@
 
 import { getEnv, type ResolvedCoreEnv } from "../../env";
 import { truncateToUtf8Bytes } from "../../utils/bytes.js";
-import { toPosixPathKey } from "../../utils/posix-path.js";
+import { pathIsWithin } from "../../utils/path-containment.js";
 
 // ============================================================================
 // Constants
@@ -444,11 +444,7 @@ function isInside(env: ResolvedCoreEnv, rootPath: string, candidate: string): bo
   // outside the workspace (the same class of bug `workspaceRelativePath` and the
   // file-URI helpers in this package already normalize away). Canonicalizing is
   // immune to which flavour produced the values.
-  const canonical = (p: string) => toPosixPathKey(env.path.resolve(p));
-  const root = canonical(rootPath);
-  const target = canonical(candidate);
-  if (target === root) return true;
-  return target.startsWith(`${root}/`);
+  return pathIsWithin(env.path.resolve(rootPath), env.path.resolve(candidate), env.path);
 }
 
 // ============================================================================

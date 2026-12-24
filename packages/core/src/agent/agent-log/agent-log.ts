@@ -8,7 +8,7 @@ import { redactLogValue, redactSecrets, boundForRedaction } from "../log/redacti
 import { registerActiveAgentLog, unregisterActiveAgentLog } from "./lifecycle-guards.js";
 import { configuredLogLevel } from "./log-level-env.js";
 
-import type { AgentLogFileSinkOptions, LogCategory, LogEntry, LogLevel, LogScope } from "./types.js";
+import type { AgentLogDropInfo, AgentLogFileSinkOptions, LogCategory, LogEntry, LogLevel, LogScope } from "./types.js";
 
 // ============================================================================
 // Log ID Generator
@@ -92,6 +92,8 @@ export class AgentLog {
   private pendingEntries: LogEntry[] = [];
   /** Entries dropped by the pending cap. Reported once when the buffer is drained. */
   private pendingDropped = 0;
+  /** Highest level among entries dropped by the pending cap (so an error loss stays visible at error level). */
+  private pendingDroppedLevel: LogLevel | null = null;
   /**
    * Whether a sink was ever attached. A runtime torn down before bootstrap finished has its buffer
    * reported by {@link AgentLogBinding}, which knows the "no sink was bound" context.
@@ -101,6 +103,8 @@ export class AgentLog {
   private closed = false;
   /** Entries emitted after {@link close}; the first one is reported, so the loss stays visible. */
   private closedDropped = 0;
+  /** Headless-report callback for the first post-close drop (host session channel signal). */
+  private closedDropReporter: ((info: AgentLogDropInfo) => void) | null = null;
   /** One line for the first entry whose construction threw (a broken `data` getter, etc.). */
   private entryBuildFailureReported = false;
   /** One line for the first sink whose `handleEntry` threw (a host/diagnostic sink bug). */
@@ -159,6 +163,11 @@ export class AgentLog {
 
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
+  }
+
+  /** Register the host-side reporter for entries dropped after {@link close} (one-shot, contained). */
+  setClosedDropReporter(reporter: ((info: AgentLogDropInfo) => void) | null): void {
+    this.closedDropReporter = reporter;
   }
 
   setMinLevel(level: LogLevel): void {
@@ -282,6 +291,11 @@ export class AgentLog {
         this.closedDropped += 1;
         if (this.closedDropped === 1) {
           console.warn("[agent] log is closed after teardown; entries emitted from here on are dropped");
+          try {
+            this.closedDropReporter?.({ stage: "closed", count: 1 });
+          } catch {
+            // A host reporter must not turn a dropped log line into a run failure.
+          }
         }
       } else if (this.sinkEntry) {
         // Separately guarded (`safeHandle`): `attachSink` accepts any `LogSink`, and a throwing sink
@@ -296,8 +310,15 @@ export class AgentLog {
           // failures, the ones a reader most needs. The loss itself is now recorded (see
           // `attachSink`), so "the log starts mid-bootstrap" is distinguishable from "nothing went
           // wrong".
-          this.pendingEntries.shift();
+          const droppedEntry = this.pendingEntries.shift();
           this.pendingDropped += 1;
+          if (
+            droppedEntry &&
+            (this.pendingDroppedLevel === null ||
+              AgentLog.levelPriority[droppedEntry.level] > AgentLog.levelPriority[this.pendingDroppedLevel])
+          ) {
+            this.pendingDroppedLevel = droppedEntry.level;
+          }
         }
       }
 
@@ -401,8 +422,10 @@ export class AgentLog {
     if (this.pendingEntries.length > 0 || this.pendingDropped > 0) {
       const retained = this.pendingEntries;
       const dropped = this.pendingDropped;
+      const droppedLevel = this.pendingDroppedLevel;
       this.pendingEntries = [];
       this.pendingDropped = 0;
+      this.pendingDroppedLevel = null;
       // Say that the buffer overflowed BEFORE replaying it: the dropped entries are the oldest,
       // so the marker is the first line the reader sees and explains the gap that follows.
       //
@@ -412,7 +435,11 @@ export class AgentLog {
       // entry, so the level knob applies to it (writing it unfiltered put a warn line in a file the
       // operator asked to contain only errors); when it is filtered out, no slot is consumed.
       let markerSlot = 0;
-      if (dropped > 0 && this.shouldLog("warn")) {
+      // If any dropped entry was an error, the overflow marker itself must be an error: at
+      // `AGENT_LOG_LEVEL=error` a `warn` marker was filtered out, so the loss of bootstrap errors
+      // (including the count explaining the gap) became completely silent.
+      const markerLevel: LogLevel = droppedLevel === "error" ? "error" : "warn";
+      if (dropped > 0 && this.shouldLog(markerLevel)) {
         // Only a surviving entry that WOULD have been written is actually lost to the marker slot;
         // the oldest entry being below the level filter was not going to land anyway, so it must
         // not inflate `dropped`, and it needs no shift (the drain loop below skips it by level).
@@ -422,7 +449,7 @@ export class AgentLog {
           scope: { ...this.scope },
           id: generateLogId(),
           timestamp: Date.now(),
-          level: "warn",
+          level: markerLevel,
           category: "system",
           message: `Log buffer overflowed before the session sink was bound; ${lostTotal} earliest ${
             lostTotal === 1 ? "entry was" : "entries were"
@@ -465,6 +492,7 @@ export class AgentLog {
     const dropped = this.pendingDropped;
     this.pendingEntries = [];
     this.pendingDropped = 0;
+    this.pendingDroppedLevel = null;
     if (buffered === 0 && dropped === 0) return;
     console.warn(
       `[agent] log closed after teardown; ${buffered} late entr${buffered === 1 ? "y" : "ies"} could not be written` +
@@ -479,6 +507,7 @@ export class AgentLog {
   clearPendingEntries(): void {
     this.pendingEntries = [];
     this.pendingDropped = 0;
+    this.pendingDroppedLevel = null;
   }
 
   /**

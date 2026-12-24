@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { isAbortError } from "../../../../runtime-types/abort.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
 import { grepMatchRows, grepOutputDisplayMode, parseGrepCount, sumGrepCounts } from "../../shared/grep-matches.js";
@@ -78,7 +79,7 @@ function stripOuterQuotes(pattern: string): { pattern: string; hadQuotes: boolea
 
 export const createGrepTool = () => {
   return defineServerTool({
-    name: "grep",
+    name: BUILTIN_TOOL_NAMES.grep,
     present: { category: "searches" },
     description:
       "Searches file contents using regular expressions. Returns file paths and line numbers with matching content. " +

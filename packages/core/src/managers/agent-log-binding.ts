@@ -184,7 +184,17 @@ export class AgentLogBinding {
   /** Whether a sink was ever attached (distinguishes "never bound" from "bound, then detached"). */
   private everBound = false;
 
-  constructor(private readonly deps: AgentLogBindingDeps) {}
+  constructor(private readonly deps: AgentLogBindingDeps) {
+    // Post-close drops are invisible to a headless host otherwise: route the first one through the
+    // same host reporter as an unbound buffer drop (the log is closed, so this must not re-enter it).
+    deps.getLog().setClosedDropReporter?.((info) => {
+      try {
+        deps.onEntriesDropped?.(info);
+      } catch {
+        // Best-effort host signal.
+      }
+    });
+  }
 
   /**
    * Bind the workspace sink. Idempotent: the first bind wins, and later session changes do not

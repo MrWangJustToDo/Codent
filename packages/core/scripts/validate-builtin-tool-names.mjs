@@ -8,7 +8,8 @@
  * but missing from the registry (or a stale registry entry with no tool) would make a
  * host silently mis-handle it. The expected set is derived from the sources — the
  * presentation fallback table (core's classification list), every tool that declares
- * `present`, and the two const/dynamic names — and compared to the exported registry.
+ * `present` (literal, `BUILTIN_TOOL_NAMES.<key>`, or factory-provided), and the const/dynamic
+ * names — and compared to the exported registry.
  */
 
 import assert from "node:assert/strict";
@@ -31,11 +32,12 @@ const DYNAMIC_TABLE_ONLY = new Set(["discover_tools", "execute_typescript"]);
 const CONST_NAMED = ["begin_summary"];
 
 /**
- * Named by an exported const in an extension module (`name: COMPUTER_ACTION_TOOL`), so the literal
- * scanner below cannot see them. They must be reachable through the registry anyway: a host
- * classifies a row by identity, and a name it cannot look up is a name it has to spell.
+ * The named constant sites. `computer_screenshot`/`computer` use extension-local constants
+ * (`name: COMPUTER_SCREENSHOT_TOOL`), so the literal scanner below cannot see them; they must be
+ * reachable through the registry anyway. `generate_image` uses `BUILTIN_TOOL_NAMES.generateImage`
+ * and is now covered by the scanner's constant-key form.
  */
-const EXTENSION_CONST_NAMED = ["computer_screenshot", "computer", "generate_image"];
+const EXTENSION_CONST_NAMED = ["computer_screenshot", "computer"];
 
 function walk(dir) {
   return readdirSync(dir).flatMap((entry) => {
@@ -57,7 +59,10 @@ function walk(dir) {
  */
 function collectDeclared() {
   const declared = new Set();
-  const key = /\bname(?::\s*"([a-z_]+)")?\s*,/g;
+  // Matches a literal name, a `BUILTIN_TOOL_NAMES.<key>` reference, or a bare `name,` passed by a
+  // factory. The registry-reference form is what every built-in now uses, so ignoring it made this
+  // whole source-derivation vacuous while the fallback table hid the fact.
+  const key = /\bname(?::\s*(?:"([a-z_]+)"|BUILTIN_TOOL_NAMES\.([A-Za-z0-9_]+)))?\s*,/g;
   for (const file of walk(SRC)) {
     if (file === TABLE_FILE) continue;
     const source = readFileSync(file, "utf8");
@@ -65,9 +70,12 @@ function collectDeclared() {
       // 240 chars: comfortably past a `name` line's own indentation and short enough that the next
       // definition cannot reach into it.
       if (!/\bpresent:\s*\{/.test(source.slice(match.index, match.index + 240))) continue;
-      // No literal means the factory takes its name as a parameter (`create_plan` / `update_plan`).
       if (match[1]) declared.add(match[1]);
-      else for (const name of FACTORY_NAMES) declared.add(name);
+      else if (match[2]) {
+        const resolved = BUILTIN_TOOL_NAMES[match[2]];
+        if (!resolved) throw new Error(`unknown BUILTIN_TOOL_NAMES.${match[2]} in ${file}`);
+        declared.add(resolved);
+      } else for (const name of FACTORY_NAMES) declared.add(name);
     }
   }
   return declared;

@@ -331,6 +331,8 @@ export type ManagedAgentConfig<T = ManagedAgent> = AgentConfig & {
    * touched.
    */
   initialSessionReserved?: boolean;
+  /** Stamp of the empty-session reservation written for {@link initialSessionReserved}. */
+  initialSessionReservedAt?: number;
   agentDocFilenames?: string[];
   agentDocLoadOverride?: boolean;
   /**
@@ -678,6 +680,8 @@ export class ManagedAgent {
   dispatchEvent?: (event: AgentEvent) => void;
   /** Scoped unified event bus for this agent (set by the factory). */
   private eventBus?: AgentEventBus;
+  /** Listeners notified when the scoped bus is attached/replaced (e.g. early subscribers). */
+  private readonly eventBusAttachedListeners = new Set<() => void>();
   /** Disposers for the retained providers this agent registers on its scoped bus. */
   private retainedDisposers: Array<() => void> = [];
   /** Owning manager — set when registered via {@link AgentManager.createManagedAgent}. */
@@ -801,10 +805,11 @@ export class ManagedAgent {
       // stderr is the only reader there for a browser/ACP host, so the loss is reported on the one
       // channel the session still has.
       onEntriesDropped: (info) => {
+        const detail = info.stage === "closed" ? "(log closed after teardown)" : "(no sink bound)";
         this.emitEvent("session:save-error", {
           target: "agent log",
           error:
-            `dropped ${info.count} buffered log entr${info.count === 1 ? "y" : "ies"} (no sink bound)` +
+            `dropped ${info.count} buffered log entr${info.count === 1 ? "y" : "ies"} ${detail}` +
             (info.capDropped ? ` (+${info.capDropped} cap-overflowed)` : ""),
         });
       },
@@ -870,10 +875,10 @@ export class ManagedAgent {
     this.sessionLease = new SessionLease(this.id, {
       acquire: (sessionId, ownerId) => this.manager?.acquireSessionOwnership(sessionId, ownerId) ?? true,
       release: (sessionId, ownerId) => this.manager?.releaseSessionOwnership(sessionId, ownerId),
-      releaseReservation: (sessionId) => {
+      releaseReservation: (sessionId, expectedReservedAt) => {
         const catalog = this.session.getCatalog();
         if (!catalog) return Promise.resolve();
-        const pending = catalog.releaseReservation(sessionId).catch(() => undefined);
+        const pending = catalog.releaseReservation(sessionId, expectedReservedAt).catch(() => undefined);
         this.reservationReleases.set(sessionId, pending);
         void pending.then(() => {
           if (this.reservationReleases.get(sessionId) === pending) this.reservationReleases.delete(sessionId);
@@ -2094,11 +2099,29 @@ export class ManagedAgent {
         parent?.refreshSubagents();
       }
     };
+    for (const listener of [...this.eventBusAttachedListeners]) {
+      try {
+        listener();
+      } catch {
+        // A subscriber's rewiring failure must not prevent bus attachment.
+      }
+    }
   }
 
   /** @internal Scoped unified event bus (undefined before factory wiring). */
   getEventBus(): AgentEventBus | undefined {
     return this.eventBus;
+  }
+
+  /**
+   * Notify when the scoped bus is attached (or force-rebound). Early session subscribers use this
+   * to wire their channel projection once the bus exists instead of staying silent forever.
+   */
+  onEventBusAttached(listener: () => void): () => void {
+    this.eventBusAttachedListeners.add(listener);
+    return () => {
+      this.eventBusAttachedListeners.delete(listener);
+    };
   }
 
   /** Release every retained provider this agent and its domain objects registered on the bus. */
@@ -2577,12 +2600,13 @@ export class ManagedAgent {
   async releaseSessionLease(): Promise<void> {
     const sessionId = this.sessionLease.getSessionId();
     const reserved = this.sessionLease.isReserved();
+    const reservedAt = this.sessionLease.getReservedAt();
     this.sessionLease.release();
     if (reserved && sessionId) {
       try {
         const pending = this.reservationReleases.get(sessionId);
         if (pending) await pending;
-        else await this.session.getCatalog()?.releaseReservation(sessionId);
+        else await this.session.getCatalog()?.releaseReservation(sessionId, reservedAt);
       } catch {
         // Best-effort: the reservation expires on its own.
       }
@@ -2868,8 +2892,9 @@ export class ManagedAgent {
       sessionName: () => this.getSessionData()?.name || null,
       // A destroyed agent is not idle: the `teardown` transition projects `idle` (run/wait/outcome
       // are all cleared), so the status alone cannot answer this. Without the flag a host holding a
-      // reference saw "idle, writable" on a torn-down graph.
-      isIdle: () => !this.destroyed && !isActiveStatus(this.getStatus()),
+      // reference saw "idle, writable" on a torn-down graph. A compaction lease that recorded a fault
+      // while still owning `run` also projects `error`/`aborted`; `hasActiveWork` includes the lease.
+      isIdle: () => !this.destroyed && !this.hasActiveWork(),
       mode: () => this.getAgentMode(),
       model: () => this.config.model || this.getModelInfo()?.id,
       signal: () => this.extensionRunSignal(),
@@ -2901,9 +2926,19 @@ export class ManagedAgent {
     // `prepareForRun` runs (so the `before_agent_start` / memory-selection completions already see
     // it), and `beginRun()`→`setupAbortController()` still holds the PREVIOUS run's controller —
     // returning that would hand an extension an already-aborted signal. Keeping the predicate on
-    // the status is what makes `isIdle()` and `signal()` agree.
-    if (isActiveStatus(this.getStatus())) return this.run.currentAbortController?.signal;
+    // the active-work fact is what makes `isIdle()` and `signal()` agree, including a compaction
+    // lease whose fault projection no longer reads as active.
+    if (this.hasActiveWork()) return this.run.currentAbortController?.signal;
     return undefined;
+  }
+
+  /**
+   * Whether the agent currently holds real work: an active projected status (live run or parked
+   * wait) OR a live compaction lease, which owns the run phase even when a fault outcome projects
+   * `error`/`aborted`.
+   */
+  hasActiveWork(): boolean {
+    return isActiveStatus(this.getStatus()) || this.compactions.isRunning();
   }
 
   /** The live context of the extension that owns a command (commands are dispatched by the session). */
@@ -3745,7 +3780,10 @@ export class ManagedAgent {
     // because no run remains to publish one.
     if (options.userCancel) this.compactions.abortForUserCancel(reason ?? "user-cancelled");
     else this.compactions.abortForTeardown(reason ?? "aborted");
-    abortManagedAgentRun(this, reason, { hadLiveRun, skipSignalAbort: options.skipSignalAbort });
+    // Cancelling a manual `/compact` must not abort the PREVIOUS completed turn's controller: it is
+    // still held by finalize-time memory extraction (`currentAbortController` survives run end).
+    const skipSignalAbort = options.skipSignalAbort ?? manualCompaction;
+    abortManagedAgentRun(this, reason, { hadLiveRun, skipSignalAbort });
     // A stopped run must not keep pumping: `pumpToolPhases` only checks `token.isCurrent` after
     // the stream, so without this an aborted/destroyed agent still ran plan sync, auto-approve and
     // the command-safety round trip (a real CoreEnv call on a remote workspace), and could enter

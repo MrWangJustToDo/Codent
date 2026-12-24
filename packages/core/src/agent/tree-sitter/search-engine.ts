@@ -54,11 +54,18 @@ export async function searchFiles(
   const maxResults = options.maxResults ?? 50;
 
   let files: string[];
-  // Try to treat searchRoot as a directory; if readdir fails, treat it as a file.
+  // Try to treat searchRoot as a directory; if readdir fails, treat it as a file only when the path
+  // actually exists. A missing path / permission refusal must surface as a tool error, not as an
+  // empty "No matches found" result.
   try {
     await env.readdir(searchRoot);
     files = await collectFilesByLanguage(searchRoot, pattern.languageId, treeSitter, env);
-  } catch {
+  } catch (readdirError) {
+    try {
+      await env.stat(searchRoot);
+    } catch {
+      throw readdirError;
+    }
     files = [searchRoot];
   }
 
@@ -85,8 +92,10 @@ export async function searchFiles(
           captures: m.captures,
         });
       }
-    } catch {
-      // Skip unreadable files
+    } catch (error) {
+      // The explicitly requested root/file failing is a result the model must see; unreadable
+      // files discovered while walking a directory can be skipped.
+      if (file === searchRoot) throw error;
     }
   }
 

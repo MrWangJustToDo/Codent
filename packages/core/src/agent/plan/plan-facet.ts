@@ -22,7 +22,9 @@ export interface PlanApiHost {
   mode: ModeCoordinator;
   getStatus: () => AgentStatus;
   /** Narrow chat port: plan execution only sends a steer message. */
-  getChatController: () => { sendMessage(content: string): Promise<unknown> } | undefined;
+  getChatController: () => { sendMessage(content: string): Promise<unknown>; isRunActive?: () => boolean } | undefined;
+  /** Live activity including a compaction lease (a faulted lease still owns the run phase). */
+  hasActiveWork?: () => boolean;
   /** Owning runtime's env, so plan files land under the runtime root. */
   getCoreEnv: () => ResolvedCoreEnv;
   /** Capture a staleness guard before a disk read that may outlive its session. */
@@ -37,7 +39,8 @@ export function beginPlanExecution(host: PlanApiHost, options: { sendSteer?: boo
   const result = host.planMode.beginExecution();
   if (!result.ok || !result.steerMessage) return result;
 
-  const queued = options.sendSteer !== false && host.getChatController() != null && isActiveStatus(host.getStatus());
+  const active = host.hasActiveWork?.() ?? isActiveStatus(host.getStatus());
+  const queued = options.sendSteer !== false && host.getChatController() != null && active;
 
   if (options.sendSteer !== false && host.getChatController()) {
     // Never leave an unhandled rejection: `sendMessage` runs the async `prompt:submit` gate, and a

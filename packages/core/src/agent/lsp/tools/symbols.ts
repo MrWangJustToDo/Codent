@@ -2,6 +2,8 @@
  * lsp_symbols — list symbols in a file or search workspace symbols.
  */
 
+import { relativePathFromRoot } from "../../../utils/path-containment.js";
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { fileUriToPath } from "../shared/format.js";
 import { throwLspFailure } from "../shared/tool-output.js";
 
@@ -63,7 +65,7 @@ export interface SymbolsToolDeps {
 
 export function createSymbolsTool(deps: SymbolsToolDeps) {
   return {
-    name: "lsp_symbols",
+    name: BUILTIN_TOOL_NAMES.lspSymbols,
     present: { category: "reads" as const },
     description: "List symbols in a file (pass path) or search symbols across the workspace (pass query).",
     inputSchema: {
@@ -163,7 +165,7 @@ export function createSymbolsTool(deps: SymbolsToolDeps) {
         if (results.length > 0) {
           const rootDir = deps.manager.resolvePath(".");
           const lines = results.slice(0, 50).map((e) => {
-            const rel = e.file.startsWith(rootDir) ? e.file.slice(rootDir.length).replace(/^[/\\]/, "") || "." : e.file;
+            const rel = relativePathFromRoot(e.file, rootDir) ?? e.file;
             return `${e.kind} ${e.name} ${rel}:${e.line}`;
           });
           const output = lines.join("\n");

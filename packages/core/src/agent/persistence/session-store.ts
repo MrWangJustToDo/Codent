@@ -16,6 +16,7 @@
 
 import { getEnv, type ResolvedCoreEnv } from "../../env";
 import { parseModelStyle } from "../../models/config/model-connection.js";
+import { workspaceIdentityKey } from "../../utils/env-identity.js";
 import { generateId } from "../../utils/generate-id.js";
 import { isToolCallPart } from "../stream/message-parts.js";
 
@@ -70,26 +71,13 @@ const EMPTY_SESSION_RESERVE_MS = 5 * 60_000;
 const sessionSaveLocks = new Map<string, Promise<void>>();
 const deletedSessionPaths = new Set<string>();
 
-/** What we remember about the last durable write, to compute the next delta. */
-const sessionStoreEnvIds = new WeakMap<object, number>();
-let nextSessionStoreEnvId = 0;
-
 /**
- * Process-wide key prefix for a store's workspace.
- *
- * Local workspaces are identified by `rootPath`; a remote env is one client connection, so its
- * environment identity is the discriminator (two servers commonly report `/workspace`). Without
- * this, a delete tombstone from one remote would block the other's saves for the rest of the
- * process.
+ * Process-wide key prefix for a store's workspace (one identity helper for session ownership, log
+ * sinks and config writes — remote clients of the same server share, object fallback separates
+ * different servers reporting the same rootPath).
  */
 function storeEnvScope(env: ResolvedCoreEnv): string {
-  if (!env.remote) return `local:${env.rootPath}`;
-  let id = sessionStoreEnvIds.get(env);
-  if (id === undefined) {
-    id = ++nextSessionStoreEnvId;
-    sessionStoreEnvIds.set(env, id);
-  }
-  return `remote:${id}:${env.rootPath}`;
+  return workspaceIdentityKey(env);
 }
 
 interface LastSaved {
@@ -413,7 +401,11 @@ export class SessionStore {
   async reserveSession(id: string): Promise<number | undefined> {
     const session = await this.load(id);
     if (!session || session.uiMessages.some((m) => m.role === "user")) return undefined;
-    const reservedAt = Date.now();
+    // Do not overwrite a fresh reservation another process wrote: both callers would then believe
+    // they own the same empty id and could append to one log.
+    const now = Date.now();
+    if (session.reservedAt !== undefined && now - session.reservedAt < EMPTY_SESSION_RESERVE_MS) return undefined;
+    const reservedAt = now;
     session.reservedAt = reservedAt;
     await this.save(session);
     return reservedAt;

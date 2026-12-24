@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
 import { listFileOutputSchema } from "../../shared/schemas.js";
@@ -13,7 +14,7 @@ const DEFAULT_LIMIT = OUTPUT_LIMITS.MAX_ARRAY_ITEMS;
 
 export const createListFileTool = () => {
   return defineServerTool({
-    name: "list_file",
+    name: BUILTIN_TOOL_NAMES.listFile,
     present: { category: "reads" },
     description:
       "Lists one directory level with name, type, size, and modification date. Prefer tree for hierarchical overview; glob for pattern matching across the tree. Supports pagination with offset/limit.",

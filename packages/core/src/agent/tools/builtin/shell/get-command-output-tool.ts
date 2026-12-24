@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { OUTPUT_LIMITS, truncateToolOutput } from "../../shared/output-limits.js";
 import { getCommandOutputSchema } from "../../shared/schemas.js";
@@ -9,7 +10,7 @@ import type { GetCommandOutput } from "../../shared/schemas.js";
 
 export const createGetCommandOutputTool = ({ context }: { context?: AgentToolContext } = {}) => {
   return defineServerTool({
-    name: "get_command_output",
+    name: BUILTIN_TOOL_NAMES.getCommandOutput,
     present: {
       category: "commands",
       detailed: true,

@@ -173,6 +173,34 @@ const staleAge = (maxAgeMs) => maxAgeMs + 60_000;
 }
 
 // ---------------------------------------------------------------------------
+// 2c. Crash-left atomic temp siblings are reclaimed by the owning cache row
+// ---------------------------------------------------------------------------
+{
+  resetWorkspaceCacheSweeps();
+  const present = async (rel) =>
+    fs.promises
+      .access(abs(rel))
+      .then(() => true)
+      .catch(() => false);
+  const staleSpillTmp = await writeAged(
+    `${TOOL_OUTPUT_CACHE_DIR}/spill.txt.tmp-abc123-1-1.tmp`,
+    staleAge(TOOL_OUTPUT_MAX_AGE_MS)
+  );
+  const freshSpillTmp = await writeAged(`${TOOL_OUTPUT_CACHE_DIR}/spill.txt.tmp-def456-2-2.tmp`, 0);
+  const staleHookTmp = await writeAged(
+    `${HOOK_PAYLOAD_CACHE_DIR}/1-0-abc.json.tmp-ghi789-3-3.tmp`,
+    staleAge(HOOK_PAYLOAD_MAX_AGE_MS)
+  );
+  const result = await sweepWorkspaceCaches(env, { force: true });
+  assert.equal(result.byKind.toolOutput, 1, "a stale tool-output temp sibling is collected");
+  assert.equal(result.byKind.hookPayload, 1, "a stale hook-payload temp sibling is collected");
+  assert.equal(await present(staleSpillTmp), false);
+  assert.equal(await present(freshSpillTmp), true, "a fresh in-flight temp sibling survives");
+  assert.equal(await present(staleHookTmp), false);
+  console.log("stale atomic temp siblings are reclaimed — ok");
+}
+
+// ---------------------------------------------------------------------------
 // 2b. A stale-mtime log whose record still says `running` is EXEMPT
 //
 // A background command that printed nothing for a day is alive; deleting its log made a later append

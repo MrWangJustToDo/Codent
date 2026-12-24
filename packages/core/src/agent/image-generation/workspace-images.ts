@@ -1,6 +1,7 @@
 import { FileError } from "../../env/types.js";
 import { isAbortError, isTimeoutError } from "../../runtime-types/abort.js";
 import { generateId } from "../../utils/generate-id.js";
+import { toPosixPath } from "../../utils/posix-path.js";
 
 import { MAX_IMAGE_BYTES } from "./openai-image.js";
 
@@ -16,7 +17,7 @@ function matches(data: Uint8Array, at: number, signature: readonly number[]): bo
 }
 
 function relativeImagePath(path: string): string {
-  const normalized = path.replaceAll("\\", "/");
+  const normalized = toPosixPath(path);
   if (
     !normalized ||
     /[:\p{Cc}]/u.test(normalized) ||

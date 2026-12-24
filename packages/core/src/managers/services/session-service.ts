@@ -716,6 +716,13 @@ export class SessionService {
     // first (the peer may have exited); appending behind a live peer is the merged-transcript failure
     // the lock exists to prevent, so refuse if it is still held.
     if (this.sessionLock.hasLost(this.data?.id) && !(await this.reacquireLostLock())) return false;
+    // The reacquire await is an admission gap: close()/a switch can land while we wait, and a write
+    // admitted after that would be enqueued outside the close drain (and after lock release).
+    if (this.closed) return false;
+    if (dispatchSessionId !== undefined && this.data !== null && this.data.id !== dispatchSessionId) {
+      return false;
+    }
+    if (dispatchEpoch && !this.epochAllowed(dispatchEpoch, allowance)) return false;
     // Refuse at DISPATCH, not at execution: the writes that ride a restore are admitted here, and
     // the queue would run them after adoption (when they look harmless). A placeholder means the
     // target's transcript is not loaded yet, so nothing this session writes can be its truth.

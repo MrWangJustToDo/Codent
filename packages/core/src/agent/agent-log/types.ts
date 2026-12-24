@@ -126,9 +126,8 @@ export interface AgentLogDropInfo {
   /**
    * `unbound` = the entry never had a sink, so it was retained (bounded) for the next one.
    *
-   * `closed` is reserved for a future post-teardown reporter and is never produced today: after
-   * `close()` there is nowhere to write and nobody left to drain a buffer, so those lines go to
-   * `console.warn` only (`agent-log.ts`).
+   * `closed` = the entry arrived after teardown closed the seam; reported once through the host
+   * session channel (`onEntriesDropped`) in addition to the console warning.
    */
   stage: "closed" | "unbound";
   count: number;
@@ -139,7 +138,7 @@ export interface AgentLogDropInfo {
 /** One persistence failure, as reported by the sink's {@link AgentLogFileSinkOptions.onPersistError}. */
 export interface LogPersistErrorInfo {
   /** Which gate rejected the bytes. */
-  stage: "open" | "schema" | "serialize" | "write" | "write-sync";
+  stage: "open" | "schema" | "serialize" | "write" | "write-sync" | "rotate" | "cap";
   error: string;
   /** Buffered lines the retry cap had to drop because of this failure (0 on the first failure). */
   dropped: number;

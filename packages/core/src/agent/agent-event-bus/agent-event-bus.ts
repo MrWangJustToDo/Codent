@@ -8,6 +8,9 @@ import {
   withCallbackTimeout,
 } from "../extension/callback-timeout.js";
 import { INTERNAL_EXTENSION_EVENTS } from "../extension/event-visibility.js";
+import { isInterceptorHook } from "../extension/interceptor-hooks.js";
+
+import { AGENT_EVENT_META } from "./meta.js";
 
 import type {
   AgentEvent,
@@ -51,13 +54,8 @@ class EventBusScopeNode {
     /** Cleared by the disposer; a snapshot taken before an await must not run a removed entry. */
     active: boolean;
   }> = [];
-  /**
-   * Retained providers per event type, with an owner count.
-   *
-   * Re-registering the SAME provider keeps one entry with an incremented count, so either
-   * registration's disposer only drops the type once both owners have released it.
-   */
-  readonly retained = new Map<string, { provider: () => unknown; refs: number }>();
+  /** Retained providers per event type as an ownership stack; top is current, earlier owners survive disposal. */
+  readonly retained = new Map<string, { providers: Array<{ provider: () => unknown; refs: number }> }>();
 
   constructor(
     readonly id: string,
@@ -249,8 +247,10 @@ export interface HandlerFailureInfo {
 export class DefaultAgentEventBus implements AgentEventBus {
   /** First failure per (scope, event, pattern); a broken handler would otherwise flood stderr. */
   private readonly reportedFailures = new Set<string>();
-  /** Types already warned about a replaced retained provider (the map keeps exactly one owner). */
+  /** Types already warned about a replaced retained provider (the stack keeps prior owners too). */
   private readonly reportedRetainedConflicts = new Set<string>();
+  /** Runtime event names not present in the typed metadata table (warned once each). */
+  private readonly reportedUnknownEvents = new Set<string>();
   private readonly reporter: (info: HandlerFailureInfo) => void;
 
   constructor(
@@ -415,6 +415,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
   }
 
   emit<T extends AgentEventType>(type: T, payload: AgentEvent<T>["payload"], meta?: AgentEventMetaInput): void {
+    this.warnUnknownEvent(type);
     const event = this.buildEvent(type, payload, meta) as AgentEvent;
     // Internal events are withheld from the wildcard fan-out: "internal" means "the caller must not
     // observe this", and wildcard delivery is an observation path, so the exclusion is applied
@@ -463,33 +464,38 @@ export class DefaultAgentEventBus implements AgentEventBus {
 
   retain<T extends AgentEventType>(type: T, provider: () => AgentEvent<T>["payload"]): () => void {
     const stored = provider as () => unknown;
-    const existing = this.node.retained.get(type);
-    // "One provider per type" is what makes a retained replay meaningful (one channel, one
-    // snapshot owner). `Map.set` used to overwrite silently: a second module retaining the same
-    // event left the first provider unreachable and the channel replaying someone else's snapshot,
-    // with nothing to notice. Re-registering the SAME provider is silent (still one owner) and
-    // shares the entry via refs, so one disposer cannot drop the type while the other still lives.
-    if (existing && existing.provider !== stored) {
+    let entry = this.node.retained.get(type);
+    // Push on top (top is the visible value); re-registering the same provider shares its refs.
+    const existingOwner = entry?.providers.find((owner) => owner.provider === stored);
+    if (entry && !existingOwner) {
       const key = `${this.node.id}\0${type}`;
       if (!this.reportedRetainedConflicts.has(key)) {
         // Bounded like `reportedFailures`: a long-lived process with many scopes must not grow it.
         if (this.reportedRetainedConflicts.size >= 100) this.reportedRetainedConflicts.clear();
         this.reportedRetainedConflicts.add(key);
         console.warn(
-          `[agent:event] retained provider for "${type}" was replaced (scope ${this.node.id}); a channel has one retained owner`
+          `[agent:event] retained provider for "${type}" was replaced (scope ${this.node.id}); a channel has one visible retained owner`
         );
       }
     }
-    const entry = existing && existing.provider === stored ? existing : { provider: stored, refs: 0 };
-    entry.refs += 1;
-    this.node.retained.set(type, entry);
+    if (!entry) {
+      entry = { providers: [] };
+      this.node.retained.set(type, entry);
+    }
+    const owner = existingOwner ?? { provider: stored, refs: 0 };
+    if (!existingOwner) entry.providers.push(owner);
+    owner.refs += 1;
     let disposed = false;
     return () => {
       if (disposed) return;
       disposed = true;
-      if (this.node.retained.get(type) !== entry) return;
-      entry.refs -= 1;
-      if (entry.refs <= 0) this.node.retained.delete(type);
+      const current = this.node.retained.get(type);
+      if (current !== entry) return;
+      owner.refs -= 1;
+      if (owner.refs > 0) return;
+      const index = entry.providers.indexOf(owner);
+      if (index >= 0) entry.providers.splice(index, 1);
+      if (entry.providers.length === 0) this.node.retained.delete(type);
     };
   }
 
@@ -528,6 +534,7 @@ export class DefaultAgentEventBus implements AgentEventBus {
    * chain stops, so a broken extension cannot freeze the tool call it wraps.
    */
   async intercept<T extends InterceptableEvent>(event: T): Promise<T["defaultReturn"] | undefined> {
+    this.warnUnknownEvent(event.type);
     // `0` means "no wall-clock bound" in the same vocabulary as every other extension timeout
     // (`normalizeCallbackTimeout`), so it must NOT reach the arithmetic below: `Date.now() + 0` is
     // already expired, which reported a timeout on the FIRST interceptor and refused every
@@ -557,55 +564,32 @@ export class DefaultAgentEventBus implements AgentEventBus {
         if (!interceptorMatches(registration.pattern, event.type)) continue;
         lastPattern = registration.pattern;
         lastScopeId = node.id;
-        // Isolated like the observer wildcards: a throwing interceptor must not
-        // propagate into the tool call it wraps (one broken extension would fail
-        // every tool it touches). The observer/transformer/context-provider
-        // channels are already isolated — this one is the most-written and was
-        // the only one that was not.
-        //
-        // Bounded as well as contained: `await` alone let a handler that never settles hold the
-        // tool call forever (`Esc` aborts the run, not this promise). The budget is per CHAIN, not
-        // per handler: N stuck handlers would otherwise cost N x the bound.
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          reportContained(() =>
-            this.reporter({
-              pattern: lastPattern,
-              event: event.type,
-              scopeId: lastScopeId ?? node.id,
-              error: new Error(`interceptor chain exceeded ${budgetMs ?? this.interceptorTimeoutMs}ms`),
-              cause: "timeout",
-            })
-          );
-          // Same fail-closed verdict as a per-handler timeout: the chain stopped before later
-          // interceptors ran, so a `tool:before` deny that would have been the next handler is not
-          // evidence of approval. Without this the tool executed (fail OPEN) while the per-handler
-          // timeout path failed closed — two timeout paths, two opposite answers.
-          //
-          // No rewrite is dropped here: this iteration's handler never ran, so nothing it wrote can
-          // be half-applied, and clearing would revert a rewrite an EARLIER interceptor legitimately
-          // produced (the wrapper's snapshot/rollback rule).
+        const rollback = snapshotInterceptorRewrite(event);
+        const markTimedOut = (pattern: string, scopeId: string, error: unknown): void => {
+          reportContained(() => this.reporter({ pattern, event: event.type, scopeId, error, cause: "timeout" }));
           timedOutEvents.add(event);
-          const mutable = event as {
-            skip?: boolean;
-            skipDefault?: boolean;
-            handlerError?: boolean;
-          };
+          rollback();
+          const mutable = event as { skip?: boolean; skipDefault?: boolean; handlerError?: boolean };
           mutable.skip = true;
           mutable.handlerError = true;
           stopped = true;
+        };
+        // Bounded as well as contained: `await` alone let a handler that never settles hold the
+        // tool call forever (`Esc` aborts the run, not this promise). The budget is per CHAIN.
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          // Same fail-closed verdict as a per-handler timeout; no rewrite is dropped here because
+          // this iteration's handler never ran, and `rollback` only removed nothing.
+          markTimedOut(
+            lastPattern,
+            lastScopeId ?? node.id,
+            new Error(`interceptor chain exceeded ${budgetMs ?? this.interceptorTimeoutMs}ms`)
+          );
           break outer;
         }
         let result: unknown;
-        // Snapshot BEFORE the call: a failure may only undo THIS handler's partial writes, never a
-        // previous interceptor's rewrite (see `snapshotInterceptorRewrite`).
-        const rollback = snapshotInterceptorRewrite(event);
         // The label is how the catch tells OUR budget from a `CallbackTimeoutError` the handler
-        // raised itself (it may await a core call with its own bound). `instanceof` alone classified
-        // a nested timeout as "this handler is hung", which short-circuits the rest of the chain —
-        // every later interceptor's deny/rewrite never ran, and the event was marked `skip` as if
-        // this handler had hung. (The handler's own reason is lost either way: this branch rolls the
-        // rewrite back and the tool gate turns `handlerError` into its own refusal text.)
+        // raised itself (it may await a core call with its own bound).
         const handlerLabel = `interceptor "${registration.pattern}"`;
         try {
           // `registration.handler(event)` is evaluated EAGERLY: deferring it behind
@@ -617,41 +601,53 @@ export class DefaultAgentEventBus implements AgentEventBus {
           // `setTimeout` delay to 1ms — every interceptor slower than a millisecond was then rolled
           // back, marked `skip`+`handlerError`, and the tool call refused fail-closed, with a
           // diagnostic reading "did not settle within Infinityms".
-          const invocation = Promise.resolve(registration.handler(event as InterceptableEvent));
+          //
+          // A SYNCHRONOUS blocking handler is measured here too: `withCallbackTimeout` is created
+          // after the call, so a handler that blocks past the budget used to run to completion and
+          // return its verdict instead of being treated as a timeout (and the next handler was
+          // blamed for the overrun).
+          const handlerStartedAt = Date.now();
+          const raw = registration.handler(event as InterceptableEvent);
+          const elapsed = Date.now() - handlerStartedAt;
+          if (budgetMs !== null && elapsed >= remaining) {
+            markTimedOut(
+              registration.pattern,
+              node.id,
+              new Error(
+                `interceptor chain exceeded ${budgetMs}ms (handler "${registration.pattern}" blocked synchronously)`
+              )
+            );
+            break outer;
+          }
+          const invocation = Promise.resolve(raw);
+          const remainingAfter = budgetMs === null ? null : remaining - elapsed;
           result =
-            budgetMs === null ? await invocation : await withCallbackTimeout(invocation, handlerLabel, remaining);
+            budgetMs === null || remainingAfter === null
+              ? await invocation
+              : await withCallbackTimeout(invocation, handlerLabel, remainingAfter);
+          if (budgetMs !== null && Date.now() >= deadline) {
+            markTimedOut(registration.pattern, node.id, new Error(`interceptor chain exceeded ${budgetMs}ms`));
+            break outer;
+          }
         } catch (error) {
           // Classify BEFORE reporting: a timed-out handler stops the chain and fails the call closed,
           // while a throwing one is merely contained. Both reach the reporter, and the log line has
           // to say which — "threw; continuing" beside a refused tool is the opposite of the truth.
-          const timedOut = isCallbackTimeoutError(error) && error.label === handlerLabel;
+          const timedOut =
+            (isCallbackTimeoutError(error) && error.label === handlerLabel) ||
+            (budgetMs !== null && Date.now() >= deadline);
+          if (timedOut) {
+            markTimedOut(registration.pattern, node.id, error);
+            break outer;
+          }
           reportContained(() =>
             this.reporter({
               pattern: registration.pattern,
               event: event.type,
               scopeId: node.id,
               error,
-              ...(timedOut ? { cause: "timeout" as const } : {}),
             })
           );
-          // A timed-out handler consumed the remaining budget and CANNOT be trusted to have
-          // finished its work: a half-executed interceptor may have written `modifiedArgs` /
-          // `modifiedResult` before hanging, and those are read by the caller. Roll back to the
-          // snapshot (its own writes only) and fail CLOSED (`skip`) — a handler that could not
-          // complete is not evidence of approval.
-          if (timedOut) {
-            timedOutEvents.add(event);
-            const mutable = event as {
-              skip?: boolean;
-              skipDefault?: boolean;
-              handlerError?: boolean;
-            };
-            rollback();
-            mutable.skip = true;
-            mutable.handlerError = true;
-            stopped = true;
-            break outer;
-          }
           // Any other throw: the handler that threw produced no verdict. Mark the event so a
           // fail-closed gate can deny, and keep going — one broken extension must not fail every
           // call it touches. A half-written rewrite is equally untrustworthy here, so roll it back
@@ -793,9 +789,19 @@ export class DefaultAgentEventBus implements AgentEventBus {
   ): { node: EventBusScopeNode; provider: () => unknown } | undefined {
     for (let node: EventBusScopeNode | null = this.node; node; node = includeParents ? node.parent : null) {
       const entry = node.retained.get(type);
-      if (entry) return { node, provider: entry.provider };
+      const provider = entry?.providers[entry.providers.length - 1]?.provider;
+      if (provider) return { node, provider };
     }
     return undefined;
+  }
+
+  /** Warn once per unknown runtime event name (the typed table is the compiler's only guard). */
+  private warnUnknownEvent(type: string): void {
+    if (type in AGENT_EVENT_META || isInterceptorHook(type)) return;
+    if (this.reportedUnknownEvents.has(type)) return;
+    if (this.reportedUnknownEvents.size >= 100) this.reportedUnknownEvents.clear();
+    this.reportedUnknownEvents.add(type);
+    console.warn(`[agent:event] unknown event type "${type}" (scope ${this.node.id}); not in AGENT_EVENT_META`);
   }
 }
 

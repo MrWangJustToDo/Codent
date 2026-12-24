@@ -2,6 +2,7 @@
  * lsp_hover — type info and docs at a position.
  */
 
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { throwLspFailure } from "../shared/tool-output.js";
 
 import { POSITION_PROPERTIES, normalizeLspPath, positionParams, resolvePosition, withResolved } from "./tool-shared.js";
@@ -37,7 +38,7 @@ export interface HoverToolDeps {
 
 export function createHoverTool(deps: HoverToolDeps) {
   return {
-    name: "lsp_hover",
+    name: BUILTIN_TOOL_NAMES.lspHover,
     present: { category: "reads" as const },
     description:
       "Get type information and documentation for a symbol at a position (1-indexed line/character, or a query symbol name).",

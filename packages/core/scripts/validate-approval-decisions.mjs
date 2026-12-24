@@ -750,6 +750,37 @@ for (const [label, name, input] of [
     dotDotRealpathCalls.includes("/repo/link/../secret.txt"),
     "realpath receives the raw .. path before normalization"
   );
+  // A raw `..` target whose real path leaves the workspace fails closed as an approval request.
+  const outsideDotDot = await evaluateMutationApproval({
+    toolName: "write_file",
+    path: "link/../secret.txt",
+    coreEnv: {
+      rootPath: "/repo",
+      path: defaultPath,
+      fs: {
+        realpath: async (p) => (p.endsWith("/link/../secret.txt") ? "/outside/secret.txt" : defaultPath.normalize(p)),
+      },
+    },
+  });
+  assert.equal(outsideDotDot?.action, "ask", "a raw .. path resolving outside the workspace asks");
+
+  // A workspace root opened through a symlink still compares real children against the real root.
+  const symlinkRoot = await evaluateMutationApproval({
+    toolName: "edit_file",
+    path: "src/app.ts",
+    coreEnv: {
+      rootPath: "/link/ws",
+      path: defaultPath,
+      fs: {
+        realpath: async (p) => {
+          if (p === "/link/ws" || p === "/link/ws/") return "/real/ws";
+          if (p === "src/app.ts" || p.endsWith("/src/app.ts")) return "/real/ws/src/app.ts";
+          return defaultPath.normalize(p);
+        },
+      },
+    },
+  });
+  assert.equal(symlinkRoot?.action, "allow", "a symlinked workspace root accepts its real children");
 }
 
 for (const sensitive of [

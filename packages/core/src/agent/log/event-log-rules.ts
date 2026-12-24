@@ -26,7 +26,7 @@ function taskBindingSuffix(payload: Record<string, unknown>): string {
   return typeof id === "string" && id.length > 0 ? ` [task ${id}]` : "";
 }
 
-/** Compact `name (id)` list for a diagnostic tool-call set; ids only when the name is absent. */
+/** Compact `name (id)` list for a diagnostic tool-call set; ids are kept so rows join with tool events. */
 function toolRefNames(value: unknown): string {
   if (!Array.isArray(value)) return "";
   return value
@@ -35,6 +35,7 @@ function toolRefNames(value: unknown): string {
       const record = ref as { id?: unknown; name?: unknown };
       const name = typeof record.name === "string" && record.name ? record.name : undefined;
       const id = typeof record.id === "string" && record.id ? record.id : undefined;
+      if (name && id) return `${name} (${id})`;
       return name ?? id ?? "";
     })
     .filter(Boolean)
@@ -437,7 +438,7 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
     },
   },
   "agent:extension-state": {
-    level: "info",
+    level: (event) => (p(event).state === "error" ? "warn" : "info"),
     category: "system",
     // Startup load is in `session:bootstrap-summary`; runtime transitions only.
     suppress: (event) => p(event).bootstrap === true,
@@ -446,7 +447,8 @@ const TELEMETRY_EVENT_LOG_RULES: Record<TelemetryEventType, EventLogRuleEntry> =
       const id = d.extensionId || "unknown";
       // `enabled` is `state === "active"`: a failed or empty activation must not read as "disabled".
       if (d.state === "error") {
-        return d.reason ? `Extension unavailable: "${id}" — ${d.reason}` : `Extension unavailable: "${id}"`;
+        const detail = d.error ?? d.reason;
+        return detail ? `Extension unavailable: "${id}" — ${detail}` : `Extension unavailable: "${id}"`;
       }
       if (d.enabled !== true) {
         if (d.state === "inactive" && d.reason) {

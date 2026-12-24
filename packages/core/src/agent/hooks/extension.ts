@@ -28,6 +28,7 @@
 import { defaultPath } from "../../env";
 import { errorMessage } from "../../utils/errors.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
 import { STATIC_INTERCEPTOR_HOOKS } from "../extension/interceptor-hooks.js";
 
 import { hooksFor, loadHooksConfig } from "./config.js";
@@ -48,7 +49,7 @@ import type { StaticInterceptorHook } from "../extension/interceptor-hooks.js";
 import type { ExtensionAPI, ExtensionContext } from "../extension/types.js";
 
 /** The built-in's id: names the extensions panel entry and the `hooks` switch. */
-export const HOOKS_EXTENSION_ID = "codent-hooks";
+export const HOOKS_EXTENSION_ID = BUILTIN_EXTENSION_IDS.hooks;
 
 /** Options a host may pass. */
 export interface HooksExtensionOptions {

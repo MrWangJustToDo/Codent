@@ -16,10 +16,14 @@
 
 import { DISCOVERY_TOOL_NAME } from "@tanstack/ai";
 
-import { defaultPath } from "../../env";
+import { defaultPath, resolveCoreEnv } from "../../env";
+import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { errorMessage } from "../../utils/errors.js";
 import { truncateText } from "../../utils/text-truncation.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { createActivationGuard } from "../extension/activation-guard.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
+import { withFileMutationQueue } from "../tools/builtin/fs/edit/mutation-queue.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { TreeSitterManager, type TreeSitterEnv } from "../tree-sitter/parser-manager.js";
 import { WorkspaceIndex } from "../tree-sitter/workspace-index.js";
@@ -169,9 +173,9 @@ export function createLspExtension(options?: LspExtensionConfig): ExtensionAPI {
   let disposeFileSync: (() => void) | undefined;
   // One token per activation: an activation evicted by a disable/re-enable must not overwrite
   // the handles the newer incarnation owns. Its late managers/file-syncs are disposed instead.
-  let activationSeq = 0;
+  const activation = createActivationGuard();
   return {
-    id: "codent-lsp",
+    id: BUILTIN_EXTENSION_IDS.lsp,
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
     // same-name tool to a user extension. Loading last must not mean "runs last, wins".
     order: BUILTIN_EXTENSION_ORDER,
@@ -180,8 +184,7 @@ export function createLspExtension(options?: LspExtensionConfig): ExtensionAPI {
     description:
       "Language Server Protocol tools: diagnostics, hover, definition, references, symbols, rename, completions, code actions + auto file-sync",
     async activate(ctx) {
-      const seq = ++activationSeq;
-      const isAlive = (): boolean => seq === activationSeq;
+      const isAlive = activation.begin();
       const inactive = await activateLsp(
         ctx,
         options,
@@ -217,7 +220,7 @@ export function createLspExtension(options?: LspExtensionConfig): ExtensionAPI {
       if (inactive !== undefined) return { inactive };
     },
     async deactivate() {
-      activationSeq += 1;
+      activation.invalidate();
       const shutdown = shutdownCurrent;
       const shutdownTs = shutdownTreeSitter;
       const disposeSync = disposeFileSync;
@@ -347,7 +350,9 @@ async function activateLsp(
   // ---- Tree-sitter layer (runtime-agnostic via injected env) ----
   const treeSitterEnv: TreeSitterEnv = {
     readFile: (p) => env.fs.readFile(p, "utf-8") as Promise<string>,
-    writeFile: (p, content) => env.fs.writeFile(p, content),
+    // `code_rewrite` mutates files through this adapter; keep it on the same atomic + per-path
+    // serialized path as `write_file` / `edit_file` instead of calling `fs.writeFile` directly.
+    writeFile: (p, content) => withFileMutationQueue(resolveCoreEnv(env), p, () => writeFileAtomic(env.fs, p, content)),
     readdir: async (p) => {
       const entries = await env.fs.readdir(p);
       return entries.map((e) => ({
@@ -518,7 +523,7 @@ async function activateLsp(
       parts.push(
         `${advertisedLazy.join(", ")} are lazy tools — discover them via ${DISCOVERY_TOOL_NAME} before calling`
       );
-    const guidance = `${scope} tools: ${parts.join("; ")}. After editing code, call lsp_diagnostics to check for ${errorKind}.`;
+    const guidance = `${scope} tools: ${parts.join("; ")}. After editing code, call ${BUILTIN_TOOL_NAMES.lspDiagnostics} to check for ${errorKind}.`;
     ctx.registerContextProvider({
       content: () => guidance,
       disabledContent: () =>

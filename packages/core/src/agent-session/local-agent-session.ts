@@ -223,6 +223,8 @@ class LocalAgentSessionImpl implements AgentSession {
   /** Ref count for the single underlying bus subscription. */
   private sourceRefCount = 0;
   private sourceTeardown: (() => void) | null = null;
+  /** Listener that re-wires when the managed agent's bus is attached after an early subscribe. */
+  private busAttachedOff: (() => void) | null = null;
   /** True only when the bus was present at wiring time; a bus-less wiring is retried on subscribe. */
   private sourceWired = false;
   /**
@@ -359,15 +361,21 @@ class LocalAgentSessionImpl implements AgentSession {
         }
       }
       // …and the NOTICES published before any host listened. Slots are retained; notices are
-      // one-shot events, so a notice emitted before this subscriber attached (a language server
+      // one-shot events, so a notice emitted before a subscriber attached (a language server
       // reporting ready while `createSession` is still running) would otherwise be lost forever.
-      // `drainUINotices` is consumed, so a re-subscribe does not replay what the user already saw.
+      // Delivered through the multicast emitter so every subscriber that currently owns the
+      // extension-ui channel receives it (a second live subscriber must not be deprived of it);
+      // consuming the queue still keeps a later remount from re-showing a notice already seen.
       for (const notice of this.managed.getExtensionRunner()?.drainUINotices() ?? []) {
-        deliverInitial({
-          channel: "extension-ui",
-          payload: { type: "notify", message: notice.message, level: notice.level },
-          ts: now(),
-        });
+        this.events.emit(
+          "extension-ui",
+          {
+            channel: "extension-ui",
+            payload: { type: "notify", message: notice.message, level: notice.level },
+            ts: now(),
+          },
+          (error) => this.reportSubscriberFailure(error)
+        );
       }
     }
 
@@ -379,14 +387,10 @@ class LocalAgentSessionImpl implements AgentSession {
     this.sourceRefCount += 1;
     // Wire only once, and only when the bus exists. `wireSource` returns a no-op teardown when the
     // bus is absent; storing that as the "wired" handle made a session created before `setEventBus`
-    // permanently silent (every channel, including retained replay).
-    if (!this.sourceWired) {
-      const teardown = this.wireSource();
-      if (this.managed.getEventBus()) {
-        this.sourceWired = true;
-        this.sourceTeardown = teardown;
-      }
-    }
+    // permanently silent (every channel, including retained replay). A late bus attachment now
+    // retries through the agent listener as well.
+    this.ensureBusListener();
+    this.ensureSourceWired();
     unsubs.push(() => this.releaseSource(generation));
 
     // A subscriber registered here is removed by `close()` too, not only by its own disposer: the
@@ -472,6 +476,25 @@ class LocalAgentSessionImpl implements AgentSession {
     } catch {
       // Ignore teardown errors
     }
+    this.busAttachedOff?.();
+    this.busAttachedOff = null;
+  }
+
+  /** Re-wire the channel projection if the agent's bus exists now but wiring was deferred. */
+  private ensureSourceWired(): void {
+    if (this.sourceWired || !this.managed.getEventBus()) return;
+    const teardown = this.wireSource();
+    this.sourceWired = true;
+    this.sourceTeardown = teardown;
+  }
+
+  /** Listen for a later bus attachment while at least one subscriber needs the projection. */
+  private ensureBusListener(): void {
+    if (this.busAttachedOff) return;
+    this.busAttachedOff =
+      this.managed.onEventBusAttached?.(() => {
+        if (this.sourceRefCount > 0) this.ensureSourceWired();
+      }) ?? null;
   }
 
   /**
@@ -520,6 +543,13 @@ class LocalAgentSessionImpl implements AgentSession {
    * (mirrors the previous manual id filtering).
    */
   private acceptEvent(event: AgentEvent): boolean {
+    // Old-session child events (a subagent that settles after a switch carries the session it was
+    // spawned in) must not land on the target's lifecycle channel. Events without a session stamp
+    // stay accepted (legacy/unsessioned hosts).
+    const currentSessionId = this.managed.getEventSessionId?.();
+    if (currentSessionId !== undefined && event.sessionId !== undefined && event.sessionId !== currentSessionId) {
+      return false;
+    }
     if (event.agentId === this.managed.id) return true;
     return event.parentId === this.managed.id && event.type.startsWith("subagent:");
   }

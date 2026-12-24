@@ -5,13 +5,14 @@
  * logs are one JSON object per line, so a grep hit identifies a session but is not readable. This
  * tool returns bounded, parsed matches from the session log — the complete conversation (compaction
  * only appends a summary, it never drops the messages) — and excludes the current session by
- * default because its content is already the live conversation. See `session-reader.ts`.
+ * default because its content is already the live conversation. See `reader.ts`.
  */
 
 import { z } from "zod";
 
 import { isAbortError } from "../../../../runtime-types/abort.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { toolOutputBaseSchema } from "../../shared/schemas.js";
 import { withDuration } from "../../shared/tool-result.js";
@@ -105,7 +106,7 @@ function formatSessionSearchDisplay(output: unknown): string | undefined {
  */
 export const createSessionSearchTool = ({ context }: { context?: AgentToolContext } = {}) => {
   return defineServerTool({
-    name: "session_search",
+    name: BUILTIN_TOOL_NAMES.sessionSearch,
     present: { category: "searches", text: formatSessionSearchDisplay },
     description: `Search past conversations in this workspace (earlier sessions from the same project).
 
@@ -219,8 +220,8 @@ The current session is excluded unless you pass its \`sessionId\` explicitly. Fo
       // model should follow a hit with `session_read` (which paginates), never `readFile` the log.
       const readHint = first
         ? `\n\nEach #N is a 0-based message index. To read around the first hit:\n` +
-          `session_read({ sessionId: "${first.sessionId}", offset: ${Math.max(0, (first.messageIndex ?? 0) - 5)}, limit: 11 })\n` +
-          `(subtract a few messages for context; do not readFile the .session.jsonl log).`
+          `${BUILTIN_TOOL_NAMES.sessionRead}({ sessionId: "${first.sessionId}", offset: ${Math.max(0, (first.messageIndex ?? 0) - 5)}, limit: 11 })\n` +
+          `(subtract a few messages for context; do not readFile the .session.jsonl log with ${BUILTIN_TOOL_NAMES.readFile}).`
         : "";
 
       return [

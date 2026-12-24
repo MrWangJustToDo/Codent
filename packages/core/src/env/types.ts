@@ -4,6 +4,8 @@
  * Used by {@link CoreEnv} and tools. Implementations live in `@codent/node` / server.
  */
 
+import type { CoreEnvFsStat } from ".";
+
 // ============================================================================
 // Typed Errors
 // ============================================================================
@@ -98,18 +100,10 @@ export interface FileEntry {
 }
 
 /**
- * File stat information
+ * File stat information — one shape with the CoreEnv fs contract (`CoreEnvFsStat`); kept as an
+ * alias so `env.fs.stat()` results and tool consumers cannot drift.
  */
-export interface FileStat {
-  /** File size in bytes */
-  size: number;
-  /** Whether this is a directory */
-  isDirectory: boolean;
-  /** Whether this is a file */
-  isFile: boolean;
-  /** Last modification time */
-  mtime: Date;
-}
+export type FileStat = CoreEnvFsStat;
 
 // ============================================================================
 // Command Execution Types

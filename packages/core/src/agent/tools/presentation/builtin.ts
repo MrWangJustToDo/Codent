@@ -23,6 +23,8 @@ export interface BuiltinPresentationEntry {
   detailed?: boolean;
   /** The host supplies the result. */
   clientSide?: boolean;
+  /** The result renderer handles failure outputs itself (see ToolPresentation.handlesErrors). */
+  handlesErrors?: boolean;
 }
 
 // Keyed by the built-in name union, not `string`: a rename in `BUILTIN_TOOL_NAMES` becomes a
@@ -50,7 +52,7 @@ export const BUILTIN_PRESENTATION: Partial<Record<BuiltinToolName, BuiltinPresen
   lsp_rename: { category: "edits" },
   code_rewrite: { category: "edits" },
   memory_write: { category: "edits" },
-  generate_image: { category: "edits" },
+  generate_image: { category: "edits", handlesErrors: true },
 
   // Discovery / searching.
   grep: { category: "searches" },

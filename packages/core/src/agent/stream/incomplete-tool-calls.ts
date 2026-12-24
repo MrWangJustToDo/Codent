@@ -12,8 +12,12 @@
  * - valid `input-complete` tools waiting for a normal tool-phase pump
  */
 
-import { TOOL_CANCELLED_MESSAGE } from "../../runtime-types/abort.js";
-import { TRUNCATED_TOOL_CALL_MESSAGE } from "../../runtime-types/tool-truncation.js";
+import { syntheticCancelOutput, TOOL_CANCELLED_MESSAGE } from "../../runtime-types/abort.js";
+import {
+  interruptedRunToolOutput,
+  TRUNCATED_TOOL_CALL_MESSAGE,
+  truncatedToolCallOutput,
+} from "../../runtime-types/tool-truncation.js";
 import { tryParseToolArguments } from "../../utils/parse-tool-arguments.js";
 import { BUILTIN_TOOL_NAMES, isClientToolName, type ClientToolClassifier } from "../tools/catalog/tool-names.js";
 import {
@@ -261,7 +265,7 @@ function applyToolCallCancellation(
         ? options.outputFor(part, message)
         : // `reason` preserves the attribution (user cancel vs crash recovery) for BOTH the UI and
           // the model wire: `error` is shared shape and the formatters deliberately do not read it.
-          { success: false, error: message, cancelled: options.cancelled === true, reason: message };
+          syntheticCancelOutput(message, options.cancelled === true);
       // Carry the `cancelled` marker on the PART's output too, not only on the appended
       // `tool-result`: the part output is what the UI renders (and what a host reads),
       // while the tool-result content is consumed by the model wire. Without it here, a
@@ -377,7 +381,7 @@ export interface SettleToolCallsOptions {
  * on that word alone made a large successful read render as "did not run".
  */
 function truncatedToolOutput(_part: ToolCallPart, message: string): unknown {
-  return { success: false, error: message, reason: message, interrupted: true, argumentsIncomplete: true };
+  return truncatedToolCallOutput(message);
 }
 
 /**
@@ -386,7 +390,7 @@ function truncatedToolOutput(_part: ToolCallPart, message: string): unknown {
  * Deliberately NOT the cancel marker: nothing was cancelled, and the UI must not say it was.
  */
 function interruptedToolOutput(_part: ToolCallPart, message: string): unknown {
-  return { success: false, error: message, reason: message, interrupted: true };
+  return interruptedRunToolOutput(message);
 }
 
 /** A call with no outcome that no approval prompt is holding (the settle-all candidate). */

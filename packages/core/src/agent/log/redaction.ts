@@ -27,7 +27,7 @@ type StringPatternReplacement = string | ((match: string, ...groups: string[]) =
  * an unquoted token. Used with {@link redactKeyValue}, which re-emits the opening quote so the
  * pattern preserves `key: "…"` structure instead of swallowing the delimiter into `[redacted]`.
  */
-const KEY_VALUE_SOURCE = String.raw`(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s"',;}]+)`;
+const KEY_VALUE_SOURCE = String.raw`(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\s"',;}]+)`;
 
 /** Replace a key/value match while preserving the key, separator and a surrounding quote pair. */
 function redactKeyValue(match: string, prefix: string): string {
@@ -124,6 +124,16 @@ const STRING_PATTERNS: ReadonlyArray<[RegExp, StringPatternReplacement]> = [
     ),
     redactKeyValue,
   ],
+  // Lowercase concatenated compounds (`secretkey=`, `privatekey=`, `clientsecret=`): common in
+  // flattened env/JSON previews without a camel boundary. Kept to credential compounds only so
+  // ordinary lowercase words (`mytoken`, `mycookie`) stay readable.
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9_]*)?(?:clientsecret|secretkey|privatekey|accesskey|signingkey|apikey)["']?\\s*[:=]\\s*)${KEY_VALUE_SOURCE}`,
+      "gi"
+    ),
+    redactKeyValue,
+  ],
   // Kebab-case compound keys (`x-private-key: …`, `foo-signing-key=…`) mirror the object-key suffix
   // table's `-` separator support; the generic rule above only names the keywords without a compound.
   // The separator is INSIDE group 1 so the replacement keeps `x-private-key: [redacted]` intact.
@@ -167,6 +177,8 @@ const SENSITIVE_KEY_SUFFIX =
  * `(?:^|[_-])` + `[_-]?` shape matches the bare, snake_case and hyphenated spellings under `/i`.
  */
 const SENSITIVE_KEY_CAMEL = new RegExp(`[A-Za-z](?:${CAMEL_SECRET_SUFFIX})$`);
+/** Lowercase concatenated credential keys (`secretkey`, `privatekey`, `clientsecret`, …). */
+const SENSITIVE_KEY_LOWERCASE = /(?:clientsecret|secretkey|privatekey|accesskey|signingkey|apikey)$/i;
 
 /** Mask credentials in free text. Idempotent (a redacted value no longer matches). */
 export function redactSecrets(text: string): string {
@@ -208,7 +220,12 @@ function isSensitiveKey(key: string): boolean {
   // so a credential field's preview has to be recognized here — the preview text carries no key of its
   // own for the free-text rules to match against. (`Bytes` is only a number and stays.)
   const name = key.endsWith("Preview") ? key.slice(0, -"Preview".length) : key;
-  return SENSITIVE_KEY.test(name) || SENSITIVE_KEY_SUFFIX.test(name) || SENSITIVE_KEY_CAMEL.test(name);
+  return (
+    SENSITIVE_KEY.test(name) ||
+    SENSITIVE_KEY_SUFFIX.test(name) ||
+    SENSITIVE_KEY_CAMEL.test(name) ||
+    SENSITIVE_KEY_LOWERCASE.test(name)
+  );
 }
 
 const MAX_LOG_DATA_DEPTH = 8;

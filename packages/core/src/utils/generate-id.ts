@@ -127,6 +127,20 @@ export const generateShortId = (): string => {
 };
 
 /**
+ * A process/module-scoped identity token (`<timestamp36>-<random>`), used by sidecars, temp files,
+ * cache suffixes and log-rotation segments that must be unique across concurrent processes. It
+ * replaces ad-hoc `Date.now()` + `Math.random().toString(36).slice(...)` compositions, which could
+ * also yield an empty tail when `Math.random()` returned 0. Composing it from the shared
+ * `randomToken` keeps one implementation and the same zero-random guarantee as the id generators
+ * above.
+ *
+ * @example generateInstanceToken(); // "m1abc123-x4y5z6a1b2"
+ */
+export const generateInstanceToken = (): string => {
+  return `${Date.now().toString(36)}-${randomToken(10)}`;
+};
+
+/**
  * Create a counter-based ID generator for sequential IDs.
  *
  * Useful when ordering matters (e.g., log entries within the same millisecond). Each generator

@@ -5,7 +5,9 @@
  * Supports `$NAME` for single-node wildcards and `$$$NAME` for variadic.
  */
 
+import { relativePathFromRoot } from "../../../utils/path-containment.js";
 import { truncateText } from "../../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { compilePattern } from "../../tree-sitter/pattern-compiler.js";
 import { searchFiles } from "../../tree-sitter/search-engine.js";
 import { throwLspFailure } from "../shared/tool-output.js";
@@ -24,7 +26,7 @@ export function createCodeSearchTool(deps: CodeSearchToolDeps) {
   const getRootDir: () => string = () => (typeof deps.rootDir === "function" ? deps.rootDir() : deps.rootDir);
 
   return {
-    name: "ast_search",
+    name: BUILTIN_TOOL_NAMES.astSearch,
     present: { category: "searches" as const },
     description:
       "Find code matching a structural pattern using AST matching. Use $NAME to match any single node, $$$NAME to match zero-or-more nodes. More precise than grep — matches code structure, not text.",
@@ -77,9 +79,7 @@ export function createCodeSearchTool(deps: CodeSearchToolDeps) {
       lines.push(`Found ${matches.length} match${matches.length !== 1 ? "es" : ""}:\n`);
 
       for (const m of matches) {
-        const relPath = m.file.startsWith(rootDir)
-          ? m.file.slice(rootDir.length).replace(/^[/\\]/, "") || m.file
-          : m.file;
+        const relPath = relativePathFromRoot(m.file, rootDir) ?? m.file;
         const matchText = truncateText(m.matchedText, 200);
 
         lines.push(`${relPath}:${m.line}:${m.column}`);

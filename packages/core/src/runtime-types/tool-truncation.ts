@@ -26,6 +26,33 @@ export const TRUNCATED_TOOL_CALL_MESSAGE =
 /** Short header suffix for a truncated row (the body carries the full notice). */
 export const TRUNCATED_TOOL_CALL_SUMMARY = "interrupted";
 
+/**
+ * The shared interruption marker for a call whose arguments never arrived.
+ *
+ * One constructor so the marker's exclusive key set stays in step with {@link isInterruptedToolOutput}:
+ * both settlement passes wrote this object inline, and a field added to one but not the other would
+ * stop being recognized as the interruption marker.
+ */
+export function truncatedToolCallOutput(message: string): {
+  success: false;
+  error: string;
+  reason: string;
+  interrupted: true;
+  argumentsIncomplete: true;
+} {
+  return { success: false, error: message, reason: message, interrupted: true, argumentsIncomplete: true };
+}
+
+/** The run-level interruption marker: a call that may have started but whose run ended. */
+export function interruptedRunToolOutput(message: string): {
+  success: false;
+  error: string;
+  reason: string;
+  interrupted: true;
+} {
+  return { success: false, error: message, reason: message, interrupted: true };
+}
+
 /** The fields the synthetic interruption payload carries — and nothing else. */
 const INTERRUPTED_TOOL_KEYS = new Set(["success", "error", "reason", "interrupted", "argumentsIncomplete", "stalled"]);
 

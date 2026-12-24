@@ -263,7 +263,7 @@ export const createRunCommandTool = (options?: { subagentSafe?: boolean; context
       "Background jobs also append their output to a durable log file (cachedOutputPath) that can be read with read_file. ";
 
   return defineServerTool({
-    name: "run_command",
+    name: BUILTIN_TOOL_NAMES.runCommand,
     present: {
       category: "commands",
       detailed: true,

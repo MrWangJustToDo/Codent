@@ -93,7 +93,11 @@ assert.equal(disabled.ok, true);
 const afterDisable = await runner.collectBeforeAgentStart("third", "ses");
 assert.equal(byId(afterDisable, "ext:sec").content, "sections disabled", "the base section announces the disable");
 assert.equal(byId(afterDisable, "ext:sec:selection").content, "SELECTION-OFF", "and so does the named section");
-assert.equal(byId(afterDisable, "ext:sec:index"), undefined, "a section without a disabled notice is simply absent");
+assert.match(
+  byId(afterDisable, "ext:sec:index")?.content ?? "",
+  /disabled/i,
+  "a section without disabledContent gets a default retraction so its old wire block does not linger"
+);
 assert.equal(
   byId(afterDisable, "ext:sec:bad name"),
   undefined,

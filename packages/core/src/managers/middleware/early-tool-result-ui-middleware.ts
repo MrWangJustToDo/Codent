@@ -12,20 +12,30 @@ import { computeToolDisplay } from "../../agent/tools/presentation/compute-displ
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
 import { errorMessage } from "../../utils/errors.js";
 
+import { createStreamRunFence } from "./stream-run-fence.js";
+
+import type { RunToken } from "../../agent/run/run-coordinator.js";
 import type { ToolRunContext } from "../../agent/runner/run-context.js";
 import type { AgentUIChannel } from "../../runtime-types";
 import type { ChatMiddleware } from "@tanstack/ai";
 
 export interface EarlyToolResultUiMiddlewareDeps {
   getUIChannel: () => AgentUIChannel | null | undefined;
+  /** Run currency: a superseded stream's late tool result must not patch the new transcript. */
+  getRunToken?: () => RunToken | null;
 }
 
 export function createEarlyToolResultUiMiddleware(
   deps: EarlyToolResultUiMiddlewareDeps
 ): ChatMiddleware<ToolRunContext> {
+  const fence = createStreamRunFence(deps.getRunToken);
   return defineMiddleware("tools", {
     name: "early-tool-result-ui",
-    onAfterToolCall: async (_ctx, info) => {
+    onStart: (ctx) => {
+      fence.capture(ctx);
+    },
+    onAfterToolCall: async (ctx, info) => {
+      if (fence.isSuperseded(ctx)) return;
       const toolCallId = info.toolCallId;
       if (!toolCallId) return;
 

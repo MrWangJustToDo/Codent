@@ -22,6 +22,8 @@ import { DISCOVERY_TOOL_NAME } from "@tanstack/ai";
 import { utf8ByteLength } from "../../utils/bytes.js";
 import { truncateText } from "../../utils/text-truncation.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { isProjectedModelContent } from "../tools/runtime/projected-model-content.js";
 
 import type { SkillRegistry } from "./skill-registry.js";
@@ -132,7 +134,7 @@ export function buildSkillsIndexContent(
 export function createSkillsExtension(options: CreateSkillsExtensionOptions): ExtensionAPI {
   const { skillRegistry, config } = options;
   return {
-    id: "codent-skills",
+    id: BUILTIN_EXTENSION_IDS.skills,
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
     // same-name tool to a user extension. Loading last must not mean "runs last, wins".
     order: BUILTIN_EXTENSION_ORDER,
@@ -162,7 +164,7 @@ async function activateSkills(
 
   if (config?.toolsDisabled !== true) {
     ctx.registerTool({
-      name: "list_skills",
+      name: BUILTIN_TOOL_NAMES.listSkills,
       present: { category: "searches" as const },
       // Lazy: the <skills> index in turn context already carries name + source +
       // description for every skill, so the eager schema was ~396 bytes of prompt
@@ -198,7 +200,7 @@ This is a lazy tool: discover it via ${DISCOVERY_TOOL_NAME} before calling.`,
     });
 
     ctx.registerTool({
-      name: "load_skill",
+      name: BUILTIN_TOOL_NAMES.loadSkill,
       present: { category: "reads" as const },
       description: `Load the full content of a skill by name.
 

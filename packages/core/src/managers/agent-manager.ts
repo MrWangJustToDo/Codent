@@ -174,9 +174,8 @@ export class AgentManager {
           });
           return;
         }
-        // Bootstrap/teardown: the agent is not in the registry yet (or no longer), which is exactly
-        // why `constructionLogs` / `teardownLogs` exist. Without this branch a read-only or full disk
-        // was silent during the phase most likely to explain a broken session.
+        // Bootstrap/teardown: the agent is not (or no longer) in the registry, which is exactly why
+        // `constructionLogs` / `teardownLogs` exist; without this a read-only/full disk was silent.
         const agentId = this.agentIdForLog(log);
         if (!agentId) return;
         this.busScope.emitFor(
@@ -450,8 +449,9 @@ export class AgentManager {
    * a console warning a headless ACP/remote host never reads.
    */
   private reportLogDrop(log: AgentLog, info: AgentLogDropInfo): void {
+    const detail = info.stage === "closed" ? "(log closed after teardown)" : "(no sink bound)";
     const error =
-      `dropped ${info.count} buffered log entr${info.count === 1 ? "y" : "ies"} (no sink bound)` +
+      `dropped ${info.count} buffered log entr${info.count === 1 ? "y" : "ies"} ${detail}` +
       (info.capDropped ? ` (+${info.capDropped} cap-overflowed)` : "");
     const owner = this.agents.all().find((candidate) => candidate.log === log);
     if (owner) {
@@ -516,6 +516,7 @@ export class AgentManager {
         manager: this,
         getDefaultSkillDirs,
         runtime: this.runtime,
+        isCancelled: () => this.disposed,
         ...(id ? { id } : {}),
         ...(options.taskCallId ? { taskCallId: options.taskCallId } : {}),
       });
@@ -556,10 +557,12 @@ export class AgentManager {
           activeSessionId &&
           !managed.sessionLease.claim(activeSessionId, {
             reserved: managed.config.initialSessionReserved === true,
+            ...(managed.config.initialSessionReservedAt !== undefined
+              ? { reservedAt: managed.config.initialSessionReservedAt }
+              : {}),
           })
         ) {
-          // The target is already held by another live agent. The catch below tears down the
-          // half-built agent so it cannot appear in the catalog or share the target's log sink.
+          // The target is already held by another live agent; the catch below tears down the half-built agent.
           throw new Error(
             `Session "${activeSessionId}" is already active in another live session and cannot be created here.`
           );

@@ -246,4 +246,46 @@ const traversal = () => Object.assign(new Error("Path traversal blocked"), { cod
   assert.equal(files.get("models.json"), "updated", "best-effort document save keeps the written content");
 }
 
+// ============================================================================
+// 9. Existing destination mode is preserved when no explicit mode is given
+// ============================================================================
+
+{
+  const { fs, calls, files } = createFs();
+  files.set("script.sh", "old");
+  fs.stat = async (path) => {
+    if (path !== "script.sh") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    return { mode: 0o755 };
+  };
+  await writeFileAtomic(fs, "script.sh", "new");
+  assert.equal(files.get("script.sh"), "new");
+  assert.equal(calls.chmod.length, 1, "the existing mode is carried onto the temp file");
+  assert.equal(calls.chmod[0][1], 0o755);
+  assert.match(calls.chmod[0][0], /\.tmp-/, "mode is applied before rename");
+
+  const explicit = createFs();
+  explicit.files.set("secret.json", "old");
+  explicit.fs.stat = async () => ({ mode: 0o644 });
+  await writeFileAtomic(explicit.fs, "secret.json", "new", { mode: 0o600 });
+  assert.equal(explicit.calls.chmod.length, 1);
+  assert.equal(explicit.calls.chmod[0][1], 0o600, "an explicit mode wins over the destination mode");
+}
+
+// ============================================================================
+// 10. Binary payloads and concurrent attempts get distinct temp names
+// ============================================================================
+
+{
+  const { fs, files, calls } = createFs();
+  const bytes = new Uint8Array([0, 1, 2, 255]);
+  await writeFileAtomic(fs, "image.png", bytes);
+  assert.equal(files.get("image.png"), bytes, "Uint8Array bodies are preserved");
+
+  const before = calls.writeFile.length;
+  await Promise.all([writeFileAtomic(fs, "same.txt", "a"), writeFileAtomic(fs, "same.txt", "b")]);
+  const temps = calls.writeFile.slice(before).filter((path) => path.includes(".tmp-"));
+  assert.equal(temps.length, 2, "each concurrent write uses its own temp file");
+  assert.equal(new Set(temps).size, 2, "concurrent temp names cannot collide");
+}
+
 console.log("atomic write validation passed");

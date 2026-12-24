@@ -34,6 +34,8 @@ export interface BuildManagedAgentOptions {
   id?: string;
   /** Parent task tool-call id, set on the child's log scope before the first build diagnostic. */
   taskCallId?: string;
+  /** Manager teardown check: a build whose manager was disposed stops before further side effects. */
+  isCancelled?: () => boolean;
 }
 
 /**
@@ -48,6 +50,7 @@ export async function buildManagedAgent({
   runtime,
   id,
   taskCallId,
+  isCancelled,
 }: BuildManagedAgentOptions): Promise<BuildManagedAgentResult> {
   const {
     modelInfo: explicitModelInfo,
@@ -59,10 +62,14 @@ export async function buildManagedAgent({
     mcpElicit,
     initialSessionId,
     initialSessionReserved,
+    initialSessionReservedAt,
     ...restConfig
   } = config;
 
   const resolvedModelInfo = explicitModelInfo ?? null;
+  const assertNotCancelled = (): void => {
+    if (isCancelled?.() === true) throw new Error("Agent build cancelled: its manager was disposed");
+  };
   // The runtime's env when bound; ambient otherwise (legacy single-instance hosts).
   const coreEnv = runtime?.env ?? getEnv();
   const fsRootPath = coreEnv.rootPath;
@@ -92,6 +99,7 @@ export async function buildManagedAgent({
       // it made that fallback permanently undefined.
       ...(initialSessionId ? { initialSessionId } : {}),
       ...(initialSessionReserved ? { initialSessionReserved: true } : {}),
+      ...(initialSessionReservedAt !== undefined ? { initialSessionReservedAt } : {}),
       ...(explicitModelInfo ? { modelInfo: explicitModelInfo } : {}),
       name,
     },
@@ -107,6 +115,8 @@ export async function buildManagedAgent({
 
   try {
     const toolsRecord = { ...(await buildToolset({ profile: profileId, managed })) };
+    // A manager disposed while tool/extension setup awaited must not continue wiring sinks/bootstrap.
+    assertNotCancelled();
     managed.tools = toolsRecord;
     // Bind the registry to the record the factory just built. The service was constructed with an
     // empty placeholder, so without this every read (approval / presentation / catalog) fell back to
@@ -177,8 +187,10 @@ export async function buildManagedAgent({
         rootPath: fsRootPath,
         manager,
         getDefaultSkillDirs,
+        ...(isCancelled ? { isCancelled } : {}),
         ...(mcpElicit ? { mcpElicit } : {}),
       }).bootstrapRoot();
+      assertNotCancelled();
     }
 
     if (!parentId) {

@@ -2,6 +2,8 @@
  * lsp_diagnostics — compilation errors and warnings for a file (or whole workspace).
  */
 
+import { relativePathFromRoot } from "../../../utils/path-containment.js";
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { AUTO_DIAG_SERVER_WAIT_MS } from "../shared/timing.js";
 
 import { normalizeLspPath, truncateHead } from "./tool-shared.js";
@@ -52,7 +54,7 @@ export interface DiagnosticsToolDeps {
 
 export function createDiagnosticsTool(deps: DiagnosticsToolDeps) {
   return {
-    name: "lsp_diagnostics",
+    name: BUILTIN_TOOL_NAMES.lspDiagnostics,
     present: { category: "searches" as const },
     description:
       'Get compilation errors and warnings from the LSP server. Pass a file path to check a single file, or "*" for all cached workspace diagnostics. After edits, use this to verify the file compiles.',
@@ -180,11 +182,7 @@ function workspaceDiagnostics(manager: LspManager) {
 }
 
 /** Compute a relative path (POSIX-style) without node:path. */
-function rel(manager: LspManager, from: string, to: string): string {
+function rel(manager: LspManager, _from: string, to: string): string {
   const rootDir = manager.resolvePath(".");
-  if (to.startsWith(rootDir)) {
-    const r = to.slice(rootDir.length).replace(/^[/\\]/, "");
-    return r || ".";
-  }
-  return to;
+  return relativePathFromRoot(to, rootDir) ?? to;
 }

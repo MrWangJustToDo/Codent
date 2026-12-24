@@ -229,7 +229,6 @@ export class AgentStatusController {
   }
 
   onRunStart(): void {
-    this.deps.setFinishReason?.(null);
     // Gate on the AXIS, not the projection. A compaction that recorded `outcome: error` still owns
     // `run: "compacting"` while projecting `error`, so the old projection read fell through, cleared
     // the fault text, and then had `prepare` refused — `outcome: error` with no message, the same
@@ -238,6 +237,9 @@ export class AgentStatusController {
     // Fall back to the projection when the port returns no axes (a legacy/partial fixture).
     const compacting = axis?.run !== undefined ? axis.run === "compacting" : this.deps.getStatus() === "compacting";
     if (compacting) return;
+    // Clear only once this stream is confirmed to own a run: a start arriving while compaction owns
+    // the phase must not erase the previous turn's finish reason.
+    this.deps.setFinishReason?.(null);
     // Clear BEFORE the aborted early-return: that status still begins a new run, and leaving the
     // previous run's message here made the next `running` carry a stale failure (the text has one
     // owner, the run coordinator, and only a new run may clear it).
@@ -478,34 +480,40 @@ export class AgentStatusController {
     const matches = kind === "question" ? status === "awaiting_user" : isParkedStatus(status);
     if (!matches) return;
     const messages = this.deps.getMessages?.() ?? [];
-    if (firstPendingInteraction(messages, this.clientToolClassifier)) return;
-    // Nothing backs the wait, so nothing should be counted either: a cleared wait beside a stale
-    // `pendingApprovalCount` is the badge/status disagreement this whole path exists to remove.
-    this.deps.setPendingApprovalCount(0);
-    const outcome = this.deps.getAgentState?.()?.outcome;
-    if (outcome === undefined || outcome === "none") {
-      // No verdict exists, so there is no turn to settle: a `settle` here fabricated a `completed`
-      // for a wait that never started — one with no `turn:start`, no `agent:stop` and no finalize.
-      // A wait with NO run behind it is what `reset` describes.
-      //
-      // But a LIVE run may have asserted the question before its part reached the transcript
-      // (`setClientToolWaiting(true)`); resetting would clear `run`/`stream` underneath a streaming
-      // turn. `resume` clears only the wait there.
-      //
-      // `run !== "idle"` is a last-resort proxy for "a pump is live": a turn parked on a wait also
-      // keeps `run` non-idle while no pump exists. Callers that know the pump state (ChatController)
-      // pass it explicitly so a parked turn whose wait lost its transcript backing converges to
-      // `reset` instead of projecting a pump-less `running`.
-      const state = this.deps.getAgentState?.();
-      const livePump = options?.livePump ?? (state !== undefined && state.run !== "idle");
-      if (livePump) {
-        this.dispatch({ type: "resume" });
+    const first = firstPendingInteraction(messages, this.clientToolClassifier);
+    // A question wait is backed only by an unanswered client-tool part; a pending approval is a
+    // different interaction and must not keep a stale `awaiting_user` alive. `any` still accepts
+    // whichever interaction exists.
+    if (kind === "question" ? first?.kind === "clientTool" : first !== undefined) return;
+    this.withStateBatch(() => {
+      // Keep the badge consistent with the transcript: when only the wait is stale, a still-pending
+      // approval remains counted instead of being zeroed with the cleared wait.
+      this.deps.setPendingApprovalCount(messages ? countPendingToolApprovals(messages) : 0);
+      const outcome = this.deps.getAgentState?.()?.outcome;
+      if (outcome === undefined || outcome === "none") {
+        // No verdict exists, so there is no turn to settle: a `settle` here fabricated a `completed`
+        // for a wait that never started — one with no `turn:start`, no `agent:stop` and no finalize.
+        // A wait with NO run behind it is what `reset` describes.
+        //
+        // But a LIVE run may have asserted the question before its part reached the transcript
+        // (`setClientToolWaiting(true)`); resetting would clear `run`/`stream` underneath a streaming
+        // turn. `resume` clears only the wait there.
+        //
+        // `run !== "idle"` is a last-resort proxy for "a pump is live": a turn parked on a wait also
+        // keeps `run` non-idle while no pump exists. Callers that know the pump state (ChatController)
+        // pass it explicitly so a parked turn whose wait lost its transcript backing converges to
+        // `reset` instead of projecting a pump-less `running`.
+        const state = this.deps.getAgentState?.();
+        const livePump = options?.livePump ?? (state !== undefined && state.run !== "idle");
+        if (livePump) {
+          this.dispatch({ type: "resume" });
+          return;
+        }
+        this.dispatch({ type: "reset" });
         return;
       }
-      this.dispatch({ type: "reset" });
-      return;
-    }
-    this.dispatch({ type: "settle", result: outcome, clearWait: true });
+      this.dispatch({ type: "settle", result: outcome, clearWait: true });
+    });
   }
 
   reconcileFromUIMessages(messages: UIMessage[], options?: ReconcileFromUIMessagesOptions): void {
@@ -584,84 +592,95 @@ export class AgentStatusController {
     const path = outcome.path ?? "chat";
     const { kind, messages } = outcome;
 
-    // Keep approval badge in sync even when we take a terminal shortcut (error/abort).
-    this.deps.setPendingApprovalCount(countPendingToolApprovals(messages));
+    this.withStateBatch(() => {
+      // Keep approval badge in sync even when we take a terminal shortcut (error/abort).
+      this.deps.setPendingApprovalCount(countPendingToolApprovals(messages));
 
-    if (kind === "aborted") {
-      // A DETACHED worker's verdict is the caller's: `runSubagent` clears `failed` when an abort
-      // lands ("an Esc that lands as the provider errors must read as a STOP"), while `interrupt`
-      // deliberately keeps an existing `error` so a CHAT turn cannot relabel a failure. Without
-      // this the task row said "cancelled" while the child's axes still said `error`, and the
-      // parent projection / ACP subagent_update rendered it as a failure.
-      const overridesFault = path === "detached" && this.deps.getAgentState?.()?.outcome === "error";
-      if (overridesFault) {
-        // The axes are reset below, so the L1 `error` text must go with them: `runSubagent` cleared
-        // its local `failed`/`errorMessage` when the abort outranked the fault, and a snapshot that
-        // still carried "stream died" beside `aborted` is the same two-conclusions bug one field over.
-        //
-        // Batched INCLUDING the abort: `setError` + `reset` + `interrupt` would otherwise publish
-        // three frames (`error` with empty text, `idle`, `aborted`) and the parent's subagent
-        // projection read a flicker. The batch publishes once, at the final verdict.
-        this.withStateBatch(() => {
-          this.deps.setError("");
-          this.dispatch({ type: "reset" });
-          this.onRunAbort();
-        });
-      } else {
-        this.onRunAbort();
-      }
-      // Chat only: a detached worker must not stay in an active wait (see `syncPendingQuestionWait`).
-      if (path !== "detached") this.syncPendingQuestionWait(messages);
-      return;
-    }
-
-    if (kind === "error") {
-      // Dedupe on the AXES, not the projected status: a pending `ask_user` keeps projecting
-      // `awaiting_user` while `outcome` is already `error`, so the old test re-emitted the same
-      // failure (once from the stream hook, once from the pump finalizer).
-      const axes = this.deps.getAgentState?.();
-      const alreadyError = axes ? axes.outcome === "error" : this.deps.getStatus() === "error";
-      if (!alreadyError) {
-        if (outcome.errorMessage) {
-          this.onRunError(outcome.errorMessage);
+      if (kind === "aborted") {
+        // A DETACHED worker's verdict is the caller's: `runSubagent` clears `failed` when an abort
+        // lands ("an Esc that lands as the provider errors must read as a STOP"), while `interrupt`
+        // deliberately keeps an existing `error` so a CHAT turn cannot relabel a failure. Without
+        // this the task row said "cancelled" while the child's axes still said `error`, and the
+        // parent projection / ACP subagent_update rendered it as a failure.
+        const overridesFault = path === "detached" && this.deps.getAgentState?.()?.outcome === "error";
+        if (overridesFault) {
+          // The axes are reset below, so the L1 `error` text must go with them: `runSubagent` cleared
+          // its local `failed`/`errorMessage` when the abort outranked the fault, and a snapshot that
+          // still carried "stream died" beside `aborted` is the same two-conclusions bug one field over.
+          //
+          // Batched INCLUDING the abort: `setError` + `reset` + `interrupt` would otherwise publish
+          // three frames (`error` with empty text, `idle`, `aborted`) and the parent's subagent
+          // projection read a flicker. The batch publishes once, at the final verdict.
+          this.withStateBatch(() => {
+            this.deps.setError("");
+            this.dispatch({ type: "reset" });
+            this.onRunAbort();
+          });
         } else {
-          this.dispatch({ type: "fail", error: outcome.errorMessage ?? "Run failed" });
+          this.onRunAbort();
         }
-      } else if (outcome.errorMessage && !this.deps.getError()) {
-        this.deps.setError(outcome.errorMessage);
+        // Chat only: a detached worker must not stay in an active wait (see `syncPendingQuestionWait`).
+        // A detached subagent terminates on abort: any question wait it asserted must be cleared so
+        // the task panel/active list does not keep an `awaiting_user` ghost forever.
+        if (path !== "detached") this.syncPendingQuestionWait(messages);
+        else this.forceDetachedTerminal();
+        return;
       }
-      // Chat only: `finalizeDetached` right after this must end on a terminal status, and a
-      // detached worker has no UI that could answer a `clientTool` anyway.
-      if (path !== "detached") this.syncPendingQuestionWait(messages);
-      return;
-    }
 
-    if (kind === "waiting") {
-      // Pending approval / ask_user: reconcile sets waiting|awaiting_user from messages.
-      //
-      // The unbacked case (the answer landed between the finalize snapshot and here) must SETTLE,
-      // not resume: `during-run` restored `running` with no pump behind it, which left the UI
-      // spinning, gave `Esc` nothing to abort (no pump, no wait, no pre-fork) and kept the session
-      // out of the wake allowlist. This is a finished turn; `completed` is its correct clear.
-      this.reconcileWithPolicy(messages, "after-chat-run");
+      if (kind === "error") {
+        // Dedupe on the AXES, not the projected status: a pending `ask_user` keeps projecting
+        // `awaiting_user` while `outcome` is already `error`, so the old test re-emitted the same
+        // failure (once from the stream hook, once from the pump finalizer).
+        const axes = this.deps.getAgentState?.();
+        const alreadyError = axes ? axes.outcome === "error" : this.deps.getStatus() === "error";
+        if (!alreadyError) {
+          if (outcome.errorMessage) {
+            this.onRunError(outcome.errorMessage);
+          } else {
+            this.dispatch({ type: "fail", error: outcome.errorMessage ?? "Run failed" });
+          }
+        } else if (outcome.errorMessage && !this.deps.getError()) {
+          this.deps.setError(outcome.errorMessage);
+        }
+        // Chat only: `finalizeDetached` right after this must end on a terminal status, and a
+        // detached worker has no UI that could answer a `clientTool` anyway.
+        if (path !== "detached") this.syncPendingQuestionWait(messages);
+        else this.forceDetachedTerminal();
+        return;
+      }
+
+      if (kind === "waiting") {
+        // Pending approval / ask_user: reconcile sets waiting|awaiting_user from messages.
+        //
+        // The unbacked case (the answer landed between the finalize snapshot and here) must SETTLE,
+        // not resume: `during-run` restored `running` with no pump behind it, which left the UI
+        // spinning, gave `Esc` nothing to abort (no pump, no wait, no pre-fork) and kept the session
+        // out of the wake allowlist. This is a finished turn; `completed` is its correct clear.
+        this.reconcileWithPolicy(messages, "after-chat-run");
+        if (path === "detached") {
+          this.forceDetachedTerminal();
+        }
+        return;
+      }
+
+      // finished
+      this.reconcileAfterRun(messages);
       if (path === "detached") {
         this.forceDetachedTerminal();
       }
-      return;
-    }
-
-    // finished
-    this.reconcileAfterRun(messages);
-    if (path === "detached") {
-      this.forceDetachedTerminal();
-    }
+    });
   }
 
   private forceDetachedTerminal(): void {
     const status = this.deps.getStatus();
     if (isParkedStatus(status)) {
-      // Subagent run is over — do not linger as "active" for the task panel.
-      this.dispatch({ type: "settle", result: this.deps.getError() ? "error" : "completed", clearWait: true });
+      // Subagent run is over — do not linger as "active" for the task panel. A fault verdict is
+      // preserved by `coerceSettledOutcome`; only the stale wait is cleared.
+      const state = this.deps.getAgentState?.();
+      const fault = state !== undefined && state.outcome !== "none" ? state.outcome : undefined;
+      const result =
+        fault === "error" || this.deps.getError() ? "error" : fault === "aborted" ? "aborted" : "completed";
+      this.dispatch({ type: "settle", result, clearWait: true });
       return;
     }
     if (isTerminalStatus(status) || status === "completed" || status === "idle") return;

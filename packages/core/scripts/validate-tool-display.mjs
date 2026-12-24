@@ -136,7 +136,28 @@ assert.equal(
     undefined,
     "without the identity predicate the default keeps the old name-keyed rule"
   );
+  // A built-in opts into rendering its own partial-failure payload with `present.handlesErrors`.
+  const generatedPresentation = {
+    category: "edits",
+    handlesErrors: true,
+    text: () => "Saved 1 image(s): assets/a.png. Image generation timed out.",
+  };
+  const generatedFailure = core.computeToolDisplay(
+    "generate_image",
+    { success: false, files: [{ path: "assets/a.png" }], error: "Image generation timed out." },
+    undefined,
+    () => generatedPresentation,
+    () => true
+  );
+  assert.equal(
+    generatedFailure?.text,
+    "Saved 1 image(s): assets/a.png. Image generation timed out.",
+    "a built-in with handlesErrors keeps its renderer on a partial failure"
+  );
 }
+
+assert.equal(core.formatToolOutput({ path: "a.ts" }, "delete_file"), "Deleted a.ts");
+assert.equal(core.formatToolOutput({}, "delete_file"), "Deleted");
 
 const listFile = core.computeToolDisplay("list_file", { count: 3, entries: [{ name: "a.ts", type: "file" }] });
 assert.equal(listFile?.summary, "3 entries", `list_file summary (${listFile?.summary})`);
@@ -684,6 +705,11 @@ console.log("validate-tool-display: hydration fidelity ok");
 // output, the user saw that a tool ran. Each now declares `present.text`.
 const presentOf = (tool) => dev.getToolMetadata(tool)?.present;
 
+const deleteText = presentOf(dev.createDeleteFileTool())?.text;
+assert.equal(typeof deleteText, "function", "delete_file declares a result renderer");
+assert.equal(deleteText({ path: "a.ts" }), "Deleted a.ts");
+assert.equal(deleteText({}), "Deleted");
+
 const treeTool = dev.createTreeTool();
 const treeText = presentOf(treeTool)?.text;
 assert.equal(typeof treeText, "function", "tree declares a result renderer");
@@ -776,6 +802,40 @@ console.log("validate-tool-display: result bodies ok");
     core.formatToolInput(imageInput, "read_file", { output: "Cannot analyze image: the model has no vision" }),
     "shots/dock2.png lines 1-1"
   );
+}
+
+// The shared marker constructors keep the exclusive key sets and defaults that the settlement
+// passes and the renderer both rely on.
+{
+  const denied = dev.deniedToolOutput();
+  assert.deepEqual(denied, {
+    success: false,
+    cancelled: false,
+    denied: true,
+    error: dev.EXTENSION_DENIED_REASON,
+  });
+  assert.equal(dev.deniedToolOutput("policy nope").error, "policy nope");
+  assert.equal(dev.isExtensionDeniedOutput(denied), true);
+
+  assert.deepEqual(dev.syntheticCancelOutput("  "), {
+    success: false,
+    error: dev.TOOL_CANCELLED_MESSAGE,
+    cancelled: true,
+    reason: dev.TOOL_CANCELLED_MESSAGE,
+  });
+  assert.deepEqual(dev.syntheticCancelOutput("why", false), {
+    success: false,
+    error: "why",
+    cancelled: false,
+    reason: "why",
+  });
+
+  const truncated = dev.truncatedToolCallOutput(dev.TRUNCATED_TOOL_CALL_MESSAGE);
+  assert.equal(dev.isTruncatedToolOutput(truncated), true);
+  assert.equal(dev.isInterruptedToolOutput(truncated), true);
+  const interrupted = dev.interruptedRunToolOutput(dev.TOOL_RUN_ENDED_MESSAGE);
+  assert.equal(dev.isInterruptedToolOutput(interrupted), true);
+  assert.equal(dev.isTruncatedToolOutput(interrupted), false);
 }
 
 console.log("validate-tool-display: input labels ok");

@@ -3,6 +3,7 @@
  */
 
 import { truncateText } from "../../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { fileUriToPath } from "../shared/format.js";
 import { throwLspFailure } from "../shared/tool-output.js";
 
@@ -79,7 +80,7 @@ export interface CodeActionsToolDeps {
 
 export function createCodeActionsTool(deps: CodeActionsToolDeps) {
   return {
-    name: "lsp_code_actions",
+    name: BUILTIN_TOOL_NAMES.lspCodeActions,
     present: { category: "searches" as const },
     description:
       "Get available code actions (quick fixes, refactorings, source actions) at a position or range. Use after lsp_diagnostics shows errors to find auto-fixes.",

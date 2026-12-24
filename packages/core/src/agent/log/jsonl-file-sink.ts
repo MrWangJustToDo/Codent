@@ -21,6 +21,7 @@
 import { getEnv } from "../../env";
 import { utf8ByteLength } from "../../utils/bytes.js";
 import { errorMessage } from "../../utils/errors.js";
+import { generateInstanceToken } from "../../utils/generate-id.js";
 
 import { sweepAgentLogs } from "./log-retention.js";
 import { logEntrySchema } from "./schemas.js";
@@ -112,7 +113,7 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
    * Process-scoped: the sink registry serializes rotation WITHIN one process, so two writers here
    * can only collide through another process sharing the workspace.
    */
-  const writerToken = Math.random().toString(36).slice(2, 10);
+  const writerToken = generateInstanceToken();
 
   let buffer: string[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -151,6 +152,8 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
    */
   let lastEntryReportAt = 0;
   let lastWriteReportAt = 0;
+  let lastCapReportAt = 0;
+  let lastRotateReportAt = 0;
   /** Throttle per-entry schema/serialize reports (write-path has its own interval). */
   const reportEntryError = (message: string, info: Omit<LogPersistErrorInfo, "consecutiveFailures">): void => {
     const now = Date.now();
@@ -158,23 +161,30 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
       lastEntryErrorAt = now;
       console.error(message);
     }
-    reportPersistError(info, "entry");
+    reportPersistError(info, "entry", 0);
   };
 
   const reportPersistError = (
     info: Omit<LogPersistErrorInfo, "consecutiveFailures">,
-    channel: "entry" | "write" = "write"
+    channel: "entry" | "write" | "cap" | "rotate" = "write",
+    failures = consecutiveFailures
   ): void => {
     const now = Date.now();
     if (channel === "entry") {
       if (now - lastEntryReportAt < PERSIST_ERROR_REPORT_INTERVAL_MS) return;
       lastEntryReportAt = now;
+    } else if (channel === "cap") {
+      if (now - lastCapReportAt < PERSIST_ERROR_REPORT_INTERVAL_MS) return;
+      lastCapReportAt = now;
+    } else if (channel === "rotate") {
+      if (now - lastRotateReportAt < PERSIST_ERROR_REPORT_INTERVAL_MS) return;
+      lastRotateReportAt = now;
     } else {
       if (now - lastWriteReportAt < PERSIST_ERROR_REPORT_INTERVAL_MS) return;
       lastWriteReportAt = now;
     }
     try {
-      options.onPersistError?.({ ...info, consecutiveFailures });
+      options.onPersistError?.({ ...info, consecutiveFailures: failures });
     } catch {
       // A reporter that throws must not turn a diagnostic into a failed run.
     }
@@ -237,19 +247,21 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
       // segment aside under a unique name, then drop it — the active file is created fresh by the
       // next write, and a concurrent append either rides the move or lands in the new file.
       if (await envFs.exists(filePath)) {
-        const aside = `${filePath}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.discard`;
+        const aside = `${filePath}.${generateInstanceToken()}.discard`;
         await moveSegment(filePath, aside, { active: true });
         try {
           await envFs.remove(aside);
         } catch (error) {
           // The old bytes are already off the active path; failing here would fail the write that
-          // triggered the rotation. Report it (a silently growing `.discard` per rotation is how a
-          // read-only or 5xx fs fills the directory). The sweeper only collects it on a LATER rotation
-          // or the next process start, and only once it is older than the retention window.
+          // triggered the rotation. Report it on both channels (a silently growing `.discard` per
+          // rotation is how a read-only or 5xx fs fills the directory). The sweeper only collects it
+          // on a LATER rotation or the next process start, and only once it is older than the
+          // retention window.
           console.warn(
             `[agent] could not remove the rotated log segment ${aside}: ${errorMessage(error)}` +
               " (it will be swept by the next rotation/start once it ages out)"
           );
+          reportPersistError({ stage: "rotate", error: errorMessage(error), dropped: 0 }, "rotate", 0);
         }
       }
       // Same re-arm as the multi-file path: the fresh `.discard` name did not exist when the
@@ -385,6 +397,7 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
       timer = null;
       void flush();
     }, flushIntervalMs);
+    (timer as { unref?: () => void }).unref?.();
   };
 
   const handleEntry = (entry: LogEntry): void => {
@@ -415,7 +428,7 @@ export function createJsonlFileSink(options: AgentLogFileSinkOptions): LogFileSi
       if (buffer.length > MAX_LIVE_BUFFER_LINES) {
         const dropped = buffer.length - MAX_LIVE_BUFFER_LINES;
         buffer = buffer.slice(dropped);
-        reportPersistError({ stage: "write", error: "live buffer cap reached", dropped });
+        reportPersistError({ stage: "cap", error: "live buffer cap reached", dropped }, "cap", 0);
       }
     } catch (error) {
       // The documented contract: an unserializable entry is DROPPED, never written as a placeholder

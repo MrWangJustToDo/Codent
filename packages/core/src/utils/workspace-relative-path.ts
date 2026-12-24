@@ -6,18 +6,10 @@
  * filter could disagree about the same file. One definition now owns both shapes.
  */
 
+import { isWindowsRootPath, relativePathUnderPrefix } from "./path-containment.js";
 import { toPosixPath } from "./posix-path.js";
 
-/** Whether a workspace root uses Windows path semantics (backslashes or a drive letter). */
-export function isWindowsRootPath(rootPath?: string): boolean {
-  if (!rootPath) return false;
-  return rootPath.includes("\\") || /^[A-Za-z]:[\\/]/.test(rootPath);
-}
-
-/** Fold path case only on a Windows workspace root. */
-export function foldWorkspacePathCase(rootPath: string | undefined, value: string): string {
-  return isWindowsRootPath(rootPath) ? value.toLowerCase() : value;
-}
+export { isWindowsRootPath };
 
 function normalizeRelativeInput(value: string): string {
   return toPosixPath(value).replace(/\/+$/, "").replace(/^\.\//, "");
@@ -28,11 +20,9 @@ function normalizeRelativeInput(value: string): string {
  * path when inside it, or `undefined` when outside. ONE strip rule for both entry points above.
  */
 function stripWorkspaceRoot(value: string, root: string, rootPath?: string): string | undefined {
-  const foldedValue = foldWorkspacePathCase(rootPath, value);
-  const foldedRoot = foldWorkspacePathCase(rootPath, root);
-  if (foldedValue === foldedRoot) return ".";
-  if (foldedValue.startsWith(`${foldedRoot}/`)) return value.slice(root.length + 1);
-  return undefined;
+  const remainder = relativePathUnderPrefix(value, root, isWindowsRootPath(rootPath));
+  if (remainder === undefined) return undefined;
+  return remainder || ".";
 }
 
 /** Strip the workspace root from an already-resolved/posix path, retaining Windows case folding. */

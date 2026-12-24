@@ -6,11 +6,9 @@
  * normalization, and neither tool should own the other's implementation.
  */
 
+import { relativePathUnderPrefix } from "../../../../../utils/path-containment.js";
 import { toPosixPath } from "../../../../../utils/posix-path.js";
-import {
-  foldWorkspacePathCase as foldPathCase,
-  workspaceRelativePathValue,
-} from "../../../../../utils/workspace-relative-path.js";
+import { isWindowsRootPath, workspaceRelativePathValue } from "../../../../../utils/workspace-relative-path.js";
 
 import type { CoreEnv } from "../../../../../env";
 
@@ -151,13 +149,11 @@ export function globToRegExp(pattern: string): RegExp {
 
 /** Normalize a command-output path to the part relative to the search root. */
 function relativeToSearchPath(file: string, searchPath: string, rootPath?: string): string {
-  let normalized = workspaceRelativePath(file, rootPath);
+  const normalized = workspaceRelativePath(file, rootPath);
   const root = workspaceRelativePath(searchPath, rootPath);
   if (root && root !== ".") {
-    const foldedFile = foldPathCase(rootPath, normalized);
-    const foldedRoot = foldPathCase(rootPath, root);
-    if (foldedFile === foldedRoot) return "";
-    if (foldedFile.startsWith(`${foldedRoot}/`)) normalized = normalized.slice(root.length + 1);
+    const remainder = relativePathUnderPrefix(normalized, root, isWindowsRootPath(rootPath));
+    if (remainder !== undefined) return remainder;
   }
   return normalized;
 }
@@ -188,10 +184,7 @@ export function isWithinSearchPath(file: string, searchPath: string, rootPath?: 
   // Windows compares paths case-insensitively. `resolveSearchPath` folds case for its traversal
   // guard but returns the caller's spelling, so an absolute `path` whose drive/segment case differs
   // from `rootPath` used to fail this prefix check and silently drop every result.
-  const foldedRoot = foldPathCase(rootPath, root);
-  const fold = (value: string) => foldPathCase(rootPath, value);
-  const foldedFile = fold(normalized);
-  return foldedFile === foldedRoot || foldedFile.startsWith(`${foldedRoot}/`);
+  return relativePathUnderPrefix(normalized, root, isWindowsRootPath(rootPath)) !== undefined;
 }
 
 /**

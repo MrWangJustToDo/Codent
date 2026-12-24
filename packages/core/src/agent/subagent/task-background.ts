@@ -252,10 +252,16 @@ export function startBackgroundTask(input: StartBackgroundTaskInput): string | u
     // been aborted, `wakeForBackgroundCompletion` refuses (deliberately), so no pump and no
     // pump-complete persist follow — the channel write above would live only in memory. The next
     // restore would then see the on-disk `running` handle and mark a FINISHED task interrupted.
-    // Persist here, under the same switch guard `writePart` uses. Only when no run is busy: a live
+    // Persist here, under the same switch guard `writePart` uses. Only when no run is active: a live
     // pump owns the next `pump-complete`, and writing its mid-stream transcript here would land a
-    // partial assistant message on disk.
-    if (channel && managed.isSessionSwitching?.() !== true && !isBusyStatus(managed.getStatus())) {
+    // partial assistant message on disk. A parked interaction (waiting/awaiting_user) is an unfinished
+    // turn too, and a compaction lease owns the phase even when a fault projects a terminal status —
+    // `hasActiveWork` covers both (`isBusyStatus` treated them as idle).
+    if (
+      channel &&
+      managed.isSessionSwitching?.() !== true &&
+      !(managed.hasActiveWork?.() ?? isBusyStatus(managed.getStatus()))
+    ) {
       managed.maybeSaveSessionUIMessages?.(channel.getMessages(), "pump-complete");
     }
   }

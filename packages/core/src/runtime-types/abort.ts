@@ -188,6 +188,27 @@ export function isSyntheticCancelOutput(output: unknown): boolean {
 export const TOOL_CANCELLED_MESSAGE = "Cancelled by user.";
 
 /**
+ * The one constructor for the framework's synthetic cancel output.
+ *
+ * The marker's exclusive key set is what {@link isSyntheticCancelOutput} recognizes; creating it
+ * inline at the settlement site made a missing `reason` or a typo'd field turn a cancelled call
+ * back into a tool failure in the render layer. `cancelled: false` is kept as a parameter because
+ * the incomplete-call pass can settle with the same shape without claiming a user cancel.
+ */
+export function syntheticCancelOutput(
+  message: string,
+  cancelled = true
+): {
+  success: false;
+  error: string;
+  cancelled: boolean;
+  reason: string;
+} {
+  const reason = message.trim() || TOOL_CANCELLED_MESSAGE;
+  return { success: false, error: reason, cancelled, reason };
+}
+
+/**
  * The text a synthetic cancel should show the UI **and** the model.
  *
  * The marker is shared by two writers with different reasons: a user abort writes

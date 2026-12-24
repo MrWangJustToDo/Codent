@@ -29,6 +29,7 @@
  */
 
 import { getEnv, hasCoreEnv } from "../../env";
+import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { errorMessage } from "../../utils/errors.js";
 import { AGENT_CACHE_DIR } from "../../utils/workspace-paths.js";
 
@@ -123,7 +124,7 @@ async function writeDiskCache(data: ModelsDevData): Promise<void> {
     } catch {
       await env.fs.mkdir(dir);
     }
-    await env.fs.writeFile(path, JSON.stringify(data, null, 2));
+    await writeFileAtomic(env.fs, path, JSON.stringify(data, null, 2));
   } catch {
     // Disk cache is best-effort; ignore errors.
   }

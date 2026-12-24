@@ -47,9 +47,10 @@ export async function appendLogLines(
 ): Promise<boolean> {
   if (lines.length === 0) return true;
   if (!fs.appendFile) return false;
-  // Ensure the file exists before appending (some fs impls create it on append).
+  // Ensure the file exists before appending. `appendFile("")` creates without truncating: a
+  // concurrent process's first line must not be wiped by an exists→writeFile("") race.
   if (!(await fs.exists(path))) {
-    await fs.writeFile(path, "");
+    await fs.appendFile(path, "");
   }
   const separator = options.tailTerminated ? "" : "\n";
   await fs.appendFile(path, separator + lines.map((line) => JSON.stringify(line)).join("\n") + "\n");

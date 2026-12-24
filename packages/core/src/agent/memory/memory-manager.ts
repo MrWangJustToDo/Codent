@@ -90,6 +90,8 @@ export class MemoryManager {
   private refreshTimeout?: ReturnType<typeof setTimeout>;
   /** The debounced refresh currently running (so teardown can await it, not only the timer). */
   private refreshInFlight?: Promise<void>;
+  /** Terminal teardown marker: a late write must not re-arm the refresh timer after dispose. */
+  private disposed = false;
 
   /** Workspace env for memory I/O (runtime-provided; ambient by default). */
   private readonly env: ResolvedCoreEnv;
@@ -286,7 +288,7 @@ export class MemoryManager {
 
     const content = lines.join("\n");
 
-    await this.env.fs.writeFile(filePath, content);
+    await writeFileAtomic(this.env.fs, filePath, content);
 
     this.scheduleRefreshIndex();
     return { filename, truncated };
@@ -348,8 +350,9 @@ export class MemoryManager {
   // Index Management
   // ============================================================================
 
-  /** Cancel the pending debounced index refresh. Safe to call more than once. */
+  /** Cancel the pending debounced index refresh. Terminal: later writes no longer schedule. Safe to call more than once. */
   dispose(): void {
+    this.disposed = true;
     if (this.refreshTimeout) {
       clearTimeout(this.refreshTimeout);
       this.refreshTimeout = undefined;
@@ -376,6 +379,7 @@ export class MemoryManager {
    * `getIndexContent()` reflects the latest state before reading.
    */
   async flushIndex(): Promise<void> {
+    if (this.disposed) return;
     if (this.refreshTimeout) {
       clearTimeout(this.refreshTimeout);
       this.refreshTimeout = undefined;
@@ -403,22 +407,27 @@ export class MemoryManager {
    * redundant `listMemories()` calls and file writes.
    */
   private scheduleRefreshIndex(): void {
+    if (this.disposed) return;
     if (this.refreshTimeout) {
       clearTimeout(this.refreshTimeout);
     }
     this.refreshTimeout = setTimeout(() => {
       this.refreshTimeout = undefined;
+      if (this.disposed) return;
       this.runRefresh().catch(() => {
         // Failed to refresh index
       });
     }, 100);
+    (this.refreshTimeout as { unref?: () => void }).unref?.();
   }
 
   /**
    * Rebuild the MEMORY.md index from all memory files, then update the cache.
    */
   async refreshIndex(): Promise<void> {
+    if (this.disposed) return;
     const memories = (await this.listMemories()).filter((m) => !isExpiredMemory(m));
+    if (this.disposed) return;
     this.cachedIndex = this.buildIndex(memories.map((mem) => `- [${mem.name}](${mem.filename}) — ${mem.description}`));
 
     // Write the index file atomically: two roots over one workspace may refresh concurrently, and

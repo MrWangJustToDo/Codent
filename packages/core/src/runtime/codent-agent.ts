@@ -376,10 +376,9 @@ export class CodentAgent {
 
   /** Destroy one live agent (cascades to children). Inert after {@link dispose}. */
   async destroySession(agentId: string): Promise<void> {
-    if (this.disposed) {
-      this.ownedSessionIds.delete(agentId);
-      return;
-    }
+    // Do not forget ownership before a successful destroy: a failed in-flight `dispose()` keeps the
+    // id for retry, and dropping it here let the session escape every later cleanup.
+    if (this.disposed) return;
     await this.host.destroy(agentId);
     this.ownedSessionIds.delete(agentId);
   }

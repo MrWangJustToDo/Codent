@@ -95,6 +95,9 @@ export function createBackgroundMiddleware(deps: BackgroundMiddlewareDeps): Chat
     name: "background",
     onConfig: async (_ctx, config) => {
       let messages = config.messages as ModelMessage[];
+      // A subagent cannot start a background command or spawn a task, so it has no work of its own:
+      // gate BEFORE reading the facade, which would otherwise instantiate its own service/registry.
+      if (deps.getParentId()) return {};
       const work = deps.getBackgroundWork();
       // Anything collected for the session being unloaded is garbage once a switch starts: it is
       // dropped, never written into the target (see `captureSessionStaleness`).
@@ -104,7 +107,6 @@ export function createBackgroundMiddleware(deps: BackgroundMiddlewareDeps): Chat
       // A subagent cannot start a background command or spawn a task, so a completion in its wire
       // would be work it does not own. Same gate as the pointer below (the header comment says
       // "neither the pointer nor the notifications"; only this half was implemented).
-      if (deps.getParentId()) return {};
       // Not delivered yet: the channel row must exist first, and the mark below happens only after
       // the write's verdict (see `persistNow` / `injectSyntheticMessages`'s `persistResult`).
       const completed = await work.pending();

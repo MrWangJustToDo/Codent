@@ -16,7 +16,9 @@
 
 import { z } from "zod";
 
-import { isAbortError } from "../../../../../runtime-types/abort.js";
+import { ExecutionError } from "../../../../../env/types.js";
+import { isAbortError, mergeAbortSignals } from "../../../../../runtime-types/abort.js";
+import { BUILTIN_TOOL_NAMES } from "../../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../../runtime/define-tool.js";
 import { toolOutputBaseSchema } from "../../../shared/schemas.js";
 import { withDuration } from "../../../shared/tool-result.js";
@@ -84,7 +86,7 @@ export const createWebsearchTool = ({ context }: { context?: AgentToolContext } 
   const providerManager = createConfiguredProviderManager();
 
   return defineServerTool({
-    name: "websearch",
+    name: BUILTIN_TOOL_NAMES.websearch,
     present: { category: "searches" },
     description: `Search the web and return titles, snippets, and URLs.
 
@@ -155,29 +157,49 @@ Use the current year from <current_date> in turn context for time-sensitive quer
           // provider forward it upstream (Parallel's `session_id`). Subagents have no
           // session data of their own, so fall back to the agent id — still stable per agent.
           const sessionId = context?.getSessionId() ?? context?.agentId;
+          // The declared timeout covers the WHOLE call, including waiting for the provider lock.
+          // Without this a queued concurrent search could wait out another call's full timeout and
+          // still report "timed out after 5s" minutes later.
+          const startedAt = Date.now();
+          const deadline = new AbortController();
+          const timeoutError = (): ExecutionError =>
+            new ExecutionError("timeout", `Search timed out after ${timeoutMs}ms`);
+          const timer = setTimeout(() => deadline.abort(timeoutError()), timeoutMs);
+          (timer as { unref?: () => void }).unref?.();
+          const waitSignal = mergeAbortSignals(controller.signal, deadline.signal);
           // configure + search run under one lock: both mutate/read the same manager instance,
           // so concurrent runs must not interleave (see ProviderManager.runExclusive).
-          const { results: rawResults, provider } = await pm.runExclusive(async (m) => {
-            m.configure(context?.getWebsearchConfig());
-            m.setSessionId(sessionId);
-            return m.search(query, {
-              maxResults: limit,
-              allowedDomains,
-              blockedDomains,
-              timeoutMs,
-              signal: controller.signal,
-              coreEnv,
-              ...(sessionId ? { sessionId } : {}),
-            });
-          });
+          try {
+            const remainingMs = (): number => {
+              const remaining = timeoutMs - (Date.now() - startedAt);
+              if (remaining > 0) return remaining;
+              throw deadline.signal.reason instanceof Error ? deadline.signal.reason : timeoutError();
+            };
+            const { results: rawResults, provider } = await pm.runExclusive(async (m) => {
+              const remaining = remainingMs();
+              m.configure(context?.getWebsearchConfig());
+              m.setSessionId(sessionId);
+              return m.search(query, {
+                maxResults: limit,
+                allowedDomains,
+                blockedDomains,
+                timeoutMs: remaining,
+                signal: controller.signal,
+                coreEnv,
+                ...(sessionId ? { sessionId } : {}),
+              });
+            }, waitSignal);
 
-          const results = applySearchResultOptions(rawResults, { allowedDomains, blockedDomains, maxResults: limit });
+            const results = applySearchResultOptions(rawResults, { allowedDomains, blockedDomains, maxResults: limit });
 
-          return {
-            query,
-            results,
-            provider,
-          };
+            return {
+              query,
+              results,
+              provider,
+            };
+          } finally {
+            clearTimeout(timer);
+          }
         } catch (err) {
           // The user aborting is not a search failure — same contract as run_command and
           // webfetch: settle normally with the marker so the row reads "cancelled".

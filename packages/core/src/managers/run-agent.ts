@@ -245,6 +245,7 @@ export function buildAgentRunner(
       createExtensionsMiddleware({
         getExtensionRunner: deps.getExtensionRunner,
         getToolBeforeHooks: deps.getToolBeforeHooks,
+        getRunToken: () => run.getRunToken(),
         // Session identity from the same accessor the event envelope uses: a subagent resolves the
         // parent session it was spawned in (not its agent id), and a root falls back to the
         // pre-adoption `initialSessionId`. This is what keeps `tool:before:*` agreeing with the
@@ -275,11 +276,13 @@ export function buildAgentRunner(
       // TanStack batches TOOL_CALL_END until all tools finish; mirror each result into UI early.
       createEarlyToolResultUiMiddleware({
         getUIChannel: deps.getUIChannel,
+        getRunToken: () => run.getRunToken(),
       }),
       // Pre-start task subagents while args stream so parallel task calls run concurrently.
       createTaskPreforkMiddleware({
         getManagedAgent: () => managed,
         manager: deps.manager,
+        getRunToken: () => run.getRunToken(),
         emitEvent,
         getUIChannel: () => deps.getUIChannel() ?? undefined,
         getCoreEnv: () => deps.coreEnv,

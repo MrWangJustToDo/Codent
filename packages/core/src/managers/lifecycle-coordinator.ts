@@ -115,7 +115,8 @@ export class LifecycleCoordinator {
     // wrote no `agent:abort` row at all (leftover tool calls then read as "interrupted for no
     // reason").
     const previousStatus = managedAgent.getStatus?.();
-    const hadLiveRun = previousStatus !== undefined && isActiveStatus(previousStatus);
+    const hadLiveRun =
+      (previousStatus !== undefined && isActiveStatus(previousStatus)) || managedAgent.hasActiveWork?.() === true;
     attempt(() => managedAgent.markDestroyed());
     attempt(() => managedAgent.sessionLease.beginDrain());
     // Invalidate any queued (not-yet-started) pump and drop queued input before aborting the live

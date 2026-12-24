@@ -142,7 +142,12 @@ export function isSettledCompletion(state: Pick<AgentState, "outcome" | "wait">)
 export function isActiveState(state: AgentState): boolean {
   // `busy` alone is not enough: `pause` accepts an idle agent and `resume` only clears the wait, so
   // `busy + idle + no wait` is a real axis set that holds no work at all.
-  return state.wait !== "none" || (state.lifecycle === "busy" && state.run !== "idle" && state.outcome === "none");
+  // A compaction lease still owns `run: "compacting"` even when a fault landed during it (the
+  // projection shows the verdict); the lease is real activity, so do not report it idle.
+  return (
+    state.wait !== "none" ||
+    (state.lifecycle === "busy" && state.run !== "idle" && (state.outcome === "none" || state.run === "compacting"))
+  );
 }
 
 // ============================================================================

@@ -42,7 +42,7 @@ export { mergeModelsConfigToolConfig, websearchToolConfigFromEnv } from "../agen
 export { formatReadFileToolResult } from "../agent/tools/builtin/fs/read/format-result.js";
 // Code-mode's `execute_typescript` projection: a script that returns a media result from an
 // `external_*` binding must reach the model as multimodal parts, not base64 text.
-export { projectCodeModeModelOutput } from "../agent/code-mode/model-output.js";
+export { projectCodeModeModelOutput, projectDiscoveryModelOutput } from "../agent/code-mode/model-output.js";
 export {
   estimateImageInputTokens,
   estimateImageTokensFromDimensions,

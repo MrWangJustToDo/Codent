@@ -20,6 +20,18 @@ export function planModeAutoApproves(phase: PlanModePhase): boolean {
   return phase !== "off";
 }
 
+/**
+ * Whether a plan phase is the read-only exploration/review half (`planning` / `ready`).
+ *
+ * Those phases withhold editing tools, but `run_command` stays available under the command
+ * allowlist. Auto-approving the shell there without running the command-safety analyzer made
+ * every write/external command run unchecked; callers use this predicate to keep the analyzer on
+ * and turn anything it cannot prove read-only into a denial (prompts stay bypassed).
+ */
+export function isRestrictingPlanPhase(phase: PlanModePhase): boolean {
+  return phase === "planning" || phase === "ready";
+}
+
 export interface PlanModeState {
   phase: PlanModePhase;
   planMarkdown: string | null;
@@ -192,7 +204,7 @@ export class PlanModeController {
 
   /** True while mutate tools / MCP must be hidden or blocked. */
   isRestrictingTools(): boolean {
-    return this.phase === "planning" || this.phase === "ready";
+    return isRestrictingPlanPhase(this.phase);
   }
 
   /**

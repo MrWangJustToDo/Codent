@@ -175,6 +175,9 @@ class LocalAgentSessionHostImpl implements AgentSessionHost {
           ...toManagedConfig(options),
           ...(targetSessionId ? { initialSessionId: targetSessionId } : {}),
           ...(target?.reserved ? { initialSessionReserved: true } : {}),
+          ...(target?.reserved && target.reservedAt !== undefined
+            ? { initialSessionReservedAt: target.reservedAt }
+            : {}),
         },
         undefined,
         undefined,

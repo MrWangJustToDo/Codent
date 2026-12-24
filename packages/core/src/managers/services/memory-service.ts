@@ -13,6 +13,7 @@ import { extractMemories, consolidateMemories } from "../../agent/memory/memory-
 import { extractUserQuery, findRelevantMemories, formatRelevantMemories } from "../../agent/memory/memory-retrieval.js";
 import { DEFAULT_MAX_SESSION_MEMORY_BYTES } from "../../agent/memory/types.js";
 import { defaultByteLength } from "../../env";
+import { mergeAbortSignals } from "../../runtime-types/abort.js";
 import { errorMessage } from "../../utils/errors.js";
 
 import type { MemoryManager } from "../../agent/memory/memory-manager.js";
@@ -86,6 +87,8 @@ export class MemoryService implements MemorySelectionPort {
   private pendingExtraction: MemoryExtractionInput | null = null;
   /** Set by {@link dispose}: a teardown must stop the fire-and-forget extraction loop. */
   private disposed = false;
+  /** Independent per-extraction abort (cancelled by dispose / session reset, not by a later run). */
+  private extractionAbort: AbortController | null = null;
 
   // ---- per-turn selection state (owned here, reset by the session lifecycle) ----
   private relevantContent = "";
@@ -262,6 +265,13 @@ export class MemoryService implements MemorySelectionPort {
     const messages = llmMessages.slice(-80);
     const memoryManager = this.manager;
     const { onSideQuery, resolveTextAdapter, abortSignal, usage } = input;
+    // Extraction is a paid side query that outlives the turn's run controller: a later run replaces
+    // `currentAbortController` without aborting the old one, so reuse left in-flight extraction
+    // uncancellable by Esc/destroy/session switch. Give it a lifecycle-owned controller and merge
+    // the caller's signal for any prefix cancellation.
+    const extractionAbort = new AbortController();
+    this.extractionAbort = extractionAbort;
+    const extractionSignal = mergeAbortSignals(abortSignal, extractionAbort.signal);
     // Post-await events belong to the asking session; a switch makes them stale (the queued
     // extraction for the NEW session re-emits its own start/complete rows).
     const emit = (type: "memory:extract" | "memory:consolidate", payload: Record<string, unknown>): void => {
@@ -288,7 +298,7 @@ export class MemoryService implements MemorySelectionPort {
           memoryManager,
           textAdapter,
           onSideQuery,
-          abortSignal,
+          extractionSignal,
           usage,
           sessionCurrent
         );
@@ -325,6 +335,7 @@ export class MemoryService implements MemorySelectionPort {
         emit("memory:extract", { status: "error", error: errorMsg });
       } finally {
         this.extractionInProgress = false;
+        if (this.extractionAbort === extractionAbort) this.extractionAbort = null;
         // No `return` in a `finally` (it would swallow a throw): guard the whole tail instead.
         if (!this.disposed) {
           const pending = this.pendingExtraction;
@@ -350,6 +361,10 @@ export class MemoryService implements MemorySelectionPort {
    * that has not started is dropped too.
    */
   resetState(): void {
+    // A conversation switch cancels an in-flight extraction for the session being left; the next
+    // session's extraction (if any) creates a fresh controller.
+    this.extractionAbort?.abort("session-reset");
+    this.extractionAbort = null;
     this.relevantContent = "";
     this.pendingSurfacedFilenames = [];
     this.pendingSurfacedBytes = 0;
@@ -368,6 +383,8 @@ export class MemoryService implements MemorySelectionPort {
    */
   dispose(): void {
     this.disposed = true;
+    this.extractionAbort?.abort("agent-disposed");
+    this.extractionAbort = null;
     this.extractionInProgress = false;
     this.pendingExtraction = null;
     this.resetState();

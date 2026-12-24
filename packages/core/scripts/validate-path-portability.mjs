@@ -24,9 +24,17 @@ import { join } from "node:path";
 import { buildOsSandboxConfig } from "../../node/dist/index.mjs";
 import {
   clearCoreEnv,
+  defaultPath,
   expandInstructionImports,
   formatAsTree,
+  hasParentTraversal,
+  isWindowsRootPath,
+  joinUnnormalizedPath,
+  pathIsWithin,
   registerCoreEnv,
+  relativePathFromRoot,
+  relativePathUnderPrefix,
+  toPosixPath,
   walkTree,
   fileUriToPath,
   formatLocation,
@@ -116,6 +124,47 @@ check("file URI: formatLocation renders a Windows location", () => {
     "C:\\repo"
   );
   assert.equal(out, "src/a.ts:10:5");
+});
+
+check("file URI: POSIX root comparison stays case-sensitive", () => {
+  assert.equal(
+    fileUriToPath("file:///Repo/src/a.ts", "/repo"),
+    "/Repo/src/a.ts",
+    "a differently-cased sibling path is outside a POSIX root"
+  );
+});
+
+check("file URI: Windows root comparison folds case", () => {
+  assert.equal(fileUriToPath("file:///c:/repo/src/a.ts", "C:\\repo"), "src/a.ts");
+});
+
+check("path containment: separator boundary, root and Windows case", () => {
+  assert.equal(pathIsWithin("/repo", "/repo/src/a.ts", defaultPath), true);
+  assert.equal(pathIsWithin("/repo/", "/repo/src/a.ts", defaultPath), true, "trailing root slash is ignored");
+  assert.equal(pathIsWithin("/repo", "/repo-other/a.ts", defaultPath), false, "a sibling prefix is not inside");
+  assert.equal(pathIsWithin("/", "/a", defaultPath), true, "filesystem root contains every absolute path");
+  assert.equal(pathIsWithin("/repo", "/Repo/src/a.ts", defaultPath), false, "POSIX paths remain case-sensitive");
+  const winPath = {
+    normalize: (p) => toPosixPath(p),
+    getSep: () => "\\",
+  };
+  assert.equal(isWindowsRootPath("C:/Repo"), true);
+  assert.equal(isWindowsRootPath("/home/repo"), false);
+  assert.equal(winPath.getSep(), "\\");
+  assert.equal(pathIsWithin("/repo", "/Repo/src/a.ts", {}, { foldCase: true }), true);
+  assert.equal(pathIsWithin("C:\\Repo", "c:\\repo\\src\\a.ts", winPath), true);
+  assert.equal(pathIsWithin("C:\\Repo", "c:\\repo-other\\a.ts", winPath), false);
+});
+
+check("path containment: relative helpers and raw joins", () => {
+  assert.equal(relativePathFromRoot("/repo/src/a.ts", "/repo"), "src/a.ts");
+  assert.equal(relativePathFromRoot("/repo", "/repo/"), ".");
+  assert.equal(relativePathFromRoot("/repo-other/a.ts", "/repo"), undefined);
+  assert.equal(relativePathUnderPrefix("/a", "/"), "a", "root slash acts as the empty prefix");
+  assert.equal(relativePathUnderPrefix("/repo/src/a.ts", "/repo/"), "src/a.ts");
+  assert.equal(hasParentTraversal("link/../secret"), true);
+  assert.equal(hasParentTraversal("src/app.ts"), false);
+  assert.equal(joinUnnormalizedPath("/repo", "link/../secret", "/"), "/repo/link/../secret");
 });
 
 // ---------------------------------------------------------------------------

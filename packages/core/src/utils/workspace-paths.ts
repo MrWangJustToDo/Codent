@@ -18,6 +18,16 @@ export const AGENT_DATA_DIR = ".agents";
 /** Generated/derived cache root under {@link AGENT_DATA_DIR} (safe to delete). */
 export const AGENT_CACHE_DIR = `${AGENT_DATA_DIR}/cache`;
 
+/** Fixed `.agents/` layout paths — one source for every domain that reads/writes them. */
+export const SESSION_DIR = `${AGENT_DATA_DIR}/sessions`;
+export const AGENT_LOG_DIR = `${AGENT_DATA_DIR}/logs`;
+export const MEDIA_DIR = `${AGENT_DATA_DIR}/media`;
+export const MODELS_CONFIG_DIR = `${AGENT_DATA_DIR}/config`;
+export const MODELS_CONFIG_FILE = "models.json";
+export const MODELS_CONFIG_PATH = `${MODELS_CONFIG_DIR}/${MODELS_CONFIG_FILE}`;
+export const TOOL_OUTPUT_CACHE_DIR = `${AGENT_CACHE_DIR}/tool-output`;
+export const COMMAND_JOB_CACHE_DIR = `${AGENT_CACHE_DIR}/command-jobs`;
+
 /**
  * Per-execution hook payload files (`<ts>-<index>-<rand>.json`).
  *

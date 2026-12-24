@@ -66,11 +66,21 @@ export function buildSubagentSummaries(
     .map((child) => {
       const description = subagentDescription(child.name);
       const usage: UsageChangeSnapshot = child.usage.getChangeSnapshot();
+      const status = child.getStatus();
+      // Old children keep their terminal row when a reused toolCallId was re-opened by a newer
+      // task: the owner check suppresses the new phase, and a finished child derives its end state.
+      const ownedPhase = readTaskRunPhase(managed, child.parentTaskId, child.id);
+      const taskPhase =
+        ownedPhase === "running" && (status === "completed" || status === "error" || status === "aborted")
+          ? status === "completed"
+            ? "summary"
+            : "error"
+          : ownedPhase;
       return {
         id: child.id,
-        status: child.getStatus(),
+        status,
         name: child.name,
-        taskPhase: readTaskRunPhase(managed, child.parentTaskId),
+        taskPhase,
         profile: child.config?.profileId ?? (child.parentId ? "explore" : "root"),
         ...(description ? { description } : {}),
         ...(child.parentTaskId ? { parentTaskToolCallId: child.parentTaskId } : {}),

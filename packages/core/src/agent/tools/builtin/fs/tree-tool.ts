@@ -6,7 +6,9 @@ import { isAbortError, TOOL_CANCELLED_MESSAGE } from "../../../../runtime-types/
 import { compareCodeUnits } from "../../../../utils/code-unit-order.js";
 import { headDisplayLines } from "../../../../utils/display-lines.js";
 import { errorMessage } from "../../../../utils/errors.js";
+import { relativePathFromRoot } from "../../../../utils/path-containment.js";
 import { toPosixPath, toPosixPathKey } from "../../../../utils/posix-path.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
 import { OUTPUT_LIMITS, truncateToolOutput } from "../../shared/output-limits.js";
@@ -166,7 +168,7 @@ function formatTreeDisplay(output: unknown): string | undefined {
  */
 export const createTreeTool = () => {
   return defineServerTool({
-    name: "tree",
+    name: BUILTIN_TOOL_NAMES.tree,
     present: { category: "reads", text: formatTreeDisplay },
     description:
       "Shows a hierarchical directory tree (structure overview). Prefer over list_file when you need depth/layout; use list_file for one-level detail with sizes/dates; use glob to find paths by pattern.",
@@ -420,11 +422,7 @@ export function formatAsTree(paths: string[], rootPath: string): string {
 
   for (const fullPath of sortedPaths) {
     const normalized = toPosixPath(fullPath);
-    const relativePath = normalized.startsWith(`${root}/`)
-      ? normalized.slice(root.length + 1)
-      : normalized === root
-        ? "."
-        : normalized;
+    const relativePath = relativePathFromRoot(normalized, rootPath) ?? normalized;
 
     if (!relativePath || relativePath === ".") {
       lines.push(root);

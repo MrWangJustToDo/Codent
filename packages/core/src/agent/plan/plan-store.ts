@@ -4,6 +4,7 @@
 
 import { join } from "pathe";
 
+import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { slugifyName } from "../../utils/slug.js";
 import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
 
@@ -58,7 +59,7 @@ export async function savePlanFile(
   const hint = nameHint?.trim() || extractPlan(markdown)?.steps[0]?.text || "plan";
   const relative = options?.existingRelativePath?.trim() || planFilePath(hint);
   const absolute = join(e.rootPath, relative);
-  await e.fs.writeFile(absolute, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
+  await writeFileAtomic(e.fs, absolute, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
   return { path: relative };
 }
 

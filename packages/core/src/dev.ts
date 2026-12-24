@@ -110,10 +110,24 @@ export { branchSession, startNewDiskSession } from "./agent-session/session-life
 export {
   createSequentialIdGenerator,
   generateId,
+  generateInstanceToken,
   generateShortId,
   resetGeneratedIdsForTesting,
 } from "./utils/generate-id.js";
 export { toPosixPath, toPosixPathKey } from "./utils/posix-path.js";
+export {
+  hasParentTraversal,
+  joinUnnormalizedPath,
+  pathIsWithin,
+  relativePathFromRoot,
+  relativePathUnderPrefix,
+} from "./utils/path-containment.js";
+export { createKeyedSerializer } from "./utils/keyed-serializer.js";
+export { createActivationGuard } from "./agent/extension/activation-guard.js";
+export { BUILTIN_EXTENSION_IDS } from "./agent/extension/builtin-ids.js";
+export { deniedToolOutput, EXTENSION_DENIED_REASON } from "./runtime-types/tool-denial.js";
+export { syntheticCancelOutput } from "./runtime-types/abort.js";
+export { interruptedRunToolOutput, truncatedToolCallOutput } from "./runtime-types/tool-truncation.js";
 export { clearCoreEnv, getEnv, registerCoreEnv } from "./env";
 export type { CoreEnv } from "./env";
 

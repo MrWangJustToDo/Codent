@@ -9,6 +9,7 @@
 
 import { errorMessage } from "../../utils/errors.js";
 import { pathToFileUrl } from "../../utils/file-url.js";
+import { relativePathFromRoot } from "../../utils/path-containment.js";
 
 import { getLanguageIdFromPath } from "./language-map.js";
 import { findLombokJar } from "./lombok.js";
@@ -347,6 +348,7 @@ export class LspManager {
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      if (this.shuttingDown) return null;
       const client = this.getRunningClient(languageId);
       if (client) return client;
       // Startup finished but no client registered — failed or shut down.
@@ -773,6 +775,9 @@ export class LspManager {
     }
     this.clients.clear();
     this.inFlightConnections.clear();
+    this.startingServers.clear();
+    this.restartAttempts.clear();
+    this.restartBackoff.clear();
   }
 
   /** Restart a specific language server. */
@@ -851,10 +856,7 @@ export class LspManager {
   /** Compute a path relative to the project root (POSIX-style, no node:path). */
   pathRelative(filePath: string): string {
     const abs = this.resolvePath(filePath);
-    if (abs.startsWith(this.rootDir)) {
-      return abs.slice(this.rootDir.length).replace(/^[/\\]/, "") || ".";
-    }
-    return abs;
+    return relativePathFromRoot(abs, this.rootDir) ?? abs;
   }
 
   /** Infer language id from a file:// URI (best-effort). */

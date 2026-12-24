@@ -7,7 +7,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
-import { createTextAdapter, defaultPath, maxTokensOption, resolveTextAdapterForManaged } from "../dist/dev.mjs";
+import {
+  createTextAdapter,
+  createActivationGuard,
+  createKeyedSerializer,
+  defaultPath,
+  maxTokensOption,
+  modelsConfigFileKey,
+  resolveTextAdapterForManaged,
+  workspaceIdentityKey,
+} from "../dist/dev.mjs";
 import {
   createDirectModelProvider,
   DEFAULT_BASE_URLS,
@@ -471,6 +480,69 @@ assert.equal(noV1.baseURL, "https://gateway.example.com/api");
   assert.equal(proxyActiveA.entryId, proxyActiveB.entryId);
   assert.equal(proxyActiveA.baseURL, flags.baseURL);
   assert.equal(proxyActiveA.apiKey, flags.apiKey);
+}
+
+// Workspace identity is stable through `resolveCoreEnv` wrappers and trailing-root spelling, including
+// remote envs without a declared `remoteKey`; keyed serializers isolate failures and order same-key work.
+{
+  const rawRemote = {
+    rootPath: "/ws/",
+    remote: true,
+    path: defaultPath,
+    fs: {},
+  };
+  const keyA = await modelsConfigFileKey(rawRemote);
+  const keyB = await modelsConfigFileKey(rawRemote);
+  assert.equal(keyA, keyB, "a remote env without remoteKey keeps one models-config key across resolutions");
+  assert.equal(
+    workspaceIdentityKey({ remote: true, remoteKey: "http://srv", rootPath: "/ws/" }),
+    workspaceIdentityKey({ remote: true, remoteKey: "http://srv", rootPath: "/ws" }),
+    "trailing root separators do not split one remote workspace identity"
+  );
+  assert.equal(
+    workspaceIdentityKey({ rootPath: "/ws/" }),
+    workspaceIdentityKey({ rootPath: "/ws" }),
+    "trailing root separators do not split one local workspace identity"
+  );
+
+  const guard = createActivationGuard();
+  const first = guard.begin();
+  const second = guard.begin();
+  assert.equal(first(), false, "a newer activation supersedes the older token");
+  assert.equal(second(), true, "the newest activation stays alive");
+  guard.invalidate();
+  assert.equal(second(), false, "deactivate invalidates the current activation");
+
+  const serializer = createKeyedSerializer();
+  const order = [];
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let active = 0;
+  let maxActive = 0;
+  const firstRun = serializer.run("same", async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    order.push("first-start");
+    await gate;
+    order.push("first-end");
+    active -= 1;
+    return "first";
+  });
+  const secondRun = serializer.run("same", async () => {
+    order.push("second");
+    return "second";
+  });
+  await assert.rejects(
+    serializer.run("other", async () => Promise.reject(new Error("boom"))),
+    /boom/
+  );
+  assert.equal(await serializer.run("other", async () => "recovered"), "recovered", "a failed key does not block");
+  release();
+  assert.deepEqual(await Promise.all([firstRun, secondRun]), ["first", "second"]);
+  assert.deepEqual(order, ["first-start", "first-end", "second"], "same-key work runs in submission order");
+  assert.equal(maxActive, 1, "same-key operations never overlap");
 }
 
 console.log("model-config validation passed");

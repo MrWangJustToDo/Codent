@@ -85,6 +85,11 @@ function writeLog(log: AgentLog, rule: EventLogRule, event: AgentEvent, message:
   // A rule may own its `data` shape (pump diagnostics: counts instead of the arrays it already
   // names in the message). The default is still the generic bounded summary.
   const data = rule.data ? rule.data(event) : summarizePayload(payload);
+  // A cancelled payload is not a fault: its `error` field is partial narration, so it must not
+  // survive under `data.error` either (top-level `entry.error` is already skipped below).
+  if (cancelled && typeof data === "object" && data !== null && "error" in data) {
+    delete (data as Record<string, unknown>).error;
+  }
   // The run identity comes from the envelope, never from seam state: the producer stamps it once and
   // every consumer reads the same value.
   const run = event.runId;

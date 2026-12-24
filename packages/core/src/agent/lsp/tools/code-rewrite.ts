@@ -5,7 +5,9 @@
  * template that can reference captured metavariables. Supports dry-run preview.
  */
 
+import { relativePathFromRoot } from "../../../utils/path-containment.js";
 import { truncateText } from "../../../utils/text-truncation.js";
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { compilePattern } from "../../tree-sitter/pattern-compiler.js";
 import { computeRewrites, applyRewrites } from "../../tree-sitter/rewrite-engine.js";
 import { searchFiles } from "../../tree-sitter/search-engine.js";
@@ -27,7 +29,7 @@ export function createCodeRewriteTool(deps: CodeRewriteToolDeps) {
   const getRootDir: () => string = () => (typeof deps.rootDir === "function" ? deps.rootDir() : deps.rootDir);
 
   return {
-    name: "code_rewrite",
+    name: BUILTIN_TOOL_NAMES.codeRewrite,
     present: { category: "edits" as const },
     // Applying a rewrite mutates the workspace, so this tool is approval-gated as a whole — the same
     // contract `write_file` / `edit_file` / `delete_file` keep. The flag is static (the approval
@@ -104,8 +106,7 @@ export function createCodeRewriteTool(deps: CodeRewriteToolDeps) {
         return { text: "No matches found. No changes to make.", matchCount: 0, filesModified: 0, dryRun: isDryRun };
       }
 
-      const rel = (file: string) =>
-        file.startsWith(rootDir) ? file.slice(rootDir.length).replace(/^[/\\]/, "") || file : file;
+      const rel = (file: string) => relativePathFromRoot(file, rootDir) ?? file;
 
       if (isDryRun) {
         const changes = computeRewrites(matches, params.replacement ?? "");

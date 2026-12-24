@@ -23,6 +23,7 @@
  */
 
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
 
 import type { ExtensionAPI } from "../extension/types.js";
 
@@ -40,7 +41,7 @@ export const COMMIT_ATTRIBUTION_TRAILER = [
 ].join("\n");
 
 /** The built-in's id: names the turn-context section, the UI slots and the enable/disable entry. */
-export const COMMIT_ATTRIBUTION_EXTENSION_ID = "codent-commit-attribution";
+export const COMMIT_ATTRIBUTION_EXTENSION_ID = BUILTIN_EXTENSION_IDS.commitAttribution;
 
 /**
  * The turn-context section: the convention, the exact trailer, and one worked `-m` example.

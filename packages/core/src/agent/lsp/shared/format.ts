@@ -1,6 +1,8 @@
 /** Format LSP locations / location links into `file:line:col` strings. */
 
+import { relativePathUnderPrefix } from "../../../utils/path-containment.js";
 import { toPosixPath, toPosixPathKey } from "../../../utils/posix-path.js";
+import { isWindowsRootPath } from "../../../utils/workspace-relative-path.js";
 
 import type { Location, LocationLink } from "vscode-languageserver-protocol";
 
@@ -22,8 +24,8 @@ function uriToPath(uri: string): string {
   }
 }
 
-// Separator normalization and trailing-separator removal are the shared path rules; keeping
-// local copies here is what a validator now rejects.
+// Separator normalization, trailing-separator removal and Windows case folding are the shared path
+// rules; keeping local copies here is what a validator now rejects.
 
 /** Convert a file URI to a filesystem path (relative to rootDir when possible). */
 export function fileUriToPath(uri: string, rootDir: string): string {
@@ -36,10 +38,9 @@ export function fileUriToPath(uri: string, rootDir: string): string {
   // through from — the old empty catch was unreachable.
   const normalizedRoot = toPosixPathKey(rootDir);
   const normalizedAbs = toPosixPath(abs);
-  if (normalizedAbs === normalizedRoot) return ".";
-  if (normalizedAbs.startsWith(`${normalizedRoot}/`)) {
-    return normalizedAbs.slice(normalizedRoot.length + 1);
-  }
+  const remainder = relativePathUnderPrefix(normalizedAbs, normalizedRoot, isWindowsRootPath(rootDir));
+  if (remainder === "") return ".";
+  if (remainder !== undefined) return remainder;
   return abs;
 }
 

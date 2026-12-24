@@ -231,6 +231,23 @@ const SINGLE_DEFINITION_SYMBOLS = [
   "parseToolArguments",
   "tryParseToolArguments",
   "parseToolInput",
+  // Path containment, workspace identity, id/activation guards, marker constructors and built-in
+  // extension ids: one definition each so a re-derivation fails the gate instead of drifting.
+  "pathIsWithin",
+  "hasParentTraversal",
+  "joinUnnormalizedPath",
+  "relativePathUnderPrefix",
+  "relativePathFromRoot",
+  "isWindowsRootPath",
+  "workspaceIdentityKey",
+  "createKeyedSerializer",
+  "createActivationGuard",
+  "generateInstanceToken",
+  "deniedToolOutput",
+  "syntheticCancelOutput",
+  "truncatedToolCallOutput",
+  "interruptedRunToolOutput",
+  "BUILTIN_EXTENSION_IDS",
 ];
 
 function countDefinitions(symbol) {

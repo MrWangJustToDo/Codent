@@ -6,6 +6,8 @@
  * be. Splitting them keeps the coordinator from becoming the place where four gates meet again.
  */
 
+import { EXTENSION_DENIED_REASON } from "../../runtime-types/tool-denial.js";
+import { errorMessage } from "../../utils/errors.js";
 import { parseToolInput } from "../../utils/parse-tool-arguments.js";
 import { findLiveApprovalPart, isToolCallPart } from "../stream/message-parts.js";
 import { analyzeCommand, createAnalysisContext } from "../tools/builtin/shell/safety/command-analyzer.js";
@@ -161,22 +163,42 @@ export class ToolAuthorizationService {
         // missing requirement now (extension disabled, tool swapped) must still ask, not become
         // free. Name alone is not an identity — the approval was granted for the old tool.
         const requirement = this.deps.getApprovalRequirement?.(toolCall.name);
-        // Auto and plan mode bypass approval prompts, so skip prompt-only command/mutation analysis here.
-        // Besides matching the mode contract, this keeps an analyzer or realpath failure from leaving
-        // an auto-approved call parked before its approval decision can be persisted.
+        // Auto and plan execution modes bypass approval prompts, so skip prompt-only command/mutation
+        // analysis there. Planning/ready are the exception for `run_command`: they stay read-only,
+        // and the shell is a `commands` tool whose write/external capability cannot be read off its
+        // category — the analyzer must still run and convert anything not provably read-only into a
+        // denial (no prompt is shown; the phases bypass prompts).
         const autoApprove = facts.auto || facts.planAutoApprove;
-        const analyzed =
-          !autoApprove && isCommand && input?.command
-            ? await this.evaluateCommand({ ...input, command: input.command }, facts)
-            : undefined;
+        const planRestricting =
+          facts.planAutoApprove && (facts.planPhase === "planning" || facts.planPhase === "ready");
+        let analyzed: CommandApprovalDecision | undefined;
+        if (isCommand && input?.command && (!autoApprove || planRestricting)) {
+          try {
+            analyzed = await this.evaluateCommand({ ...input, command: input.command }, facts);
+          } catch (error) {
+            if (!planRestricting) throw error;
+            analyzed = {
+              action: "deny",
+              reason: `Plan mode could not verify that this command is read-only: ${errorMessage(error)}`,
+            };
+          }
+        }
         if (isStale()) return false;
         const mutationDecision =
           !autoApprove && mutationInput
             ? await evaluateMutationApproval({ ...mutationInput, coreEnv: this.deps.getCoreEnv() })
             : undefined;
         if (isStale()) return false;
-        const hardPolicy =
-          analyzed?.action === "deny"
+        const planCommandDenied = planRestricting && isCommand && analyzed?.action !== "allow";
+        const hardPolicy = planCommandDenied
+          ? {
+              action: "deny" as const,
+              source: "policy" as const,
+              reason:
+                analyzed?.reason ??
+                "Plan mode only allows read-only workspace commands while planning or reviewing. Use /mode execute after the plan is ready.",
+            }
+          : analyzed?.action === "deny"
             ? {
                 action: "deny" as const,
                 source: "policy" as const,
@@ -215,7 +237,7 @@ export class ToolAuthorizationService {
                     ? {
                         action: "deny" as const,
                         source: "extension" as const,
-                        reason: hooked.reason ?? "Tool denied by extension",
+                        reason: hooked.reason ?? EXTENSION_DENIED_REASON,
                       }
                     : undefined;
                 },

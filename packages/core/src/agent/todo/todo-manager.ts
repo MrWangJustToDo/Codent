@@ -410,6 +410,7 @@ export class TodoManager {
         this.clear();
       }
     }, 3_000);
+    (this.autoClearTimeoutId as { unref?: () => void }).unref?.();
   }
 
   private clearAutoClearTimer(): void {

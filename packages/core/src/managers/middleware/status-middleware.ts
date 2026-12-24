@@ -20,6 +20,8 @@
 
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
 
+import { createStreamRunFence } from "./stream-run-fence.js";
+
 import type { RunToken } from "../../agent/run/run-coordinator.js";
 import type { ToolRunContext } from "../../agent/runner/run-context.js";
 import type { AgentStatusController } from "../../runtime-types";
@@ -59,16 +61,11 @@ export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddlewa
   /**
    * The run each stream belongs to, keyed by the run context TanStack hands every hook.
    *
-   * Weak so a finished stream's entry disappears with its context. `undefined` (no entry) means
-   * "no token was available when this stream started" — the guard is opt-in, so hosts and
-   * subagent paths that never begin a run keep their current behavior.
+   * Shared with the tool-phase middlewares: the guard is opt-in, so hosts and subagent paths that
+   * never begin a run keep their current behavior.
    */
-  const streamRuns = new WeakMap<object, RunToken>();
-  const isSuperseded = (ctx: unknown): boolean => {
-    if (typeof ctx !== "object" || ctx === null) return false;
-    const token = streamRuns.get(ctx);
-    return token !== undefined && !token.isCurrent;
-  };
+  const fence = createStreamRunFence(deps.getRunToken);
+  const isSuperseded = (ctx: unknown): boolean => fence.isSuperseded(ctx);
   /**
    * Whether this attempt may write the run's terminal status.
    *
@@ -81,12 +78,11 @@ export function createStatusMiddleware(deps: StatusMiddlewareDeps): ChatMiddlewa
   return defineMiddleware("observe", {
     name: "status",
     onStart: (ctx) => {
-      const token = deps.getRunToken?.() ?? null;
       // Record BEFORE the staleness check: a stream that starts after its run was superseded must
       // not claim the new one, and it must also have its LATER hooks skipped — an entry is what
       // `isSuperseded` reads, so returning without one would let its `onAbort` through.
-      if (token && typeof ctx === "object" && ctx !== null) streamRuns.set(ctx, token);
-      if (token && !token.isCurrent) return;
+      fence.capture(ctx);
+      if (isSuperseded(ctx)) return;
       deps.status.onRunStart();
     },
     onChunk: (ctx, chunk) => {

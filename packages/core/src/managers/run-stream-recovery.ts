@@ -96,6 +96,8 @@ interface AttemptRecoveryOptions {
   manager: AgentManager;
   getMessages: () => Array<UIMessage | ModelMessage>;
   signal?: AbortSignal;
+  /** Session/run staleness check (generation/epoch) beyond the abort signal. */
+  isStale?: () => boolean;
 }
 
 async function attemptErrorRecovery(
@@ -104,8 +106,10 @@ async function attemptErrorRecovery(
   multimodalStripAttempted: boolean,
   recoveryAttempts: number
 ): Promise<RecoveryResult | null> {
-  // Never start a new recovery strategy for an already-cancelled run.
-  if (options.signal?.aborted) return null;
+  // Never start a new recovery strategy for an already-cancelled run. (A transcript-generation
+  // change alone is checked after an awaited strategy, so a failed attempt that merely crossed a
+  // commit still gets its retry while side effects on the new transcript are suppressed below.)
+  if (options.signal?.aborted || options.managed.isDestroyed?.() === true) return null;
 
   // A native computer tool rejected as an unsupported hosted tool type is a deterministic wire
   // fact, not a transient failure: retry immediately with the portable function schema. It is a
@@ -126,7 +130,12 @@ async function attemptErrorRecovery(
   }
 
   const compactHandled = await tryReactiveCompactRetry(options.managed, options.manager, error);
+  // A real abort in that window always stops the ladder. A transcript-generation change alone only
+  // blocks the reactive strategy (whose summary would land on the new transcript); other retries
+  // still run with their side effects guarded by the caller's transcript check.
+  if (options.signal?.aborted || options.managed.isDestroyed?.() === true) return null;
   if (compactHandled) {
+    if (options.isStale?.()) return null;
     // The reactive compact wrote a SUMMARY onto the channel; re-arm the capability
     // strip so the retry still drops parts this model cannot take.
     armCapabilityStrip(options.managed);
@@ -222,6 +231,12 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
   // droppable part; with none it is a no-op and the per-run line would be pure noise.
   armCapabilityStrip(options.managed, options.getMessages());
 
+  const isStaleRun = (): boolean => {
+    if (options.signal?.aborted || options.managed.isDestroyed?.() === true) return true;
+    if (ownsTranscript === undefined) return false;
+    return options.managed.getUI?.()?.getSessionGeneration?.() !== ownsTranscript;
+  };
+
   let multimodalStripAttempted = false;
   let recoveryAttempts = 0;
   let clearRetryOnNextChunk = false;
@@ -232,7 +247,7 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
    * surfaced retry state, because neither path reaches a terminal status change that would.
    */
   const cancelled = (): boolean => {
-    if (!options.signal?.aborted) return false;
+    if (!options.signal?.aborted && options.managed.isDestroyed?.() !== true) return false;
     options.managed.setRetry?.(null);
     return true;
   };
@@ -302,7 +317,12 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
           lastErrorMessage = runError.message;
           let result: RecoveryResult | null;
           try {
-            result = await attemptErrorRecovery(options, runError, multimodalStripAttempted, recoveryAttempts);
+            result = await attemptErrorRecovery(
+              { ...options, isStale: isStaleRun },
+              runError,
+              multimodalStripAttempted,
+              recoveryAttempts
+            );
           } catch (recoveryError) {
             // The ladder itself failed (a summarizer / status-writer fault). Terminal HERE: the outer
             // `catch` would run the ladder a second time, overwrite `lastErrorMessage` and leave the
@@ -315,6 +335,7 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
           // a stop at RUN_ERROR). This attempt is being replaced (a retry) or reported by us below
           // (a terminal error), so the hook must not become the run's verdict.
           options.managed.run.markAttemptRecovering();
+          if (cancelled()) return;
           if (result) {
             applyRecovery(result);
             break;
@@ -353,7 +374,13 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
     } catch (error) {
       if (!shouldRetry) {
         lastErrorMessage = toError(error).message;
-        const result = await attemptErrorRecovery(options, error, multimodalStripAttempted, recoveryAttempts);
+        const result = await attemptErrorRecovery(
+          { ...options, isStale: isStaleRun },
+          error,
+          multimodalStripAttempted,
+          recoveryAttempts
+        );
+        if (cancelled()) return;
         if (result) {
           // This attempt is being REPLACED, same as the RUN_ERROR / truncation breaks above: the
           // throw unwinds the iterator, and TanStack runs the attempt's terminal hook on the way
@@ -382,6 +409,10 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
 
     if (!shouldRetry) return;
 
+    // A session switch/abort during the recovery await must not run the retry-side effects on the
+    // live agent that replaced this run.
+    if (cancelled()) return;
+
     // Restart-style recovery (transient / capability / reactive): clear subagent
     // preview so the task panel does not keep stale tools/summary across retries.
     // Max-tokens continuation appends to the same turn — do not reset UI.
@@ -400,16 +431,19 @@ export async function* runStreamWithRecovery(options: RecoveryOptions): AsyncIte
         ? { attempt: 1, maxAttempts: 1 }
         : { attempt: recoveryAttempts + 1, maxAttempts: MAX_RECOVERY_ATTEMPTS };
 
-    // Surface retry progress to the UI + telemetry (attempt is 1-based).
-    recordRetry(options.managed, {
-      attempt: progress.attempt,
-      maxAttempts: progress.maxAttempts,
-      strategy: retryStrategy!,
-      ...(lastErrorMessage ? { error: lastErrorMessage } : {}),
-      delayMs: Math.round(delay),
-      ...(retryAfterSeconds != null ? { retryAfterSeconds } : {}),
-      startedAt: Date.now(),
-    });
+    // Surface retry progress to the UI + telemetry (attempt is 1-based), unless the transcript
+    // was replaced under this attempt — retry state belongs to the new session then.
+    if (!isStaleRun()) {
+      recordRetry(options.managed, {
+        attempt: progress.attempt,
+        maxAttempts: progress.maxAttempts,
+        strategy: retryStrategy!,
+        ...(lastErrorMessage ? { error: lastErrorMessage } : {}),
+        delayMs: Math.round(delay),
+        ...(retryAfterSeconds != null ? { retryAfterSeconds } : {}),
+        startedAt: Date.now(),
+      });
+    }
     // A recovered stream hides its retry state on the first non-error chunk — for BOTH kinds.
     // Max-tokens continuation used to keep the row surfaced until the turn reached a terminal
     // status, so a long continuation showed "Retrying … n/max" while the model was already
@@ -454,9 +488,13 @@ function prepareRestartStyleRetry(options: RecoveryOptions, ownsTranscript?: num
   const ui = options.managed.getUI?.();
   // Only when the channel still belongs to this run. `ownsTranscript` is the generation captured when
   // the run started; a session switch during `attemptErrorRecovery`'s await replaces the transcript,
-  // and resetting then would act on the NEW session's last row (delete it, and suppress its id). A
-  // fake channel without the accessor compares `undefined` to `undefined` — same transcript.
-  if (ui && ui.getSessionGeneration?.() === ownsTranscript) ui.resetRetryUiState();
+  // and resetting/mutating then would act on the NEW session's state. A fake channel without the
+  // accessor compares `undefined` to `undefined` — same transcript.
+  const sameTranscript = !ui || ui.getSessionGeneration?.() === ownsTranscript;
+  if (sameTranscript && ui) ui.resetRetryUiState?.();
+  // Stale transcript: skip every agent-level side effect (prefork discard, error clear, status);
+  // the old run may still issue its retry stream, which its own token fence stops writing.
+  if (!sameTranscript) return;
   // Report the orphans the same way the run boundaries do — this is the restart case, and it
   // is the one that makes an eager run look abandoned. `run-start` names it: the attempt is
   // being replaced by a fresh stream whose tool calls carry new ids.

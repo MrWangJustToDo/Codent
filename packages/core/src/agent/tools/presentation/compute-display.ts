@@ -98,16 +98,20 @@ export function computeToolDisplay(
   // ONLY cross-process result channel (a host that reads `part.display` never runs the tool's
   // renderer, and the built-in formatter is keyed by NAME so a host must not use it here). Dropping
   // the payload left every extension failure showing "Tool error" with an empty body — the one
-  // place the reason was written was the renderer we had just skipped. Built-ins keep the old rule:
-  // their success-shaped text would describe a failure as a success, and their local formatter
-  // already renders the failure properly.
+  // place the reason was written was the renderer we had just skipped. Built-ins keep the same rule
+  // unless they opt in with `present.handlesErrors`: their success-shaped text would describe a
+  // failure as a success, and their local formatter already renders the failure properly.
   const carriesCancelMarker = isCancelledOutputMarker(output);
   const present = safe(() => resolvePresentation(name));
   // The name-only rule is right for a built-in and wrong for an extension that SHADOWS one: its
   // `present.text` is still the only result channel a host reading `part.display` has, and the
   // built-in formatter a host would otherwise fall back to is not the live implementation.
   const builtinImplementation = isBuiltinToolName(name) && isCoreImplementation(name);
-  if (isErrorOutput(output) && !carriesCancelMarker && (isBareToolErrorResult(output) || builtinImplementation)) {
+  if (
+    isErrorOutput(output) &&
+    !carriesCancelMarker &&
+    (isBareToolErrorResult(output) || (builtinImplementation && present?.handlesErrors !== true))
+  ) {
     return undefined;
   }
 

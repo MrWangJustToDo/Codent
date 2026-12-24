@@ -1,6 +1,8 @@
 import { z } from "zod";
 
-import { defineClientTool } from "../../runtime/define-tool.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
+import { formatAskUserOutput } from "../../presentation/format/output-format.js";
+import { defineClientTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { toolOutputBaseSchema } from "../../shared/schemas.js";
 
 // ============================================================================
@@ -36,12 +38,13 @@ export type AskUserOutput = z.infer<typeof askUserOutputSchema>;
 /** Client-side tool — UI supplies output via addToolResult. */
 export const createAskUserTool = () => {
   return defineClientTool({
-    name: "ask_user",
+    name: BUILTIN_TOOL_NAMES.askUser,
     present: {
       category: "other",
       keepRow: true,
       detailed: true,
       clientSide: true,
+      text: (output) => formatAskUserOutput(output as AskUserOutput),
     },
     description: `Ask the user a question and wait for their response. Use this tool when you need clarification or input from the user to proceed.
 
@@ -73,5 +76,21 @@ Do NOT use this tool for:
     }),
 
     outputSchema: askUserOutputSchema,
+
+    // A compact model-facing answer: the raw schema also carries UI metadata (`durationMs`,
+    // `cachedOutputPath`, the repeated question, option mechanics) that is noise on the wire.
+    toModelOutput: ({ output }) => {
+      if (isProjectedModelContent(output)) return output;
+      const result = output as AskUserOutput;
+      if (result.cancelled) return "The user declined or cancelled the question.";
+      if (result.multiSelect && result.selected && result.selected.length > 0) {
+        const lines = [`User selected: ${result.selected.join(", ")}`];
+        if (result.draft) lines.push(`Custom answer: ${result.draft}`);
+        return lines.join("\n");
+      }
+      if (result.multiSelect) return `User answered: ${result.draft ?? result.answer ?? ""}`;
+      const answer = result.answer ?? result.draft ?? "";
+      return result.hasOptions ? `User selected: ${answer}` : `User answered: ${answer}`;
+    },
   });
 };

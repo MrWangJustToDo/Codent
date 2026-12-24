@@ -1004,10 +1004,17 @@ export class SessionLifecycleService {
       if (!stillOnTarget) {
         this.rt.lease.abortClaim();
         await this.recoverLeavingSession(leavingId, error);
-      } else if (sameId && (isSessionUnloadIncomplete(error) || isLeavingFlushFailed(error))) {
-        // Same-id reload whose unload failed: the transcript was not replaced, so keep it and
-        // re-assert the LIVE interaction state (the stopped run may have denied an approval).
-        reassertLiveInteraction(this.rt.transcript, this.rt.run.syncInteractionStateFromUIMessages);
+      } else if (sameId) {
+        if (isSessionUnloadIncomplete(error) || isLeavingFlushFailed(error)) {
+          // Same-id reload whose unload failed: the transcript was not replaced, so keep it and
+          // re-assert the LIVE interaction state (the stopped run may have denied an approval).
+          reassertLiveInteraction(this.rt.transcript, this.rt.run.syncInteractionStateFromUIMessages);
+        } else {
+          // The target read/apply may have written mode/approvals/UI before the failure while the
+          // adopted data is still the leaving session (same id): re-open the departure through the
+          // same load path (and block writes if that reload fails) instead of leaving a mixed host.
+          await this.recoverLeavingSession(leavingId, error);
+        }
       }
       // The queue is in-memory only, so recovery cannot restore it. It belongs to the conversation
       // the user is still on: the departure on a non-commit failure, or the same session on a
@@ -1060,7 +1067,7 @@ export class SessionLifecycleService {
     // A critical producer may STILL be writing, and a finished unload whose final write failed
     // leaves disk one save behind: in both cases reloading would replace the live tail. Re-assert
     // the parked interaction state and keep the transcript.
-    if (isSessionUnloadIncomplete(cause) || isLeavingFlushFailed(cause)) {
+    if (isSessionUnloadIncomplete(cause) || isLeavingFlushFailed(cause) || this.lastLeavingFlushLanded === false) {
       // The LIVE channel, not `SessionData.uiMessages` (refreshed only on persist).
       reassertLiveInteraction(this.rt.transcript, this.rt.run.syncInteractionStateFromUIMessages);
       return;

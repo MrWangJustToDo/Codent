@@ -36,7 +36,7 @@
  * the per-file sink and reuses it across every agent.
  */
 
-import { envIdentity } from "../../utils/env-identity.js";
+import { envIdentity, workspaceIdentityKey } from "../../utils/env-identity.js";
 import { createAgentEventBus } from "../agent-event-bus";
 import { registerExtensionExitFlush } from "../agent-log/lifecycle-guards.js";
 import { configuredLogLevel } from "../agent-log/log-level-env.js";
@@ -85,12 +85,10 @@ function sinkKey(options: AgentLogFileSinkOptions): string {
   const file = `${options.dir}\0${options.filename ?? DEFAULT_LOG_FILENAME}`;
   const env = options.env;
   if (!env) return `ambient:${file}`;
-  if (env.remote === true) {
-    // A remote env is one connection: two servers may report the same `rootPath` while being
-    // different filesystems, so identity is the only safe discriminator.
-    return `remote:${envIdentity(env)}:${file}`;
-  }
-  return `local:${env.rootPath}:${file}`;
+  // Same workspace identity rule as session ownership/config writes: two clients of one remote
+  // server share ONE physical sink (and thus one rotation/buffer); different servers with the same
+  // rootPath stay separate.
+  return `${workspaceIdentityKey(env)}\0${file}`;
 }
 
 /** Cache key for "this env already proved unwritable" — per env, not per shared sink file. */
@@ -295,12 +293,17 @@ export function createLogExtension(options: LogExtensionOptions): LogExtension {
           console.warn(
             `[agent-log] ${sinkOptions.dir} is not writable by this CoreEnv (no appendFile); log entries stay unbound`
           );
-          options.onPersistError?.(log, {
-            stage: "open",
-            error: "this CoreEnv cannot append to the agent log",
-            dropped: 0,
-            consecutiveFailures: 1,
-          });
+          try {
+            options.onPersistError?.(log, {
+              stage: "open",
+              error: "this CoreEnv cannot append to the agent log",
+              dropped: 0,
+              consecutiveFailures: 1,
+            });
+          } catch {
+            // Same containment as the unavailable-cache branch: a throwing reporter must not make
+            // attach fail (the log contract is "logging never fails the agent").
+          }
           return async () => {};
         }
         candidate.sink = created;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-import { defineServerTool } from "../../runtime/define-tool.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
+import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { toolOutputBaseSchema } from "../../shared/schemas.js";
 import { withDuration } from "../../shared/tool-result.js";
 
@@ -8,8 +9,8 @@ import { withFileMutationQueue } from "./edit/mutation-queue.js";
 
 export const createDeleteFileTool = () => {
   return defineServerTool({
-    name: "delete_file",
-    present: { category: "edits" },
+    name: BUILTIN_TOOL_NAMES.deleteFile,
+    present: { category: "edits", text: formatDeleteFileOutput },
     description: "Deletes a file or directory. Deleting is destructive — use it only when the user intended it.",
     inputSchema: z.object({
       path: z.string().describe("The path to the file or directory to delete, relative to the project directory."),
@@ -31,5 +32,15 @@ export const createDeleteFileTool = () => {
         })
       );
     },
+    toModelOutput({ output }: { toolCallId: string; input: unknown; output: { path: string } }) {
+      if (isProjectedModelContent(output)) return output;
+      return [{ type: "text" as const, content: formatDeleteFileOutput(output) }];
+    },
   });
 };
+
+/** One line for both the transcript and the model wire. */
+export function formatDeleteFileOutput(output: unknown): string {
+  const path = (output as { path?: unknown } | null | undefined)?.path;
+  return typeof path === "string" && path ? `Deleted ${path}` : "Deleted";
+}

@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { writeFileAtomic } from "../../../../utils/atomic-write.js";
 import { utf8ByteLength } from "../../../../utils/bytes.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { writeFileOutputSchema } from "../../shared/schemas.js";
 import { withDuration } from "../../shared/tool-result.js";
@@ -12,7 +13,7 @@ import type { WriteFileOutput } from "../../shared/schemas.js";
 
 export const createWriteFileTool = () => {
   return defineServerTool({
-    name: "write_file",
+    name: BUILTIN_TOOL_NAMES.writeFile,
     present: { category: "edits" },
     description:
       "Writes the full content of a file. Prefer edit_file for surgical changes to existing files. " +

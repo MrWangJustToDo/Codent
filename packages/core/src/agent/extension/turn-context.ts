@@ -215,8 +215,12 @@ export class ExtensionTurnContext {
         // its result land under the stale kind. Read the context again rather than trusting the
         // pre-await snapshot.
         if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) continue;
-        if (typeof value === "string" && value.trim()) {
-          turnContextSections.push({ id: this.sectionKind(id), content: boundSectionContent(value) });
+        if (typeof value === "string") {
+          if (value.trim()) {
+            turnContextSections.push({ id: this.sectionKind(id), content: boundSectionContent(value) });
+          }
+        } else if (value !== undefined && value !== null) {
+          this.deps.reportFailure(id, "turn-context", `context provider: expected a string, got ${typeof value}`);
         }
       } catch (err) {
         this.deps.reportFailure(id, "turn-context", errorMessage(err));
@@ -243,8 +247,12 @@ export class ExtensionTurnContext {
             section.timeoutMs ?? provider.timeoutMs
           );
           if (this.deps.getContext(id) !== ctx || !isCurrentProvider()) break;
-          if (typeof body === "string" && body.trim()) {
-            turnContextSections.push({ id: this.sectionKind(id, name), content: boundSectionContent(body) });
+          if (typeof body === "string") {
+            if (body.trim()) {
+              turnContextSections.push({ id: this.sectionKind(id, name), content: boundSectionContent(body) });
+            }
+          } else if (body !== undefined && body !== null) {
+            this.deps.reportFailure(id, "turn-context", `section "${name}": expected a string, got ${typeof body}`);
           }
         } catch (err) {
           this.deps.reportFailure(id, "turn-context", `section "${name}": ${errorMessage(err)}`);
@@ -304,15 +312,25 @@ export class ExtensionTurnContext {
     for (const section of disabledSections?.values() ?? []) {
       let produce: DisabledNoticeProducer | undefined;
       let timeoutMs: number | undefined;
+      let declared = false;
       try {
-        // A named section only announces a disabled notice when it declares `disabledContent` (an
-        // empty string opts out); unlike the base provider it has no generic fallback.
+        // A named section with `disabledContent` announces its custom notice (an empty string opts
+        // out); one WITHOUT it still gets a default retraction, otherwise the old
+        // `<ctx kind="ext:id:name">` block stays on the model wire forever after disable (base
+        // notice uses a different kind and does not supersede it).
         const disabledContent = section.disabledContent;
-        if (disabledContent) produce = () => disabledContent(ctxForDisable);
+        if (disabledContent) {
+          declared = true;
+          produce = () => disabledContent(ctxForDisable);
+        }
         timeoutMs = section.timeoutMs ?? providerTimeoutMs;
       } catch (error) {
         this.deps.reportFailure(extensionId, "disable-notice", `section "${section.name}": ${errorMessage(error)}`);
         continue;
+      }
+      if (!declared) {
+        produce = () =>
+          `The "${section.name}" section of extension "${extensionId}" is disabled; ignore its earlier content.`;
       }
       pendingSectionNotices.push({
         name: section.name,

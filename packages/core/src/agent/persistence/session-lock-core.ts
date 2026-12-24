@@ -23,6 +23,8 @@
  * process would have to be resuming that exact id in those milliseconds.
  */
 
+import { generateInstanceToken } from "../../utils/generate-id.js";
+
 import { sessionLockPath } from "./types.js";
 
 import type { ResolvedCoreEnv } from "../../env";
@@ -56,7 +58,7 @@ function parseTicketTime(name: string, prefix: string): number | null {
  * lock written through a remote CoreEnv (it would name the CLIENT process while the file lives on
  * the server). The field is recorded for diagnostics only and never compared across hosts.
  */
-const PROCESS_INSTANCE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+const PROCESS_INSTANCE_ID = generateInstanceToken();
 
 /** The recorded holder. */
 export interface SessionLockRecord {

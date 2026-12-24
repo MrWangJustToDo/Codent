@@ -525,8 +525,17 @@ export function enterTaskLimitPhase(
   return enterTaskPhase(parentManaged, toolCallId, "limit", ownership);
 }
 
-export function readTaskRunPhase(parentManaged: SubagentRegistryHost, toolCallId: string | undefined): TaskRunPhase {
-  return subagentRuns(parentManaged).read(toolCallId);
+export function readTaskRunPhase(
+  parentManaged: SubagentRegistryHost,
+  toolCallId: string | undefined,
+  ownerId?: string
+): TaskRunPhase {
+  const state = toolCallId ? subagentRuns(parentManaged).state(toolCallId) : undefined;
+  if (!state) return "running";
+  // A reused provider toolCallId can have been replaced by a newer task's state; an older child
+  // must not inherit the new invocation's phase.
+  if (ownerId !== undefined && state.ownerId !== undefined && state.ownerId !== ownerId) return "running";
+  return state.phase;
 }
 
 /**

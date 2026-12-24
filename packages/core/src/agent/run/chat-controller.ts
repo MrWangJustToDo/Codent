@@ -488,7 +488,11 @@ export class AgentChatController {
    * leaving the prompt in the transcript, unanswered, with an idle status.
    */
   private cancelQueuedWake(): boolean {
-    if (this.pumpDepth !== 0 || !this.runPending() || !this.pendingStartsNewTurn) return false;
+    if (this.pumpDepth !== 0 || !this.runPending() || this.pendingContinuesTurn) return false;
+    // A queued prompt that never started (like a wake) has no turn: cancelling it drops the queue
+    // and invalidates the pending pump, without fabricating an `agent:stop` for a turn with no
+    // `turn:start`. Continuations (same prompt) and parked interactions still finish/interrupt.
+    if (hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) return false;
     this.clearQueuedMessages();
     this.advanceLifecycleEpoch();
     // The turn is cancelled, so its label goes with it: a later `run:wake` must not report a
@@ -613,6 +617,13 @@ export class AgentChatController {
   releaseRunBookkeeping(): void {
     this.pumpBaselines = null;
     this.pumpDepth = 0;
+    // Detach a superseded pump from the serial chain: it stops at its next currency check, but a
+    // tool that ignores abort could otherwise keep the NEW session's pumps queued behind it forever.
+    // Its captured token is already invalid, so its `finally` skips every shared write.
+    if (this.currentToken !== null && !this.currentToken.isCurrent) {
+      this.currentToken = null;
+      this.runChain = Promise.resolve();
+    }
   }
 
   /**

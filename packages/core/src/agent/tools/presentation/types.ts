@@ -40,6 +40,14 @@ export interface ToolPresentation {
   detailed?: boolean;
   /** The host supplies the result (e.g. an interactive prompt) — never fold. */
   clientSide?: boolean;
+  /**
+   * The `text` renderer explicitly handles failure outputs (`ok:false`/`success:false`).
+   *
+   * Built-in error outputs normally short-circuit to `undefined` before `present.text` so a
+   * success-shaped renderer cannot describe a failure as a success; a tool that renders its own
+   * error detail (e.g. `generate_image` listing the images saved before a partial failure) opts in.
+   */
+  handlesErrors?: boolean;
   /** Header text derived from the tool output, e.g. `3 matches`. */
   summary?: (output: unknown) => string | undefined;
   /** Short label for a tool call's input, shown in activity-summary label lists. */

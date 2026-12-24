@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { editFileOutputSchema } from "../../shared/schemas.js";
 import { withDuration } from "../../shared/tool-result.js";
@@ -61,7 +62,7 @@ const editFileInputSchemaWithCoercion = z.preprocess(
  */
 export const createEditFileTool = () => {
   return defineServerTool({
-    name: "edit_file",
+    name: BUILTIN_TOOL_NAMES.editFile,
     present: { category: "edits" },
     description: `Edits a file by replacing oldString with newString. Supports one or more edits via the \`edits\` array.
 

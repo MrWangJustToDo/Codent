@@ -246,7 +246,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // `onFinish` ends an INVOCATION, which a wait also ends — so it discards, but only once the run is
   // really over. Both halves are load-bearing: dropping the call leaks a stranded run, dropping the
   // guard orphans a healthy one (the tool phase then spawns a second subagent for the same call id).
-  const finish = /onFinish: async \(\) => \{([\s\S]*?)\n\s{4}\}/.exec(src);
+  const finish = /onFinish: async \((?:[^)]*)\) => \{([\s\S]*?)\n\s{4}\}/.exec(src);
   assert.ok(finish, "onFinish is declared");
   const guard = /if \(!messages \|\| hasPendingRunContinuation\(messages(?:, [^)]*)?\)\) return;/.exec(finish[1]);
   assert.ok(
@@ -263,7 +263,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     ["onAbort", "run-abort"],
     ["onError", "run-error"],
   ]) {
-    const body = new RegExp(`${hook}: async \\(\\) => \\{([\\s\\S]*?)\\n\\s{4}\\}`).exec(src);
+    const body = new RegExp(`${hook}: async \\([^)]*\\) => \\{([\\s\\S]*?)\\n\\s{4}\\}`).exec(src);
     assert.ok(body, `${hook} is declared`);
     assert.ok(
       new RegExp(`discardRegistered\\(managed, "${cause}"\\)`).test(body[1]),

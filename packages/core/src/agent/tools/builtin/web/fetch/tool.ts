@@ -16,6 +16,7 @@ import { isAbortError } from "../../../../../runtime-types/abort.js";
 import { buildDataUrl, parseDataUrl } from "../../../../../utils/data-url.js";
 import { assertPublicHttpUrl } from "../../../../../utils/public-url.js";
 import { mediaPartTypeForMime } from "../../../../media/types.js";
+import { BUILTIN_TOOL_NAMES } from "../../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../../runtime/define-tool.js";
 import { createTimeoutAbort } from "../../../shared/abort-timeout.js";
 import { maybeCacheOutput } from "../../../shared/cache/tool-output-cache.js";
@@ -157,7 +158,7 @@ async function fetchWithValidatedRedirects(
  */
 export const createWebfetchTool = ({ context, usage }: { context?: AgentToolContext; usage?: UsageTracker } = {}) => {
   return defineServerTool({
-    name: "webfetch",
+    name: BUILTIN_TOOL_NAMES.webfetch,
     present: { category: "searches" },
     description: `Fetches content from a URL and returns it in the specified format.
 

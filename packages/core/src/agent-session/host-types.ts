@@ -112,7 +112,7 @@ type ForwardedSessionOption = Pick<
  *   instead of having to spell the number out.
  * - `subagentTools` / `setUp` are NOT forwarded: both are function values, and a function cannot
  *   cross the HTTP create body. They stay `createManagedAgent` seams.
- * - `profileId` / `initialSessionId` / `initialSessionReserved` are host/manager identity: the local
+ * - `profileId` / `initialSessionId` / `initialSessionReserved` / `initialSessionReservedAt` are host/manager identity: the local
  *   host creates ROOT agents only and mints the session id itself.
  * - `providerMode` has a non-create effect: it is read on RESUME (`applyPersistedModel`) to decide
  *   whether to adopt the persisted model/style, and `--remote-provider` relies on `remote` there.

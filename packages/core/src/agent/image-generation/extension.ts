@@ -2,7 +2,9 @@ import { resolveCoreEnv } from "../../env";
 import { mergeAbortSignals } from "../../runtime-types/abort.js";
 import { isRecord } from "../../utils/is-record.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
+import { isProjectedModelContent } from "../tools/runtime/projected-model-content.js";
 
 import { IMAGE_QUALITIES, IMAGE_SIZES, MAX_IMAGE_COUNT, requestImage } from "./openai-image.js";
 import { prepareOutputPaths, readReferenceImages, saveGeneratedImages } from "./workspace-images.js";
@@ -10,7 +12,16 @@ import { prepareOutputPaths, readReferenceImages, saveGeneratedImages } from "./
 import type { CoreEnv } from "../../env";
 import type { ExtensionAPI } from "../extension/types.js";
 
-export const IMAGE_GENERATION_EXTENSION_ID = "codent-image-generation";
+export const IMAGE_GENERATION_EXTENSION_ID = BUILTIN_EXTENSION_IDS.imageGeneration;
+
+/** One result text for the transcript and the model wire. */
+function formatImageGenerationResult(result: unknown): string {
+  const files = isRecord(result) && Array.isArray(result.files) ? result.files : [];
+  const error = isRecord(result) && typeof result.error === "string" ? result.error : undefined;
+  const paths = files.map((file) => (isRecord(file) && typeof file.path === "string" ? file.path : "?"));
+  const saved = files.length ? `Saved ${files.length} image(s): ${paths.join(", ")}` : "No images saved";
+  return error ? `${saved}. ${error}` : saved;
+}
 
 /** Create the native, independently configured image generation tool. */
 export function createImageGenerationExtension(config: {
@@ -53,14 +64,12 @@ export function createImageGenerationExtension(config: {
         name: BUILTIN_TOOL_NAMES.generateImage,
         present: {
           category: "edits",
-          text: (result) => {
-            const files = isRecord(result) && Array.isArray(result.files) ? result.files : [];
-            const error = isRecord(result) && typeof result.error === "string" ? result.error : undefined;
-            const saved = files.length
-              ? `Saved ${files.length} image(s): ${files.map((file) => file.path).join(", ")}`
-              : "No images saved";
-            return error ? `${saved}. ${error}` : saved;
-          },
+          handlesErrors: true,
+          text: formatImageGenerationResult,
+        },
+        toModelOutput: ({ output }) => {
+          if (isProjectedModelContent(output)) return output;
+          return [{ type: "text" as const, content: formatImageGenerationResult(output) }];
         },
         description:
           "Generate PNG images from text or workspace reference images with the selected endpoint. Returns file paths and dimensions, not image bytes.",

@@ -37,6 +37,8 @@
  * Both are non-fatal by contract: a failed delete never fails the tool call.
  */
 
+import { writeFileAtomic } from "../../../../utils/atomic-write.js";
+import { generateId } from "../../../../utils/generate-id.js";
 import { toPosixPath } from "../../../../utils/posix-path.js";
 import { AGENT_CACHE_DIR } from "../../../../utils/workspace-paths.js";
 import { truncateToolOutput } from "../output-limits.js";
@@ -69,24 +71,6 @@ const CACHE_ENTRY_SUFFIX = ".txt";
 export const CACHE_THRESHOLD = 10000;
 
 /**
- * Per-process suffix for spill file names.
- *
- * The name used to be `<toolCallId>` alone. Provider tool ids are scoped to a REQUEST (`call_0` is
- * the common shape), so two sessions could write the same file — the later one silently overwrote
- * the earlier one's spill, and `cleanupOrphanedToolCache` could then delete a file another session
- * still referenced through its `cachedOutputPath`. The id stays in the name (readable, and it is the
- * key the reference collector matches), the suffix only makes the write unique. A re-run of the same
- * call leaves the previous file to the age sweep instead of clobbering it.
- */
-let cacheFileSeq = 0;
-// `Date.now()` alone is not process-unique: a server and a CLI started in the same millisecond
-// produced the same token, so the collision this suffix exists to prevent came back across
-// processes (provider ids are request-scoped, e.g. `call_0-stdout`). A random tail keeps this
-// environment-agnostic (the same module runs in browser hosts, where `process` may not exist)
-// while making the name unique per writer; the id prefix stays the readable join key.
-const cacheProcessToken = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
-
-/**
  * Sanitize a caller-supplied id before embedding it in a spill filename.
  *
  * Provider ids can contain `/`, `\`, `..` or other characters that would turn the spill path into
@@ -103,8 +87,9 @@ function sanitizeCacheEntryId(id: string): string {
 }
 
 function uniqueCacheEntryName(id: string): string {
-  cacheFileSeq += 1;
-  return `${sanitizeCacheEntryId(id)}-${cacheProcessToken}${cacheFileSeq.toString(36)}`;
+  // The readable id stays the join key; the shared generator adds timestamp + random entropy so
+  // two processes writing the same provider id (e.g. `call_0-stdout`) cannot collide.
+  return `${sanitizeCacheEntryId(id)}-${generateId("cache")}`;
 }
 
 /** Number of lines to show from the start of the output */
@@ -134,7 +119,7 @@ export async function cacheToolOutput(env: ResolvedCoreEnv, content: string, id:
   // other two kinds free, and a trigger that only knows its own cache is how the rules drifted.
   await sweepWorkspaceCaches(env);
   const filePath = `${TOOL_OUTPUT_CACHE_DIR}/${uniqueCacheEntryName(id)}${CACHE_ENTRY_SUFFIX}`;
-  await env.fs.writeFile(filePath, content);
+  await writeFileAtomic(env.fs, filePath, content);
   return filePath;
 }
 

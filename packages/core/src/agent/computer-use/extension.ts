@@ -26,6 +26,7 @@ import { z } from "zod";
 
 import { COMPUTER_USE_TOOL_MARKER } from "../../models/types.js";
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
 import { parseStringifiedMultimodalContent } from "../media/repair-stringified-multimodal.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { isProjectedModelContent } from "../tools/runtime/projected-model-content.js";
@@ -109,7 +110,7 @@ export function createComputerUseExtension(
   let inputSession: ComputerInputSession | undefined;
   let stopObservingTurn: (() => void) | undefined;
   return {
-    id: "codent-computer-use",
+    id: BUILTIN_EXTENSION_IDS.computerUse,
     name: "Computer use",
     version: "1.0.0",
     description: "See and control the host's real screen: screenshots, mouse, keyboard.",

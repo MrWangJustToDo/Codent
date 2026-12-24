@@ -9,6 +9,7 @@ import { isBareToolErrorResult } from "../../../../runtime-types/tool-error.js";
 import { interruptedToolMessage, isInterruptedToolOutput } from "../../../../runtime-types/tool-truncation.js";
 import { formatByteSize } from "../../../../utils/byte-size.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
+import { formatDeleteFileOutput } from "../../builtin/fs/delete-file-tool.js";
 import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { isToolOutputCacheHint } from "../../shared/cache/tool-output-cache.js";
 import { grepMatchRows, grepOutputDisplayMode, parseGrepCount, sumGrepCounts } from "../../shared/grep-matches.js";
@@ -235,6 +236,10 @@ function formatGrepOutput(output: GrepOutput): string {
   if (output.cancelled === true && hits.length === 0) return TOOL_CANCELLED_MESSAGE;
   const mode = grepOutputDisplayMode(output.outputMode, hits);
   if (hits.length === 0) {
+    // A body with a notice (e.g. the quote-pattern hint) is the result; saying "No matches found"
+    // hides the same reason the model was given and makes its next retry look unexplained.
+    const notice = typeof output.content === "string" ? output.content.trim() : "";
+    if (notice) return notice;
     // Same distinction as glob: `totalKnown` makes "past the end of a page" provable. Its unit is
     // files for files/count modes and matches for content mode.
     if (output.totalKnown !== undefined && output.totalKnown > 0) {
@@ -281,7 +286,7 @@ function formatTodoOutput(output: TodoOutput): string {
   return `Updated ${stats.total} todos${tag}: ${stats.completed} completed, ${stats.inProgress} in progress, ${stats.pending} pending`;
 }
 
-function formatAskUserOutput(output: AskUserOutput): string {
+export function formatAskUserOutput(output: AskUserOutput): string {
   const { answer, hasOptions, multiSelect, selected, draft, cancelled } = output;
   // A cancelled question is a terminal ANSWER ("the user declined"), not an empty result: returning
   // "" left the row showing just the question label, indistinguishable from one still awaiting an
@@ -440,6 +445,8 @@ export function formatToolOutput(
         return formatWriteFileOutput(out as WriteFileOutput);
       case BUILTIN_TOOL_NAMES.editFile:
         return formatEditFileOutput(out as EditFileOutput);
+      case BUILTIN_TOOL_NAMES.deleteFile:
+        return formatDeleteFileOutput(out);
       case BUILTIN_TOOL_NAMES.glob:
         return formatGlobOutput(out as GlobOutput);
       case BUILTIN_TOOL_NAMES.grep:

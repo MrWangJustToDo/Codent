@@ -1,4 +1,5 @@
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
+import { deniedToolOutput } from "../../runtime-types/tool-denial.js";
 
 import { getPlanModeToolBlockReason } from "./plan-tools.js";
 
@@ -33,12 +34,7 @@ export function createPlanModeMiddleware(deps: PlanModeMiddlewareDeps): ChatMidd
         // The shared denial marker, not a bare `{ error }`: `getUiToolState` reads no `success`
         // from the bare shape, so a plan-blocked tool rendered as a GREEN success with no body,
         // while an extension refusal with the marker renders as denied. One refusal, one look.
-        result: {
-          success: false,
-          cancelled: false,
-          denied: true,
-          error: reason,
-        },
+        result: deniedToolOutput(reason),
       };
     },
   });

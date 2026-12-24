@@ -77,13 +77,27 @@ export interface ExtensionLifecycleHost extends ExtensionTeardownHost {
 /** One activation lease: a context plus every in-flight teardown/flush fact scoped to it. */
 export class ExtensionIncarnation {
   readonly abort = new AbortController();
+  private revokedState = false;
   /** External revoke marker, set before flush/teardown so a late activation keeps the disable verdict. */
-  revoked = false;
+  get revoked(): boolean {
+    return this.revokedState;
+  }
+  set revoked(value: boolean) {
+    this.revokedState = value;
+    // Revocation is a live boundary, not just a teardown marker: the lease is already refused while
+    // the asynchronous flush runs, and in-flight `ctx.llm.complete` calls must cancel immediately
+    // instead of spending tokens until `teardownIncarnation` aborts the signal later.
+    if (value && !this.abort.signal.aborted) this.abort.abort("revoked");
+  }
+  /** Set by `destroyExtension`/`destroyAll`: the engine owns teardown, so no late activation tail. */
+  destroyedByEngine = false;
   flushed = false;
   revokedPublished = false;
   deactivated = false;
   /** Last resource-cleanup failure; retained even after the dispatch surfaces were disabled. */
   deactivationError?: Error;
+  /** Last flush failure (reported in the disable result, not only as an event). */
+  flushError?: Error;
   flushInFlight?: Promise<boolean>;
   teardownInFlight?: Promise<void>;
   revokeGate?: { promise: Promise<void>; release: () => void };
@@ -153,23 +167,26 @@ export class ExtensionLifecycleEngine {
   }
 
   contextFor(extensionIdOrOwner: string): ExtensionContext | undefined {
-    const direct = this.findLifecycle(extensionIdOrOwner)?.lease?.context;
-    if (direct) return direct;
+    const direct = this.findLifecycle(extensionIdOrOwner)?.lease;
+    if (direct && !direct.revoked) return direct.context;
     // Callers that hold a registration owner id (tool execution, command dispatch) resolve the
-    // exact live incarnation that owns it; a superseded incarnation's owner resolves to nothing.
+    // exact live incarnation that owns it; a superseded/revoked incarnation's owner resolves to
+    // nothing.
     for (const lifecycle of this.lifecycles) {
       const lease = lifecycle.lease;
-      if (lease?.registrations.ownerId === extensionIdOrOwner) return lease.context;
+      if (lease && !lease.revoked && lease.registrations.ownerId === extensionIdOrOwner) return lease.context;
     }
     return undefined;
   }
 
   leaseAbortSignal(extensionId: string): AbortSignal | undefined {
-    return this.findLifecycle(extensionId)?.lease?.abort.signal;
+    const lease = this.findLifecycle(extensionId)?.lease;
+    return lease && !lease.revoked ? lease.abort.signal : undefined;
   }
 
   isContextLive(context: ExtensionContext): boolean {
-    return this.findLifecycle(context.id)?.lease?.context === context;
+    const lease = this.findLifecycle(context.id)?.lease;
+    return lease !== undefined && lease.context === context && !lease.revoked;
   }
 
   isActivating(extensionId: string): boolean {
@@ -693,7 +710,9 @@ export class ExtensionLifecycleEngine {
       if (instance.context === incarnation.context) instance.state = "inactive";
       this.host.emitExtensionError(id, "teardown", errorMessage(error));
     }
-    if (this.destroyed) return { ok: false, message: "ExtensionRunner has been destroyed" };
+    if (this.destroyed || lifecycle.destroyEpoch !== destroyEpoch) {
+      return this.disabledResult(incarnation, `Extension "${id}" disabled`, teardownError);
+    }
     // Fallback covers a teardown that threw before the hook, or a hook that threw itself.
     if (!published) {
       try {
@@ -703,7 +722,9 @@ export class ExtensionLifecycleEngine {
       }
     }
     const { custom, sectionNotices } = await this.host.captureDisabledNotices(id, noticeSnapshot);
-    if (this.destroyed) return { ok: false, message: "ExtensionRunner has been destroyed" };
+    if (this.destroyed || lifecycle.destroyEpoch !== destroyEpoch) {
+      return this.disabledResult(incarnation, `Extension "${id}" disabled`, teardownError);
+    }
     if (instance.context !== incarnation.context || !this.lifecycles.includes(lifecycle)) {
       return this.disabledResult(incarnation, `Extension "${id}" disabled`, teardownError);
     }
@@ -714,7 +735,7 @@ export class ExtensionLifecycleEngine {
 
   /** Disabling dispatch succeeds even if resource cleanup fails; the operation must report both. */
   private disabledResult(incarnation: ExtensionIncarnation, message: string, teardownError?: unknown): ToggleResult {
-    const error = teardownError ?? incarnation.deactivationError;
+    const error = teardownError ?? incarnation.deactivationError ?? incarnation.flushError;
     return error === undefined
       ? { ok: true, message }
       : { ok: false, message: `${message} with errors: ${errorMessage(error)}` };
@@ -749,12 +770,16 @@ export class ExtensionLifecycleEngine {
       if (lifecycle.lease !== incarnation || revokedElsewhere) {
         await this.teardown.waitForExternalTeardown(incarnation);
         // Always run the incarnation-scoped tail pass, even when a newer incarnation now owns
-        // `instance.context`: it releases this incarnation's own tracked artifacts by identity,
-        // and teardown decides whether re-invoking the shared `deactivate()` is safe.
+        // `instance.context`: it releases this incarnation's own tracked artifacts by identity
+        // (resources it acquired AFTER the external teardown ran), and teardown decides whether
+        // re-invoking the shared `deactivate()` is safe. Host error reporting is suppressed when
+        // the engine was destroyed, so a late failure cannot hit closed sinks/session state.
         try {
           await this.teardown.teardownIncarnation(lifecycle, incarnation, undefined, { deactivateAgain: true });
         } catch (teardownError) {
-          this.host.emitExtensionError(lifecycle.id, "activate-teardown", toError(teardownError).message);
+          if (!incarnation.destroyedByEngine && !this.destroyed) {
+            this.host.emitExtensionError(lifecycle.id, "activate-teardown", toError(teardownError).message);
+          }
         }
         return { kind: "revoked" };
       }
@@ -800,8 +825,11 @@ export class ExtensionLifecycleEngine {
         await this.teardown.waitForExternalTeardown(incarnation);
         await this.teardown.teardownIncarnation(lifecycle, incarnation, undefined, { deactivateAgain: true });
       } catch (teardownError) {
-        this.host.emitExtensionError(lifecycle.id, "activate-teardown", toError(teardownError).message);
+        if (!incarnation.destroyedByEngine && !this.destroyed) {
+          this.host.emitExtensionError(lifecycle.id, "activate-teardown", toError(teardownError).message);
+        }
       }
+      if (incarnation.destroyedByEngine || this.destroyed) return { kind: "revoked" };
       // An external revoke keeps the disable verdict; a superseded incarnation must not mark the
       // newer owner as errored; otherwise record the activation failure.
       if (ownsInstance && !incarnation.revoked) {
@@ -842,6 +870,7 @@ export class ExtensionLifecycleEngine {
     if (guard) lifecycle.toggle = guard;
     // Fence the incarnation synchronously so the `already` check cannot pass once destroy began.
     incarnation.revoked = true;
+    incarnation.destroyedByEngine = true;
     try {
       await this.teardown.runExternalRevoke(lifecycle, incarnation, hooks);
     } finally {
@@ -857,6 +886,10 @@ export class ExtensionLifecycleEngine {
     for (const lifecycle of [...this.lifecycles]) {
       const incarnation = lifecycle.latest;
       const wasActivating = incarnation !== undefined && lifecycle.activating === incarnation;
+      if (incarnation) {
+        incarnation.revoked = true;
+        incarnation.destroyedByEngine = true;
+      }
       try {
         if (incarnation) await this.teardown.runExternalRevoke(lifecycle, incarnation);
       } catch (err) {

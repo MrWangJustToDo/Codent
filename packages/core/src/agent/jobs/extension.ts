@@ -40,6 +40,7 @@
  */
 
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
 import { formatDuration } from "../tools/presentation/format/duration.js";
 
 import { COMMAND_JOB_KIND, TASK_JOB_KIND } from "./background-work.js";
@@ -182,7 +183,7 @@ export function createJobsExtension(): ExtensionAPI {
   };
 
   return {
-    id: "codent-jobs",
+    id: BUILTIN_EXTENSION_IDS.jobs,
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
     // same-name tool to a user extension. Loading last must not mean "runs last, wins".
     order: BUILTIN_EXTENSION_ORDER,

@@ -13,6 +13,7 @@
  * `run_command`. See `command-analyzer.ts` for the table-driven fallback.
  */
 
+import { writeFileAtomic } from "../../../../../utils/atomic-write.js";
 import { TreeSitterManager } from "../../../../tree-sitter/parser-manager.js";
 
 import { collectCommandAstEffects, collectConsumedRedirectKeys, collectTreeRedirectEffects } from "./redirection.js";
@@ -116,7 +117,7 @@ function createTreeSitterEnv(env: ResolvedCoreEnv): TreeSitterEnv {
   const path = env.path;
   return {
     readFile: (p) => env.fs.readFile(p),
-    writeFile: (p, content) => env.fs.writeFile(p, content),
+    writeFile: (p, content) => writeFileAtomic(env.fs, p, content),
     readdir: async (p) => {
       const entries = await env.fs.readdir(p);
       return entries.map((e) => ({ name: e.name, isDirectory: e.type === "directory", isFile: e.type === "file" }));

@@ -32,7 +32,7 @@ import {
 } from "../../provider/remote-model-provider.js";
 import { writeFileAtomic, type AtomicWriteOptions } from "../../utils/atomic-write.js";
 import { sha256Stable } from "../../utils/sha256.js";
-import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
+import { MODELS_CONFIG_DIR, MODELS_CONFIG_FILE } from "../../utils/workspace-paths.js";
 import { MODEL_CAPABILITIES, MODEL_STYLES, REASONING_EFFORT_VALUES } from "../types.js";
 
 import {
@@ -49,15 +49,10 @@ import type { ModelProvider } from "../../provider/model-provider.js";
 import type { ProviderInfoResponse } from "../../provider/remote-model-provider.js";
 import type { ModelInfo, ModelStyle } from "../types.js";
 
+export { MODELS_CONFIG_DIR, MODELS_CONFIG_FILE };
+
 /** Metadata fields a local models.json entry may override on a per-model basis. */
 export type ModelInfoOverride = NonNullable<ResolveModelConfigInput["modelInfoOverride"]>;
-
-// ============================================================================
-// Constants
-// ============================================================================
-
-export const MODELS_CONFIG_DIR = `${AGENT_DATA_DIR}/config`;
-export const MODELS_CONFIG_FILE = "models.json";
 
 // ============================================================================
 // Zod schema

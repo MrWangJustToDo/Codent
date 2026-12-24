@@ -7,6 +7,7 @@
  * - Dependency manifests
  */
 
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { extractSymbols } from "../../tree-sitter/symbol-extractor.js";
 import { SKIP_DIRS } from "../shared/constants.js";
 
@@ -63,7 +64,7 @@ export function createCodeOverviewTool(deps: CodeOverviewToolDeps) {
   const getRootDir: () => string = () => (typeof deps.rootDir === "function" ? deps.rootDir() : deps.rootDir);
 
   return {
-    name: "code_overview",
+    name: BUILTIN_TOOL_NAMES.codeOverview,
     present: { category: "reads" as const },
     description:
       "Summarize project structure: directory tree, top-level symbols per key file, dependency manifests. Uses tree-sitter for symbol extraction — no LSP required.",

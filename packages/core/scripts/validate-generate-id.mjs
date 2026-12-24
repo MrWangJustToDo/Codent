@@ -5,7 +5,13 @@
  */
 import assert from "node:assert/strict";
 
-import { createSequentialIdGenerator, generateId, generateShortId, resetGeneratedIdsForTesting } from "../dist/dev.mjs";
+import {
+  createSequentialIdGenerator,
+  generateId,
+  generateInstanceToken,
+  generateShortId,
+  resetGeneratedIdsForTesting,
+} from "../dist/dev.mjs";
 
 resetGeneratedIdsForTesting();
 
@@ -98,4 +104,25 @@ assert.match(seqB(), /^log_[a-z0-9]+_[0-9a-z]{4}_[0-9a-z]{6}$/, "separate genera
 }
 
 resetGeneratedIdsForTesting();
+
+// Instance tokens share the random-token fallback and keep a fixed timestamp-random format.
+{
+  const tokenA = generateInstanceToken();
+  const tokenB = generateInstanceToken();
+  assert.match(tokenA, /^[a-z0-9]+-[0-9a-z]{10}$/, "instance token is timestamp-random");
+  assert.notEqual(tokenA, tokenB, "consecutive instance tokens differ");
+  resetGeneratedIdsForTesting();
+  const originalRandom = Math.random;
+  Math.random = () => 0;
+  try {
+    const zeroTokenA = generateInstanceToken();
+    const zeroTokenB = generateInstanceToken();
+    assert.match(zeroTokenA, /^[a-z0-9]+-[0-9a-z]{10}$/, "zero-random instance token stays well-formed");
+    assert.notEqual(zeroTokenA.split("-")[1], zeroTokenB.split("-")[1], "zero-random instance tails advance");
+  } finally {
+    Math.random = originalRandom;
+  }
+  resetGeneratedIdsForTesting();
+}
+
 console.log("generate-id validation passed");

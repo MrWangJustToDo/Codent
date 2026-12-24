@@ -168,6 +168,8 @@ export type AgentEventPayloads = {
     state?: string;
     /** `inactiveReason` when the activation produced no capability. */
     reason?: string;
+    /** Failure text when state is `error`. */
+    error?: string;
     /**
      * Emitted while the agent is still bootstrapping (not yet registered).
      *

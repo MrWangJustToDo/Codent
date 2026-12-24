@@ -23,9 +23,11 @@ export interface SessionLeasePorts {
   release(sessionId: string, ownerId: string): void;
   /**
    * Release a reservation this lease created (best-effort; the store owns the flag).
-   * A Promise is allowed so the teardown path can await the same write without issuing a second one.
+   * `expectedReservedAt` is the reservation's stamp token so a fresh reservation written by another
+   * process meanwhile is never cleared. A Promise is allowed so the teardown path can await the
+   * same write without issuing a second one.
    */
-  releaseReservation(sessionId: string): void | Promise<void>;
+  releaseReservation(sessionId: string, expectedReservedAt?: number): void | Promise<void>;
   /**
    * Commit side effects: the persistence baseline for `uiMessages` and the session generation used
    * by `Epoch`. Called once per successful commit, after ownership has moved.
@@ -38,6 +40,8 @@ export interface SessionLeasePorts {
 export interface SessionLeaseClaimOptions {
   /** True when this claim's session id came from an empty-session reservation we wrote. */
   reserved?: boolean;
+  /** Stamp of the reservation we wrote (owner-safe release token). */
+  reservedAt?: number;
 }
 
 export class SessionLease {
@@ -47,12 +51,15 @@ export class SessionLease {
   private leavingId: string | undefined;
   private generation = 0;
   private reserved = false;
+  /** Reservation stamp written by this lease (token for owner-safe release). */
+  private reservedAt: number | undefined;
   /** Whether the session currently named by `sessionId` has been committed (is really held). */
   private committed = false;
   /** Whether the session being LEFT was committed (a transition always leaves a committed target). */
   private leavingCommitted = false;
   /** Whether the session being LEFT was reserved by this lease (released at commit). */
   private leavingReserved = false;
+  private leavingReservedAt: number | undefined;
   /** Set by beginDrain: a switch that already owns a target may finish, but its result stays drained. */
   private drainRequested = false;
 
@@ -75,6 +82,11 @@ export class SessionLease {
 
   isReserved(): boolean {
     return this.reserved;
+  }
+
+  /** Stamp of the reservation this lease holds, if any. */
+  getReservedAt(): number | undefined {
+    return this.reservedAt;
   }
 
   isActive(): boolean {
@@ -108,14 +120,17 @@ export class SessionLease {
     if (this.state === "active") {
       this.leavingId = this.sessionId;
       this.leavingReserved = this.reserved;
+      this.leavingReservedAt = this.reservedAt;
       this.leavingCommitted = this.committed;
     } else {
       this.leavingId = undefined;
       this.leavingReserved = false;
+      this.leavingReservedAt = undefined;
       this.leavingCommitted = false;
     }
     this.sessionId = sessionId;
     this.reserved = options.reserved === true;
+    this.reservedAt = this.reserved ? options.reservedAt : undefined;
     this.committed = false;
     this.state = "claimed";
     return true;
@@ -143,10 +158,11 @@ export class SessionLease {
       // The departure may have been a reused empty session this lease reserved at bootstrap. A
       // committed switch away from it must release that reservation, or it stays invisible to
       // `getLatestEmpty()` for the rest of the TTL.
-      if (this.leavingReserved) this.ports.releaseReservation(this.leavingId);
+      if (this.leavingReserved) this.ports.releaseReservation(this.leavingId, this.leavingReservedAt);
     }
     this.leavingId = undefined;
     this.leavingReserved = false;
+    this.leavingReservedAt = undefined;
     this.leavingCommitted = false;
     this.committed = true;
     // A commit that raced a teardown drain completes the switch but does not resurrect active
@@ -182,11 +198,13 @@ export class SessionLease {
       // A switch target never committed: drop only the target and restore the departure (its
       // ownership state, committed flag and — if teardown began meanwhile — draining).
       this.ports.release(target, this.ownerId);
-      if (this.reserved) this.ports.releaseReservation(target);
+      if (this.reserved) this.ports.releaseReservation(target, this.reservedAt);
       this.sessionId = this.leavingId;
       this.leavingId = undefined;
       this.reserved = this.leavingReserved;
+      this.reservedAt = this.leavingReservedAt;
       this.leavingReserved = false;
+      this.leavingReservedAt = undefined;
       this.committed = this.leavingCommitted;
       this.leavingCommitted = false;
       this.state = this.drainRequested ? "draining" : "active";
@@ -196,9 +214,10 @@ export class SessionLease {
     // Calling abortClaim on an already-committed active/draining session must not release it.
     if (this.committed) return;
     this.ports.release(target, this.ownerId);
-    if (this.reserved) this.ports.releaseReservation(target);
+    if (this.reserved) this.ports.releaseReservation(target, this.reservedAt);
     this.sessionId = undefined;
     this.reserved = false;
+    this.reservedAt = undefined;
     this.committed = false;
     this.state = "unclaimed";
   }
@@ -215,7 +234,7 @@ export class SessionLease {
   release(): void {
     if (this.sessionId !== undefined) {
       this.ports.release(this.sessionId, this.ownerId);
-      if (this.reserved) this.ports.releaseReservation(this.sessionId);
+      if (this.reserved) this.ports.releaseReservation(this.sessionId, this.reservedAt);
     }
     // A switch in flight owns TWO claims: the target and the departure it is leaving. Only the
     // target was released here, so the departure's claim (and its reservation) stayed in the shared
@@ -224,12 +243,14 @@ export class SessionLease {
     // in another live session" on the next `/resume` onto that id.
     if (this.leavingId !== undefined && this.leavingId !== this.sessionId) {
       this.ports.release(this.leavingId, this.ownerId);
-      if (this.leavingReserved) this.ports.releaseReservation(this.leavingId);
+      if (this.leavingReserved) this.ports.releaseReservation(this.leavingId, this.leavingReservedAt);
     }
     this.sessionId = undefined;
     this.leavingId = undefined;
     this.reserved = false;
+    this.reservedAt = undefined;
     this.leavingReserved = false;
+    this.leavingReservedAt = undefined;
     this.committed = false;
     this.leavingCommitted = false;
     this.drainRequested = false;

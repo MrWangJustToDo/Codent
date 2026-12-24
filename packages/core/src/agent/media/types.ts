@@ -12,10 +12,9 @@
  */
 
 import { isMultimodalPartType, type MultimodalPartType } from "../../utils/multimodal-part-types.js";
-import { AGENT_DATA_DIR } from "../../utils/workspace-paths.js";
+import { MEDIA_DIR } from "../../utils/workspace-paths.js";
 
-/** Directory relative to workspace root where media files are stored. */
-export const MEDIA_DIR = `${AGENT_DATA_DIR}/media`;
+export { MEDIA_DIR };
 
 /**
  * UIMessage part types that carry inline binary media.

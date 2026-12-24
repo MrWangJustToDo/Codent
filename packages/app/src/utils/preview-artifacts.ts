@@ -8,7 +8,7 @@
  * file listing.
  */
 
-import { BUILTIN_TOOL_NAMES } from "@codent/core";
+import { BUILTIN_TOOL_NAMES, toPosixPath } from "@codent/core";
 
 import type { UIMessage } from "@tanstack/ai";
 
@@ -85,7 +85,7 @@ function readString(record: Record<string, unknown>, ...keys: string[]): string 
 function normalizeArtifactPath(raw: string | undefined): string | undefined {
   if (!raw || /[\p{Cc}]/u.test(raw)) return undefined;
   if (raw.startsWith("data:") || raw.includes("://")) return undefined;
-  let normalized = raw.replaceAll("\\", "/");
+  let normalized = toPosixPath(raw);
   while (normalized.startsWith("./")) normalized = normalized.slice(2);
   if (!normalized || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) return undefined;
   if (normalized.split("/").some((segment) => !segment || segment === "." || segment === "..")) return undefined;

@@ -13,9 +13,15 @@ import path from "node:path";
 
 import {
   AgentManager,
+  BUILTIN_EXTENSION_IDS,
   buildManagedAgent,
   clearCoreEnv,
   createBootstrapReport,
+  createCodeModeExtension,
+  createCommitAttributionExtension,
+  createHooksExtension,
+  createJobsExtension,
+  createLspExtension,
   recordExtensionError,
   recordExtensionResult,
   registerCoreEnv,
@@ -32,6 +38,12 @@ assert.deepEqual(report.extensions, {
   failed: 0,
   failures: [],
 });
+
+assert.equal(createLspExtension().id, BUILTIN_EXTENSION_IDS.lsp);
+assert.equal(createCodeModeExtension().id, BUILTIN_EXTENSION_IDS.codeMode);
+assert.equal(createJobsExtension().id, BUILTIN_EXTENSION_IDS.jobs);
+assert.equal(createCommitAttributionExtension().id, BUILTIN_EXTENSION_IDS.commitAttribution);
+assert.equal(createHooksExtension().id, BUILTIN_EXTENSION_IDS.hooks);
 
 assert.equal(recordExtensionResult(report, "disk", { id: "active-ext", state: "active" }), true);
 assert.deepEqual(report.extensions, {
@@ -168,7 +180,7 @@ assert.deepEqual(
     );
     assert.equal(report.extensions.active, 3);
     assert.equal(report.extensions.disabled, 1, "unsupported hosts show Image Generation as inactive");
-    assert.equal(report.extensions.disabledExtensions[0].id, "codent-image-generation");
+    assert.equal(report.extensions.disabledExtensions[0].id, BUILTIN_EXTENSION_IDS.imageGeneration);
     assert.match(report.extensions.disabledExtensions[0].reason, /supported local CLI or ACP host/);
     assert.equal(report.extensions.failed, 1);
     assert.equal(report.extensions.failures[0].id, "config");
@@ -183,9 +195,14 @@ assert.deepEqual(
     // is still asserted through the runner. Without this, dropping its load site left no failing check.
     const infos = built.managed.getExtensionRunner()?.getExtensionInfos() ?? [];
     assert.ok(
-      infos.some((info) => info.id === "codent-commit-attribution" && info.state === "active"),
+      infos.some((info) => info.id === BUILTIN_EXTENSION_IDS.commitAttribution && info.state === "active"),
       "the built-in commit-attribution extension is loaded and active"
     );
+
+    // Bootstrap labels are the same registry constants the extension modules declare.
+    const bootstrapSrc = fs.readFileSync(new URL("../src/managers/agent-bootstrap.ts", import.meta.url), "utf8");
+    assert.doesNotMatch(bootstrapSrc, /"codent-[a-z-]+"/, "bootstrap uses BUILTIN_EXTENSION_IDS, not literals");
+    assert.equal(Object.keys(BUILTIN_EXTENSION_IDS).length, 10, "all built-in extension ids are registered");
 
     built.managed.getExtensionRunner()?.destroyAll?.();
   } finally {

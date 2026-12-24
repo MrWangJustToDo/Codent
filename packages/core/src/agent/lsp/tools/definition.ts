@@ -2,6 +2,8 @@
  * lsp_definition — go to the definition of a symbol.
  */
 
+import { relativePathFromRoot } from "../../../utils/path-containment.js";
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { findDefinition, getNodeAtPosition } from "../../tree-sitter/symbol-extractor.js";
 import { formatLocation, formatLocationLink } from "../shared/format.js";
 import { throwLspFailure } from "../shared/tool-output.js";
@@ -66,7 +68,7 @@ async function treeSitterDefinitionFallback(
       if (exact.length > 0) {
         const rootDir = deps.manager.resolvePath(".");
         const locs = exact.slice(0, 10).map((e) => {
-          const rel = e.file.startsWith(rootDir) ? e.file.slice(rootDir.length).replace(/^[/\\]/, "") || "." : e.file;
+          const rel = relativePathFromRoot(e.file, rootDir) ?? e.file;
           return `${rel}:${e.line}:1`;
         });
         const body =
@@ -86,7 +88,7 @@ async function treeSitterDefinitionFallback(
 
 export function createDefinitionTool(deps: DefinitionToolDeps) {
   return {
-    name: "lsp_definition",
+    name: BUILTIN_TOOL_NAMES.lspDefinition,
     present: { category: "reads" as const },
     description:
       "Go to the definition of a symbol at a position (1-indexed line/character, or a query symbol name). Returns the file path and location of the definition.",

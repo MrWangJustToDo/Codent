@@ -4,6 +4,7 @@ import { defaultPath } from "../../../../env";
 import { ExecutionError } from "../../../../env/types.js";
 import { isAbortError } from "../../../../runtime-types/abort.js";
 import { toPosixPath } from "../../../../utils/posix-path.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../../runtime/define-tool.js";
 import { maybeCacheOutput } from "../../shared/cache/tool-output-cache.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
@@ -346,7 +347,7 @@ async function runGlobSearch(
 
 export const createGlobTool = () => {
   return defineServerTool({
-    name: "glob",
+    name: BUILTIN_TOOL_NAMES.glob,
     present: { category: "searches" },
     description:
       "Finds paths matching a glob pattern (e.g. '**/*.ts', 'src/**/*.json'). Prefer over tree/list_file when you know a filename pattern; use grep to search file contents. " +

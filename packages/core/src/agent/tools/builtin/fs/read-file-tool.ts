@@ -8,6 +8,7 @@ import { readTextPieces } from "../../../../utils/read-text-pieces.js";
 import { truncateText } from "../../../../utils/text-truncation.js";
 import { charUnitsForTokens, estimateCharUnits, charUnitsPrefixLength } from "../../../compaction/token-estimator.js";
 import { defaultMimeForPartType } from "../../../media/types.js";
+import { BUILTIN_TOOL_NAMES } from "../../catalog/tool-names.js";
 import { defineServerTool } from "../../runtime/define-tool.js";
 import { admitImageForInline } from "../../shared/image-admission.js";
 import { OUTPUT_LIMITS } from "../../shared/output-limits.js";
@@ -153,7 +154,7 @@ async function* withPrefix(consumed: string[], rest: AsyncIterator<string>): Asy
  */
 export const createReadFileTool = ({ usage }: { usage?: UsageTracker } = {}) => {
   return defineServerTool({
-    name: "read_file",
+    name: BUILTIN_TOOL_NAMES.readFile,
     present: { category: "reads" },
     // Declared, not just described: this is the only content tool that returned an unshaped object,
     // so the "every tool has `cachedOutputPath`" contract and the host-side output shape had nothing
@@ -194,6 +195,8 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
 
     execute: async ({ path: filePath, offset, limit }, { coreEnv, abortSignal }) => {
       const result = await withDuration(async () => {
+        let detectedType: "text" | "directory" | "image" | "pdf" = "text";
+        let detectedMimeType: string | undefined;
         try {
           abortSignal?.throwIfAborted();
           const fsys = coreEnv.fs;
@@ -241,6 +244,8 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
 
           // Detect file type
           const fileTypeInfo = await detectReadFileType(coreEnv, filePath, stat);
+          detectedType = fileTypeInfo.type === "binary" ? "text" : fileTypeInfo.type;
+          detectedMimeType = fileTypeInfo.type === "image" ? fileTypeInfo.mimeType : undefined;
 
           // Handle directory
           if (fileTypeInfo.type === "directory") {
@@ -291,6 +296,14 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
             abortSignal?.throwIfAborted();
             const buffer = await fsys.readFile(filePath, "buffer");
             abortSignal?.throwIfAborted();
+            // The pre-read stat gate is optional (host without stat / stale size): without this
+            // fallback an oversized image would be fully materialised in memory before the vision
+            // budget check ever runs, same OOM hazard as the PDF branch below.
+            if (buffer.length > MAX_FILE_READ_BYTES) {
+              throw new Error(
+                `Image too large to read: ${formatByteSize(buffer.length)} (max ${formatByteSize(MAX_FILE_READ_BYTES)})`
+              );
+            }
 
             // Budget against vision-token estimate (not base64-as-text), through the ONE admission
             // rule images share with `webfetch` (declared-size ceiling → optional downscale → budget).
@@ -510,6 +523,39 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
           if (!isAbortError(error, abortSignal)) throw error;
           // Same cancellation contract as every other built-in: return the tool's normal output
           // shape with `cancelled: true`, so status/UI/log handling stays the generic marker rule.
+          // Keep the already-detected variant (directory/image/pdf) instead of always returning
+          // the text shape: a cancelled directory must still read as a directory to consumers
+          // inspecting `output.type` before the cancel marker.
+          const cancelled = true;
+          if (detectedType === "directory") {
+            return {
+              type: "directory" as const,
+              path: filePath,
+              entries: [] as string[],
+              totalEntries: 0,
+              truncated: false,
+              cancelled,
+            };
+          }
+          if (detectedType === "image") {
+            return {
+              type: "image" as const,
+              path: filePath,
+              mimeType: detectedMimeType ?? "image/png",
+              base64: "",
+              size: 0,
+              cancelled,
+            };
+          }
+          if (detectedType === "pdf") {
+            return {
+              type: "pdf" as const,
+              path: filePath,
+              base64: "",
+              size: 0,
+              cancelled,
+            };
+          }
           return {
             type: "text" as const,
             path: filePath,
@@ -518,7 +564,7 @@ IMPORTANT: Reading images adds significant data to context. Avoid reading more t
             startLine: offset ?? 1,
             endLine: 0,
             truncated: false,
-            cancelled: true,
+            cancelled,
           };
         }
       });

@@ -75,8 +75,25 @@ for (const mode of [
   ]) {
     const ctrl = harness(mode, name, input);
     await ctrl.coordinator.authorizePendingApprovals();
-    assert.deepEqual(ctrl.decisions, [true], `${JSON.stringify(mode)}: ${name} bypasses prompts`);
-    assert.deepEqual(ctrl.counts(), { commandAnalyses: 0, realpathCalls: 0 }, "no prompt analyzer is called");
+    const restrictingPlan = mode.planPhase === "planning" || mode.planPhase === "ready";
+    if (restrictingPlan && name === "run_command") {
+      // Read-only exploration/review keeps run_command available, but shell safety is a hard
+      // boundary there: analysis still runs and an unverifiable/non-read-only command is denied
+      // (never auto-approved) without showing a prompt.
+      assert.deepEqual(
+        ctrl.decisions,
+        [false],
+        `${JSON.stringify(mode)}: unverified run_command is denied rather than auto-approved`
+      );
+      assert.deepEqual(
+        ctrl.counts(),
+        { commandAnalyses: 1, realpathCalls: 0 },
+        "planning/ready still runs command safety analysis"
+      );
+    } else {
+      assert.deepEqual(ctrl.decisions, [true], `${JSON.stringify(mode)}: ${name} bypasses prompts`);
+      assert.deepEqual(ctrl.counts(), { commandAnalyses: 0, realpathCalls: 0 }, "no prompt analyzer is called");
+    }
   }
   for (const restriction of [{ unavailable: true }, { extensionDenied: true }, { denied: true }]) {
     const ctrl = harness(mode, "edit_file", { path: "src/app.ts", edits: [] }, restriction);

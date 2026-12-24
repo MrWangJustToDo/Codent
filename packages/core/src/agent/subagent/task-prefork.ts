@@ -150,8 +150,8 @@ export class TaskPreforkCoordinator {
    */
   private readonly joined = new Set<PreforkEntry>();
   private readonly waiting = new Set<PreforkEntry>();
-  /** Serial `task` calls waiting for the same cap (they are not registered pre-forks). */
-  private readonly serialWaiters: Array<(admitted: boolean) => void> = [];
+  /** Set and ordered serial `task` waiters (they are not registered pre-forks). */
+  private readonly serialWaiters: Array<{ seq: number; admit: (admitted: boolean) => void }> = [];
   private active = 0;
   /**
    * Bumped when a session switch discards the conversation these slots belonged to.
@@ -392,7 +392,7 @@ export class TaskPreforkCoordinator {
     // decrement or promote into the next session's counter.
     this.slotGeneration += 1;
     this.active = 0;
-    for (const resolve of waiters) resolve(false);
+    for (const waiter of waiters) waiter.admit(false);
     if (waiters.length > 0) this.notify();
   }
 
@@ -480,19 +480,23 @@ export class TaskPreforkCoordinator {
       return Promise.resolve(true);
     }
     return new Promise<boolean>((resolve) => {
-      const onAbort = (): void => {
-        const index = this.serialWaiters.indexOf(waiter);
+      const seq = ++this.seatSeq;
+      const serialWaiters = this.serialWaiters;
+      const notify = (): void => this.notify();
+      const entry = { seq, admit: (admitted: boolean): void => waiter(admitted) };
+      function onAbort(): void {
+        const index = serialWaiters.indexOf(entry);
         if (index !== -1) {
-          this.serialWaiters.splice(index, 1);
-          this.notify();
+          serialWaiters.splice(index, 1);
+          notify();
         }
         waiter(false);
-      };
-      const waiter = (admitted: boolean): void => {
+      }
+      function waiter(admitted: boolean): void {
         signal?.removeEventListener("abort", onAbort);
         resolve(admitted);
-      };
-      this.serialWaiters.push(waiter);
+      }
+      serialWaiters.push(entry);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -509,11 +513,6 @@ export class TaskPreforkCoordinator {
 
   private releaseSlot(generation: number): void {
     if (generation !== this.slotGeneration) return;
-    const waiter = this.serialWaiters.shift();
-    if (waiter) {
-      waiter(true);
-      return;
-    }
     this.active = Math.max(0, this.active - 1);
     this.promote();
   }
@@ -690,27 +689,32 @@ export class TaskPreforkCoordinator {
 
   private promote(): void {
     while (this.active < this.getMaxActive()) {
-      let admitted = false;
-      for (const candidate of [...this.waiting]) {
-        if (candidate.aborted || candidate.generation !== this.slotGeneration) {
-          this.waiting.delete(candidate);
-          candidate.aborted = true;
-          candidate.openGate();
+      // One admission order across both kinds: pre-fork entries and serial fallback waiters carry
+      // a shared monotonic seq, so a serial waiter cannot jump ahead of an already-queued pre-fork
+      // (or starve it) — the queue snapshot and the real admission order agree.
+      let candidate: PreforkEntry | undefined;
+      for (const entry of [...this.waiting]) {
+        if (entry.aborted || entry.generation !== this.slotGeneration) {
+          this.waiting.delete(entry);
+          entry.aborted = true;
+          entry.openGate();
           continue;
         }
-        if (this.admit(candidate)) {
-          admitted = true;
-          break;
-        }
+        candidate = entry;
+        break;
       }
-      if (!admitted) {
-        const waiter = this.serialWaiters.shift();
-        if (!waiter) break;
+      const waiter = this.serialWaiters[0];
+      if (candidate && (!waiter || candidate.seq < waiter.seq)) {
+        if (!this.admit(candidate)) continue;
+        continue;
+      }
+      if (waiter) {
+        this.serialWaiters.shift();
         this.active += 1;
-        waiter(true);
-        admitted = true;
+        waiter.admit(true);
+        continue;
       }
-      if (!admitted) break;
+      break;
     }
   }
 }

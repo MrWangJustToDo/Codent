@@ -174,3 +174,33 @@ export function projectCodeModeModelOutput(output: unknown): ModelToolContent {
   const parts = liftMedia(envelope.result, envelope.logs);
   return parts ?? stringify(output);
 }
+
+/**
+ * `toModelOutput` for `discover_tools`: render the returned tool signatures as readable sections
+ * instead of letting the catalog arrive as raw JSON. Idempotent through the shared guard.
+ */
+export function projectDiscoveryModelOutput(ctx: { output: unknown }): ModelToolContent {
+  const output = ctx.output;
+  if (isProjectedModelContent(output)) return output;
+  const result = isRecord(output)
+    ? (output as {
+        tools?: Array<{ name?: unknown; description?: unknown; typeStub?: unknown }>;
+        errors?: unknown[];
+      })
+    : undefined;
+  const tools = Array.isArray(result?.tools) ? result.tools : [];
+  const errors = Array.isArray(result?.errors)
+    ? result.errors.filter((error): error is string => typeof error === "string")
+    : [];
+  const sections = tools.map((tool) => {
+    const name = typeof tool.name === "string" ? tool.name : "tool";
+    const description = typeof tool.description === "string" ? tool.description : "";
+    const typeStub = typeof tool.typeStub === "string" ? tool.typeStub : "";
+    return [description ? `${name} — ${description}` : name, typeStub].filter(Boolean).join("\n");
+  });
+  if (sections.length === 0 && errors.length === 0) {
+    return [{ type: "text", content: "No matching functions." }];
+  }
+  if (errors.length > 0) sections.push(`Errors:\n${errors.map((error) => `- ${error}`).join("\n")}`);
+  return [{ type: "text", content: sections.join("\n\n") }];
+}

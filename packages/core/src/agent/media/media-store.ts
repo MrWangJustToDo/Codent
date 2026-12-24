@@ -15,6 +15,7 @@
  * ```
  */
 
+import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { buildDataUrl, stripDataUrlPrefix } from "../../utils/data-url.js";
 import { sha256Stable } from "../../utils/sha256.js";
 import { sweepWorkspaceCaches } from "../tools/shared/cache/workspace-cache.js";
@@ -76,7 +77,10 @@ export class MediaStore {
     const exists = await env.fs.exists(filePath).catch(() => false);
     if (!exists) {
       await env.fs.mkdir(MEDIA_DIR).catch(() => {});
-      await env.fs.writeFile(filePath, bytes);
+      // Atomic write: content-addressed names are permanent, so a crash must never leave a
+      // truncated `<hash>.<ext>` that `exists` would then skip forever (its content would be
+      // unverifiable and hydrate read corrupt bytes). Temp + rename keeps the path absent or whole.
+      await writeFileAtomic(env.fs, filePath, bytes, { onError: "throw" });
     }
     // Any cache activity bounds every cache: this is the only trigger that guarantees the media
     // sweep runs in a workspace that never spills tool output or starts a background job. Guarded

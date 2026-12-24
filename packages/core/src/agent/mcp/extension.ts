@@ -1,4 +1,6 @@
 import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
+import { createActivationGuard } from "../extension/activation-guard.js";
+import { BUILTIN_EXTENSION_IDS } from "../extension/builtin-ids.js";
 import { isProjectedModelContent } from "../tools/runtime/define-tool.js";
 
 import { loadMcpConfig } from "./config.js";
@@ -43,9 +45,9 @@ export function createMcpExtension(options: CreateMcpExtensionOptions): Extensio
   const { mcpManager, configPath, servers } = options;
   // One token per activation: a superseded activation must not overwrite the shared manager's
   // config/status or call initialize after the newer incarnation already owns it.
-  let activationSeq = 0;
+  const activation = createActivationGuard();
   return {
-    id: "codent-mcp",
+    id: BUILTIN_EXTENSION_IDS.mcp,
     // Built-ins are the baseline: they run first in interceptor/transformer chains and lose a
     // same-name tool to a user extension. Loading last must not mean "runs last, wins".
     order: BUILTIN_EXTENSION_ORDER,
@@ -54,8 +56,7 @@ export function createMcpExtension(options: CreateMcpExtensionOptions): Extensio
     description:
       "Model Context Protocol: connect external MCP servers over stdio/SSE/HTTP and expose their tools (mcp__<server>_<tool>) plus the /mcp status command",
     async activate(ctx) {
-      const seq = ++activationSeq;
-      const isAlive = (): boolean => seq === activationSeq;
+      const isAlive = activation.begin();
       // One context provider per extension (`ExtensionRunner` keys the map by extension id),
       // so the handshake instructions and the disabled notice share this single registration.
       // `content` is evaluated per turn, after `activateMcp` has connected and captured them.
@@ -76,7 +77,7 @@ export function createMcpExtension(options: CreateMcpExtensionOptions): Extensio
       await activateMcp(ctx, mcpManager, configPath, servers ?? null, isAlive);
     },
     deactivate() {
-      activationSeq += 1;
+      activation.invalidate();
       // Drop the sink before shutdown: the ctx (and its logger) is going away, and shutdown can
       // still report a transport failure.
       mcpManager.setDiagnosticSink(undefined);

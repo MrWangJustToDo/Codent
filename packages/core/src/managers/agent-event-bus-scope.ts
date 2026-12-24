@@ -77,6 +77,8 @@ export class AgentEventBusScope {
    * `agent:event-handler-error`).
    */
   private readonly reportedRootFailures = new Set<string>();
+  /** Re-entrant failures encountered while already reporting one (stderr fallback, bounded). */
+  private readonly reportedReentrantFailures = new Set<string>();
 
   constructor(private readonly deps: AgentEventBusScopeDeps) {
     this.root = createAgentEventBus("root", (info) => this.reportHandlerError(info), {
@@ -93,7 +95,21 @@ export class AgentEventBusScope {
    * id, so the bridge resolves the same log the direct write used to pick.
    */
   private reportHandlerError(info: HandlerFailureInfo): void {
-    if (this.reportingHandlerError) return;
+    if (this.reportingHandlerError) {
+      // A failure triggered while reporting another one cannot recurse through the bus, but it is
+      // still a fact: record it once on stderr instead of silently dropping every failure in that
+      // synchronous window.
+      const key = handlerFailureKey(info);
+      if (!this.reportedReentrantFailures.has(key)) {
+        if (this.reportedReentrantFailures.size >= 100) this.reportedReentrantFailures.clear();
+        this.reportedReentrantFailures.add(key);
+        console.error(
+          `[agent:event] ${info.kind ?? "interceptor"} handler failed while reporting a failure for "${info.event}" (scope ${info.scopeId}):`,
+          info.error
+        );
+      }
+      return;
+    }
     const ownerId = this.deps.resolveLogOwner(info.scopeId);
     // SEMANTIC parent, which is not always the bus parent: `of()` roots a child whose parent scope is
     // gone (it must not mint one for a destroyed id), so this id can name a scope the tree no longer

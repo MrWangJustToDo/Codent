@@ -2,6 +2,7 @@
  * lsp_rename — preview a rename refactoring (returns planned edits, does not apply).
  */
 
+import { BUILTIN_TOOL_NAMES } from "../../tools/catalog/tool-names.js";
 import { fileUriToPath } from "../shared/format.js";
 import { throwLspFailure } from "../shared/tool-output.js";
 
@@ -65,7 +66,7 @@ export interface RenameToolDeps {
 
 export function createRenameTool(deps: RenameToolDeps) {
   return {
-    name: "lsp_rename",
+    name: BUILTIN_TOOL_NAMES.lspRename,
     present: { category: "edits" as const },
     description:
       "Preview a rename refactoring for a symbol at a position (1-indexed line/character, or query). Returns planned edits across all files; does NOT apply them.",

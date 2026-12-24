@@ -3,12 +3,15 @@ import { emitToolBeforeHook, ToolBeforeHookLedger } from "../../agent/extension/
 import { BUILTIN_TOOL_NAMES } from "../../agent/tools/catalog/tool-names.js";
 import { isAbortError, isCancelledOutputMarker } from "../../runtime-types/abort.js";
 import { defineMiddleware } from "../../runtime-types/middleware-phase.js";
-import { isExtensionDeniedOutput } from "../../runtime-types/tool-denial.js";
+import { deniedToolOutput, isExtensionDeniedOutput } from "../../runtime-types/tool-denial.js";
 import { errorMessage } from "../../utils/errors.js";
 import { parseToolArguments } from "../../utils/parse-tool-arguments.js";
 
+import { createStreamRunFence } from "./stream-run-fence.js";
+
 import type { ExtensionRunner } from "../../agent/extension/runner.js";
 import type { ToolAfterEvent } from "../../agent/extension/types.js";
+import type { RunToken } from "../../agent/run/run-coordinator.js";
 import type { ToolRunContext } from "../../agent/runner/run-context.js";
 import type { EmitAgentTelemetryFn } from "../telemetry/emit-agent-telemetry.js";
 import type { ChatMiddleware } from "@tanstack/ai";
@@ -16,6 +19,8 @@ import type { ChatMiddleware } from "@tanstack/ai";
 export interface ExtensionsMiddlewareDeps {
   getExtensionRunner: () => ExtensionRunner | null;
   getSessionId: () => string | undefined;
+  /** Run currency: a superseded stream must not emit tool events or run interceptors. */
+  getRunToken?: () => RunToken | null;
   /** Shared with the authorization pipeline so `tool:before:*` runs once per call. */
   getToolBeforeHooks?: () => ToolBeforeHookLedger;
   emitEvent?: EmitAgentTelemetryFn;
@@ -72,20 +77,30 @@ function isIncumbentTask(deps: ExtensionsMiddlewareDeps, toolName: string): bool
 }
 
 export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): ChatMiddleware<ToolRunContext> {
-  // Collect modified results per toolCallId from tool:after interceptors during this run.
-  // Applied to the model-facing results in onToolPhaseComplete, which runs before TanStack builds
-  // the tool-result messages. `onAfterToolCall` could also return `{ type: "replaceResult" }`, but
-  // the phase hook is the single apply point this middleware owns: it is where the per-run stash is
-  // cleared on abort/error and where the interceptor-timeout rule is enforced once, for every call
-  // in the phase.
-  const modifiedResults = new Map<string, unknown>();
+  // Per-stream modified results: a superseded stream's late callback must not write into the
+  // stash the newer stream reads at `onToolPhaseComplete`.
+  const modifiedByStream = new WeakMap<object, Map<string, unknown>>();
+  const modifiedFor = (ctx: unknown): Map<string, unknown> => {
+    if (typeof ctx !== "object" || ctx === null) return new Map();
+    let map = modifiedByStream.get(ctx);
+    if (!map) {
+      map = new Map();
+      modifiedByStream.set(ctx, map);
+    }
+    return map;
+  };
+  const fence = createStreamRunFence(deps.getRunToken);
   // A standalone middleware (validators, ad-hoc hosts) keeps its own ledger; production injects
   // the agent's so the authorization pipeline and this seam share one outcome.
   const toolBeforeHooks = deps.getToolBeforeHooks?.() ?? new ToolBeforeHookLedger();
 
   return defineMiddleware("tools", {
     name: "extensions",
-    onBeforeToolCall: async (_ctx, hookCtx) => {
+    onStart: (ctx) => {
+      fence.capture(ctx);
+    },
+    onBeforeToolCall: async (ctx, hookCtx) => {
+      if (fence.isSuperseded(ctx)) return;
       // A pre-forked `task` emits its own start when it is admitted (see task-prefork);
       // emitting here too would start the row's clock while a queued run still waits.
       const deferStart =
@@ -116,15 +131,7 @@ export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): Chat
         // A marker, not `{ error }`: the row is rendered by `formatToolOutput`, which must be able
         // to tell "an extension refused this" from "the tool failed" without reading a schema the
         // refusal does not have. `cancelled: false` keeps it out of the cancel rendering.
-        return {
-          type: "skip",
-          result: {
-            success: false,
-            cancelled: false,
-            denied: true,
-            error: outcome.reason ?? "Tool denied by extension",
-          },
-        };
+        return { type: "skip", result: deniedToolOutput(outcome.reason) };
       }
 
       if (outcome.modifiedArgs !== undefined) {
@@ -142,7 +149,8 @@ export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): Chat
 
       return;
     },
-    onAfterToolCall: async (_ctx, info) => {
+    onAfterToolCall: async (ctx, info) => {
+      if (fence.isSuperseded(ctx)) return;
       // Only run_command owns command stream snapshots. Calling this for every tool would grow the
       // hub's closed-id tombstone set with read_file/grep/task ids that can never have a stream.
       if (info.toolName === BUILTIN_TOOL_NAMES.runCommand) deps.onToolSettled?.(info.toolCallId);
@@ -212,7 +220,7 @@ export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): Chat
         // Not when the chain timed out: the handler may still be running and can write the field
         // after the bus cleared it. A half-executed interceptor is not evidence of a decision.
         if (!isInterceptorTimedOut(event) && event.payload.modifiedResult !== undefined) {
-          modifiedResults.set(info.toolCallId, event.payload.modifiedResult);
+          modifiedFor(ctx).set(info.toolCallId, event.payload.modifiedResult);
         }
       } else {
         await eventBus.intercept({
@@ -236,16 +244,20 @@ export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): Chat
     // A run that aborts/errors inside the tool phase never reaches onToolPhaseComplete, so its
     // interceptor-modified results (potentially large payloads) would stay in the per-agent map
     // for the life of the process — and their ids can never match a later result.
-    onAbort: () => {
-      modifiedResults.clear();
+    onAbort: (ctx) => {
+      if (fence.isSuperseded(ctx)) return;
+      modifiedFor(ctx).clear();
       toolBeforeHooks.clear();
     },
-    onError: () => {
-      modifiedResults.clear();
+    onError: (ctx) => {
+      if (fence.isSuperseded(ctx)) return;
+      modifiedFor(ctx).clear();
       toolBeforeHooks.clear();
     },
-    onToolPhaseComplete: async (_ctx, info) => {
+    onToolPhaseComplete: async (ctx, info) => {
+      if (fence.isSuperseded(ctx)) return;
       toolBeforeHooks.clear();
+      const modifiedResults = modifiedFor(ctx);
       if (modifiedResults.size === 0) return;
       for (const result of info.results) {
         const modified = modifiedResults.get(result.toolCallId);

@@ -720,7 +720,8 @@ console.log("approval request + resolution bridged: OK");
       event: "tool:phase",
       level: "debug",
       category: "tool",
-      match: /^Tool phase 1: 2 pending, 0 executed, 1 held \(tree\), 1 awaiting approval \(run_command\)$/,
+      match:
+        /^Tool phase 1: 2 pending, 0 executed, 1 held \(tree \(call_tree\)\), 1 awaiting approval \(run_command \(call_run\)\)$/,
     },
     {
       label: "tool:settle",
@@ -733,7 +734,7 @@ console.log("approval request + resolution bridged: OK");
       event: "tool:settle",
       level: "info",
       category: "tool",
-      match: /^Tool settle \(turn-end, in-flight\): cancelled tree$/,
+      match: /^Tool settle \(turn-end, in-flight\): cancelled tree \(call_tree\)$/,
     },
     {
       label: "tool:settle (interruption group)",
@@ -753,7 +754,7 @@ console.log("approval request + resolution bridged: OK");
       event: "tool:settle",
       level: "info",
       category: "tool",
-      match: /^Tool settle \(stream-error, in-flight\): interrupted read_file$/,
+      match: /^Tool settle \(stream-error, in-flight\): interrupted read_file \(call_read\)$/,
     },
     {
       label: "tool:resume",
@@ -762,7 +763,7 @@ console.log("approval request + resolution bridged: OK");
       event: "tool:resume",
       level: "debug",
       category: "tool",
-      match: /^Tool resume after approval: tree$/,
+      match: /^Tool resume after approval: tree \(call_tree\)$/,
     },
     {
       label: "context:inject",

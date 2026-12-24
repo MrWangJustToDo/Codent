@@ -1,3 +1,4 @@
+import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 import { defineServerTool, isProjectedModelContent } from "../tools/runtime/define-tool.js";
 import { todoOutputSchema } from "../tools/shared/schemas.js";
 import { withDuration } from "../tools/shared/tool-result.js";
@@ -20,7 +21,7 @@ import type { TodoOutput } from "../tools/shared/schemas.js";
  */
 export const createTodoTool = ({ todoManager }: { todoManager: TodoManager }) => {
   return defineServerTool({
-    name: "todo",
+    name: BUILTIN_TOOL_NAMES.todo,
     present: {
       category: "other",
       keepRow: true,

@@ -288,6 +288,7 @@ export class ExtensionTeardown {
       return true;
     } catch (err) {
       const error = toError(err);
+      incarnation.flushError = error;
       this.host.emitExtensionError(instance.api.id, "flush", error.message);
       return false;
     }

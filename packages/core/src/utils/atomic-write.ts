@@ -16,12 +16,16 @@
  * Both share the unique temp name + cleanup rule here.
  */
 
+import { generateShortId } from "./generate-id.js";
+
 export interface AtomicWriteFs {
   writeFile(path: string, content: string | Uint8Array, options?: { mode?: number }): Promise<void>;
   /** Optional: hosts that provide it get the atomic path. */
   rename?(oldPath: string, newPath: string): Promise<void>;
   /** Optional: lets the atomic path preserve the destination's permission bits. */
   chmod?(path: string, mode: number): Promise<void>;
+  /** Optional: lets the atomic path preserve an existing destination's mode by default. */
+  stat?(path: string): Promise<{ mode?: number }>;
   /**
    * Optional: resolve the destination through symlinks before the rename.
    *
@@ -49,39 +53,38 @@ export interface AtomicWriteOptions {
    *
    * A temp file is created fresh, so its mode comes from the umask: without this, replacing an
    * executable script (or any file with a non-default mode) silently drops the bit. Applied to the
-   * temp BEFORE the rename, so the destination is never briefly world-writable/executable. Ignored
-   * when the host has no `chmod` — the degradation every host had before.
+   * temp BEFORE the rename, so the destination is never briefly world-writable/executable. When
+   * omitted, the destination's existing mode is read through `fs.stat` (when available) and
+   * preserved; hosts without `chmod` degrade to the umask default as before.
    */
   mode?: number;
 }
 
 let tempSequence = 0;
 
-/**
- * Per-process tag in the temp name.
- *
- * The in-process counter restarts at 1 in every process, so two processes writing the same target
- * in the same millisecond produced the SAME temp path: the second body overwrote the first, one
- * rename succeeded and the other hit ENOENT and fell back to an in-place write. A random tag costs
- * nothing and makes the name unique across writers, which is what the comment above promises.
- */
-function processTag(): string {
-  const cryptoApi = globalThis.crypto;
-  if (cryptoApi && typeof cryptoApi.randomUUID === "function") return cryptoApi.randomUUID().slice(0, 8);
-  return Math.random().toString(36).slice(2, 10);
-}
-
 export async function writeFileAtomic(
   fs: AtomicWriteFs,
   path: string,
-  content: string,
+  content: string | Uint8Array,
   options: AtomicWriteOptions = {}
 ): Promise<void> {
+  // Destination permissions are part of a replacement: `rename` swaps the inode, so without
+  // carrying the existing mode onto the temp file an atomic save silently resets `+x` or a `0600`
+  // secret back to the umask default. An explicit option still wins.
+  const existingMode =
+    options.mode === undefined && fs.stat
+      ? await fs.stat(path).then(
+          (stat) => stat.mode,
+          () => undefined
+        )
+      : undefined;
+  const mode = options.mode ?? existingMode;
+  const writeOptions = mode === undefined ? undefined : { mode };
   const ensureMode = async (destination: string): Promise<void> => {
-    if (options.mode !== undefined && fs.chmod) await fs.chmod(destination, options.mode).catch(() => undefined);
+    if (mode !== undefined && fs.chmod) await fs.chmod(destination, mode).catch(() => undefined);
   };
   if (!fs.rename) {
-    await fs.writeFile(path, content, options.mode === undefined ? undefined : { mode: options.mode });
+    await fs.writeFile(path, content, writeOptions);
     await ensureMode(path);
     return;
   }
@@ -99,12 +102,14 @@ export async function writeFileAtomic(
   }
 
   const attempt = async (destination: string): Promise<void> => {
-    // Unique per attempt: two concurrent writers to the same target (models.json is not
-    // serialized) must not share one temp file and rename each other's body.
-    const tmpPath = `${destination}.tmp-${processTag()}-${Date.now().toString(36)}-${++tempSequence}.tmp`;
+    // Unique per attempt: concurrent writers (a direct `writeModelsConfigFile` caller or another
+    // process) must not share one temp file and rename each other's body. The random token comes
+    // from the shared generator so the in-process counter (which restarts at 1 per process) cannot
+    // make two processes collide on the same temp path.
+    const tmpPath = `${destination}.tmp-${generateShortId()}-${Date.now().toString(36)}-${++tempSequence}.tmp`;
     try {
-      await fs.writeFile(tmpPath, content, options.mode === undefined ? undefined : { mode: options.mode });
-      if (options.mode !== undefined && fs.chmod) await fs.chmod(tmpPath, options.mode);
+      await fs.writeFile(tmpPath, content, writeOptions);
+      if (mode !== undefined && fs.chmod) await fs.chmod(tmpPath, mode);
       await fs.rename!(tmpPath, destination);
     } catch (error) {
       try {
@@ -143,7 +148,7 @@ export async function writeFileAtomic(
   }
   // Best-effort document save: fall back to an in-place write rather than dropping it; the OS
   // follows a symlink on `writeFile`, so this writes THROUGH the link instead of replacing it.
-  await fs.writeFile(path, content, options.mode === undefined ? undefined : { mode: options.mode });
+  await fs.writeFile(path, content, writeOptions);
   await ensureMode(path);
 }
 

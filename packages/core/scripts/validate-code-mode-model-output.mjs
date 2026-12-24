@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 
-import { projectCodeModeModelOutput } from "../dist/dev.mjs";
+import { projectCodeModeModelOutput, projectDiscoveryModelOutput } from "../dist/dev.mjs";
 
 const image = {
   type: "image",
@@ -87,6 +87,42 @@ const image = {
   assert.equal(out.filter((part) => part.type === "image").length, 16, "at most 16 media parts per call");
   assert.match(out[0].content, /16\.png/, "the omitted file is still described in the text part");
   assert.match(out[0].content, /\[1 media attachment omitted/, "the model is told one was not attached");
+}
+
+// 8. discover_tools projects tool signatures and errors as readable text, and is idempotent.
+{
+  const shaped = projectDiscoveryModelOutput({
+    output: {
+      tools: [
+        {
+          name: "external_read_file",
+          description: "Read a file",
+          typeStub: "declare function external_read_file(path: string): Promise<string>;",
+        },
+      ],
+    },
+  });
+  assert.ok(Array.isArray(shaped), "discover_tools output is shaped to ContentPart[]");
+  assert.match(shaped[0].content, /external_read_file — Read a file/);
+  assert.match(shaped[0].content, /declare function external_read_file/);
+
+  const withErrors = projectDiscoveryModelOutput({
+    output: { tools: [], errors: ["Unknown tool: 'missing'"] },
+  });
+  assert.match(withErrors[0].content, /Errors:\n- Unknown tool: 'missing'/);
+  assert.equal(
+    projectDiscoveryModelOutput({ output: { tools: [] } })[0].content,
+    "No matching functions.",
+    "an empty catalog stays explicit"
+  );
+  const parts = [{ type: "text", content: "already shaped" }];
+  assert.deepEqual(
+    projectDiscoveryModelOutput({ output: parts }),
+    parts,
+    "already-projected content is a no-op (idempotency guard)"
+  );
+  const asString = JSON.stringify(parts);
+  assert.equal(projectDiscoveryModelOutput({ output: asString }), asString, "string projection is a no-op");
 }
 
 console.log("code-mode-model-output validation passed");
