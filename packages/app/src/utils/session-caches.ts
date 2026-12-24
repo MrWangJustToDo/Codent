@@ -1,3 +1,4 @@
+import { useArtifactPreview } from "../hooks/use-artifact-preview.js";
 import { useDiffFileCache } from "../hooks/use-diff-file-cache.js";
 import { useSubagentPanel } from "../hooks/use-subagent-panel.js";
 
@@ -19,6 +20,7 @@ import { resetStreamingIngest } from "./streaming-ingest.js";
  */
 export function clearSessionScopedCaches(): void {
   useDiffFileCache.getActions().clear();
+  useArtifactPreview.getActions().reset();
   clearFlatMessageCache();
   useSubagentPanel.getActions().close();
   resetStreamingIngest();

@@ -175,7 +175,9 @@ try {
     const [tool] = runner.getTools();
     env.imageGenerationUnavailableReason = async () => "Missing decoder fixture";
     const callsBeforeDecoderFailure = requests.length;
-    assert.match((await tool.execute({ prompt: "No submission" }, { toolCallId: "decoder" })).error, /Missing decoder/);
+    const unavailableResult = await tool.execute({ prompt: "No submission" }, { toolCallId: "decoder" });
+    assert.match(unavailableResult.error, /Missing decoder/);
+    assert.equal(unavailableResult.success, false, "runtime-unavailable reports an error to UI/ACP");
     assert.equal(requests.length, callsBeforeDecoderFailure);
     delete env.imageGenerationUnavailableReason;
     assert.equal(tool.needsApproval, true);
@@ -219,6 +221,7 @@ try {
       ["batch-1.png"]
     );
     assert.match(partial.error, /batch-2.png/);
+    assert.equal(partial.success, false, "partial save is not presented as success");
     assert.ok(!JSON.stringify(partial).includes(png));
     env.fs.writeWorkspaceFileExclusive = originalWrite;
     generatedImages = [{ b64_json: png }];
@@ -233,6 +236,7 @@ try {
   }
   assert.equal((await session.dispatch({ type: "imageModels.status" })).data.active, "two");
   assert.equal(session.getSnapshot().model, "chat-model");
+  assert.equal((await select("missing")).code, "invalid", "an unknown endpoint reports an invalid argument");
   assert.equal((await select(null)).ok, true);
   assert.match(info().inactiveReason, /off/);
   assert.deepEqual(peerInfo().tools, []);

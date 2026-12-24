@@ -91,6 +91,8 @@ for (const [imageModels, expected] of [
   [{ entries: [endpoint("one")], active: "lost" }, /no longer exists/],
   [{ entries: [endpoint("one"), endpoint("one")], active: "one" }, /unique/],
   [{ entries: [{ ...endpoint("one"), baseURL: "https://secret@example.com" }], active: "one" }, /invalid/],
+  [{ entries: [{ ...endpoint("one"), apiKey: "sk-bad\nX-Injected: yes" }], active: "one" }, /invalid/],
+  [{ entries: [{ ...endpoint("one"), apiKey: "   " }], active: "one" }, /invalid/],
   [{ entries: [endpoint("one")], active: null }, /off/],
 ]) {
   put(imageModels);
@@ -100,6 +102,18 @@ for (const [imageModels, expected] of [
 }
 files.set(path, '{ "secret": ');
 assert.match((await status()).reason, /Cannot read image endpoints/);
+await assert.rejects(updateModelsConfigFile(env, (raw) => ({ config: raw, result: undefined })));
+const repaired = await updateModelsConfigFile(
+  env,
+  (raw) => {
+    assert.equal(raw, null, "the recovery path explicitly opts into replacing malformed JSON");
+    return { config: { models: [{ type: "direct" }] }, result: "repaired" };
+  },
+  true,
+  { allowMalformed: true }
+);
+assert.equal(repaired, "repaired");
+assert.deepEqual(JSON.parse(files.get(path)), { models: [{ type: "direct" }] });
 put({ entries: [endpoint("one"), { ...endpoint("two"), apiKey: "" }], active: "one", unknown: "keep" });
 const original = JSON.parse(files.get(path));
 await assert.rejects(setImageModelSelection(env, "missing"), { code: "invalid" });
@@ -123,5 +137,14 @@ assert.deepEqual(JSON.parse(files.get(path)), {
 await setImageModelSelection(env, null);
 assert.equal((await status()).manuallyDisabled, false);
 files.set(preference, "not-json");
-assert.match((await status()).reason, /Cannot read image generation preference/);
+put({ entries: [{ ...endpoint("one"), model: "  custom-one  " }], active: "one" });
+const preferenceError = await status();
+assert.match(preferenceError.reason, /Cannot read image generation preference/);
+assert.equal(preferenceError.entries.length, 1, "a broken preference still lets settings show configured endpoints");
+assert.equal(preferenceError.entries[0].model, "custom-one", "model ids are trimmed");
+files.set(preference, JSON.stringify({ disabled: true }));
+put({ entries: [endpoint("one")], active: "lost" });
+const disabledWithBrokenCatalog = await status();
+assert.equal(disabledWithBrokenCatalog.manuallyDisabled, true);
+assert.match(disabledWithBrokenCatalog.reason, /disabled in the extensions panel.*no longer exists/);
 console.log("Image endpoint configuration, host isolation, and persistence passed");

@@ -50,7 +50,6 @@ import {
   parseModelsConfig,
   registerCoreEnv,
   registerModelProvider,
-  saveModelsConfig,
   errorMessage,
 } from "@codent/core";
 import { createNodeEnv, resolveStartupEnvModelInfo } from "@codent/node";
@@ -62,6 +61,7 @@ import { isAcpRequested, runAcpCommand } from "./acp-command.js";
 import { cliVersion, isHelpRequested, isVersionRequested, parseCliArgs, type ParsedCliConfig } from "./args.js";
 import { readClipboardImage } from "./clipboard.js";
 import { launchEditor } from "./editor.js";
+import { saveInitialModelsConfig } from "./initial-models-config.js";
 import { LocalAgentAdapter } from "./local-adapter.js";
 import { encodeTerminalImageFrame, type TerminalImagePlacement } from "./terminal-image-output.js";
 import {
@@ -794,7 +794,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
             onDone={() => setReady(true)}
             onCancel={() => process.exit(0)}
             parseModelsConfig={parseModelsConfig}
-            saveModelsConfig={saveModelsConfig}
+            saveModelsConfig={(config) => saveInitialModelsConfig(coreEnv, config)}
           />
         </InputScopeProvider>
       );

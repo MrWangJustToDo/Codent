@@ -41,6 +41,7 @@ export const INPUT_HINTS: readonly string[] = [
   `${KeyLabel.shiftTab} cycles Normal → Auto → Plan mode`,
   `${KeyLabel.ctrlE} workspace · ${KeyLabel.ctrlT} tasks · ${KeyLabel.ctrlY} extensions`,
   `${KeyLabel.ctrlP} reviews the plan markdown when a plan is ready`,
+  `${KeyLabel.ctrlG} previews generated images and files`,
 
   // Approvals
   `${approveDenyLabel()} approves or denies a tool call`,

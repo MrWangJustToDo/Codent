@@ -140,6 +140,13 @@ export {
   shouldFlattenPart,
 } from "./utils/dedupe-tool-calls.js";
 export {
+  collectPreviewArtifacts,
+  samePreviewArtifacts,
+  type PreviewArtifact,
+  type PreviewArtifactKind,
+} from "./utils/preview-artifacts.js";
+export { ArtifactPreviewBanner, ARTIFACT_PREVIEW_HEIGHT } from "./components/ArtifactPreviewBanner.js";
+export {
   getUiToolState,
   isPreExecutionToolState,
   isToolCallPart,

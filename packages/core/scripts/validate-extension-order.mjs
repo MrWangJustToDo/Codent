@@ -40,6 +40,7 @@ import assert from "node:assert/strict";
 import {
   BUILTIN_EXTENSION_ORDER,
   createAgentEventBus,
+  createImageGenerationExtension,
   createJobsExtension,
   createSkillsExtension,
   ExtensionRunner,
@@ -488,6 +489,14 @@ assert.ok(BUILTIN_EXTENSION_ORDER < 0, "the built-in order sorts before an undec
 for (const [label, factory] of [
   ["skills", () => createSkillsExtension({ skillRegistry: { list: () => [], get: () => null } })],
   ["jobs", () => createJobsExtension()],
+  [
+    "image-generation",
+    () =>
+      createImageGenerationExtension({
+        blocked: () => undefined,
+        readEndpoint: async () => ({ endpoint: { model: "m", baseURL: "https://example.test", apiKey: "" } }),
+      }),
+  ],
 ]) {
   let api;
   try {

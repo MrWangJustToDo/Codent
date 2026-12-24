@@ -23,14 +23,22 @@ export async function modelsConfigFileKey(env: CoreEnv): Promise<string> {
 export async function updateModelsConfigFile<T>(
   env: CoreEnv | undefined,
   transform: (raw: RawModelsConfig | null) => { config: unknown; result: T },
-  strict = false
+  strict = false,
+  options?: { allowMalformed?: boolean }
 ): Promise<T> {
   const resolved = env ? resolveCoreEnv(env) : getEnv();
   const key = await modelsConfigFileKey(resolved);
   const previous = pendingWrites.get(key);
   const write = (async () => {
     await previous?.catch(() => undefined);
-    const { config, result } = transform(await readModelsConfigFile(undefined, resolved));
+    let raw: RawModelsConfig | null;
+    try {
+      raw = await readModelsConfigFile(undefined, resolved);
+    } catch (error) {
+      if (!options?.allowMalformed || !(error instanceof SyntaxError)) throw error;
+      raw = null;
+    }
+    const { config, result } = transform(raw);
     await writeModelsConfigFile(config, undefined, resolved, strict ? { onError: "throw", mode: 0o600 } : undefined);
     return result;
   })();

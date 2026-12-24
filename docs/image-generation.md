@@ -8,25 +8,27 @@ Add the following `imageModels` object to `global` in the workspace's `.agents/c
 
 ```json
 {
-  "imageModels": {
-    "active": "studio",
-    "entries": [
-      {
-        "id": "studio",
-        "name": "Image Studio",
-        "provider": "openai",
-        "model": "gpt-image-1",
-        "baseURL": "https://api.openai.com/v1",
-        "apiKey": "YOUR_IMAGE_API_KEY"
-      }
-    ]
+  "global": {
+    "imageModels": {
+      "active": "studio",
+      "entries": [
+        {
+          "id": "studio",
+          "name": "Image Studio",
+          "provider": "openai",
+          "model": "gpt-image-1",
+          "baseURL": "https://api.openai.com/v1",
+          "apiKey": "YOUR_IMAGE_API_KEY"
+        }
+      ]
+    }
   }
 }
 ```
 
-Each endpoint needs a unique, case-sensitive `id`, an image model ID, a base URL, and an explicit image API key. Use `"apiKey": ""` for a keyless gateway. Use HTTPS unless the gateway is on loopback. OpenAI Images-compatible gateways must return inline PNG data and support `/images/edits` to accept references.
+Each endpoint needs a unique, case-sensitive `id` matching `[A-Za-z0-9][A-Za-z0-9_.-]*` (the reserved value `off` turns generation off), `provider: "openai"`, an image model ID, a base URL, and an explicit image API key. Use `"apiKey": ""` for a keyless gateway. Use HTTPS unless the gateway is on loopback. OpenAI Images-compatible gateways must return inline PNG data and support `/images/edits` to accept references.
 
-In the terminal, open `/settings image-model` to choose a configured endpoint or **Off**. You can also type `/settings image-model studio` or `/settings image-model off`. The choice applies to the next request and persists per workspace. In ACP, set `active` in the file. Set it to `null` to turn generation off. Missing, invalid, or stale selections are never replaced with a fallback.
+In the terminal, open `/settings image-model` to choose a configured endpoint or **Off**. You can also type `/settings image-model studio` or `/settings image-model off`. The choice applies to the next request and persists per workspace. In ACP, or when editing the file manually, set `active` in the file (or `null` to turn generation off). The file is not watched: an already-active extension reads the new selection on the next request (removing the selection makes that call fail without submitting), while tool availability updates on the next session create, resume, `/new`, `/clone`, `/fork`, or chat provider-mode switch. Availability refresh is immediate for root sessions in the same runtime; other runtimes/processes notice on their next such action. Missing, invalid, or stale selections are never replaced with a fallback.
 
 **Off** clears the selection; it does not change the extension’s manual disable preference. To keep the extension disabled even after selecting a valid endpoint, open the Extensions panel (`Ctrl+Y`), select **Image Generation**, and press `d`. Enter re-enables it without choosing an endpoint for you. Codent stores this preference separately in `.agents/config/image-generation.json`.
 
@@ -34,4 +36,4 @@ In the terminal, open `/settings image-model` to choose a configured endpoint or
 
 Ask the agent to generate an image, optionally naming a workspace-relative output path such as `assets/cover.png` and listing local reference files. Approve the tool call when prompted. The tool follows the session's existing approval policy, including auto mode. Reference images are sent to the selected image endpoint. A request may be billable, and canceling it does not undo charges for work already accepted by the provider.
 
-Codent defaults to one PNG under `assets/generated/`. A request can generate up to four images, each at most 12 MiB and 4096 pixels per side. Up to four PNG, JPEG or WebP references are allowed, totaling at most 8 MiB. Existing files are never overwritten. The transcript stores paths and dimensions, not image bytes; open a saved path in the workspace browser (`Ctrl+E`) to preview it.
+The local CLI/ACP host also requires the optional `sharp` image decoder; when it cannot load, the extension stays unavailable and explains why before any paid request. Codent defaults to one PNG under `assets/generated/`. A request can generate up to four images, each at most 12 MiB and 4096 pixels per side. Up to four PNG, JPEG or WebP references are allowed, totaling at most 8 MiB. Existing files are never overwritten. The transcript stores paths and dimensions, not image bytes; open a saved path in the workspace browser (`Ctrl+E`) to preview it.

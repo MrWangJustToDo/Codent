@@ -1,3 +1,4 @@
+import { ArtifactPreviewBanner } from "../components/ArtifactPreviewBanner.js";
 import { ChatKeybindings } from "../components/ChatKeybindings.js";
 import { ConfigEditorOverlay } from "../components/ConfigEditorOverlay.js";
 import { ExtensionPanel } from "../components/ExtensionPanel.js";
@@ -12,6 +13,7 @@ import { InputScopeProvider } from "../context/input-scope-context.js";
 import { useAgentChat } from "../hooks/use-agent-chat.js";
 import { useAgentInputControls } from "../hooks/use-agent-input-controls.js";
 import { useAgent } from "../hooks/use-agent.js";
+import { usePreviewArtifacts } from "../hooks/use-artifact-preview.js";
 import { useConfigEditor } from "../hooks/use-config-editor.js";
 import { useConfig } from "../hooks/use-config.js";
 import { useExitKeybinding } from "../hooks/use-exit-keybinding.js";
@@ -83,6 +85,7 @@ export const Agent = () => {
   const configEditorOpen = useConfigEditor((s) => s.view === "open");
 
   useExtensionUIBridge();
+  usePreviewArtifacts(messages);
 
   // Ctrl+C belongs to no screen: quitting must work from the panels, the config wizard and the
   // resume picker too. Everything else is registered by the screen that owns it.
@@ -168,6 +171,7 @@ export const Agent = () => {
           <Content />
           {headerReady && <MessageViewWithCompact messages={messages} />}
           {headerReady && <PlanReadyBanner />}
+          {headerReady && <ArtifactPreviewBanner />}
           {headerReady && <Footer status={status} queuedMessages={queuedMessages} saveError={saveError} />}
         </InputScopeProvider>
       )}

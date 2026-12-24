@@ -85,7 +85,7 @@ registerBuiltinCommand("settings", {
     const usageError = () => ({
       ok: false as const,
       error:
-        `Usage: /settings theme|display|diff|thinking (each toggles) or /settings config — ` +
+        `Usage: /settings theme|display|diff|thinking|image-model (each toggles/selects) or /settings config — ` +
         `explicit values also accepted: ` +
         `theme ${THEME_NAMES.join("|")} · display ${DISPLAY_MODES.join("|")} · diff lite|full · thinking on|off | ` +
         `now: theme ${theme.getTheme()} · display ${display.getMode()} · diff ${diff.getMode()} · ` +

@@ -215,4 +215,35 @@ const traversal = () => Object.assign(new Error("Path traversal blocked"), { cod
   assert.equal(calls.rename[0][0], calls.chmod[0][0], "the same temp file is renamed");
 }
 
+// ============================================================================
+// 8. Fallback/in-place branches also apply the requested mode to an existing file
+// ============================================================================
+
+{
+  const { fs, calls, files } = createFs({
+    writeError: (path) => (path.includes(".tmp-") ? eacces() : undefined),
+  });
+  files.set("models.json", "old");
+  await writeFileAtomic(fs, "models.json", "new", { mode: 0o600 });
+  assert.equal(files.get("models.json"), "new");
+  assert.deepEqual(
+    calls.chmod.filter(([path]) => path === "models.json"),
+    [["models.json", 0o600]],
+    "the in-place fallback chmods the destination because writeFile mode only affects creation"
+  );
+}
+
+{
+  const { fs, calls, files } = createFs();
+  delete fs.rename;
+  await writeFileAtomic(fs, "models.json", "new", { mode: 0o600 });
+  assert.deepEqual(calls.chmod, [["models.json", 0o600]], "a host without rename still tightens the mode");
+  // A chmod refusal after the content was written must not report the save as failed.
+  fs.chmod = async () => {
+    throw eacces();
+  };
+  await writeFileAtomic(fs, "models.json", "updated", { mode: 0o600 });
+  assert.equal(files.get("models.json"), "updated", "best-effort document save keeps the written content");
+}
+
 console.log("atomic write validation passed");

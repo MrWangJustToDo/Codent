@@ -444,6 +444,7 @@ export async function dispatchLocalAgentSessionCommand(
       }
       case "session.new": {
         const result = await startNewDiskSession(managed);
+        if (result.ok) await refreshImageGeneration(managed);
         return result.ok
           ? { ok: true, data: { sessionId: result.sessionId } }
           : { ok: false, code: "failed", error: result.error };
@@ -453,6 +454,7 @@ export async function dispatchLocalAgentSessionCommand(
           mode: "clone",
           ...(command.name ? { name: command.name } : {}),
         });
+        if (result.ok) await refreshImageGeneration(managed);
         return result.ok
           ? {
               ok: true,
@@ -471,6 +473,7 @@ export async function dispatchLocalAgentSessionCommand(
           upToMessageId: command.upToMessageId,
           ...(command.name ? { name: command.name } : {}),
         });
+        if (result.ok) await refreshImageGeneration(managed);
         return result.ok
           ? {
               ok: true,

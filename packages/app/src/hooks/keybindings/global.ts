@@ -8,6 +8,7 @@
 
 import { clipboardImageFilename } from "../../utils/attachment-hash.js";
 import { useMainInput } from "../input";
+import { useArtifactPreview } from "../use-artifact-preview.js";
 import { useAutocomplete } from "../use-autocomplete.js";
 import { useCommandOutput } from "../use-command-output.js";
 import { useExtensionPanel } from "../use-extension-panel.js";
@@ -73,6 +74,10 @@ export function useGlobalKeybindings(ctx: KeybindingContext): void {
     if (inputKey.escape && ctx.mode !== "freeform" && ctx.mode !== "select") {
       if (usePlanPreview.getReadonlyState().open) {
         usePlanPreview.getActions().hide();
+        return;
+      }
+      if (ctx.mode === "normal" && useArtifactPreview.getReadonlyState().open) {
+        useArtifactPreview.getActions().hide();
         return;
       }
       if (useAutocomplete.getReadonlyState().visible) {

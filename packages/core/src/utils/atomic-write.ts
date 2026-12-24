@@ -77,8 +77,12 @@ export async function writeFileAtomic(
   content: string,
   options: AtomicWriteOptions = {}
 ): Promise<void> {
+  const ensureMode = async (destination: string): Promise<void> => {
+    if (options.mode !== undefined && fs.chmod) await fs.chmod(destination, options.mode).catch(() => undefined);
+  };
   if (!fs.rename) {
     await fs.writeFile(path, content, options.mode === undefined ? undefined : { mode: options.mode });
+    await ensureMode(path);
     return;
   }
 
@@ -140,6 +144,7 @@ export async function writeFileAtomic(
   // Best-effort document save: fall back to an in-place write rather than dropping it; the OS
   // follows a symlink on `writeFile`, so this writes THROUGH the link instead of replacing it.
   await fs.writeFile(path, content, options.mode === undefined ? undefined : { mode: options.mode });
+  await ensureMode(path);
 }
 
 /**

@@ -14,7 +14,13 @@ function blockedReason() {
 
 function statusMessage(status: ImageModelsStatus) {
   const current = status.entries.find((entry) => entry.id === status.active);
-  const selection = current ? `${current.name} (${current.id})` : (status.active ?? "off");
+  const selection = current
+    ? `${current.name} (${current.id})`
+    : status.active === null
+      ? "off"
+      : status.active === undefined
+        ? "not selected"
+        : status.active;
   return `Image model: ${selection}.${status.reason ? ` ${status.reason}` : ""}`;
 }
 
@@ -27,7 +33,14 @@ export async function imageModelOptions(ctx?: CommandContext): Promise<CommandOp
   const result = await session.dispatch({ type: "imageModels.status" });
   if (!result.ok || !result.data) return info(result.ok ? "Image settings unavailable." : result.error);
   const status = result.data;
-  if (!status.entries.length) return info(statusMessage(status));
+  const offOption: CommandOption = {
+    label: "Off",
+    value: "off",
+    description: "Turn image generation off for this workspace",
+    defaultSelected: status.active === null,
+    runOnSelect: true,
+  };
+  if (!status.entries.length) return [...info(statusMessage(status)), offOption];
   return [
     ...(status.reason ? info(statusMessage(status)) : []),
     ...status.entries.map(({ id, name, model }) => ({
@@ -37,7 +50,7 @@ export async function imageModelOptions(ctx?: CommandContext): Promise<CommandOp
       defaultSelected: status.active === id,
       runOnSelect: true,
     })),
-    { label: "Off", value: "off", defaultSelected: status.active === null, runOnSelect: true },
+    offOption,
   ];
 }
 

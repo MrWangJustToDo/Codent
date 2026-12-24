@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import {
   BUILTIN_COMMAND_CATALOG,
   offerableReasoningEfforts,
+  parseImageModelSetting,
   parseModeCommand,
   parseModelsCommand,
   parseUsageCommand,
@@ -212,6 +213,25 @@ assert.deepEqual(
   { kind: "invalid", value: "calendar report" },
   "two view words ask for both views — that is an error, not a tie-break"
 );
+
+// ============================================================================
+// /settings image-model
+// ============================================================================
+
+assert.deepEqual(parseImageModelSetting("image-model"), { kind: "status" }, "bare image-model reports selection");
+assert.deepEqual(
+  parseImageModelSetting("image-model Studio"),
+  { kind: "select", selection: "Studio" },
+  "endpoint ids stay case-sensitive"
+);
+assert.deepEqual(
+  parseImageModelSetting("image-model off"),
+  { kind: "select", selection: null },
+  "off clears selection"
+);
+assert.deepEqual(parseImageModelSetting("image-model a b"), { kind: "invalid" }, "trailing arguments are invalid");
+assert.deepEqual(parseImageModelSetting("IMAGE-MODEL Studio"), { kind: "select", selection: "Studio" });
+assert.equal(parseImageModelSetting("theme"), undefined, "another setting is not matched");
 
 // ============================================================================
 // offerableReasoningEfforts — what a MENU may offer (stricter than validation)

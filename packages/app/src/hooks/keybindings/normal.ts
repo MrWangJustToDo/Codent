@@ -4,6 +4,7 @@ import { isModifiedEnter } from "../../utils/keyboard-labels.js";
 import { cycleAgentMode } from "../../utils/plan-mode-toggle.js";
 import { consumeWheelTail } from "../../utils/wheel-settle.js";
 import { useMainInput } from "../input";
+import { useArtifactPreview } from "../use-artifact-preview.js";
 import { usePlanPreview } from "../use-plan-preview.js";
 import { useUserInput } from "../use-user-input.js";
 
@@ -48,9 +49,20 @@ export function useNormalModeKeybindings(ctx: KeybindingContext): void {
       ) {
         const phase = getSession()?.getSnapshot().plan.phase;
         if (phase === "ready") {
+          if (!usePlanPreview.getReadonlyState().open) useArtifactPreview.getActions().hide();
           usePlanPreview.getActions().toggle();
           return;
         }
+      }
+      // Generated-file preview banner: Ctrl+G toggles it when artifacts exist. Opening it hides an
+      // open plan preview so the two fixed-height modal regions never stack.
+      if (inputKey.ctrl && inputChar?.toLowerCase() === "g" && !inputKey.meta) {
+        const artifactPreview = useArtifactPreview.getReadonlyState();
+        if (artifactPreview.artifacts.length > 0) {
+          if (!artifactPreview.open) usePlanPreview.getActions().hide();
+          useArtifactPreview.getActions().toggle();
+        }
+        return;
       }
       // Preview open + plan ready + empty input: Enter approves the plan → build, closing the preview.
       if (
@@ -133,6 +145,22 @@ export function useNormalModeKeybindings(ctx: KeybindingContext): void {
         inputActions.deleteForward();
         autocompleteActions.update(useUserInput.getReadonlyState().value);
         return;
+      }
+      // With the generated-file preview open and an empty input, arrows browse artifacts instead of
+      // moving the (empty) cursor. Typing anything or opening autocomplete hands arrows back to input.
+      if (
+        useArtifactPreview.getReadonlyState().open &&
+        !useUserInput.getReadonlyState().value &&
+        !isAutocompleteVisible
+      ) {
+        if (inputKey.leftArrow) {
+          useArtifactPreview.getActions().prev();
+          return;
+        }
+        if (inputKey.rightArrow) {
+          useArtifactPreview.getActions().next();
+          return;
+        }
       }
       if (inputKey.leftArrow) {
         inputActions.moveCursorLeft();

@@ -282,7 +282,8 @@ const CATCHER_TOOLS = [
     name: "generate_image",
     marker: "cancelled",
     evidence: [
-      [/\{ files, cancelled: true/, "retains saved files on cancellation of a batch"],
+      [/\bfiles\b/, "retains saved files on cancellation of a batch"],
+      [/cancelled: true/, "settles a partial batch with the cancel marker"],
       [/isAbortError\(/, "classifies the abort through the shared predicate"],
     ],
   },

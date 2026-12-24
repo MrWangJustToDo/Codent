@@ -185,6 +185,18 @@ export function createNativeFilesystem(
     return lexical;
   };
 
+  const assertRealWorkspacePath = async (absolutePath: string, input: string): Promise<void> => {
+    let real: string;
+    try {
+      real = await fs.realpath(absolutePath);
+    } catch {
+      real = realpathAllowMissing(absolutePath);
+    }
+    if (!withinRoot(real, realRoots[0]!) || realReadOnlyRoots.some((root) => withinRoot(real, root))) {
+      throw new FileError("permission_denied", "Image path is outside the workspace.", input);
+    }
+  };
+
   const checkWorkspaceFileTarget = async (input: string): Promise<void> => {
     const target = workspaceOnly(input);
     try {
@@ -242,6 +254,25 @@ export function createNativeFilesystem(
         fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW | fsSync.constants.O_NONBLOCK
       );
       try {
+        // Re-check after open: an intermediate directory replaced by a symlink between the preflight
+        // check and open must not turn the read into an out-of-workspace file. On Linux the opened
+        // descriptor's own path gives the strongest check available without openat2.
+        await assertRealWorkspacePath(target, input);
+        if (process.platform === "linux") {
+          try {
+            const opened = await fs.realpath(`/proc/self/fd/${handle.fd}`);
+            if (!withinRoot(opened, realRoots[0]!) || realReadOnlyRoots.some((root) => withinRoot(opened, root))) {
+              throw new FileError("permission_denied", "Image path is outside the workspace.", input);
+            }
+          } catch (error) {
+            if (error instanceof FileError) throw error;
+            throw new FileError(
+              "permission_denied",
+              "Could not verify the workspace image path (procfs unavailable or path changed).",
+              input
+            );
+          }
+        }
         const stat = await handle.stat();
         if (!stat.isFile() || stat.size > maxBytes || !Number.isSafeInteger(maxBytes) || maxBytes < 0) {
           throw new FileError("invalid", "Reference is not a regular file or exceeds the image size limit.", input);
@@ -263,15 +294,26 @@ export function createNativeFilesystem(
     checkWorkspaceFileTarget,
     writeWorkspaceFileExclusive: async (input, data) => {
       await checkWorkspaceFileTarget(input);
-      const target = workspaceOnly(input);
+      let target = workspaceOnly(input);
       await fs.mkdir(path.dirname(target), { recursive: true });
-      const parent = path.dirname(workspaceOnly(input));
+      await assertRealWorkspacePath(path.dirname(target), input);
+      target = workspaceOnly(input);
+      const parent = path.dirname(target);
       const directory = await fs.mkdtemp(path.join(parent, ".codent-image-"));
       const temp = path.join(directory, "image.png");
+      let linked = false;
       try {
+        await assertRealWorkspacePath(directory, input);
         await fs.writeFile(temp, data, { flag: "wx", mode: 0o600 });
+        await assertRealWorkspacePath(temp, input);
         // A link publishes the complete file and fails atomically if a concurrent writer won.
-        await fs.link(temp, workspaceOnly(input));
+        const destination = workspaceOnly(input);
+        await fs.link(temp, destination);
+        linked = true;
+        await assertRealWorkspacePath(destination, input);
+      } catch (error) {
+        if (linked) await fs.unlink(target).catch(() => undefined);
+        throw error;
       } finally {
         await fs.unlink(temp).catch(() => undefined);
         await fs.rmdir(directory).catch(() => undefined);

@@ -1522,6 +1522,7 @@ This is also how a code-mode sandbox reads background output: `read_file` is exp
 | `Ctrl+E` | - | Toggle workspace browser | - |
 | `Ctrl+T` | - | Task / subagent panel | - |
 | `Ctrl+Y` | - | Extensions panel | - |
+| `Ctrl+G` | Toggle generated-file preview when present (`←/→` switch while open with empty input) | Same | - |
 | `Shift+Tab` | - | Cycle mode (normal → auto → plan) | - |
 | `y` | - | - | Approve (when input empty) |
 | `n` | - | - | Enter deny-reason mode |

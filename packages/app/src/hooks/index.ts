@@ -3,6 +3,7 @@
 // ============================================================================
 
 export { useAgentChat, type UseAgentChatReturn, type SendMessageContent } from "./use-agent-chat.js";
+export { useArtifactPreview, usePreviewArtifacts } from "./use-artifact-preview.js";
 
 export { useConfig, initConfig } from "./use-config.js";
 

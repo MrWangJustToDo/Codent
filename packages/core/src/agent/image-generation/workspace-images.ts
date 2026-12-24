@@ -119,11 +119,19 @@ export async function saveGeneratedImages(
     } catch (error) {
       if (signal?.aborted) {
         if (!files.length) signal.throwIfAborted();
-        if (isAbortError(error, signal) && !isTimeoutError(signal.reason)) {
-          return { files, cancelled: true, error: "Image generation was cancelled after saving the listed files." };
+        if (isTimeoutError(signal.reason)) {
+          return { files, success: false, error: "Image generation timed out after saving the listed files." };
+        }
+        if (isAbortError(error, signal)) {
+          return {
+            files,
+            success: false,
+            cancelled: true,
+            error: "Image generation was cancelled after saving the listed files.",
+          };
         }
       }
-      return { files, error: `Could not save ${path}; no existing file was overwritten.` };
+      return { files, success: false, error: `Could not save ${path}; no existing file was overwritten.` };
     }
   }
   return { files };

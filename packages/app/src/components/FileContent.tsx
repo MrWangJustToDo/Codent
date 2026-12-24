@@ -9,6 +9,7 @@ import { COLORS } from "../theme/colors.js";
 import { isImagePath, isLikelyBinaryPath } from "../utils/file-icons.js";
 import { clearImagePreviewCache } from "../utils/image-preview-cache.js";
 import { clearNativeImagePreviewCache } from "../utils/native-image-preview-cache.js";
+import { terminalColorEnabled } from "../utils/terminal-color.js";
 
 import { PreviewHeader } from "./PreviewHeader.js";
 import { WorkspaceImagePreview } from "./WorkspaceImagePreview.js";
@@ -51,18 +52,6 @@ type PreviewState =
   | { status: "error"; message: string }
   | { status: "ready"; content: string; truncated: boolean; totalLines: number };
 
-/**
- * Whether the preview may use 24-bit color.
- *
- * Decided here rather than in the host: over a remote env the terminal being drawn on is ours, not
- * the server's. `NO_COLOR` is honoured by presence with a non-empty value, per no-color.org.
- */
-function colorEnabled(): boolean {
-  if (typeof process === "undefined") return true;
-  const value = process.env?.NO_COLOR;
-  return value === undefined || value === "";
-}
-
 // ============================================================================
 // FileContent
 // ============================================================================
@@ -91,7 +80,7 @@ export const FileContent = forwardRef<CodeViewRef, FileContentProps>(function Fi
     return extension ? extension.toLowerCase() : undefined;
   }, [filePath]);
   const codeHeight = height ? Math.max(1, height - 1) : undefined;
-  const color = colorEnabled();
+  const color = terminalColorEnabled();
   // Screen readers skip the raster: a block of colored half-cell glyphs reads as noise.
   const isImagePreview =
     isImagePath(filePath) && !screenReader && Boolean(env.imageToText || (nativeProtocol && env.imageToPng));

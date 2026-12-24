@@ -96,12 +96,19 @@ export function applyOptionsToState(
   const normalized = path.length === 0 ? normalizeOptions(command, options) : options;
   const filtered = filterOptions(normalized, optionPrefix, path.join(" "));
   state.suggestions = filtered.map((o) => optionToSuggestion(o, command, path));
-  // A fully typed value takes priority over the current/default entry.
+  // A fully typed value takes priority over the current/default entry. Exact case wins because ids
+  // may be case-sensitive; when that misses, a unique case-insensitive value match is still an
+  // unambiguous typed id (e.g. typing `studio` for `Studio`).
   const typedValue = optionPrefix.slice(path.join(" ").length).trim();
   const exactIndex = typedValue ? filtered.findIndex((o) => !o.freeform && o.value === typedValue) : -1;
+  const foldedExact =
+    typedValue && exactIndex < 0
+      ? filtered.flatMap((o, i) => (!o.freeform && o.value.toLowerCase() === typedValue.toLowerCase() ? [i] : []))
+      : [];
+  const typedIndex = exactIndex >= 0 ? exactIndex : foldedExact.length === 1 ? foldedExact[0]! : -1;
   const defaultIndex = filtered.findIndex((o) => o.defaultSelected && !o.freeform);
   state.selectedIndex =
-    exactIndex >= 0 ? exactIndex : defaultIndex >= 0 ? defaultIndex : Math.min(0, filtered.length - 1);
+    typedIndex >= 0 ? typedIndex : defaultIndex >= 0 ? defaultIndex : Math.min(0, filtered.length - 1);
   state.visible = filtered.length > 0;
 }
 

@@ -78,3 +78,33 @@ test("image model submenu accepts a case-sensitive ID and only writes on confirm
     bindAgentSession(null);
   }
 });
+
+test("typing a uniquely matching endpoint id in another case selects it", async () => {
+  const solo = {
+    async dispatch() {
+      return {
+        ok: true,
+        data: {
+          entries: [{ id: "Studio", model: "custom-image", name: "Image Studio" }],
+          active: "Studio",
+        },
+      };
+    },
+  };
+  bindAgentSession(solo);
+  const autocomplete = useAutocomplete.getActions();
+  try {
+    autocomplete.update("/settings ");
+    const index = useAutocomplete.getReadonlyState().suggestions.findIndex((row) => row.label === "image-model");
+    assert.ok(index >= 0);
+    while (useAutocomplete.getReadonlyState().selectedIndex !== index) autocomplete.selectNext();
+    autocomplete.accept("/settings ");
+    await new Promise(setImmediate);
+    autocomplete.update("/settings image-model studio");
+    await new Promise(setImmediate);
+    assert.equal(autocomplete.accept("/settings image-model studio").value, "/settings image-model Studio");
+  } finally {
+    autocomplete.dismiss();
+    bindAgentSession(null);
+  }
+});

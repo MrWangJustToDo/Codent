@@ -71,6 +71,7 @@ export const KeyLabel = {
   ctrlA: "Ctrl+A",
   ctrlC: "Ctrl+C",
   ctrlE: "Ctrl+E",
+  ctrlG: "Ctrl+G",
   ctrlJ: "Ctrl+J",
   ctrlO: "Ctrl+O",
   ctrlP: "Ctrl+P",
@@ -154,6 +155,7 @@ export function getKeyboardShortcutSections(): ShortcutSection[] {
       lines: [
         { key: KeyLabel.shiftTab, desc: "Cycle mode" },
         { key: KeyLabel.ctrlP, desc: "Review plan markdown (when plan ready, input empty)" },
+        { key: KeyLabel.ctrlG, desc: "Preview generated media/files (when present)" },
         { key: KeyLabel.enter, desc: "Build approved plan (when plan preview is open)" },
         { key: KeyLabel.ctrlE, desc: "Workspace panel" },
         { key: KeyLabel.ctrlT, desc: "Task / subagent panel" },

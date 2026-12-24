@@ -60,6 +60,7 @@ const required = [
   "Ctrl+T",
   "Ctrl+Y",
   "Ctrl+P",
+  "Ctrl+G",
   "Shift+Tab",
   "Esc",
   "Tab",

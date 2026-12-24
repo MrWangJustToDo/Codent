@@ -26,6 +26,11 @@ export function formatFileSize(dataUrl: string): string {
   return formatByteSize(bytes, { decimals: 1, showBytes: true });
 }
 
+/** Human-readable raw byte count, used by the generated-file preview banner. */
+export function formatByteCount(bytes: number): string {
+  return formatByteSize(bytes, { decimals: 1, showBytes: true });
+}
+
 export { formatToolInput } from "./tool-input-format.js";
 export { formatToolArgs, formatToolOutput } from "./tool-output-format.js";
 export {

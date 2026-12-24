@@ -1,4 +1,5 @@
 import { IMAGE_GENERATION_EXTENSION_ID } from "../agent/image-generation/extension.js";
+import { FileError } from "../env/types.js";
 import {
   imageGenerationHostReason,
   readImageModelsStatus,
@@ -33,7 +34,9 @@ export async function refreshImageGeneration(managed: ManagedAgent) {
       const current = () => runner.getExtensionInfos().find((info) => info.id === IMAGE_GENERATION_EXTENSION_ID);
       const status = await imageModelsStatus(managed);
       if (status.reason) {
-        if (!(await runner.setEnabled(IMAGE_GENERATION_EXTENSION_ID, false)).ok) return false;
+        const info = current();
+        if (info?.state === "inactive" && info.inactiveReason === status.reason) return true;
+        if (info?.enabled && !(await runner.setEnabled(IMAGE_GENERATION_EXTENSION_ID, false)).ok) return false;
       } else if (current()?.enabled) return true;
       const result = await runner.setEnabled(IMAGE_GENERATION_EXTENSION_ID, true);
       return result.ok || (Boolean(status.reason) && current()?.inactiveReason === status.reason);
@@ -61,15 +64,26 @@ export async function updateImageGeneration(
         return { ok: false, code: "not_found", error: "Image Generation extension is not loaded." };
       }
       const env = managed.getCoreEnv();
-      if ("selection" in update) {
-        if (update.selection !== null && typeof update.selection !== "string") {
-          return { ok: false, code: "invalid", error: "Choose a configured image endpoint or off." };
+      try {
+        if ("selection" in update) {
+          if (update.selection !== null && typeof update.selection !== "string") {
+            return { ok: false, code: "invalid", error: "Choose a configured image endpoint or off." };
+          }
+          await setImageModelSelection(env, update.selection);
+        } else {
+          if (typeof update.enabled !== "boolean")
+            return { ok: false, code: "invalid", error: "Expected an enabled flag." };
+          await setImageGenerationManuallyDisabled(env, !update.enabled);
         }
-        await setImageModelSelection(env, update.selection);
-      } else {
-        if (typeof update.enabled !== "boolean")
-          return { ok: false, code: "invalid", error: "Expected an enabled flag." };
-        await setImageGenerationManuallyDisabled(env, !update.enabled);
+      } catch (error) {
+        if (error instanceof FileError) {
+          return {
+            ok: false,
+            code: error.code === "invalid" ? "invalid" : error.code === "not_supported" ? "unsupported" : "failed",
+            error: error.message,
+          };
+        }
+        throw error;
       }
       const affected = new Set([managed]);
       for (const peer of getPeers()) {

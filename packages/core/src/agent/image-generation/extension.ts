@@ -1,6 +1,7 @@
 import { resolveCoreEnv } from "../../env";
 import { mergeAbortSignals } from "../../runtime-types/abort.js";
 import { isRecord } from "../../utils/is-record.js";
+import { BUILTIN_EXTENSION_ORDER } from "../dispatch-order.js";
 import { BUILTIN_TOOL_NAMES } from "../tools/catalog/tool-names.js";
 
 import { IMAGE_QUALITIES, IMAGE_SIZES, MAX_IMAGE_COUNT, requestImage } from "./openai-image.js";
@@ -24,6 +25,7 @@ export function createImageGenerationExtension(config: {
     name: "Image Generation",
     version: "1.0.0",
     description: "Generate PNG images with a workspace image endpoint.",
+    order: BUILTIN_EXTENSION_ORDER,
     async activate(ctx) {
       const lease = new AbortController();
       incarnation = lease;
@@ -53,9 +55,11 @@ export function createImageGenerationExtension(config: {
           category: "edits",
           text: (result) => {
             const files = isRecord(result) && Array.isArray(result.files) ? result.files : [];
-            return files.length
+            const error = isRecord(result) && typeof result.error === "string" ? result.error : undefined;
+            const saved = files.length
               ? `Saved ${files.length} image(s): ${files.map((file) => file.path).join(", ")}`
               : "No images saved";
+            return error ? `${saved}. ${error}` : saved;
           },
         },
         description:
@@ -69,13 +73,14 @@ export function createImageGenerationExtension(config: {
           const signal = mergeAbortSignals(options.deadlineSignal, options.abortSignal, lease.signal);
           signal?.throwIfAborted();
           const unavailable = config.blocked(env);
-          if (unavailable) return { error: unavailable };
+          if (unavailable) return { success: false, error: unavailable };
           const paths = await prepareOutputPaths(env, outputPath, count);
           const images = await readReferenceImages(env, referenceImages, signal);
           // After local checks, reread once so the request uses one current endpoint snapshot.
           const { endpoint, reason } = await config.readEndpoint(env);
           const blocked = config.blocked(env);
-          if (!endpoint || blocked) return { error: blocked ?? reason ?? "Image generation is unavailable." };
+          if (!endpoint || blocked)
+            return { success: false, error: blocked ?? reason ?? "Image generation is unavailable." };
           const result = await requestImage(env, endpoint, {
             prompt: images.length ? [{ type: "text", content: prompt }, ...images] : prompt,
             count,

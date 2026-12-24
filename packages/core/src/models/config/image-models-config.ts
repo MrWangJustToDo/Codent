@@ -40,11 +40,7 @@ const intentFile = "image-generation.json";
  * Explain why this runtime cannot generate images, before reading any provider configuration.
  * @example const reason = imageGenerationHostReason(env, { remoteProvider: true });
  */
-export function imageGenerationHostReason(
-  env: CoreEnv,
-  mode?: { remoteSession?: boolean; remoteProvider?: boolean }
-): string | undefined {
-  if (mode?.remoteSession) return "Image generation is unavailable in remote-session mode.";
+export function imageGenerationHostReason(env: CoreEnv, mode?: { remoteProvider?: boolean }): string | undefined {
   if (mode?.remoteProvider) return "Image generation is unavailable in remote-provider mode.";
   if (env.remote) return "Image generation is unavailable with a remote workspace.";
   if (
@@ -96,13 +92,16 @@ function parseCatalog(raw: unknown): EffectiveImageSelection {
     ids.add(entry.id);
     const url = baseURL(entry.baseURL);
     if (entry.provider !== "openai" || !url || !safeText(entry.model) || typeof entry.apiKey !== "string") continue;
+    if (/\p{Cc}/u.test(entry.apiKey)) continue;
+    const apiKey = entry.apiKey.trim();
+    if (entry.apiKey !== "" && !apiKey) continue;
     if (entry.name !== undefined && !safeText(entry.name)) continue;
     entries.push({
       id: entry.id,
-      name: entry.name ?? entry.id,
-      model: entry.model,
+      name: entry.name?.trim() ?? entry.id,
+      model: entry.model.trim(),
       baseURL: url,
-      apiKey: entry.apiKey,
+      apiKey,
     });
   }
   if (active !== undefined && active !== null && !safeId(active)) {
@@ -145,15 +144,11 @@ async function readSelection(env: CoreEnv) {
   const hostReason = imageGenerationHostReason(resolved) ?? (await resolved.imageGenerationUnavailableReason?.());
   if (hostReason) return { entries: [], active: undefined, manuallyDisabled: false, reason: hostReason };
   let manuallyDisabled = false;
+  let preferenceError: string | undefined;
   try {
     manuallyDisabled = await readManualDisable(resolved);
   } catch {
-    return {
-      entries: [],
-      active: undefined,
-      manuallyDisabled: false,
-      reason: "Cannot read image generation preference; generation is unavailable.",
-    };
+    preferenceError = "Cannot read image generation preference; generation is unavailable.";
   }
   let catalog: EffectiveImageSelection;
   try {
@@ -161,9 +156,16 @@ async function readSelection(env: CoreEnv) {
   } catch {
     catalog = { entries: [], active: undefined, reason: "Cannot read image endpoints from models.json." };
   }
-  return manuallyDisabled
-    ? { entries: catalog.entries, active: catalog.active, manuallyDisabled, reason: manuallyDisabledReason }
-    : { ...catalog, manuallyDisabled };
+  if (preferenceError) {
+    return { entries: catalog.entries, active: catalog.active, manuallyDisabled: false, reason: preferenceError };
+  }
+  if (!manuallyDisabled) return { ...catalog, manuallyDisabled };
+  return {
+    entries: catalog.entries,
+    active: catalog.active,
+    manuallyDisabled,
+    reason: catalog.reason ? `${manuallyDisabledReason} ${catalog.reason}` : manuallyDisabledReason,
+  };
 }
 
 /** Read a fresh endpoint snapshot for execution; never use the chat connection as a fallback. */
