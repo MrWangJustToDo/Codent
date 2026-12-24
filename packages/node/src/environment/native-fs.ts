@@ -186,12 +186,9 @@ export function createNativeFilesystem(
   };
 
   const assertRealWorkspacePath = async (absolutePath: string, input: string): Promise<void> => {
-    let real: string;
-    try {
-      real = await fs.realpath(absolutePath);
-    } catch {
-      real = realpathAllowMissing(absolutePath);
-    }
+    // Keep the same resolution spelling as `realRoots` (the sync helper), especially on Windows
+    // where async/sync realpath can differ in drive-letter / extended-prefix normalization.
+    const real = realpathAllowMissing(absolutePath);
     if (!withinRoot(real, realRoots[0]!) || realReadOnlyRoots.some((root) => withinRoot(real, root))) {
       throw new FileError("permission_denied", "Image path is outside the workspace.", input);
     }

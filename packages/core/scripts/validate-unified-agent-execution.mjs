@@ -75,7 +75,7 @@ assert.match(
 );
 assert.match(
   read("agent/run/chat-controller.ts"),
-  /onExternalError\(message\)/,
+  /onExternalError\(message\b/,
   "the root's abort-shaped error is terminal (status error), not text-only"
 );
 assert.match(

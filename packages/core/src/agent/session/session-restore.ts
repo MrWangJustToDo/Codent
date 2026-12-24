@@ -475,7 +475,7 @@ export async function restoreManagedSession(
       const ui = host.getUI();
       // A restore/adopt is a new transcript boundary: an armed wake-turn mark from the old run must
       // not stamp the first assistant message of the replaced transcript.
-      ui?.clearPendingTurnStart();
+      ui?.clearPendingTurnStart?.();
       ui?.setMessages(uiMessages);
     }
     applyRestoredSessionChatState(host, uiMessages);
