@@ -26,7 +26,13 @@
 
 import assert from "node:assert/strict";
 
-import { createSubagentTools, defineClientTool, defineServerTool, UsageTracker } from "../dist/dev.mjs";
+import {
+  AGENT_PROFILE_IDS,
+  createSubagentTools,
+  defineClientTool,
+  defineServerTool,
+  UsageTracker,
+} from "../dist/dev.mjs";
 import { AgentManager, registerCoreEnv } from "../dist/index.mjs";
 
 // A minimal env: nothing here touches the filesystem or runs commands.
@@ -300,11 +306,22 @@ const rootConfig = {
     "the two refused spawns were torn down, not merely unregistered"
   );
 
-  // `general` was removed from the profile union: it is now an unknown profile, not a disabled one.
+  // Current profile vocabulary: exactly root | explore | internal. An id outside the union is
+  // rejected, and a root agent cannot be constructed on a non-root profile.
+  assert.deepEqual(
+    [...AGENT_PROFILE_IDS],
+    ["root", "explore", "internal"],
+    "the live profile union is root | explore | internal"
+  );
   await assert.rejects(
-    () => manager.createManagedAgent({ ...rootConfig, profileId: "general" }),
+    () => manager.createManagedAgent({ ...rootConfig, profileId: "not-a-profile" }),
     /Unknown agent profile/,
-    "a removed profile id cannot be constructed"
+    "an id outside the profile union cannot be constructed"
+  );
+  await assert.rejects(
+    () => manager.createManagedAgent({ ...rootConfig, profileId: "explore" }),
+    /Root agents require the root profile/,
+    "a root agent must use the root profile"
   );
   // The toolset follows the profile, so a child cannot request the root (writable) one.
   await assert.rejects(

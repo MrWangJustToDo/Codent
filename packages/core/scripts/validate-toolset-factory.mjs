@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import {
+  AGENT_PROFILE_IDS,
   buildToolset,
   createSubagentTools,
   ManagedAgent,
@@ -98,17 +99,15 @@ assert.deepEqual(
 const internal = await buildToolset({ profile: "internal", managed });
 assert.equal(Object.keys(internal).length, 0, "internal starts with caller-supplied tools only");
 
+assert.deepEqual(
+  [...AGENT_PROFILE_IDS],
+  ["root", "explore", "internal"],
+  "the toolset profiles are exactly the live profile union"
+);
 await assert.rejects(
   () => buildToolset({ profile: "not-a-profile", managed }),
   /Unsupported toolset profile/,
   "an unknown profile must not fall through to the root toolset"
-);
-// `general` was removed from the union; it must be refused like any other unknown id, not silently
-// served the root (writable) toolset.
-await assert.rejects(
-  () => buildToolset({ profile: "general", managed }),
-  /Unsupported toolset profile/,
-  "the removed general profile cannot reach the root toolset"
 );
 
 // The factory owns the only default build site; agent-manager only layers a custom override.
