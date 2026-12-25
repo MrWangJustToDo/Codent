@@ -56,7 +56,7 @@
     "validate:cli-args": "pnpm run build && node scripts/validate-cli-args.mjs",
     "validate:terminal-image-protocol": "pnpm run build && node scripts/validate-terminal-image-protocol.mjs",
     "validate:terminal-image-output": "pnpm run build && node scripts/validate-terminal-image-output.mjs",
-    "validate:terminal-image-renderer": "pnpm run build && pnpm --filter @codent/app exec tsdown --config ./scripts/render-smoke/tsdown.config.ts && node scripts/validate-terminal-image-renderer.mjs",
+    "validate:terminal-image-renderer": "pnpm run build && node scripts/validate-terminal-image-renderer.mjs",
     "validate:all:cli": "node ../../scripts/run-all-validators.mjs --dir packages/cli"
   },
   "dependencies": {

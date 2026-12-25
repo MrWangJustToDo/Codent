@@ -34,7 +34,7 @@ app 层增加可选终端图片 provider，携带协议能力并登记当前图�
 
 `onRender` 并不覆盖所有 renderer 输出：0.0.31 的延迟 backbuffer verification/fullRender 会在该回调之外清屏并重写历史行。Kitty placement 因滚动或清屏失效时，app 的几何 revision 可能完全不变。宿主因此为 renderer 注入透明 stdout 代理，在滚动/清屏输出后合并调度一次失效刷新；图片输出直接写原始 stdout，避免递归。回调受同一挂载租约保护，单纯选中项/CUP/SGR 更新不使图片失效。iTerm2 不进入此 post-paint 刷新路径，避免 ECH 擦除刚绘制的文字。
 
-`pnpm --filter @codent/cli validate:terminal-image-renderer` 挂载真实 Banner/CommandOutput/AutocompleteList，将 renderer 与图片控制序列送入 VT 解析器，并按实际文字边框校验最终图片锚点，覆盖延迟重建、长短会话、列表变化、关闭与旧租约。负对照 `CODENT_IMAGE_TEST_LEGACY=1` 绕过 stdout 监听，必须在长会话的延迟重建后失败。VT 使用 marker 模拟 Kitty 锚点，不解码像素，不替代 Ghostty/Kitty 的真实视觉验收。
+`pnpm --filter @codent/cli validate:terminal-image-renderer` 挂载真实 Banner/CommandOutput/AutocompleteList，将 renderer 与图片控制序列送入 VT 解析器，并按实际文字边框校验最终图片锚点，覆盖延迟重建、长短会话、列表变化、关闭与旧租约。负对照 `CODENT_IMAGE_TEST_LEGACY=1` 绕过 stdout 监听，必须在长会话的延迟重建后失败。VT 使用 marker 模拟 Kitty 锚点，不解码像素，不替代 Ghostty/Kitty 的真实视觉验收。validator 入口自行构建 render-smoke fixture，再通过子进程载入断言，因 CI 会直接调用 `node scripts/validate-*.mjs`，不能依赖 npm 脚本前缀或本地残留的 fixture dist。
 
 Kitty 使用图片 ID 和 placement ID 定向替换、删除以及分块传输。iTerm2 使用 inline=1 的图片序列，按单元格限定区域，替换时遵循帧队列顺序先擦除旧区域，再绘制新图片。两条路径均保存和恢复光标，保持终端行列状态。
 

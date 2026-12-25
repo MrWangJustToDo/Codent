@@ -31,3 +31,4 @@
 - [ ] 5.2 iTerm2 编辑器交接前等待 query/grace 排空并补充真实输入/交接回归，再评估纳入默认自动策略。
 - [x] 5.3 修复 Kitty 生成预览在 sibling 命令列表独立改变高度时的旧坐标：surface 注册布局读取器，由 CLI 每帧后刷新；新增实际 Banner/CommandOutput/AutocompleteList 长短会话渲染回归、无重复解码和关闭清理验证。iTerm2 不使用 post-paint 重定位，避免旧区域 ECH 擦掉新文字；其列表定位问题留待 pre-paint 接入。
 - [x] 5.4 修复 Kitty renderer 在 onRender 之外延迟重建滚动历史导致的 placement 失效：监听 renderer 专属 stdout 的滚动/清屏输出，即使几何 revision 不变也恢复图片；VT 输出回归以实际文本边框为 oracle，包含旧行为负对照、关闭、租约撤销和迟到错误。该自动验证不替代 4.2 实机像素验收。
+- [x] 5.5 修复 validator 的 CI 入口：由 Node 入口先构建 render-smoke fixture，再启动原有断言，不依赖 npm 前缀、shell shim 或残留 dist；移走本地产物后复现旧入口缺模块失败，CI=true 下 CLI suite 4/4 通过。Windows/Linux 远端验收待推送后确认。
