@@ -4,7 +4,9 @@ import {
   TerminalImageInputStream,
   negotiateTerminalImageProtocol,
   requiresTerminalImageInputFiltering,
+  terminalImagePreference,
 } from "../dist/terminal-image-protocol.mjs";
+import { TerminalRenderLease } from "../dist/terminal-render-lease.mjs";
 
 const ESC = "\u001b";
 const ST = `${ESC}\\`;
@@ -236,7 +238,7 @@ function createInput(timeoutMs = 30) {
     screenReader: false,
     environment: { TERM_PROGRAM: "ghostty" },
   });
-  assert.equal(protocol, null, "known terminals stay on text previews without explicit opt-in");
+  assert.equal(protocol, "kitty", "direct Ghostty automatically uses native images without opt-in");
   assert.equal(writes.length, 0);
   stream.end();
 }
@@ -312,6 +314,120 @@ function createInput(timeoutMs = 30) {
     false
   );
   stream.end();
+}
+
+// Auto never adds a stdin transform: only the existing explicit iTerm2 path needs filtering.
+for (const environment of [
+  { TERM_PROGRAM: "ghostty" },
+  { TERM_PROGRAM: "kitty" },
+  { TERM: "xterm-ghostty" },
+  { TERM: "xterm-kitty" },
+  { KITTY_WINDOW_ID: "12" },
+  { TERM_PROGRAM: "ghostty", CODENT_TERMINAL_IMAGES: "auto" },
+]) {
+  const { stream, writes } = createInput();
+  assert.equal(terminalImagePreference(environment), "auto");
+  assert.equal(requiresTerminalImageInputFiltering(environment), false, "auto keeps renderer stdin unchanged");
+  assert.equal(
+    await negotiateTerminalImageProtocol({ stream, isTty: true, screenReader: false, environment }),
+    "kitty"
+  );
+  assert.deepEqual(writes, [], "automatic selection never writes a query");
+  stream.end();
+}
+
+for (const environment of [
+  {},
+  { TERM_PROGRAM: "iTerm.app" },
+  { TERM_PROGRAM: "iTerm.app", CODENT_TERMINAL_IMAGES: "auto" },
+  { TERM_PROGRAM: "Apple_Terminal", KITTY_WINDOW_ID: "12" },
+  { TERM_PROGRAM: "vscode", TERM: "xterm-kitty" },
+  { TERM: "alacritty" },
+  ...["off", "0", "false", "invalid"].map((value) => ({
+    TERM_PROGRAM: "ghostty",
+    CODENT_TERMINAL_IMAGES: value,
+  })),
+  ...["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"].map((key) => ({
+    TERM_PROGRAM: "ghostty",
+    [key]: "remote",
+  })),
+  ...["TMUX", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME"].flatMap((key) =>
+    [undefined, "on"].map((preference) => ({
+      TERM_PROGRAM: "ghostty",
+      [key]: "multiplexer",
+      CODENT_TERMINAL_IMAGES: preference,
+    }))
+  ),
+  ...["screen", "screen-256color", "tmux-256color"].map((TERM) => ({
+    TERM_PROGRAM: "ghostty",
+    TERM,
+  })),
+]) {
+  const { stream, writes } = createInput();
+  assert.equal(requiresTerminalImageInputFiltering(environment), false);
+  assert.equal(
+    await negotiateTerminalImageProtocol({ stream, isTty: true, screenReader: false, environment }),
+    null,
+    `unsafe/unsupported auto environment falls back: ${JSON.stringify(environment)}`
+  );
+  assert.deepEqual(writes, []);
+  stream.end();
+}
+
+// Stale Kitty hints must not skip the current application's iTerm2 capability check.
+{
+  const environment = { TERM_PROGRAM: "iTerm.app", KITTY_WINDOW_ID: "12", CODENT_TERMINAL_IMAGES: "on" };
+  const { stream, writes } = createInput();
+  assert.equal(requiresTerminalImageInputFiltering(environment), true);
+  const pending = negotiateTerminalImageProtocol({ stream, isTty: true, screenReader: false, environment });
+  assert.match(writes[0], /1337;Capabilities/);
+  stream.write(`${ESC}]1337;Capabilities = F${ST}`);
+  assert.equal(await pending, "iterm2");
+  stream.end();
+}
+
+for (const overrides of [{ isTty: false }, { screenReader: true }]) {
+  const { stream, writes } = createInput();
+  assert.equal(
+    await negotiateTerminalImageProtocol({
+      stream,
+      isTty: true,
+      screenReader: false,
+      environment: { TERM_PROGRAM: "ghostty" },
+      ...overrides,
+    }),
+    null
+  );
+  assert.deepEqual(writes, []);
+  stream.end();
+}
+
+// Simulate a renderer's delayed final onRender and a capability Promise crossing unmount/remount.
+{
+  const lease = new TerminalRenderLease();
+  const output = [];
+  let completeNegotiation;
+  let pending;
+  const frame = lease.bind((isCurrent) => {
+    output.push("paint");
+    pending = new Promise((resolve) => (completeNegotiation = resolve)).then(() => {
+      if (isCurrent()) output.push("set-protocol");
+    });
+  });
+  frame();
+  assert.deepEqual(output, ["paint"], "the first frame does not wait for capability negotiation");
+  lease.release();
+  frame();
+  completeNegotiation();
+  await pending;
+  assert.deepEqual(output, ["paint"], "no old frame or old negotiation may write after handoff");
+  const resumedFrame = lease.bind(() => output.push("resumed-paint"));
+  frame();
+  resumedFrame();
+  assert.deepEqual(output, ["paint", "resumed-paint"], "only the new mount owns frame output");
+  lease.release();
+  resumedFrame();
+  assert.deepEqual(output, ["paint", "resumed-paint"], "exit invalidates the final queued frame too");
 }
 
 console.log("validate:terminal-image-protocol — ok");

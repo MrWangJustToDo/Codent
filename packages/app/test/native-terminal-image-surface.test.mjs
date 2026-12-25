@@ -61,4 +61,26 @@ unsubscribe();
 surface.setFrame(frame);
 assert.equal(notifications, 7, "unsubscribed listeners are not called");
 
+// Placement is refreshed from live layout at host frame time, and equal geometry stays a no-op.
+let row = 3;
+const detach = surface.registerPlacement(() => surface.setFrame({ ...frame, y: row }));
+surface.refreshPlacement();
+assert.equal(surface.getSnapshot().frame.y, 3);
+const revision = surface.getSnapshot().revision;
+surface.refreshPlacement();
+assert.equal(surface.getSnapshot().revision, revision, "unchanged layout does not schedule another image frame");
+row = 8;
+surface.refreshPlacement();
+assert.equal(surface.getSnapshot().frame.y, 8, "sibling layout changes update without a component commit");
+detach();
+row = 10;
+surface.refreshPlacement();
+assert.equal(surface.getSnapshot().frame.y, 8, "unmounted layout readers are not called");
+const oldDetach = surface.registerPlacement(() => surface.setFrame(frame));
+const newDetach = surface.registerPlacement(() => surface.setFrame({ ...frame, y: 12 }));
+oldDetach();
+surface.refreshPlacement();
+assert.equal(surface.getSnapshot().frame.y, 12, "old cleanup cannot unregister a newer preview");
+newDetach();
+
 console.log("native-terminal-image-surface — ok");

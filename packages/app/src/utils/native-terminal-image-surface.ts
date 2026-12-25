@@ -29,6 +29,7 @@ export class NativeTerminalImageSurface {
     revision: 0,
   };
   private readonly listeners = new Set<() => void>();
+  private placeFrame: (() => void) | null = null;
 
   getSnapshot = (): NativeTerminalImageSnapshot => this.snapshot;
 
@@ -36,6 +37,22 @@ export class NativeTerminalImageSurface {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  /**
+   * Register the active preview's layout reader. A sibling can move the viewport without
+   * re-rendering that preview; the host must refresh placement after layout on every painted frame.
+   */
+  registerPlacement(place: () => void): () => void {
+    this.placeFrame = place;
+    return () => {
+      if (this.placeFrame === place) this.placeFrame = null;
+    };
+  }
+
+  /** Called by the host before reading the image snapshot for the just-painted text frame. */
+  refreshPlacement(): void {
+    this.placeFrame?.();
+  }
 
   setProtocol(protocol: NativeTerminalImageProtocol): void {
     if (this.snapshot.protocol === protocol) return;

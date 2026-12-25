@@ -39,6 +39,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { Readable } from "node:stream";
 
+import { runArtifactPlacementSmoke } from "./artifact-placement.mjs";
 import { awaitStableMarker } from "./await-stable-marker.mjs";
 import { checks as budgetChecks } from "./budget-fixtures.mjs";
 import { runConfigAppendSmoke } from "./config-append.mjs";
@@ -2712,6 +2713,7 @@ console.error = realConsoleError;
   disabledInstance.unmount();
 }
 
+await runArtifactPlacementSmoke({ FakeStdout, fakeStdin, settle, record });
 await runSelectPickerScopeSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runWorkspaceNavigationSmoke({ FakeStdout, fakeStdin, settle, frameLines, record });

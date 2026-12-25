@@ -268,12 +268,12 @@ const read = (env, input) => tool.execute(input, { toolCallId: "t", context: { c
 // (8) The PDF and image branches gate on stat.size before reading
 // ---------------------------------------------------------------------------
 {
-  const { env, log } = makeEnv({ size: MAX_FILE_READ_BYTES + 1, mimeType: "application/pdf" });
+  const { env, log } = makeEnv({ size: MAX_FILE_READ_BYTES + 1, mimeType: "APPLICATION/PDF; charset=binary" });
   await assert.rejects(() => read(env, { path: "huge.pdf" }), /PDF file too large/);
   assert.equal(log.readFileCalls, 0, "oversized PDF: no read attempted");
 }
 {
-  const { env, log } = makeEnv({ size: MAX_FILE_READ_BYTES + 1, mimeType: "image/png" });
+  const { env, log } = makeEnv({ size: MAX_FILE_READ_BYTES + 1, mimeType: "IMAGE/PNG; charset=binary" });
   await assert.rejects(() => read(env, { path: "huge.png" }), /Image too large to read/);
   assert.equal(log.readFileCalls, 0, "oversized image: no read attempted");
   console.log("ok  oversized PDF and image are rejected on stat.size, without a read");

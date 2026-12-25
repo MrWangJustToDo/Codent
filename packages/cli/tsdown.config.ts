@@ -32,6 +32,7 @@ export default defineConfig({
     "src/args.ts",
     "src/terminal-image-protocol.ts",
     "src/terminal-image-output.ts",
+    "src/terminal-render-lease.ts",
   ],
   format: ["esm"],
   // `args.ts` is emitted for `validate:cli-args` only (it is not an exported subpath). Generating

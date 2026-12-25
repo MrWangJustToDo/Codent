@@ -6,6 +6,7 @@
  * its own chord to close, which is what keeps a keystroke inside one surface.
  */
 
+import { MAX_CLIPBOARD_IMAGE_BYTES } from "../../adapter/types.js";
 import { clipboardImageFilename } from "../../utils/attachment-hash.js";
 import { useMainInput } from "../input";
 import { useArtifactPreview } from "../use-artifact-preview.js";
@@ -38,17 +39,22 @@ export function useGlobalKeybindings(ctx: KeybindingContext): void {
       if (!ctx.pendingApproval) {
         adapter.readClipboardImage?.().then((result) => {
           if (result) {
+            const size = Math.ceil((result.data.length * 3) / 4);
+            if (size > MAX_CLIPBOARD_IMAGE_BYTES) {
+              inputActions.setInputError("Clipboard image is too large (maximum 10 MiB)");
+              return;
+            }
             inputActions.addAttachment({
               path: "clipboard",
               filename: clipboardImageFilename(result.data),
               mediaType: result.mediaType,
               type: "image",
-              size: Math.ceil((result.data.length * 3) / 4),
+              size,
               dataUrl: `data:${result.mediaType};base64,${result.data}`,
             });
             inputActions.setInputError(null);
           } else {
-            inputActions.setInputError("No image found in clipboard");
+            inputActions.setInputError("No image found in clipboard, or clipboard image exceeds 10 MiB");
           }
         });
       }

@@ -8,7 +8,7 @@ const ITERM_RESPONSE_PREFIX = `${ESC}]1337;Capabilities`;
 const RESPONSE_BUFFER_LIMIT = 16_384;
 
 export type TerminalImageProtocol = "kitty" | "iterm2" | null;
-export type TerminalImagePreference = "on" | "off";
+export type TerminalImagePreference = "auto" | "on" | "off";
 
 interface TerminalInputSource {
   isTTY?: boolean;
@@ -292,22 +292,49 @@ function isIterm2Terminal(environment: NodeJS.ProcessEnv): boolean {
   return /^iTerm\.app$/i.test(environment.TERM_PROGRAM ?? "");
 }
 
-export function terminalImagePreference(environment: NodeJS.ProcessEnv): TerminalImagePreference | null {
+export function terminalImagePreference(environment: NodeJS.ProcessEnv): TerminalImagePreference {
   const value = environment.CODENT_TERMINAL_IMAGES?.trim().toLowerCase();
+  if (!value || value === "auto") return "auto";
   if (value === "on" || value === "1" || value === "true") return "on";
-  if (value === "off" || value === "0" || value === "false") return "off";
-  return null;
+  return "off";
 }
 
 function knownTerminalImageProtocol(environment: NodeJS.ProcessEnv): Exclude<TerminalImageProtocol, null> | null {
-  if (environment.TMUX || environment.STY) return null;
+  if (
+    environment.TMUX ||
+    environment.STY ||
+    environment.ZELLIJ ||
+    environment.ZELLIJ_SESSION_NAME ||
+    /^(?:screen|tmux)(?:-|$)/i.test(environment.TERM ?? "") ||
+    /^(?:tmux|screen|zellij)$/i.test(environment.TERM_PROGRAM ?? "")
+  ) {
+    return null;
+  }
+  // An explicit terminal application wins over stale TERM/window-id hints from an outer shell.
+  if (environment.TERM_PROGRAM) {
+    if (/^(?:ghostty|kitty)$/i.test(environment.TERM_PROGRAM)) return "kitty";
+    return isIterm2Terminal(environment) ? "iterm2" : null;
+  }
   if (isGhosttyTerminal(environment) || isKittyTerminal(environment)) return "kitty";
-  if (isIterm2Terminal(environment)) return "iterm2";
   return null;
 }
 
+function selectedTerminalImageProtocol(environment: NodeJS.ProcessEnv): TerminalImageProtocol {
+  const preference = terminalImagePreference(environment);
+  if (preference === "off") return null;
+  const protocol = knownTerminalImageProtocol(environment);
+  if (preference === "auto") {
+    // Auto must neither wrap stdin nor trust the identity of a remote shell's outer terminal.
+    // iTerm2 remains opt-in until query/grace draining across editor handoff is supported.
+    const remote =
+      environment.SSH_CONNECTION || environment.SSH_CLIENT || environment.SSH_TTY || environment.MOSH_CONNECTION;
+    if (remote || protocol !== "kitty") return null;
+  }
+  return protocol;
+}
+
 export function requiresTerminalImageInputFiltering(environment: NodeJS.ProcessEnv): boolean {
-  return terminalImagePreference(environment) === "on" && knownTerminalImageProtocol(environment) === "iterm2";
+  return selectedTerminalImageProtocol(environment) === "iterm2";
 }
 
 export async function negotiateTerminalImageProtocol(input: {
@@ -317,12 +344,10 @@ export async function negotiateTerminalImageProtocol(input: {
   environment: NodeJS.ProcessEnv;
 }): Promise<TerminalImageProtocol> {
   const { stream, isTty, screenReader, environment } = input;
-  if (!isTty || screenReader || terminalImagePreference(environment) !== "on") return null;
+  if (!isTty || screenReader) return null;
 
-  // Native images are opt-in and require a recognized terminal application. This avoids treating a
-  // multiplexer, forwarded shell, or unknown TERM value as proof that the user's current connection
-  // can display Kitty or iTerm2 graphics.
-  const knownProtocol = knownTerminalImageProtocol(environment);
+  // Both probing and input routing use the same policy. Auto only selects the query-free path.
+  const knownProtocol = selectedTerminalImageProtocol(environment);
   if (!knownProtocol) return null;
 
   // Ghostty implements the Kitty graphics protocol. Its live stdin must remain the renderer's native

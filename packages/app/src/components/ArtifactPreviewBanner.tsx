@@ -262,9 +262,11 @@ export const ArtifactPreviewBanner = () => {
   };
   placeRef.current = placeNativeFrame;
 
-  // Runs after every commit: transcript growth, footer height changes and terminal resizes can move
-  // the banner without changing any prop this component receives, and the host placement is an
-  // absolute terminal row rather than a layout node that reflows by itself.
+  // Component effects do not run for sibling-only footer changes. Register a live layout reader
+  // with the host so camera-relative coordinates are refreshed after every renderer frame.
+  useEffect(() => imageSurface?.registerPlacement(() => placeRef.current?.()), [imageSurface]);
+
+  // Keep component-driven placement for hosts/protocols without safe post-paint refresh.
   useEffect(() => {
     placeRef.current?.();
   });

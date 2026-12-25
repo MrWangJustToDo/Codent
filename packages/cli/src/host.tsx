@@ -69,6 +69,7 @@ import {
   requiresTerminalImageInputFiltering,
   negotiateTerminalImageProtocol,
 } from "./terminal-image-protocol.js";
+import { TerminalRenderLease } from "./terminal-render-lease.js";
 import { TerminalTitle } from "./terminal-title.js";
 
 import type { EditorTarget } from "@codent/app";
@@ -326,9 +327,9 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     terminalImageSurface.clear();
   }
 
-  function framePainted(): void {
+  function framePainted(isCurrent: () => boolean): void {
     hideNativeCursor();
-    if (!terminalImageProtocolResolved) {
+    if (!terminalImageProtocolResolved && !exitStarted) {
       terminalImageProtocolResolved = true;
       terminalImageNegotiation = negotiateTerminalImageProtocol({
         stream: terminalImageInput,
@@ -337,12 +338,14 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
         environment: process.env,
       })
         .then((protocol) => {
-          terminalImageSurface.setProtocol(protocol);
+          if (isCurrent() && !exitStarted) terminalImageSurface.setProtocol(protocol);
         })
         .catch(() => {
-          terminalImageSurface.setProtocol(null);
+          if (isCurrent() && !exitStarted) terminalImageSurface.setProtocol(null);
         });
     }
+    // Refresh Kitty after sibling layout; iTerm2 ECH must wait for a pre-paint hook.
+    if (terminalImageSurface.getSnapshot().protocol === "kitty") terminalImageSurface.refreshPlacement();
     const imageSnapshot = terminalImageSurface.getSnapshot();
     if (imageSnapshot.revision > terminalImageScheduledRevision) {
       terminalImageScheduledRevision = imageSnapshot.revision;
@@ -367,7 +370,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
       if (output) {
         try {
           process.stdout.write(output, (error) => {
-            if (error && activeTerminalImage?.version === next?.version) {
+            if (isCurrent() && error && activeTerminalImage?.version === next?.version) {
               activeTerminalImage = null;
               terminalImageSurface.setProtocol(null);
             }
@@ -521,6 +524,8 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
   configureEnv({ allowNonBrowserUpdates: true });
 
   const terminalImageSurface = new NativeTerminalImageSurface();
+  const terminalRenderLease = new TerminalRenderLease();
+  let editorHandoffInFlight = false;
   const terminalImageInput = new TerminalImageInputStream(process.stdin, (data) => process.stdout.write(data));
   const terminalImageInputFiltering =
     process.stdout.isTTY === true &&
@@ -597,12 +602,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     await useWorkspaceInfo.getActions().init(coreEnv);
   }
 
-  /**
-   * Render (or re-render) the TUI.
-   *
-   * A function rather than the single call it used to be: the editor handoff unmounts the app and
-   * mounts it again, and both mounts must build the same tree.
-   */
+  /** Render the same tree on initial mount and after an editor handoff. */
   function renderApp(): Instance {
     return render(
       <NativeTerminalImageSurfaceProvider surface={terminalImageSurface}>
@@ -619,7 +619,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
         terminalBuffer: true,
         renderProcess: false,
         stdin: terminalImageInputFiltering ? (terminalImageInput as unknown as NodeJS.ReadStream) : process.stdin,
-        onRender: framePainted,
+        onRender: terminalRenderLease.bind(framePainted),
         standardReactLayoutTiming: true,
       }
     );
@@ -633,8 +633,12 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
    * session survives the unmount, and the mount below re-binds it instead of building another one.
    */
   async function openInEditor(target: EditorTarget): Promise<void> {
+    if (exitStarted || editorHandoffInFlight) return;
+    editorHandoffInFlight = true;
+    terminalRenderLease.release();
     beginRuntimeSuspend();
     await terminalImageNegotiation;
+    if (exitStarted) return;
     clearTerminalImage();
     try {
       inkInstance?.unmount();
@@ -654,8 +658,11 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
     } finally {
       // A failed handoff must still leave a UI behind: the terminal was handed over, so a throw here
       // would strand the user on a blank screen with no way back.
-      connectTerminalImageInput();
-      inkInstance = renderApp();
+      editorHandoffInFlight = false;
+      if (!exitStarted) {
+        connectTerminalImageInput();
+        inkInstance = renderApp();
+      }
     }
   }
 
@@ -727,6 +734,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
         // clears the flag) and leave the screen explicitly, so the order is leave → print rather
         // than "leave, whenever the renderer gets to it, around the report".
         const ownsAlternateScreen = isAlternateScreenActive();
+        terminalRenderLease.release();
         clearTerminalImage();
         try {
           inkInstance?.unmount();

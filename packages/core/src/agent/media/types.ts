@@ -53,6 +53,11 @@ export function defaultMimeForPartType(type: string): string {
   return isBinaryMediaPartType(type) ? DEFAULT_MIME_BY_PART_TYPE[type] : "application/octet-stream";
 }
 
+/** Normalize a MIME value, dropping parameters and folding the type to lowercase. */
+export function normalizeMediaMimeType(mimeType: string): string {
+  return mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+}
+
 /**
  * Content part type a binary MIME maps to, or `null` when no input modality accepts it.
  *
@@ -65,10 +70,11 @@ export function defaultMimeForPartType(type: string): string {
  * `null`: providers do not render it as an image, and no provider takes it as a document either.
  */
 export function mediaPartTypeForMime(mimeType: string): BinaryMediaPartType | null {
-  if (mimeType.startsWith("image/")) return mimeType === "image/svg+xml" ? null : "image";
-  if (mimeType.startsWith("audio/")) return "audio";
-  if (mimeType.startsWith("video/")) return "video";
-  if (mimeType === "application/pdf") return "document";
+  const normalizedMimeType = normalizeMediaMimeType(mimeType);
+  if (normalizedMimeType.startsWith("image/")) return normalizedMimeType === "image/svg+xml" ? null : "image";
+  if (normalizedMimeType.startsWith("audio/")) return "audio";
+  if (normalizedMimeType.startsWith("video/")) return "video";
+  if (normalizedMimeType === "application/pdf") return "document";
   return null;
 }
 

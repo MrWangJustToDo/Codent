@@ -53,6 +53,13 @@ export default defineConfig({
     // Mounted to pin the image preview's zoom/pan wiring: the component must ask the HOST for a
     // source window (not render bigger and crop), and the window it asks for has to match the pane.
     `${src}/components/WorkspaceImagePreview.tsx`,
+    `${src}/components/ArtifactPreviewBanner.tsx`,
+    `${src}/components/CommandOutput.tsx`,
+    `${src}/components/AutocompleteList.tsx`,
+    `${src}/hooks/use-autocomplete.ts`,
+    `${src}/context/native-terminal-image-context.tsx`,
+    `${src}/utils/native-terminal-image-surface.ts`,
+    `${src}/hooks/use-artifact-preview.ts`,
     // Mounted to pin that a preview's one-row header ellipsises an over-long file name instead of
     // wrapping it onto a second row (which pushed the content out of the pane).
     `${src}/components/PreviewHeader.tsx`,

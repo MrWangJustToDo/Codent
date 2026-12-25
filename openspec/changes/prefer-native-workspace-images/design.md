@@ -18,11 +18,11 @@ FileContent 与 WorkspaceFileMode 分别使用 env.imageToText 判断图片展�
 
 ### 协议能力由本地终端宿主提供
 
-在 CLI 初始化时检查 TTY、屏幕阅读器状态、显式设置 `CODENT_TERMINAL_IMAGES` 和当前终端应用身份。原生图片默认关闭，只有变量显式设为 `on`、`1` 或 `true`，且应用身份属于已支持的 Ghostty、Kitty 或 iTerm2 时才继续验证并启用。`off`、`0`、`false` 显式关闭，其它或缺失值保持关闭。Ghostty 与 Kitty 依据应用身份选择 Kitty 协议，不发交互式查询。iTerm2 通过 Feature Reporting 确认 inline images。身份未知或能力响应失败时使用文字路径。
+在 CLI 首帧提交后检查 TTY、屏幕阅读器状态、`CODENT_TERMINAL_IMAGES` 和当前终端应用身份。缺失、空值或 `auto` 采用保守自动策略：仅直连 Ghostty/Kitty 自动选择 Kitty 协议，不发能力查询且保持 renderer 的原生 stdin。SSH/mosh、tmux/screen/Zellij（含 TERM 身份线索）、身份未知和 screen reader / 非 TTY 自动降级。`off`、`0`、`false` 及无效值关闭；`on`、`1`、`true` 保留已支持终端的显式启用路径。显式应用身份优先于残留的 TERM / KITTY_WINDOW_ID，不能据后者将 iTerm2 或未知应用误判为 Kitty。
 
-只有显式启用且终端应用身份已通过校验时才协商原生协议，终端回复由宿主输入分流消费。iTerm2 探测具有超时和与 Kitty 对等的回复宽限窗口，处理半包已到、超时后完成、迟到回复以及与用户输入同 chunk 交织的情况；宽限窗口结束后才释放残留字节。tmux 等连接不因底层 `TERM_PROGRAM` / `TERM` 继承值自动视为受支持；身份无法确认或 iTerm2 能力响应无效时选择文字路径。重建终端连接后重新协商。
+协议选择和输入过滤共用同一策略。iTerm2 仍需显式开启，通过 Feature Reporting 确认 inline images，并由宿主过滤匹配响应。探测具有超时和与 Kitty 对等的回复宽限窗口，处理半包已到、超时后完成、迟到回复以及与用户输入同 chunk 交织的情况。由于编辑器交接当前尚未等待宽限窗口排空，iTerm2 不纳入默认自动范围；此限制不能宣称已修复。重建终端连接后重新协商。
 
-仅用 TERM_PROGRAM 或 TERM 会把复用器、转发环境和实际终端能力混在一起，故变量 opt-in 与已支持的终端应用身份必须同时满足。Ghostty 与 Kitty 不发送探测序列，避免终端回复进入渲染器输入流。iTerm2 仅在 opt-in 后发送 capability report，并使用宿主过滤匹配回复。屏幕阅读器采用现有可访问提示，非 TTY 使用现有文本行为。
+自动策略不扩大协议范围或引入新的输入包装；缺少图片准备能力或准备失败时仍采用现有文本路径。每次 renderer 挂载绑定独立的帧租约，在编辑器交接及退出卸载前失效，旧 onRender、旧协商结果及旧 stdout 回调不得更新下一次挂载的图片状态。交接防重入，退出开始后不启动编辑器或重新挂载 UI。
 
 ### 终端图片输出跟随渲染器已提交帧
 

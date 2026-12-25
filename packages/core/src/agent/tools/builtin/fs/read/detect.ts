@@ -2,7 +2,7 @@
  * File type detection for read_file (MIME + extension + binary sampling).
  */
 
-import { mediaPartTypeForMime } from "../../../../media/types.js";
+import { mediaPartTypeForMime, normalizeMediaMimeType } from "../../../../media/types.js";
 
 import type { ResolvedCoreEnv } from "../../../../../env";
 import type { FileStat } from "../../../../../env/types.js";
@@ -80,12 +80,13 @@ export async function detectReadFileType(
 
   const getMimeType = env.getMimeType;
   const mimeType = (getMimeType ? await getMimeType(filePath) : false) || undefined;
+  const normalizedMimeType = mimeType ? normalizeMediaMimeType(mimeType) : undefined;
 
-  if (mimeType && mediaPartTypeForMime(mimeType) === "image" && mimeType !== "image/vnd.fastbidsheet") {
+  if (mimeType && mediaPartTypeForMime(mimeType) === "image" && normalizedMimeType !== "image/vnd.fastbidsheet") {
     return { type: "image", mimeType };
   }
 
-  if (mimeType === "application/pdf") {
+  if (normalizedMimeType === "application/pdf") {
     return { type: "pdf", mimeType };
   }
 

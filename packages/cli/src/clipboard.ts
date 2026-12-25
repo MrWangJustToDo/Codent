@@ -1,11 +1,8 @@
+import { MAX_CLIPBOARD_IMAGE_BYTES, type ClipboardImageResult } from "@codent/app";
 import { execSync, spawn } from "node:child_process";
 import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-import type { ClipboardImageResult } from "@codent/app";
-
-const IMAGE_SIZE_LIMIT = 10 * 1024 * 1024; // 10MB
 
 /**
  * Detected Linux clipboard tool, cached across calls.
@@ -62,7 +59,7 @@ function spawnBuffer(command: string, args: string[]): Promise<Buffer | null> {
 
     child.stdout.on("data", (chunk: Buffer) => {
       total += chunk.length;
-      if (total > IMAGE_SIZE_LIMIT) {
+      if (total > MAX_CLIPBOARD_IMAGE_BYTES) {
         child.kill();
         safeResolve(null);
       } else {
@@ -93,7 +90,7 @@ function toClipboardImage(rawBase64: string): ClipboardImageResult | null {
   const padLen = (4 - (stripped.length % 4)) % 4;
   const base64 = padLen > 0 ? stripped + "=".repeat(padLen) : stripped;
   const size = Math.ceil((base64.length * 3) / 4);
-  if (size > IMAGE_SIZE_LIMIT) return null;
+  if (size > MAX_CLIPBOARD_IMAGE_BYTES) return null;
   return { data: base64, mediaType: "image/png" };
 }
 

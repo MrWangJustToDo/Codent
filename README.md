@@ -345,9 +345,10 @@ MODEL=deepseek-v4-flash
 # Optional MODEL_* metadata (name, context window, pricing, capabilities, …)
 # See packages/node/src/environment/model-env.ts.
 
-# Native workspace image previews are opt-in, and disabled inside tmux/screen.
-# Supported terminal apps: Ghostty, Kitty, iTerm2. Set to off to keep text previews.
-# CODENT_TERMINAL_IMAGES=on
+# Native image previews are automatic in direct Kitty/Ghostty TTY sessions.
+# iTerm2 querying remains opt-in (on); off keeps text previews in every terminal.
+# Auto falls back to text over SSH/mosh, in multiplexers, and for unknown terminals.
+# CODENT_TERMINAL_IMAGES=auto
 
 # Sandbox: native (no sandbox) | local (OS sandbox)
 # `codent --sandbox native` wins over this env var.

@@ -62,12 +62,17 @@
 
 ### Requirement: 原生图片协议协商与降级
 
-终端宿主 SHALL 默认关闭原生图片。仅当 `CODENT_TERMINAL_IMAGES` 显式设为 `on`、`1` 或 `true`，TTY 和屏幕阅读器状态允许，且当前终端应用身份通过支持列表校验后，才 SHALL 验证并选择 Kitty graphics 或 iTerm2 inline images。支持列表包括 Ghostty、Kitty 和 iTerm2。Ghostty 与 Kitty 通过应用身份选择 Kitty 协议，不发送能力查询。iTerm2 通过 Feature Reporting 确认 inline images。变量关闭、身份未知、iTerm2 报告缺失或协议能力无效时 SHALL 自动使用可用文本预览。屏幕阅读器 SHALL 使用已有的可访问文件提示。非 TTY SHALL 使用现有文本行为。
+终端宿主 SHALL 默认采用保守的 `auto` 策略：仅在直连 Ghostty/Kitty、TTY 和屏幕阅读器状态允许时选择 Kitty graphics，不发送能力查询且保持 renderer 原生 stdin。SSH/mosh、tmux/screen/Zellij（含 TERM 线索）、身份未知、变量关闭或无效时 SHALL 使用可用文本预览。显式应用身份 SHALL 优先于残留 TERM / KITTY_WINDOW_ID。`CODENT_TERMINAL_IMAGES=on`、`1`、`true` SHALL 保留已支持终端的显式启用路径；iTerm2 仍需显式开启并通过 Feature Reporting 确认 inline images，能力无效时降级。屏幕阅读器 SHALL 使用已有的可访问文件提示。非 TTY SHALL 使用现有文本行为。
 
-#### Scenario: 默认不启用原生预览
-- **WHEN** 当前终端身份属于支持列表但未设置 `CODENT_TERMINAL_IMAGES=on`
+#### Scenario: 直连 Ghostty/Kitty 默认自动启用
+- **WHEN** 当前为直连 Ghostty 或 Kitty，TTY 和屏幕阅读器状态允许，变量缺失、为空或为 `auto`
+- **THEN** 有图片准备能力时预览使用 Kitty 原生图片
+- **AND** 不发送能力查询，不包装 renderer stdin
+
+#### Scenario: 自动模式拒绝不确定的连接
+- **WHEN** `auto` 模式检测到 SSH/mosh、复用器身份、未知终端或 iTerm2
 - **THEN** 预览继续使用现有文字图片路径
-- **AND** 宿主不发送图片协议查询或控制序列
+- **AND** 不发送图片能力查询或改变 renderer 输入流
 
 #### Scenario: 显式启用且终端身份已通过校验
 - **WHEN** `CODENT_TERMINAL_IMAGES=on` 且当前终端应用身份为 Ghostty 或 Kitty
@@ -86,7 +91,7 @@
 - **AND** 宿主不发送能力查询
 
 #### Scenario: 多路复用器身份不通过校验
-- **WHEN** `TMUX` 或 `STY` 表明当前连接处于复用器中，即使环境变量启用且继承了已支持终端应用身份
+- **WHEN** `TMUX`、`STY`、Zellij 标记或 `TERM` / `TERM_PROGRAM` 表明当前连接处于复用器中，即使环境变量启用且继承了已支持终端应用身份
 - **THEN** 预览继续使用可用文字图片路径
 - **AND** 宿主不发送能力查询
 
@@ -127,6 +132,18 @@
 - **WHEN** 弹窗覆盖图片预览区域
 - **THEN** 图片被移除或裁剪至可见区域，弹窗内容完整可读
 - **AND** 弹窗关闭后图片恢复显示
+
+#### Scenario: 生成预览下方列表改变高度
+- **WHEN** 长会话中生成预览已打开，命令输出或自动补全列表独立打开、切换、缩短或关闭
+- **THEN** Kitty 宿主在每次文本帧提交后重新测量预览正文的屏幕坐标，图片保持在预览框内
+- **AND** 不依赖 banner 自身 React 提交，不因列表变化重新解码图片
+- **AND** 仅改变列表选中项而几何不变时不重复提交图片
+- **AND** iTerm2 保留原有组件提交路径，直到提供可在文字绘制前清理旧区域的布局接入点
+
+#### Scenario: 卸载后的旧帧与协商结果失效
+- **WHEN** 交接编辑器或退出前撤销当前 renderer 的帧租约
+- **THEN** 后续到达的旧 onRender 不发送光标或图片序列，不发起协商
+- **AND** 旧协商和 stdout 异步回调不修改恢复后新挂载的图片状态
 
 #### Scenario: 面板关闭及宿主交接
 - **WHEN** 用户切换到 diff 模式、关闭面板、进入外部编辑器或退出应用

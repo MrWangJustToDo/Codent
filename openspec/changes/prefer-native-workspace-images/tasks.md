@@ -8,10 +8,10 @@
 
 ## 2. 终端协议和帧提交
 
-- [x] 2.1 实现 `CODENT_TERMINAL_IMAGES` 显式启用与已支持终端应用身份的联合校验，Ghostty/Kitty 直选 Kitty，iTerm2 通过 Feature Reporting 确认并由宿主过滤回复，超时后保留与 Kitty 对等的宽限消费窗口；验证默认关闭、显式关闭、未知身份、多路复用器、超时、半包已到、迟到完整响应、迟到响应与输入同 chunk、输入交织和 screen reader 降级场景。
+- [x] 2.1 实现保守 `auto`：直连 Ghostty/Kitty 默认启用且不查询、不包装 stdin；iTerm2 保留显式 `on` 与 Feature Reporting。统一协议选择和输入过滤策略，验证关闭、未知/冲突身份、SSH/mosh、多路复用器、超时、分片/迟到响应、输入交织和 screen reader / 非 TTY 降级。
 - [x] 2.2 在 CLI 的 in-process `terminalBuffer` 下使用提交帧后的 `onRender` 回调与宿主图片 provider，同步旧图清理和新图放置；通过回归验证 stdout 写入顺序、快速连续帧的过期版本丢弃及默认/release 构建类型检查。
 - [x] 2.3 实现 Kitty 分块上传、图片及 placement ID 定向替换清理，Kitty 放置按终端单元格像素尺寸同时约束并夹紧 `c`/`r` 不越过面板行列，并实现 iTerm2 inline 图片区域替换，验证协议字节、分块边界、尺寸、光标恢复与资源清理回归通过。
-- [x] 2.4 在 CLI renderApp 注入终端图片 provider 并接入卸载、编辑器交接、重建连接和退出流程；原生图片默认关闭，只有显式 opt-in 与已支持终端应用身份同时通过时启用。验证资源释放、重新协商、输入恢复和默认文字降级，并补充终端能力文档。
+- [x] 2.4 在 CLI renderApp 注入终端图片 provider 并接入卸载、编辑器交接、重建连接和退出流程；每次挂载独立帧租约，在交接/退出卸载前撤销，旧帧/异步协商不得修改新连接。默认自动仅启用直连 Kitty/Ghostty，其余仍安全降级或要求显式开启，文档同步。
 
 ## 3. Workspace 接入
 
@@ -24,3 +24,9 @@
 
 - [x] 4.1 执行 pnpm typecheck、pnpm lint、pnpm --filter @codent/app test、pnpm --filter @codent/app validate:render-smoke，运行相关 Node/server 图片验证及默认和 release 构建，记录结果并通过修改文件的 LSP diagnostics 检查。
 - [ ] 4.2 在真实 Kitty 和 iTerm2 终端验证本地与远端图片的清晰度、缩放、平移、刷新、弹窗和退出清理，再验证普通终端及 tmux 支持与失败路径，记录终端版本、协商结果及显示证据。
+
+## 5. 自动策略后续边界
+
+- [x] 5.1 自动策略环境矩阵、帧租约失效、CLI 图片输出验证、开发/发布 CLI 类型检查、App 189 项测试、现有 render-smoke、lint 和 file-size 验证通过。现有 smoke 不等同真实终端像素协议验收，3.4/4.2 保持未完成。
+- [ ] 5.2 iTerm2 编辑器交接前等待 query/grace 排空并补充真实输入/交接回归，再评估纳入默认自动策略。
+- [x] 5.3 修复 Kitty 生成预览在 sibling 命令列表独立改变高度时的旧坐标：surface 注册布局读取器，由 CLI 每帧后刷新；新增实际 Banner/CommandOutput/AutocompleteList 长短会话渲染回归、无重复解码和关闭清理验证。iTerm2 不使用 post-paint 重定位，避免旧区域 ECH 擦掉新文字；其列表定位问题留待 pre-paint 接入。

@@ -139,6 +139,8 @@ export interface InitResult {
 // Clipboard
 // ============================================================================
 
+export const MAX_CLIPBOARD_IMAGE_BYTES = 10 * 1024 * 1024;
+
 export interface ClipboardImageResult {
   data: string;
   mediaType: string;

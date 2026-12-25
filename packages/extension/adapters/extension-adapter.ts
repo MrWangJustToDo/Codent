@@ -1,4 +1,4 @@
-import { clearAgentStore, createAgentSessionFromConfig } from "@codent/app";
+import { MAX_CLIPBOARD_IMAGE_BYTES, clearAgentStore, createAgentSessionFromConfig } from "@codent/app";
 import { CodentAgent } from "@codent/core";
 
 import type { AgentAdapter, AppConfig, ClipboardImageResult, InitResult } from "@codent/app";
@@ -102,9 +102,10 @@ export class ExtensionAgentAdapter implements AgentAdapter {
     try {
       const items = await navigator.clipboard.read();
       for (const item of items) {
-        const imageType = item.types.find((t) => t.startsWith("image/"));
+        const imageType = item.types.find((type) => type.toLowerCase().startsWith("image/"));
         if (!imageType) continue;
         const blob = await item.getType(imageType);
+        if (blob.size > MAX_CLIPBOARD_IMAGE_BYTES) return null;
         const buffer = await blob.arrayBuffer();
         const bytes = new Uint8Array(buffer);
         let binary = "";
