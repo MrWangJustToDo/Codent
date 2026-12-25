@@ -181,6 +181,9 @@ importers:
       '@types/react':
         specifier: ^19.2.14
         version: 19.3.0
+      '@xterm/xterm':
+        specifier: ^6.0.0
+        version: 6.0.0
       dotenv:
         specifier: ^18.0.6
         version: 18.0.6

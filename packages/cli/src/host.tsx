@@ -63,12 +63,12 @@ import { readClipboardImage } from "./clipboard.js";
 import { launchEditor } from "./editor.js";
 import { saveInitialModelsConfig } from "./initial-models-config.js";
 import { LocalAgentAdapter } from "./local-adapter.js";
-import { encodeTerminalImageFrame, type TerminalImagePlacement } from "./terminal-image-output.js";
 import {
   TerminalImageInputStream,
   requiresTerminalImageInputFiltering,
   negotiateTerminalImageProtocol,
 } from "./terminal-image-protocol.js";
+import { TerminalImageRenderer } from "./terminal-image-renderer.js";
 import { TerminalRenderLease } from "./terminal-render-lease.js";
 import { TerminalTitle } from "./terminal-title.js";
 
@@ -310,20 +310,8 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
    */
   let exitPaintWaiter: (() => void) | null = null;
 
-  /** Clear the currently placed image. */
-  function clearTerminalImageOutput(): void {
-    if (!activeTerminalImage) return;
-    try {
-      const output = encodeTerminalImageFrame(null, activeTerminalImage);
-      if (output) process.stdout.write(output);
-    } catch {
-      // The terminal may already be closed; cleanup must remain best-effort.
-    }
-    activeTerminalImage = null;
-  }
-
   function clearTerminalImage(): void {
-    clearTerminalImageOutput();
+    terminalImageRenderer.clear();
     terminalImageSurface.clear();
   }
 
@@ -344,44 +332,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
           if (isCurrent() && !exitStarted) terminalImageSurface.setProtocol(null);
         });
     }
-    // Refresh Kitty after sibling layout; iTerm2 ECH must wait for a pre-paint hook.
-    if (terminalImageSurface.getSnapshot().protocol === "kitty") terminalImageSurface.refreshPlacement();
-    const imageSnapshot = terminalImageSurface.getSnapshot();
-    if (imageSnapshot.revision > terminalImageScheduledRevision) {
-      terminalImageScheduledRevision = imageSnapshot.revision;
-      const frame = imageSnapshot.frame;
-      const next =
-        frame && imageSnapshot.protocol
-          ? {
-              protocol: imageSnapshot.protocol,
-              imageId: 1,
-              version: frame.version,
-              data: frame.data,
-              x: frame.x,
-              y: frame.y,
-              columns: frame.width,
-              rows: frame.height,
-              aspectRatio: frame.aspectRatio,
-              cellPixelWidth: imageSnapshot.cellPixelWidth ?? undefined,
-              cellPixelHeight: imageSnapshot.cellPixelHeight ?? undefined,
-            }
-          : null;
-      const output = encodeTerminalImageFrame(next, activeTerminalImage);
-      if (output) {
-        try {
-          process.stdout.write(output, (error) => {
-            if (isCurrent() && error && activeTerminalImage?.version === next?.version) {
-              activeTerminalImage = null;
-              terminalImageSurface.setProtocol(null);
-            }
-          });
-          activeTerminalImage = next;
-        } catch {
-          activeTerminalImage = null;
-          terminalImageSurface.setProtocol(null);
-        }
-      }
-    }
+    terminalImageRenderer.paint(isCurrent);
     const waiter = exitPaintWaiter;
     if (!waiter) return;
     if (!useAgent.getReadonlyState().exitSummaryCommitted) return;
@@ -548,27 +499,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
   connectTerminalImageInput();
   let terminalImageProtocolResolved = false;
   let terminalImageNegotiation: Promise<void> = Promise.resolve();
-  let terminalImageScheduledRevision = 0;
-  let activeTerminalImage: TerminalImagePlacement | null = null;
-  terminalImageSurface.subscribe(() => {
-    const snapshot = terminalImageSurface.getSnapshot();
-    const current = activeTerminalImage;
-    if (!current) return;
-    if (
-      !snapshot.frame ||
-      snapshot.protocol !== current.protocol ||
-      snapshot.frame.version !== current.version ||
-      snapshot.frame.x !== current.x ||
-      snapshot.frame.y !== current.y ||
-      snapshot.frame.width !== current.columns ||
-      snapshot.frame.height !== current.rows ||
-      snapshot.cellPixelWidth !== (current.cellPixelWidth ?? null) ||
-      snapshot.cellPixelHeight !== (current.cellPixelHeight ?? null)
-    ) {
-      // Clear before the next React render so iTerm2 ECH cannot erase new text.
-      clearTerminalImageOutput();
-    }
-  });
+  const terminalImageRenderer = new TerminalImageRenderer(terminalImageSurface, process.stdout);
 
   // First-run config detection: if no `.agents/config/models.json` exists, the
   // user passed no explicit model flags, and there is no remote provider/session
@@ -619,7 +550,7 @@ export async function bootstrapCliHost(options: CliHostOptions): Promise<void> {
         terminalBuffer: true,
         renderProcess: false,
         stdin: terminalImageInputFiltering ? (terminalImageInput as unknown as NodeJS.ReadStream) : process.stdin,
-        onRender: terminalRenderLease.bind(framePainted),
+        ...terminalImageRenderer.bind(terminalRenderLease, framePainted),
         standardReactLayoutTiming: true,
       }
     );

@@ -32,6 +32,8 @@ export default defineConfig({
     "src/args.ts",
     "src/terminal-image-protocol.ts",
     "src/terminal-image-output.ts",
+    "src/terminal-image-renderer.ts",
+    "src/terminal-render-stream.ts",
     "src/terminal-render-lease.ts",
   ],
   format: ["esm"],
