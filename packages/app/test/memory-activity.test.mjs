@@ -128,6 +128,20 @@ assert.equal(
   null
 );
 
+// A recall cancelled by Esc may not produce `memory:prefetch { status: "aborted" }`: the run epoch is
+// invalidated first, so the helper correctly suppresses the stale outcome. The lifecycle abort is the
+// fallback that clears only the selection mark.
+assert.equal(
+  markText(reduceMemoryActivity(recalling, frame("agent:abort", { cause: "user-cancelled" }))),
+  null,
+  "an agent abort clears an in-flight memory selection"
+);
+assert.equal(
+  reduceMemoryActivity(saving, frame("agent:abort", { cause: "user-cancelled" })),
+  saving,
+  "an agent abort does not hide post-turn extraction activity"
+);
+
 // ============================================================================
 // Everything else is reference-identical (no repaint)
 // ============================================================================

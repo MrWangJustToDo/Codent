@@ -83,6 +83,37 @@ function withoutElicitationCapability(): MCPClientOptions["clientOptions"] {
   return { capabilities: { elicitation: undefined } } as MCPClientOptions["clientOptions"];
 }
 
+function captureMcpStderr(transport: TransportInput, server: string, note: (message: string) => void): void {
+  const stderr = (
+    transport as {
+      stderr?: {
+        on?: (event: string, listener: (chunk: unknown) => void) => unknown;
+        resume?: () => unknown;
+      };
+    }
+  ).stderr;
+  if (typeof stderr?.on !== "function") return;
+
+  let pending = "";
+  const writeLines = (text: string, flush = false): void => {
+    pending += text;
+    const lines = pending.split(/\r?\n/);
+    pending = flush ? "" : (lines.pop() ?? "");
+    for (const line of lines) {
+      if (line.trim()) note(`MCP server "${server}" stderr: ${line.slice(0, 4096)}`);
+    }
+    while (pending.length > 4096) {
+      note(`MCP server "${server}" stderr: ${pending.slice(0, 4096)}`);
+      pending = pending.slice(4096);
+    }
+    if (flush && pending.trim()) note(`MCP server "${server}" stderr: ${pending.slice(0, 4096)}`);
+  };
+
+  stderr.on("data", (chunk) => writeLines(String(chunk)));
+  stderr.on("end", () => writeLines("", true));
+  stderr.resume?.();
+}
+
 function createTransportInput(env: ResolvedCoreEnv, config: McpServerConfig): TransportInput {
   if (config.transport === "stdio") {
     if (!env.createMCPStdioTransport) {
@@ -375,6 +406,13 @@ export class McpManager {
           const client = await createMCPClient(
             mcpClientOptions(name, transport, policy, this.options.elicit, (message) => this.note(message))
           );
+
+          // Node's stdio transport exposes child stderr as a pipe. Keep it out of the host terminal
+          // where Ink is rendering, and send the bounded lines through the existing MCP diagnostic
+          // sink so server startup/runtime diagnostics remain in agent.log.
+          if (serverConfig.transport === "stdio") {
+            captureMcpStderr(transport, name, (message) => this.note(message));
+          }
 
           // A teardown / newer activation that ran while we were connecting: close what we just
           // created instead of writing it into the cleared map (see `generation`).

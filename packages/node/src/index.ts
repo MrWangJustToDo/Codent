@@ -14,7 +14,7 @@
  */
 
 import { AGENT_DATA_DIR, renderRgbaAsTerminalText, errorMessage } from "@codent/core";
-import { stdioTransport } from "@tanstack/ai-mcp/stdio";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import mime from "mime-types";
 import { exec, execFile } from "node:child_process";
 import { createRequire } from "node:module";
@@ -430,10 +430,14 @@ export function createNodeEnv(options: CreateNodeEnvOptions): CoreEnv {
     getMimeType: async (filePath: string) => mime.lookup(filePath),
 
     createMCPStdioTransport: (config) => {
-      return stdioTransport({
+      return new StdioClientTransport({
         command: config.command,
         args: config.args,
         env: config.env,
+        // MCP stdio servers inherit the parent stderr by default. In the CLI that is the same
+        // terminal Ink owns, so startup banners overwrite the live frame. Core drains this pipe
+        // after the transport starts; connection and failure diagnostics remain in agent.log.
+        stderr: "pipe",
       });
     },
 

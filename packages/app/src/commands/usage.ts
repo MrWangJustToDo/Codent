@@ -35,7 +35,8 @@ const FALLBACK_SCREEN_WIDTH = 80;
 const LABEL_COLUMN = 18;
 
 /**
- * One `label: value` row, with the value column shared by every row in the report.
+ * One `label │ value` row, with the value column shared by every row in the report. The divider is
+ * intentional: spaces alone disappear when a long value wraps in the command output panel.
  *
  * `indent` nests a row under the one above it **without** moving the value column: depth reads
  * from where the label starts, not from where the numbers start, so the whole block keeps a single
@@ -43,7 +44,7 @@ const LABEL_COLUMN = 18;
  */
 function row(label: string, value: string, indent = 2): string {
   const prefix = " ".repeat(indent) + label + ":";
-  return prefix.padEnd(LABEL_COLUMN) + value;
+  return `${prefix.padEnd(LABEL_COLUMN)} │ ${value}`;
 }
 
 /** Widest model-name column of the `By Model` table before the name is elided. */
@@ -91,7 +92,7 @@ function renderByModel(models: ModelUsageTotal[]): string[] {
     // `…`, which is what keeps the token column where the widest name put it.
     const name = truncateText(m.model, nameWidth, { marker: "…" }).padEnd(nameWidth);
     const unpriced = m.unpricedCalls > 0 ? ` (${m.unpricedCalls} unpriced)` : "";
-    return `  ${name}${fmt(m.totalTokens).padStart(10)} tokens  ${formatCost(m.costUsd)}${unpriced}`;
+    return `  ${name} │ ${fmt(m.totalTokens).padStart(10)} tokens  ${formatCost(m.costUsd)}${unpriced}`;
   });
   return ["", "  ── By Model ──", ...rows];
 }

@@ -125,6 +125,19 @@ export async function runArtifactPlacementSmoke({ FakeStdout, fakeStdin, settle,
         await settle(150);
         check(`list ${count}`);
       }
+      commands.show(
+        "/help",
+        "  /settings [theme|display|diff|thinking|image-model [id|off]|config] │ Toggle UI appearance"
+      );
+      await settle(150);
+      const ansi = new RegExp(`${String.fromCharCode(27)}\\\\[[0-9;?]*[A-Za-z]`, "g");
+      const lastFrameChunk = stdout.chunks.filter((chunk) => chunk.length > 20).at(-1) ?? "";
+      const commandRows = lastFrameChunk.replace(ansi, "").split("\n");
+      record(
+        "command output truncates oversized left content while keeping both columns on one row",
+        commandRows.some((line) => line.includes("/settings") && line.includes("│ Toggle UI appearance")),
+        { commandRows: commandRows.map((line) => line.trim()).filter(Boolean) }
+      );
       commands.dismiss();
       await settle(150);
       check("list closed");

@@ -418,6 +418,9 @@ importers:
       '@codent/core':
         specifier: workspace:*
         version: link:../core
+      '@modelcontextprotocol/client':
+        specifier: ^2.3.1
+        version: 2.3.1
       '@tanstack/ai-code-mode':
         specifier: ^1.2.0
         version: 1.2.0(@tanstack/ai@1.15.0(@opentelemetry/api@1.9.1)(zod@4.6.5))(zod@4.6.5)

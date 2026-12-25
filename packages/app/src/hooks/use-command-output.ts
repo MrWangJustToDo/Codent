@@ -6,13 +6,13 @@ import type { ReactNode } from "react";
 const MAX_VISIBLE = 7;
 
 export interface CommandOutputState {
-  /** Lines to display (null = hidden) */
+  /** Logical lines to display (null = hidden). */
   lines: string[] | null;
   /** Title/header for the output panel */
   title: string;
   /** Optional rendered block (e.g. a heatmap graph) shown above the lines. */
   node?: ReactNode;
-  /** Current scroll offset (first visible line index) */
+  /** Current scroll offset (first visible logical line index). */
   scrollOffset: number;
 }
 

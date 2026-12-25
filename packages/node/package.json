@@ -59,11 +59,13 @@
     "validate:image-to-text": "pnpm run build && node scripts/validate-image-to-text.mjs",
     "validate:model-env": "pnpm run build && node scripts/validate-model-env.mjs",
     "validate:computer-driver": "pnpm run build && node scripts/validate-computer-driver.mjs && node scripts/validate-computer-input-safety.mjs",
-    "validate:detached-exit-cleanup": "pnpm run build && node scripts/validate-detached-exit-cleanup.mjs"
+    "validate:detached-exit-cleanup": "pnpm run build && node scripts/validate-detached-exit-cleanup.mjs",
+    "validate:mcp-stderr-isolation": "pnpm --filter @codent/core build && pnpm run build && node scripts/validate-mcp-stderr-isolation.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "^0.0.75",
     "@codent/core": "workspace:*",
+    "@modelcontextprotocol/client": "^2.3.1",
     "@tanstack/ai-code-mode": "^1.2.0",
     "@tanstack/ai-mcp": "^1.5.0",
     "mime-types": "^3.0.2",

@@ -76,6 +76,12 @@ export function reduceMemoryActivity(state: MemoryActivityState, event: AgentEve
       // its failures as `memory:extract` errors.
       return event.payload.status === "start" ? settle(state, "consolidate", false) : settle(state, null, false);
     }
+    case "agent:abort": {
+      // Cancelling during the prefetch invalidates the run epoch before the memory helper can emit
+      // its `aborted` outcome. Clear only recall here: extraction/consolidation intentionally belong
+      // to the completed turn and may continue after a later run is aborted.
+      return state.working === "recall" ? settle(state, null, false) : state;
+    }
     default:
       return state;
   }

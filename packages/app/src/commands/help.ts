@@ -6,7 +6,7 @@ registerBuiltinCommand("help", {
   immediate: true,
   execute: () => {
     const commands = getAllCommands();
-    const commandLines = commands.map((c) => `  ${c.usage.padEnd(30)} ${c.description}`);
+    const commandLines = commands.map((command) => `  ${command.usage} │ ${command.description}`);
     return {
       ok: true,
       message: [

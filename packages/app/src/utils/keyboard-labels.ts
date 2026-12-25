@@ -180,14 +180,22 @@ export function getKeyboardShortcutSections(): ShortcutSection[] {
   ];
 }
 
-/** Format shortcut sections for CommandOutput / terminal. */
+/**
+ * Format shortcut sections for CommandOutput / terminal.
+ *
+ * The key and description are separate columns in the terminal output. Keep the key column wide
+ * enough for the longest chord, then draw a visible divider so a long description never reads as
+ * part of the shortcut label.
+ */
 export function formatKeyboardShortcutsHelp(): string {
   const sections = getKeyboardShortcutSections();
+  const rows = sections.flatMap((section) => section.lines);
+  const keyWidth = Math.max(28, ...rows.map((row) => row.key.length));
   const lines: string[] = ["Keyboard shortcuts", ""];
   for (const section of sections) {
     lines.push(section.title);
     for (const row of section.lines) {
-      lines.push(`  ${row.key.padEnd(28)} ${row.desc}`);
+      lines.push(`  ${row.key.padEnd(keyWidth)} │ ${row.desc}`);
     }
     lines.push("");
   }
