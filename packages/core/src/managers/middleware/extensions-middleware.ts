@@ -78,14 +78,17 @@ function isIncumbentTask(deps: ExtensionsMiddlewareDeps, toolName: string): bool
 
 export function createExtensionsMiddleware(deps: ExtensionsMiddlewareDeps): ChatMiddleware<ToolRunContext> {
   // Per-stream modified results: a superseded stream's late callback must not write into the
-  // stash the newer stream reads at `onToolPhaseComplete`.
+  // stash the newer stream reads at `onToolPhaseComplete`. A standalone harness may pass an
+  // undefined/primitive context; keep one fallback bucket for that case so set/get agree.
+  const fallbackStream = {};
+  const streamKey = (ctx: unknown): object => (typeof ctx === "object" && ctx !== null ? ctx : fallbackStream);
   const modifiedByStream = new WeakMap<object, Map<string, unknown>>();
   const modifiedFor = (ctx: unknown): Map<string, unknown> => {
-    if (typeof ctx !== "object" || ctx === null) return new Map();
-    let map = modifiedByStream.get(ctx);
+    const key = streamKey(ctx);
+    let map = modifiedByStream.get(key);
     if (!map) {
       map = new Map();
-      modifiedByStream.set(ctx, map);
+      modifiedByStream.set(key, map);
     }
     return map;
   };

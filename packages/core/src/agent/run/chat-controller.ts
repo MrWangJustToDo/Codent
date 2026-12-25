@@ -129,8 +129,8 @@ function admitUserInput(content: string | ContentPart[]): string | null {
  * Why a root run is being admitted.
  *
  * One union for the whole controller: a producer declares WHY it starts (or continues) a turn,
- * instead of re-deriving `pendingContinuesTurn` / `pendingStartsNewTurn` at its call site. This is
- * the root-side counterpart of `runSubagent` — the one place a turn begins.
+ * instead of re-deriving `pendingContinuesTurn` at its call site. This is the root-side
+ * counterpart of `runSubagent` — the one place a turn begins.
  *
  * `turn` is the pump's own contract:
  * - `prompt`     — a new user prompt. The transcript ends with it, so the "settled transcript"
@@ -249,15 +249,6 @@ export class AgentChatController {
    */
   private pendingContinuesTurn = false;
   /**
-   * A pump is QUEUED as a promptless wake (no `turn:start` yet).
-   *
-   * Set when the enqueue actually SCHEDULES the pump (a join onto an already-queued user pump must
-   * not inherit it), cleared when that pump starts or the epoch advances. `stop()`/`stopIfActive`
-   * use it to cancel a wake without publishing a turn verdict; keying that on the pending wake
-   * CAUSE was wrong, because a cause outlives its wake whenever the wake merges queued user input.
-   */
-  private pendingStartsNewTurn = false;
-  /**
    * Epoch of the single pump queued on {@link runChain} but not yet started. A stale
    * callback must not clear a newer epoch's slot; `null` means no current-epoch pump
    * is pending (stale callbacks may still be in the chain).
@@ -368,8 +359,6 @@ export class AgentChatController {
     // start as a continuation with the previous prompt's spent budget (stopping after ~1 phase).
     this.turnPhases = 0;
     this.pendingContinuesTurn = false;
-    // A cancelled wake's intent belongs to the abandoned pump, not to whatever queues next.
-    this.pendingStartsNewTurn = false;
   }
 
   /** Drop the turn's phase budget (session adoption / reset). */
@@ -469,29 +458,22 @@ export class AgentChatController {
     }
     if (!activity.pump && registeredPrefork === 0 && !pending) return;
     // A pump that is QUEUED but has not started has opened no turn — cancel it quietly. See
-    // `cancelQueuedWake` for why the pump's own intent, not the wake cause, is the discriminator.
-    if (this.cancelQueuedWake()) return;
+    // `cancelQueuedPump` for why the pump's own continuation/interaction state, not the wake
+    // cause, is the discriminator.
+    if (this.cancelQueuedPump()) return;
     this.interruptCurrentRun("user-cancelled");
   }
 
   /**
-   * Cancel a queued pump that has opened no turn — a background wake.
+   * Cancel a queued pump that has opened no turn.
    *
-   * Interrupting one published `agent:stop {aborted}` with no `turn:start` behind it and flipped an
-   * idle agent to `aborted`; `advanceLifecycleEpoch()` also invalidated the wake while the
-   * completion's signature was already recorded, so it was never re-armed. Dropping the queued
-   * pump is the whole cancel, and there is no turn outcome to report.
-   *
-   * The discriminator is the pump's own intent (`pendingStartsNewTurn`), NOT the pending wake
-   * cause. A cause outlives its wake whenever the wake pump merges queued user input (that path
-   * never consumes it), and keying on it would then silently cancel a later user-prompt pump —
-   * leaving the prompt in the transcript, unanswered, with an idle status.
+   * Interrupting one published `agent:stop {aborted}` with no `turn:start` behind it and flipped
+   * an idle agent to `aborted`. Dropping the queued pump is the whole cancel, and there is no turn
+   * outcome to report. Continuations (same prompt) and parked interactions still take the normal
+   * interrupt path because they belong to an existing turn/question.
    */
-  private cancelQueuedWake(): boolean {
+  private cancelQueuedPump(): boolean {
     if (this.pumpDepth !== 0 || !this.runPending() || this.pendingContinuesTurn) return false;
-    // A queued prompt that never started (like a wake) has no turn: cancelling it drops the queue
-    // and invalidates the pending pump, without fabricating an `agent:stop` for a turn with no
-    // `turn:start`. Continuations (same prompt) and parked interactions still finish/interrupt.
     if (hasPendingInteraction(this.channel.getMessages(), this.classifyClientTool)) return false;
     this.clearQueuedMessages();
     this.advanceLifecycleEpoch();
@@ -588,7 +570,7 @@ export class AgentChatController {
     const registeredPrefork = peekTaskPreforkCoordinator(this.managed)?.foregroundSize ?? 0;
     if (!this.isPumpLive() && registeredPrefork === 0) return;
     // A queued wake is not a run: do not fabricate an aborted turn for the session being left.
-    if (this.cancelQueuedWake()) return;
+    if (this.cancelQueuedPump()) return;
     // A switch is a teardown, not a user cancel: it restores the compaction phase it replaced
     // instead of relying on `interrupt` (which may keep an existing terminal verdict).
     this.interruptCurrentRun(reason, { userCancel: false });
@@ -1352,21 +1334,18 @@ export class AgentChatController {
    * A pump is scheduled unless one is already queued; the queued pump re-reads the channel, so a
    * change made after scheduling (an approval response, a tool result) is handled by that run
    * rather than needing a second one. {@link RunIntent} is the only thing a caller declares — the
-   * pump flags (`pendingContinuesTurn` / `pendingStartsNewTurn`) are derived here, never at a
-   * production call site. This is the root-side counterpart of `runSubagent`: "where does a turn
-   * begin" has one answer per chain.
+   * pump's continuation flag and promptless turn form are derived here, never at a production call
+   * site. This is the root-side counterpart of `runSubagent`: "where does a turn begin" has one
+   * answer per chain.
    */
   private admitRun(intent: RunIntent): Promise<void> {
     // A continuation is recorded BEFORE the join (the pump that will do the work may already be
-    // scheduled, and it must keep the turn's budget); the promptless mark is recorded only by the
-    // call that SCHEDULES the pump, so a joining wake cannot make a user pump look promptless.
+    // scheduled, and it must keep the turn's budget); the promptless mark is not sticky state — it
+    // travels with the pump that was actually scheduled.
     if (intent.turn === "continue") this.pendingContinuesTurn = true;
     if (this.managed.isDestroyed()) return Promise.resolve();
     if (this.runPending()) return this.runChain;
-    // Only the call that SCHEDULES the pump marks its intent. A wake joining an already-queued user
-    // pump must not make that pump look promptless to `stop()`.
     const startsNewTurn = intent.turn === "promptless";
-    if (startsNewTurn) this.pendingStartsNewTurn = true;
     const epoch = this.lifecycleEpoch;
     this.pendingRunEpoch = epoch;
     const run = () => {
@@ -1615,8 +1594,6 @@ export class AgentChatController {
       // return — a refused chain pump must not leave the mark for the next real turn.
       const chained = this.pendingContinuesTurn;
       this.pendingContinuesTurn = false;
-      // The queued-pump intent dies when the pump it described actually starts (or is refused).
-      this.pendingStartsNewTurn = false;
       if (!chained) {
         this.turnPhases = 0;
         // A new turn's provider call ids are not the previous turn's. Provider ids are

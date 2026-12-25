@@ -13,7 +13,10 @@ export async function modelsConfigFileKey(env: CoreEnv): Promise<string> {
   const resolved = resolveCoreEnv(env);
   let path = resolved.path.resolve(resolved.rootPath, MODELS_CONFIG_DIR, MODELS_CONFIG_FILE);
   if (resolved.fs.realpath) path = await resolved.fs.realpath(path).catch(() => path);
-  return `${workspaceIdentityKey(resolved)}\0${path}`;
+  // A resolved local realpath already names the physical file (including via a symlinked root);
+  // only remote connections need their server identity to stay separate when the path matches.
+  const scope = resolved.remote === true ? workspaceIdentityKey(resolved) : "local";
+  return `${scope}\0${path}`;
 }
 
 /**

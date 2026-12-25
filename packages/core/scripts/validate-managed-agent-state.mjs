@@ -664,12 +664,12 @@ registerCoreEnv({
 }
 
 // ---------------------------------------------------------------------------
-// 9b. A stale wake CAUSE must not make a queued USER pump look promptless
+// 9b. A queued USER pump is cancelled quietly too (no fabricated `agent:stop`)
 //
-// A cause outlives its wake when the wake pump merged queued user input (that path never consumes
-// it). Keying the cancel decision on the cause would then silently drop a later user-prompt pump:
-// no `agent:stop`, no epoch-visible abort, the message left in the transcript. The discriminator is
-// the pump's own intent (`pendingStartsNewTurn`), so the abort path must still run here.
+// A queued prompt has opened no turn either. The quiet cancel is keyed on the pump's own
+// continuation/interaction state, not the stale wake cause: a cause can outlive its wake, and
+// keying on it would let a later user-prompt pump leak through to the abort path and publish
+// `agent:stop` with no `turn:start`. The prompt cleanup is the same as any other queued cancel.
 // ---------------------------------------------------------------------------
 {
   const manager = new AgentManager();
@@ -679,14 +679,13 @@ registerCoreEnv({
   agent.getEventBus().on("agent:stop", (event) => stops.push(event.payload));
 
   agent.setPendingWakeCause("job"); // stale label: no wake pump was scheduled
-  void chat.admitRun({ source: "prompt", turn: "prompt" }); // a prompt pump — NOT a wake
+  void chat.admitRun({ source: "prompt", turn: "prompt" }); // a prompt pump — no turn started yet
   assert.equal(chat.runPending(), true, "a pump is queued");
 
   chat.stop();
 
-  // A fresh agent has no active turn to settle (status stays `idle`); the discriminator is that the
-  // ABORT path ran at all — the quiet wake-cancel would emit nothing.
-  assert.equal(stops.length, 1, "a queued user pump still takes the abort path");
+  assert.equal(stops.length, 0, "no `agent:stop` without a `turn:start`, even for a queued user prompt");
+  assert.equal(agent.getStatus(), "idle", "an unstarted prompt does not fabricate an aborted verdict");
   assert.equal(chat.runPending(), false, "…and the queued pump is invalidated");
 }
 
