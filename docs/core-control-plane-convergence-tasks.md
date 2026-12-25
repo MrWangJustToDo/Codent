@@ -1,10 +1,10 @@
-# Core 控制面收敛任务列表（Control Plane Convergence）
+# Core 控制面收敛任务列表（历史规划快照）
 
-> 来源：上一轮《Core 生命周期 / 状态 / 权限与会话归属 架构收敛分析》（对话交付，未落盘）的落地任务拆分；覆盖矩阵见 §4。
-> 范围：`packages/core`，只动控制面（生命周期、状态、权限、会话归属）。
-> 跟踪方式：任务 ID 稳定；执行记录放在 issue/PR 标题前缀（如 `[S7]`），本文件不维护状态列。
-> 不动：事件总线、日志 seam、工具注册/呈现、压缩算法、models/provider/media/LSP/tree-sitter。
-> 状态：规划稿（未实施）。规模定义：S ≤ 1 人日，M 1–3 人日，L 3–5 人日。
+> 本文记录 2026-10 制定的控制面目标与任务拆分，不是当前实施清单。代码已完成其中部分迁移，旧指标、路径和任务依赖均可能过时。当前 writer 清册见 [core-control-plane-inventory.md](./core-control-plane-inventory.md)，现行验证入口见 [core-control-plane-validator-map.md](./core-control-plane-validator-map.md)；结论以当前源码和可执行 validator 为准。
+> 范围：`packages/core`，原计划覆盖生命周期、状态、权限、会话归属。
+> 原任务 ID 保留用于理解历史讨论和提交，不代表任务当前状态。
+> 原计划未涉及事件总线、日志 seam、工具注册/呈现、压缩算法、models/provider/media/LSP/tree-sitter。
+> 下文的指标和规模是规划时的基线，不应作为当前数字引用。
 
 ---
 

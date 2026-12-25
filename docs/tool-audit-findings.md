@@ -1,8 +1,6 @@
-# Core tool 审计发现（2026-10-13）
+# Core tool 审计发现（2026-10-13，历史记录）
 
-对 `@codent/core` 内置 tool（及 `@codent/node` CoreEnv 边界）做的一次分组审计。用 6 个并行子任务覆盖：
-文件读、文件写、shell+命令安全、web+交互、session+subagent、plan/skills/memory/lsp/code-mode。
-参考成熟 agent（Claude Code、opencode、Aider）的实现作对照。
+> Historical audit record, not a current issue tracker. The statuses and counts below describe the 2026-10-13 and 2026-10-14 reviews; they do not include later work. Before acting on a finding, verify the current code and validator. Current tool behavior is documented alongside the implementation and package validators.
 
 **图例**
 

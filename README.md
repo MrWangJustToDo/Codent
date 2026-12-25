@@ -3,8 +3,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/codent-cli?label=npm)](https://www.npmjs.com/package/codent-cli)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js)](https://nodejs.org)
-[![pnpm](https://img.shields.io/badge/pnpm-9%2B-F69220?logo=pnpm)](https://pnpm.io)
-[![TanStack AI](https://img.shields.io/badge/TanStack%20AI-0.68-000000?logo=vercel)](https://tanstack.com/ai)
+[![pnpm](https://img.shields.io/badge/pnpm-11%2B-F69220?logo=pnpm)](https://pnpm.io)
+[![TanStack AI](https://img.shields.io/badge/TanStack%20AI-1.15-000000?logo=vercel)](https://tanstack.com/ai)
 
 A **runtime-agnostic** AI coding agent — same core logic, runs in terminal, Chrome extension, or WebContainer playground. Workspace, LLM provider, and agent session are three orthogonal planes; mix local/remote however you want. Built on [TanStack AI SDK](https://tanstack.com/ai).
 
@@ -29,10 +29,10 @@ A **runtime-agnostic** AI coding agent — same core logic, runs in terminal, Ch
 | **Terminal UI** | React-powered TUI with Shiki syntax highlighting, a lightweight LiteDiff renderer for message-stream diffs (hunk-highlighted, full/lite toggle via `/settings diff`), streaming markdown, and theme support |
 | **Workspace Browser** | Full-screen file tree (`Ctrl+E`) with git status, Seti/Nerd Font icons, scrollable file preview, and HEAD diff view |
 | **Chrome Extension** | Full agent UI running in the browser via remote CoreEnv (WXT + HeroUI) |
-| **Local / Remote** | Independent planes: workspace (`--remote-env`), LLM provider (`--remote-provider`), Agent Session (`--remote-session`) — all three support HTTP remoting with SSE auto-reconnect |
+| **Local / Remote** | Independent workspace (`--remote-env`), LLM provider (`--remote-provider`), and Agent Session (`--remote-session`) planes. Workspace and provider use HTTP; Agent Session uses REST + SSE with reconnect. |
 | **Tool Approval** | Review + approve/deny tool calls (`y` / `n`) with inline diff previews |
 | **Ask User** | Agent asks questions with selectable options or freeform answers |
-| **Subagents** | Context-isolated read-only tasks (50-step cap) with live `Ctrl+T` preview; eager pre-fork runs parallel tasks concurrently (rolling window), per-task phase machine (`running` → `summary`), streaming progress summaries, and LLM retry status surfaced in the task UI |
+| **Subagents** | Context-isolated read-only tasks (50-step cap) with live `Ctrl+T` preview; eager pre-fork runs parallel tasks concurrently (rolling window), per-task phase machine (`running` → `summary` / `limit` / `error`), streaming progress summaries, and LLM retry status surfaced in the task UI. Explore tasks use `begin_summary` to mark the report phase; budget and failure paths can use a fallback summary. |
 | **Skills** | On-demand domain knowledge injection (list → load workflow) |
 | **Context Compaction** | `toModelOutput` tool shaping + auto/reactive LLM summarization; compacted-away detail stays in the session log and is reachable via `session_search` |
 | **Session Persistence** | Save/resume conversations under `.agents/sessions/` with auto-save |
@@ -196,6 +196,7 @@ Client planes combine per the boundary rules below; every row is a working confi
 | `@codent/extension` | Chrome extension host (WXT); requires a running server |
 | `@codent/playground` | In-browser WebContainer host (Vite); see [packages/playground/README.md](packages/playground/README.md) |
 | `@codent/mcp-server` | Standalone MCP server for external tool integration |
+| `codent-cli` | Published, bundled terminal and ACP release host |
 
 > **Deep dive:** See [AGENTS.md](AGENTS.md) for full architecture, code conventions, and detailed guidelines. See [packages/core/ARCHITECTURE.md](packages/core/ARCHITECTURE.md) for the core runtime startup, initialization, session, memory, compaction, and approval flows.
 

@@ -1,14 +1,7 @@
-# Core Control-Plane Invariants
+# Core control-plane invariants
 
-Catalogue of ordering/lifetime rules that the `converge-core-control-plane` change turns into
-structure. Status values:
+This catalogue preserves ordering and lifetime rules recorded during the 2026-10 convergence analysis. Its status labels and target-task references are historical and do not describe current implementation state. Check the code and validators before using a row as a current invariant. The refreshed writer snapshot is in [core-control-plane-inventory.md](./core-control-plane-inventory.md).
 
-- **comment-only** — the rule lives in prose and is trusted by review.
-- **validator** — a script checks some observable consequence, but the writer set is not restricted.
-- **partial** — a type/lease/identity already encodes part of it.
-- **structured** — the target shape; no task needed.
-
-"Target task" is the convergence task that replaces the current encoding.
 
 ## Lifecycle
 

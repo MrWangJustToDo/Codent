@@ -1,93 +1,39 @@
-# Core Control-Plane Inventory
+# Core control-plane inventory
 
-Snapshot for the `converge-core-control-plane` change. The executable source of truth is
-`packages/core/scripts/validate-control-plane-writers.mjs`; regenerate this file with:
+This snapshot was refreshed on 2026-12-25. Generate the gated site list with `node packages/core/scripts/validate-control-plane-writers.mjs --report`; that script is the executable source of truth. The report prints to stdout and does not update this file.
 
-```bash
-node packages/core/scripts/validate-control-plane-writers.mjs --report
-```
+The validator currently tracks 49 sites across seven patterns. Counts can change when the source changes, so rerun the report before relying on them. Labels below come from the validator's historical convergence metadata; they do not claim that each pattern has one current owner.
 
-The gate freezes the current scatter so the migration cannot silently add another writer. Each
-entry names the task that removes it. Non-gated mechanisms (approval flags, session-host members)
-are listed at the end as migration context.
+## Gated sites
 
-## Gated mechanisms (58 tracked sites)
+| Pattern | Gate label | Sites | Files |
+|---|---|---:|---|
+| `status-write` | `T3` transition-writer convergence | 13 | `agent/compaction/compaction-controller.ts` 7; `agent/run/run-lifecycle.ts` 2; `agent/state/agent-status-controller.ts` 1; `managers/managed-agent.ts` 3 |
+| `epoch-guard-session-id` | Retired; new matches are regressions | 0 | none |
+| `epoch-guard-lifecycle` | `E2/E9` lifecycle epoch | 5 | `agent/run/chat-controller.ts` 5 |
+| `epoch-guard-staleness` | `E8/E9`; middleware migration remains | 6 | session-staleness, background, repeat-reminder, step-budget, todo-reminder, and turn-context middleware, one each |
+| `session-generation` | `S1/S5` session lease | 6 | `agent/session/session-lifecycle-service.ts` 2; `agent/ui/ui-channel.ts` 1; `managers/managed-agent.ts` 3 |
+| `session-switching` | `E9` epoch | 15 | tool-authorization 2; chat-controller 3; agent-run-deps 1; managed-agent 4; run-agent 4; chat-host 1 |
+| `ownership-write` | `S2` session lease | 4 | `agent-manager.ts` 2; `managed-agent.ts` 2 |
 
-### `status-write` → owner T3 (single transition writer) — 35 sites
+Paths in the final row groups are relative to `packages/core/src/`. The report includes exact paths and line numbers.
 
-| file | sites |
+## Other current metrics
+
+`node packages/core/scripts/control-plane-metrics.mjs --markdown` reported these values on 2026-12-25:
+
+| Metric | Value |
 |---|---:|
-| `agent/state/agent-status-controller.ts` | 26 |
-| `managers/controllers/compaction-controller.ts` | 4 |
-| `managers/managed-agent.ts` | 3 |
-| `agent/run/run-lifecycle.ts` | 2 |
+| Core source files | 567 |
+| Nonblank core lines | 110,301 |
+| `ManagedAgent` nonblank lines / public methods | 4,166 / 220 |
+| `AgentStatus` values / transition events | 10 / 12 |
+| `setStatus` sites / `getStatus()` reader files | 13 / 20 |
+| Session ports / members / largest port | 4 / 44 / 19 |
+| Validator scripts / control-plane heuristic matches | 308 / 113 |
 
-### `epoch-guard-session-id` → retired by E9
+The validator count is a filename-pattern heuristic, not a proof that every matching script covers the control plane. The script's output is authoritative for refreshed numbers.
 
-No sites remain. The old captured-session-id guards are replaced by `Epoch.isCurrent()`; the gate
-keeps the pattern so a reintroduction fails immediately.
+## Editing the writer gate
 
-### `epoch-guard-lifecycle` → owner E9 (Epoch) — 3 sites
-
-| file | sites |
-|---|---:|
-| `agent/run/chat-controller.ts` | 3 |
-
-### `epoch-guard-staleness` → owner E8/E9 (Epoch) — 3 sites
-
-The chat controller and `ManagedAgent` moved to `Epoch` in P1; the two middlewares still use the
-old helper until they receive the epoch through their deps.
-
-| file | sites |
-|---|---:|
-| `agent/turn-context/session-staleness.ts` | 1 |
-| `managers/middleware/background-middleware.ts` | 1 |
-| `managers/middleware/turn-context-middleware.ts` | 1 |
-
-### `session-generation` → owner S1/S5 (SessionLease) — 3 sites
-
-| file | sites |
-|---|---:|
-| `agent/ui/ui-channel.ts` | 2 |
-| `agent/session/session-restore.ts` | 1 |
-
-### `session-switching` → owner E9 (Epoch) — 10 sites
-
-| file | sites |
-|---|---:|
-| `agent/approval/approval-decision-coordinator.ts` | 2 |
-| `agent/run/chat-controller.ts` | 3 |
-| `managers/managed-agent.ts` | 4 |
-| `managers/run-agent.ts` | 1 |
-
-### `ownership-write` → owner S2 (SessionLease) — 4 sites
-
-The switch transaction and the bootstrap claim now go through `SessionLease`; what remains are the
-manager/agent facade definitions that the lease's ports call.
-
-| file | sites |
-|---|---:|
-| `managers/agent-manager.ts` | 2 |
-| `managers/managed-agent.ts` | 2 |
-
-## Not yet gated (tracked by analysis, migrate next)
-
-| Mechanism | Where | Target task |
-|---|---|---|
-| `AgentStatusTrigger` retired: 0 values (closed transition events) | `runtime-types/agent-state.ts` | T5 (done) |
-| `TERMINAL_STATUSES` / `ACTIVE_STATUSES` overlap on `waiting` / `awaiting_user` | `runtime-types/agent-status.ts` | T4 |
-| `compacting` as a status value | `agents-status-controller`, `compaction-controller` | T6 |
-| Raw `needsApproval` reads | the registered descriptor (`ApprovalRequirement`) is the policy read; remaining raw reads are transcript/status projections (A9) | A2 done / A9 |
-| Former 38-member host is now `SessionRuntime` (4 ports, 37 members, largest 16) | `runtime-types/session-runtime.ts` | S9 (done) |
-| `ManagedAgent` public methods (~176) | `managers/managed-agent.ts` | F1–F5 |
-| Direct `planMode` / `isAutoModeEnabled` reads | now zero outside `agent/mode/` (gate: `validate:mode-single-read`) | M4 (done) |
-| `getStatus()` readers (15 files) | across `agent/` and `managers/` | T3 |
-
-## Rules for editing the gate
-
-1. A new file that needs one of these mechanisms is a design change: add it here and in the
-   validator only with a reason and the task that removes it, or use the designated owner.
-2. When a task removes the last site in a file, delete the allowlist entry in the same PR; the
-   validator fails on stale entries by design.
-3. The gate has no exemption for comments: it strips comments before matching, so prose may name a
-   retired mechanism without tripping it.
+Use the designated owner where possible. If a new file must use a gated mechanism, update the validator allowlist with a reason. Remove stale allowlist entries in the same change that removes their last match. The gate strips comments before scanning.

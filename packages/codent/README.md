@@ -25,15 +25,16 @@ npm install -g codent-cli@beta    # pin the pre-release explicitly
 
 ### Optional features
 
-Two capabilities ship as `optionalDependencies`, so a platform that cannot provide them
+Three capabilities ship as `optionalDependencies`, so a platform that cannot provide them
 installs cleanly and the feature reports itself as unavailable at runtime instead of
-failing the install. Both print a `[node] … (degrading)` line the first time they are
-needed, and neither blocks anything else.
+failing the install. Native feature warnings appear when the host first needs an unavailable
+capability.
 
 | Feature | Needs | Without it |
 |---------|-------|------------|
 | Code mode (`execute_typescript`) | Node **24+** — `isolated-vm` declares `engines.node >=24` and ships prebuilds for Node 24 and 26 only | The extension registers no code-mode tools. On Node < 24 npm **skips the package silently**, so the warning says so rather than reporting a missing package |
 | Image downscaling | `sharp`, which has a prebuilt binding for most platforms | Images over the vision-token budget are rejected instead of resized |
+| Computer use | `@jitsi/robotjs` plus an accessible display; headless environments do not expose this capability | The computer-use extension registers no tools |
 
 ### OS sandbox (Linux)
 
@@ -55,13 +56,11 @@ First run opens a config editor and writes `.agents/config/models.json`. You can
 `.env` file in your project root:
 
 ```bash
-MODEL_STYLE=openai          # openai | anthropic
-MODEL=anthropic/claude-3.5-sonnet
+MODEL_STYLE=openai          # openai | anthropic | responses
+MODEL=your_model_id
 BASE_URL=https://openrouter.ai/api/v1
-API_KEY=sk-or-v1-xxx
-maxIterations=30
-
-# Optional — max concurrent `task` subagents (default 4)
+API_KEY=your_api_key_here
+# Optional: max concurrent `task` subagents (default 4)
 MAX_CONCURRENT_TASKS=4
 
 # Optional — websearch providers (Brave → Parallel → Exa → Tavily → DuckDuckGo)

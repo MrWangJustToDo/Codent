@@ -1,11 +1,6 @@
-# Core module layout — remaining moves
+# Core module layout: completed move record
 
-Target (per `AGENTS.md` "File Structure"): domain code lives under `agent/`; `managers/` keeps the
-composition root (`ManagedAgent`, `AgentManager`), `RunFinalizer`, `services/`, `middleware/` and
-`telemetry/`. `runtime-types/` keeps the type-only port modules.
-
-Progress is tracked here; each batch is format + typecheck + layer/gates + full core validators,
-then one commit.
+This page records the completed directory moves from the core organization sweep. It is a migration record, not a live progress tracker. Use [packages/core/ARCHITECTURE.md](../packages/core/ARCHITECTURE.md) and the current source tree for the present layout.
 
 ## 1. Controllers out of `managers/controllers`
 - [x] `compaction-controller.ts` → `agent/compaction/compaction-controller.ts`

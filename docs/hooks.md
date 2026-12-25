@@ -38,7 +38,7 @@ Rebuild/restart is not required between sessions: the config is read when the ex
 | `timeoutMs` | default 5000. Gates cap at 10000 (the whole interceptor chain has 60 s); observation points cap at 30000. |
 | `onError` | `deny` (default on `tool:before`), `warn` (default elsewhere), `allow`. See *Failure policy*. |
 | `async` | run off the critical path. Only meaningful on observation-only points; a gate refuses it. |
-| `inject` | `result` (append the output to the tool result the model sees — only on `tool:after`) or `context` (deliver it with the next turn's context). Absent = log only. |
+| `inject` | `result` (append output to the model-visible tool result; only on `tool:after`) or `context` (deliver it with the next turn's context). Defaults to `result` for `tool:after` and log-only elsewhere. |
 | `env` | extra environment for the command, merged over the inherited one. |
 
 All filters on one entry are **ANDed**: `tools: ["edit_file"]` + `paths: "\.ts$"` fires only for a

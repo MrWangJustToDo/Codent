@@ -6,7 +6,9 @@ For monorepo-wide context see [AGENTS.md](../../AGENTS.md). For public exports s
 
 ---
 
-## Completion status (as of 2026-10)
+## Completion status (reviewed 2026-12)
+
+This table describes the current architecture surface. Detailed behavior below is authoritative; the historical convergence plan lives in `docs/core-control-plane-convergence-tasks.md`.
 
 | Area                                      | Status           | Notes                                                                                                                   |
 | ----------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
@@ -24,11 +26,11 @@ For monorepo-wide context see [AGENTS.md](../../AGENTS.md). For public exports s
 | Extensions                                | **Done**         | `ExtensionRunner` + `extensions-middleware` + per-turn `before_agent_start` / turn-context providers                    |
 | Plan mode                                 | **Done**         | `PlanModeController` + phase-scoped tool availability + approval-prompt bypass; session `planMode` restore |
 
-**Known gaps**
+**Intentional boundaries**
 
-1. **Tool approval UX** — core `AgentChatController` owns tool-phase continuation (package-internal); app handles UI/keyboard only.
-2. **Subagents** — no session store, memory, MCP, or extensions (by design).
-3. **`reasoningConfig`** — `defaultEffort` is wired as the runner's default when no explicit `reasoningEffort` is configured (`run-agent.ts`); `effortValues` remain advisory (adapter picks closest supported effort).
+1. **Tool approval** — core owns policy and tool-phase continuation; app renders prompts and handles input.
+2. **Subagents** — child runs do not own persisted sessions, memory, MCP, or extensions.
+3. **Reasoning configuration** — `defaultEffort` supplies the runner default; `effortValues` remain advisory and the adapter selects a supported value.
 
 ---
 
@@ -36,7 +38,7 @@ For monorepo-wide context see [AGENTS.md](../../AGENTS.md). For public exports s
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│ Hosts: CLI / Extension                                           │
+│ Hosts: CLI / Extension / Playground / ACP                       │
 │   AgentSession (Local or Remote) ← preferred host API              │
 │   registerCoreEnv(node|remote) — workspace plane (separate)      │
 └────────────────────────────┬────────────────────────────────────┘

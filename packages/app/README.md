@@ -1,6 +1,6 @@
 # @codent/app
 
-Shared UI layer (CLI + extension). Agent control is **Session-only**: hooks, layout, and slash commands use `AgentSession` / `AgentSessionHost`, not `ManagedAgent` / `agentManager`.
+Shared UI layer for the CLI, Chrome extension, and browser playground. The bundled `codent-cli` release also includes this package. Agent control is **Session-only**: hooks, layout, and slash commands use `AgentSession` / `AgentSessionHost`, not `ManagedAgent` / `agentManager`.
 
 `useAgent` stores `session` / `host` with `markRaw`. reactivity-store selectors otherwise wrap those live handles as readonly proxies, and `subscribe` / `dispatch` silently no-op (Vue blocks `Set.add` on the proxy). Call `getActiveSession()`, `getActiveHost()`, or `resolveAgentSession()` (they `toRaw`) before using methods; in components `toRaw(useAgent((s) => s.session))` is equivalent.
 
@@ -48,7 +48,7 @@ This package ships **two** tsdown configs. They differ in exactly one dimension 
 
 | Config | Script | Dependencies | Consumers |
 |--------|--------|--------------|-----------|
-| `tsdown.config.ts` | `pnpm build` (default) | external | every host in this repo (playground, extension, cli, codent) |
+| `tsdown.config.ts` | `pnpm build` (default) | external | every host in this repo (playground, extension, CLI, and codent) |
 | `tsdown.config.release.ts` | `pnpm build:release` | inlined | the fully bundled release paths (`build:codent`, `pnpm publish:*`) |
 
 ### Why the default leaves dependencies external

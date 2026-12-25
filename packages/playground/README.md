@@ -42,7 +42,11 @@ Browser
       └─ WebContainer (fs + jsh spawn + fetch)
 ```
 
-Unlike the extension, there is **no** remote `@codent/server` — CoreEnv is local to the tab.
+### Remote agent session
+
+`PlaygroundAgentAdapter` accepts `AppConfig.remoteSession`. When a host supplies a server URL, the adapter connects the AgentSession plane to `@codent/server`. The WebContainer remains available to browser-side workspace UI; remote agent tools use the server's registered workspace and provider configuration. The current playground UI does not expose this option.
+
+With a local session, agent tools use the WebContainer CoreEnv. The model can use the local provider or the remote provider configured in Settings.
 
 On boot the WebContainer mounts a starter tree (`package.json`, `README.md`, **`AGENTS.md`**). `AGENTS.md` is loaded as project instructions so the agent knows this is an in-browser WebContainer (CORS limits, no MCP stdio, ephemeral FS, prefer `webfetch` over in-container `curl`).
 

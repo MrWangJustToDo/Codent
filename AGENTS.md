@@ -636,7 +636,7 @@ Use section separators in large files:
 ### Node
 - **@anthropic-ai/sandbox-runtime** — OS-level sandbox for command execution
 - **mime-types** — MIME type detection
-- **@ai-sdk/mcp** — MCP stdio transport
+- **`@modelcontextprotocol/client`** — MCP client transport; the Node host pipes stdio server stderr into Codent diagnostics
 
 ### Server
 - **Hono** — HTTP framework
@@ -650,7 +650,7 @@ Use section separators in large files:
 
 ## Agent Session API (host-facing)
 
-Hosts should prefer `AgentSession` (`getSnapshot` / `dispatch` / `subscribe`) over reading `ManagedAgent` fields. Local: `createLocalAgentSession`. HTTP: `@codent/server/agent-session` / `@codent/server/client`'s `createRemoteAgentSessionHost` against `/api/agent/*`. Subagents reuse the same Session contract by id.
+Hosts should prefer `AgentSession` (`getSnapshot` / `dispatch` / `subscribe`) over reading `ManagedAgent` fields. Local hosts use `createLocalAgentSessionHost`; HTTP clients use `createRemoteAgentSessionHost` from `@codent/server/client` against `/api/agent/*`. Subagents reuse the same Session contract by id.
 
 **Host-owned session plane:** hosts build the runtime (`CodentAgent` — local manager, or one wrapping a remote HTTP host for `--remote-session`) and inject it (as the app's `AgentRuntimePort`) into `createAgentSessionFromConfig`, which creates the root session through `runtime.createSession` (so the runtime defaults apply); the UI layer never imports core runtime singletons (enforced by app's `validate:core-imports`). `session.new` starts a fresh disk session and leaves the previous one intact and resumable; there is no in-place `clear` command (a new conversation is always a new session). Remote client features: SSE auto-reconnect with exponential backoff, server heartbeat ping + client watchdog, remount seeds (`/tool-buffers`, `/summary-streams`) so in-flight tool output and summary streams survive reconnects; the retained `state` channel carries the session identity (`name`, `sessionId`) plus model identity (`model` / `modelInfo` / `reasoningEffort`), so commands and model switches sync without a full-snapshot refetch. The snapshot reducer (`packages/server/src/remote-session-reducer.ts`) is **exhaustive by `never`**: every `AGENT_SESSION_CHANNELS` member has a case (or is explicitly declared push-only), so adding a channel without handling it fails to compile instead of silently leaving the remote snapshot stale — the failure mode that let `lastIteration` be missed over HTTP while the local path was correct. Validate: `validate:agent-session-channels` (enumerates the channel list, not just the channels someone tested).
 
