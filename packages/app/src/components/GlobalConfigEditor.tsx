@@ -13,20 +13,17 @@ import { useRef, useState } from "react";
 
 import { useCoreEnv } from "../context/core-env-context.js";
 import { useConfig } from "../hooks/use-config.js";
+import { useSize } from "../hooks/use-size.js";
 import { applyGlobalConfigEdit } from "../utils/apply-global-config-edit.js";
+import { listNavHint } from "../utils/keyboard-labels.js";
 import { searchConfigFieldLabel } from "../utils/search-config-fields.js";
 import { getActiveSession } from "../utils/session-resolve.js";
 
-import { FullBox } from "./FullBox.js";
-import {
-  GlobalConfigActive,
-  GlobalConfigChoice,
-  GlobalConfigHeader,
-  GlobalConfigPanel,
-  GlobalConfigStep,
-} from "./GlobalConfigControls.js";
+import { ConfigModalError, ConfigModalShell, configModalLayout } from "./ConfigModalChrome.js";
+import { GlobalConfigActive, GlobalConfigChoice, GlobalConfigPanel, GlobalConfigStep } from "./GlobalConfigControls.js";
 import { GlobalImageEditor } from "./GlobalImageEditor.js";
 import { GlobalSearchEditor } from "./GlobalSearchEditor.js";
+import { Spinner } from "./Spinner.js";
 
 import type { GlobalConfigPatch, GlobalConfigSectionId } from "@codent/core";
 
@@ -51,9 +48,14 @@ export function GlobalConfigEditor({
   >({});
   const seed = section ? drafts[section]?.seed : null;
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<"idle" | "loading" | "saving">("idle");
+  const busy = operation !== "idle";
   const [pending, setPending] = useState<GlobalConfigPatch | null>(null);
   const submitting = useRef(false);
+
+  useSize.getActions().useInitTerminalSize();
+  const screenWidth = useSize((state) => state.state.screenWidth);
+  const { compactChrome } = configModalLayout(screenWidth);
 
   const blocked = config.remoteSession
     ? "Configuration is server-owned in remote-session mode."
@@ -61,6 +63,13 @@ export function GlobalConfigEditor({
       ? "Configuration is server-owned in remote-provider mode."
       : undefined;
   const imageReason = blocked ?? imageGenerationHostReason(env);
+  const progress = blocked
+    ? undefined
+    : pending
+      ? `Step 3/3 · ${globalConfigSectionLabel(pending.section)}`
+      : section
+        ? `Step 2/3 · ${globalConfigSectionLabel(section)}`
+        : "Step 1/3";
   async function open(next: GlobalConfigSectionId, reload = false) {
     if (blocked || (next === "image" && imageReason)) {
       setError(blocked ?? imageReason ?? "Unsupported host.");
@@ -71,7 +80,7 @@ export function GlobalConfigEditor({
       setSection(next);
       return;
     }
-    setBusy(true);
+    setOperation("loading");
     try {
       const raw = await readGlobalConfigEdit(env, next);
       setDrafts((prior) => ({ ...prior, [next]: { seed: raw, revision: (prior[next]?.revision ?? 0) + 1 } }));
@@ -80,7 +89,7 @@ export function GlobalConfigEditor({
     } catch {
       setError("Could not read global settings. Check file access, JSON, and section structure.");
     } finally {
-      setBusy(false);
+      setOperation("idle");
     }
   }
   function review(patch: GlobalConfigPatch) {
@@ -99,27 +108,26 @@ export function GlobalConfigEditor({
   async function save() {
     if (!pending || submitting.current || blocked) return;
     submitting.current = true;
-    setBusy(true);
+    setOperation("saving");
     const result = await applyGlobalConfigEdit(env, seed, pending, getActiveSession());
     submitting.current = false;
-    setBusy(false);
+    setOperation("idle");
     if (result.ok) onSaved(result.message);
     else setError(result.error);
   }
   return (
-    <FullBox flexDirection="column" paddingX={2} paddingY={1}>
-      <GlobalConfigHeader
-        title="Global settings"
-        subtitle="This workspace · .agents/config/models.json · credentials are masked"
-      />
-      {error && <Text color="red">{error}</Text>}
-      {busy && <Text>Working…</Text>}
+    <ConfigModalShell
+      screenWidth={screenWidth}
+      pageTitle="Global settings"
+      meta={progress}
+      subtitle="This workspace · .agents/config/models.json · credentials are masked"
+    >
       {blocked ? (
         <GlobalConfigChoice
           key="blocked"
-          title="Global settings are unavailable"
+          title="Unavailable on this host"
           description="This host mode owns configuration outside the local workspace editor."
-          backLabel="model configurations"
+          backLabel="models"
           options={[{ label: blocked, value: "back" }]}
           onSelect={onBack}
           onBack={onBack}
@@ -157,7 +165,7 @@ export function GlobalConfigEditor({
             <GlobalConfigChoice
               title="Choose a settings group"
               description="Workspace-wide settings are edited independently from chat model entries."
-              backLabel="model configurations"
+              backLabel="models"
               key="sections"
               onBack={onBack}
               onSelect={(value) => {
@@ -181,7 +189,8 @@ export function GlobalConfigEditor({
               <Box flexDirection="column">
                 <GlobalConfigStep
                   title={`Review ${globalConfigSectionLabel(pending.section)} changes`}
-                  description="Confirm the staged draft before writing the workspace file."
+                  description="Confirm the staged draft. Esc returns to the form."
+                  hint={listNavHint("accept", "back", compactChrome)}
                 >
                   <Text dimColor>
                     {globalConfigSectionActivation(pending.section) === "restart"
@@ -207,7 +216,6 @@ export function GlobalConfigEditor({
                   )}
                   <Box marginTop={1}>
                     <GlobalConfigChoice
-                      backLabel={globalConfigSectionLabel(pending.section)}
                       key="confirm"
                       onBack={() => setPending(null)}
                       onSelect={(value) => {
@@ -230,6 +238,12 @@ export function GlobalConfigEditor({
           )}
         </>
       )}
-    </FullBox>
+      {busy && (
+        <Box marginTop={1}>
+          <Spinner text={operation === "saving" ? "Saving global settings…" : "Loading global settings…"} />
+        </Box>
+      )}
+      <ConfigModalError message={error} />
+    </ConfigModalShell>
   );
 }

@@ -1,9 +1,10 @@
 import { IMAGE_ENDPOINT_FIELDS, validateImageEndpoint } from "@codent/core";
-import { Box, Text } from "ink";
+import { Box } from "ink";
 import { useState } from "react";
 
 import { optionIndexByValue } from "../utils/select-options.js";
 
+import { ConfigModalError } from "./ConfigModalChrome.js";
 import { GlobalConfigChoice } from "./GlobalConfigControls.js";
 import { GlobalImageEndpointEditor } from "./GlobalImageEndpointEditor.js";
 
@@ -108,9 +109,9 @@ export function GlobalImageEditor({
   if (selecting)
     return (
       <GlobalConfigChoice
-        title="Image generation · Active endpoint"
+        title="Active endpoint"
         description="Choose the endpoint used for image generation, or turn it Off."
-        backLabel="image generation settings"
+        backLabel="image settings"
         key="selection"
         onBack={() => setSelecting(false)}
         onSelect={(value) => {
@@ -137,9 +138,9 @@ export function GlobalImageEditor({
   if (detail !== null)
     return (
       <GlobalConfigChoice
-        title={`Image generation · Endpoint ${endpointNumber(detail)}`}
+        title={`Endpoint ${endpointNumber(detail)}`}
         description="Delete is staged and can still be reviewed before saving."
-        backLabel="image generation settings"
+        backLabel="image settings"
         key={`detail-${detail}`}
         onBack={() => setDetail(null)}
         onSelect={(value) => {
@@ -166,11 +167,10 @@ export function GlobalImageEditor({
   ];
   return (
     <Box flexDirection="column">
-      {error && <Text color="red">{error}</Text>}
       <GlobalConfigChoice
-        title="Image generation settings"
+        title="Image generation"
         description={`Changes staged until Save. Selection: ${selection === undefined ? "keep current" : selection === null ? "Off" : "explicit endpoint"}.`}
-        backLabel="Global settings"
+        backLabel="Global"
         key="catalog"
         initialIndex={optionIndexByValue(catalogOptions, catalogFocus)}
         onBack={onBack}
@@ -183,6 +183,7 @@ export function GlobalImageEditor({
         }}
         options={catalogOptions}
       />
+      <ConfigModalError message={error} />
     </Box>
   );
 }

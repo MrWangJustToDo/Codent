@@ -1,9 +1,11 @@
-import { Box, Text } from "ink";
+import { Box } from "ink";
 import { useContext, useState } from "react";
 
+import { textNavHint } from "../utils/keyboard-labels.js";
 import { SEARCH_CONFIG_FIELDS, searchConfigFieldLabel } from "../utils/search-config-fields.js";
 import { optionIndexByValue } from "../utils/select-options.js";
 
+import { useConfigModalLayout } from "./ConfigModalChrome.js";
 import { GlobalConfigActive, GlobalConfigChoice, GlobalConfigStep } from "./GlobalConfigControls.js";
 import { TextInput } from "./TextInput.js";
 
@@ -22,6 +24,7 @@ export function GlobalSearchEditor({
   onConfirm: (fields: SearchConfigPatch) => void;
 }) {
   const active = useContext(GlobalConfigActive);
+  const { compactChrome } = useConfigModalLayout();
   const [fields, setFields] = useState<SearchConfigPatch>({});
   const [field, setField] = useState<Field | null>(null);
   const [fieldFocus, setFieldFocus] = useState<Field>("provider");
@@ -53,8 +56,9 @@ export function GlobalSearchEditor({
     return (
       <Box flexDirection="column">
         <GlobalConfigStep
-          title={`${searchConfigFieldLabel(field)} · Replace`}
-          description="Masked value; replaces only the workspace file key."
+          title={`${searchConfigFieldLabel(field)} replacement`}
+          description="Masked replacement; enter a nonempty value to replace the file key."
+          hint={textNavHint("back to key actions", compactChrome)}
         >
           <TextInput
             disabled={!active}
@@ -69,18 +73,15 @@ export function GlobalSearchEditor({
               if (value) update(field, value);
             }}
           />
-          <Text dimColor wrap="truncate">
-            Enter a nonempty replacement · Esc back to {searchConfigFieldLabel(field)} actions.
-          </Text>
         </GlobalConfigStep>
       </Box>
     );
   if (field === "provider")
     return (
       <GlobalConfigChoice
-        title="Web search · Provider"
+        title="Provider"
         description="Choose the preferred provider stored in this workspace."
-        backLabel="Web search fields"
+        backLabel="search fields"
         key="provider"
         onBack={() => setField(null)}
         onSelect={(value) => {
@@ -102,9 +103,9 @@ export function GlobalSearchEditor({
   if (field)
     return (
       <GlobalConfigChoice
-        title={`Web search · ${searchConfigFieldLabel(field)}`}
+        title={searchConfigFieldLabel(field)}
         description="Choose whether to keep, replace, or clear the workspace file value."
-        backLabel="Web search fields"
+        backLabel="search fields"
         key={field}
         onBack={() => setField(null)}
         onSelect={(value) => {
@@ -135,9 +136,9 @@ export function GlobalSearchEditor({
   return (
     <Box flexDirection="column">
       <GlobalConfigChoice
-        title="Web search settings"
+        title="Web search"
         description="File values only. Restart the host after saving; overrides still win."
-        backLabel="Global settings"
+        backLabel="Global"
         key="fields"
         initialIndex={optionIndexByValue(fieldOptions, fieldFocus)}
         onBack={onBack}

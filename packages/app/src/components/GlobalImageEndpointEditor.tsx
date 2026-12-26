@@ -1,9 +1,11 @@
 import { IMAGE_ENDPOINT_FIELDS, validateImageEndpoint } from "@codent/core";
-import { Box, Text } from "ink";
+import { Box } from "ink";
 import { useContext, useState } from "react";
 
+import { textNavHint } from "../utils/keyboard-labels.js";
 import { optionIndexByValue } from "../utils/select-options.js";
 
+import { ConfigModalError, useConfigModalLayout } from "./ConfigModalChrome.js";
 import { GlobalConfigActive, GlobalConfigChoice, GlobalConfigStep } from "./GlobalConfigControls.js";
 import { TextInput } from "./TextInput.js";
 
@@ -29,6 +31,7 @@ export function GlobalImageEndpointEditor({
   onBack: () => void;
 }) {
   const active = useContext(GlobalConfigActive);
+  const { compactChrome } = useConfigModalLayout();
   const [draft, setDraft] = useState(initial);
   const [field, setField] = useState<EndpointField | null>(null);
   const [fieldFocus, setFieldFocus] = useState<EndpointField>(IMAGE_ENDPOINT_FIELDS[0]);
@@ -49,7 +52,7 @@ export function GlobalImageEndpointEditor({
   if (field === "apiKey" && !replace)
     return (
       <GlobalConfigChoice
-        title="Image endpoint · API key"
+        title="API key"
         description="Choose whether to keep, replace, or clear the workspace file key."
         backLabel="endpoint fields"
         key="key"
@@ -75,7 +78,7 @@ export function GlobalImageEndpointEditor({
   if (field === "provider")
     return (
       <GlobalConfigChoice
-        title="Image endpoint · Provider"
+        title="Provider"
         description="Choose the provider supported by this endpoint type."
         backLabel="endpoint fields"
         key="provider"
@@ -87,12 +90,13 @@ export function GlobalImageEndpointEditor({
   if (field)
     return (
       <GlobalConfigStep
-        title={`Image endpoint · ${fieldLabel(field)}`}
+        title={fieldLabel(field)}
         description={
           field === "apiKey"
-            ? "The replacement key is masked while typing."
+            ? "Masked replacement key; enter a nonempty value."
             : "Changes stay staged until you accept this endpoint."
         }
+        hint={textNavHint("back to endpoint fields", compactChrome)}
       >
         <TextInput
           disabled={!active}
@@ -109,9 +113,6 @@ export function GlobalImageEndpointEditor({
             update(field === "name" && !value ? undefined : value);
           }}
         />
-        <Text dimColor wrap="truncate">
-          Enter to stage · Esc back to endpoint fields
-        </Text>
       </GlobalConfigStep>
     );
   const fieldOptions = [
@@ -123,11 +124,10 @@ export function GlobalImageEndpointEditor({
   ];
   return (
     <Box flexDirection="column">
-      {error && <Text color="red">{error}</Text>}
       <GlobalConfigChoice
-        title="Image endpoint · Fields"
+        title="Endpoint fields"
         description="Edit the endpoint draft. Changes are staged until you accept the endpoint."
-        backLabel="image generation settings"
+        backLabel="image settings"
         key="fields"
         initialIndex={optionIndexByValue(fieldOptions, fieldFocus)}
         onBack={onBack}
@@ -148,6 +148,7 @@ export function GlobalImageEndpointEditor({
         }}
         options={fieldOptions}
       />
+      <ConfigModalError message={error} />
     </Box>
   );
 }

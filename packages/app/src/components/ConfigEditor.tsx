@@ -5,12 +5,11 @@ import { useState } from "react";
 import { useMainInput } from "../hooks/input";
 import { useSelectPicker } from "../hooks/use-select-picker.js";
 import { useSize } from "../hooks/use-size.js";
-import { WelcomePanel, welcomeTierForWidth } from "../layout/WelcomePanel.js";
 import { BG, COLORS } from "../theme/colors.js";
-import { KeyLabel, listNavHint, newlineEnterLabel } from "../utils/keyboard-labels.js";
+import { KeyLabel, listNavHint, newlineEnterLabel, textNavHint } from "../utils/keyboard-labels.js";
 import { applyModelMetadataEdits, modelMetadataSummary } from "../utils/model-metadata-edits.js";
 
-import { FullBox } from "./FullBox.js";
+import { ConfigModalError, ConfigModalShell, ConfigModalStepHeader, configModalLayout } from "./ConfigModalChrome.js";
 import { ModelMetadataEditor } from "./ModelMetadataEditor.js";
 import { SelectListView } from "./SelectList.js";
 import { Spinner } from "./Spinner.js";
@@ -273,11 +272,7 @@ export const ConfigEditor = ({
   // size), so seed the shared size store here too.
   useSize.getActions().useInitTerminalSize();
   const screenWidth = useSize((s) => s.state.screenWidth);
-  const tier = welcomeTierForWidth(screenWidth);
-  const paddingX = tier === "narrow" ? 1 : 3;
-  const innerWidth = Math.max(0, screenWidth - paddingX * 2);
-  // Chrome (title + hints) collapses earlier than the logo so rows never crowd.
-  const compactChrome = screenWidth < 72;
+  const { innerWidth, compactChrome } = configModalLayout(screenWidth);
 
   const configOptions = [
     ...configEntries.map((entry, i) => ({
@@ -505,13 +500,9 @@ export const ConfigEditor = ({
 
   const stepHint =
     step === "select" || step === "style" || step === "computerUse"
-      ? compactChrome
-        ? `(${KeyLabel.upDown} ${KeyLabel.enter} ${KeyLabel.esc})`
-        : listNavHint("accept", "cancel")
+      ? listNavHint("accept", "cancel", compactChrome)
       : step === "name" || step === "baseURL" || step === "apiKey"
-        ? compactChrome
-          ? `(${KeyLabel.enter} · ${KeyLabel.esc})`
-          : `(${KeyLabel.enter} to continue, ${KeyLabel.esc} to cancel)`
+        ? textNavHint("to cancel", compactChrome)
         : step === "models"
           ? compactChrome
             ? `(${newlineEnterLabel()} · ${KeyLabel.enter} · ${KeyLabel.esc})`
@@ -522,166 +513,132 @@ export const ConfigEditor = ({
   const metadataSummary = step === "confirm" ? modelMetadataSummary(overrides) : [];
 
   return (
-    <FullBox flexDirection="column">
-      <WelcomePanel variant="config" screenWidth={screenWidth} />
+    <ConfigModalShell screenWidth={screenWidth} pageTitle={pageTitle} meta={`Step ${stepNo}/${visibleSteps.length}`}>
+      <ConfigModalStepHeader title={stepTitle} hint={stepHint} />
 
-      <Box flexDirection="column" paddingX={paddingX}>
-        <Text color={BG.border}>{"─".repeat(innerWidth)}</Text>
-
-        {/* Title + progress */}
-        <Box marginTop={1} justifyContent="space-between" width="100%" flexShrink={0}>
-          <Box flexShrink={1}>
-            <Text bold color={COLORS.primary} wrap="truncate">
-              {pageTitle}
-            </Text>
-          </Box>
-          <Text color={COLORS.muted} dimColor>
-            Step {stepNo}/{visibleSteps.length}
-          </Text>
+      {/* Body */}
+      {step === "select" && (
+        <Box flexDirection="column" marginTop={1}>
+          <SelectListView options={configOptions} selectedIndex={configPicker.selectedIndex} />
         </Box>
+      )}
 
-        {/* Step name + hint */}
-        <Box justifyContent="space-between" width="100%" flexShrink={0}>
-          <Box flexShrink={1}>
-            <Text color={COLORS.text} wrap="truncate">
-              {stepTitle}
-            </Text>
-          </Box>
-          {stepHint ? (
-            <Text color={COLORS.muted} dimColor wrap="truncate">
-              {stepHint}
-            </Text>
-          ) : null}
-        </Box>
-
-        {/* Body */}
-        {step === "select" && (
-          <Box flexDirection="column" marginTop={1}>
-            <SelectListView options={configOptions} selectedIndex={configPicker.selectedIndex} />
-          </Box>
-        )}
-
-        {step === "name" && (
-          <Box marginTop={1}>
-            <TextInput
-              value={text}
-              onChange={setText}
-              onSubmit={commitText}
-              onEscape={onCancel}
-              disabled={saving}
-              placeholder="e.g. Work / Local / Claude"
-            />
-          </Box>
-        )}
-
-        {step === "style" && (
-          <Box flexDirection="column" marginTop={1}>
-            <SelectListView options={styleOptions} selectedIndex={stylePicker.selectedIndex} />
-          </Box>
-        )}
-
-        {step === "baseURL" && (
-          <Box marginTop={1}>
-            <TextInput
-              value={text}
-              onChange={setText}
-              onSubmit={commitText}
-              onEscape={onCancel}
-              disabled={saving}
-              placeholder="https://..."
-            />
-          </Box>
-        )}
-
-        {step === "apiKey" && (
-          <Box marginTop={1}>
-            <TextInput
-              value={text}
-              onChange={setText}
-              onSubmit={commitText}
-              onEscape={onCancel}
-              disabled={saving}
-              placeholder="(none)"
-              mask
-            />
-          </Box>
-        )}
-
-        {step === "models" && (
-          <Box marginTop={1}>
-            <TextInput
-              value={text}
-              onChange={setText}
-              onSubmit={commitText}
-              onEscape={onCancel}
-              disabled={saving}
-              placeholder="gpt-4o"
-            />
-          </Box>
-        )}
-
-        {step === "metadata" && (
-          <ModelMetadataEditor
-            models={[...new Set(models)]}
-            overrides={overrides}
-            onChange={editMetadata}
-            onContinue={finishMetadata}
-            onCancel={onCancel}
+      {step === "name" && (
+        <Box marginTop={1}>
+          <TextInput
+            value={text}
+            onChange={setText}
+            onSubmit={commitText}
+            onEscape={onCancel}
+            disabled={saving}
+            placeholder="e.g. Work / Local / Claude"
           />
-        )}
+        </Box>
+      )}
 
-        {step === "computerUse" && (
+      {step === "style" && (
+        <Box flexDirection="column" marginTop={1}>
+          <SelectListView options={styleOptions} selectedIndex={stylePicker.selectedIndex} />
+        </Box>
+      )}
+
+      {step === "baseURL" && (
+        <Box marginTop={1}>
+          <TextInput
+            value={text}
+            onChange={setText}
+            onSubmit={commitText}
+            onEscape={onCancel}
+            disabled={saving}
+            placeholder="https://..."
+          />
+        </Box>
+      )}
+
+      {step === "apiKey" && (
+        <Box marginTop={1}>
+          <TextInput
+            value={text}
+            onChange={setText}
+            onSubmit={commitText}
+            onEscape={onCancel}
+            disabled={saving}
+            placeholder="(none)"
+            mask
+          />
+        </Box>
+      )}
+
+      {step === "models" && (
+        <Box marginTop={1}>
+          <TextInput
+            value={text}
+            onChange={setText}
+            onSubmit={commitText}
+            onEscape={onCancel}
+            disabled={saving}
+            placeholder="gpt-4o"
+          />
+        </Box>
+      )}
+
+      {step === "metadata" && (
+        <ModelMetadataEditor
+          models={[...new Set(models)]}
+          overrides={overrides}
+          onChange={editMetadata}
+          onContinue={finishMetadata}
+          onCancel={onCancel}
+        />
+      )}
+
+      {step === "computerUse" && (
+        <Box flexDirection="column" marginTop={1}>
+          <SelectListView options={COMPUTER_USE_OPTIONS} selectedIndex={computerUsePicker.selectedIndex} />
+        </Box>
+      )}
+
+      {step === "confirm" && (
+        <>
           <Box flexDirection="column" marginTop={1}>
-            <SelectListView options={COMPUTER_USE_OPTIONS} selectedIndex={computerUsePicker.selectedIndex} />
+            <SummaryRow label="name" value={draft.name.trim() || "(unnamed)"} />
+            <SummaryRow label="style" value={styleLabel(draft.style)} />
+            <SummaryRow label="baseURL" value={draft.baseURL.trim() || "(none)"} />
+            <SummaryRow label="apiKey" value={draft.apiKey.trim() ? "••••" : "(none)"} />
+            <SummaryRow label="models" value={models.join(", ")} />
+            {metadataSummary.length > 0 ? (
+              metadataSummary.map((summary) => <SummaryRow key={summary} label="metadata" value={summary} />)
+            ) : (
+              <SummaryRow label="metadata" value="Default model information" />
+            )}
+            {draft.style === "responses" && (
+              <SummaryRow label="computer" value={computerUseLabel(draft.supportsComputerUse)} />
+            )}
+            {appending && (
+              <Text color={COLORS.muted}>Append a new entry; existing entries and active selection are kept.</Text>
+            )}
           </Box>
-        )}
 
-        {step === "confirm" && (
-          <>
-            <Box flexDirection="column" marginTop={1}>
-              <SummaryRow label="name" value={draft.name.trim() || "(unnamed)"} />
-              <SummaryRow label="style" value={styleLabel(draft.style)} />
-              <SummaryRow label="baseURL" value={draft.baseURL.trim() || "(none)"} />
-              <SummaryRow label="apiKey" value={draft.apiKey.trim() ? "••••" : "(none)"} />
-              <SummaryRow label="models" value={models.join(", ")} />
-              {metadataSummary.length > 0 ? (
-                metadataSummary.map((summary) => <SummaryRow key={summary} label="metadata" value={summary} />)
-              ) : (
-                <SummaryRow label="metadata" value="Default model information" />
-              )}
-              {draft.style === "responses" && (
-                <SummaryRow label="computer" value={computerUseLabel(draft.supportsComputerUse)} />
-              )}
-              {appending && (
-                <Text color={COLORS.muted}>Append a new entry; existing entries and active selection are kept.</Text>
-              )}
+          <Box flexDirection="column" marginTop={1}>
+            <Text color={BG.border}>{"─".repeat(innerWidth)}</Text>
+            <Box marginTop={1}>
+              <Text color={COLORS.primary}>
+                {KeyLabel.enter} {appending ? "to append" : editing ? "to save" : "to save & start"}
+              </Text>
+              <Text dimColor>
+                {compactChrome ? ` · e edit · ${KeyLabel.esc} cancel` : ` · e to edit · ${KeyLabel.esc} to cancel`}
+              </Text>
             </Box>
-
-            <Box flexDirection="column" marginTop={1}>
-              <Text color={BG.border}>{"─".repeat(innerWidth)}</Text>
-              <Box marginTop={1}>
-                <Text color={COLORS.primary}>
-                  {KeyLabel.enter} {appending ? "to append" : editing ? "to save" : "to save & start"}
-                </Text>
-                <Text dimColor>
-                  {compactChrome ? ` · e edit · ${KeyLabel.esc} cancel` : ` · e to edit · ${KeyLabel.esc} to cancel`}
-                </Text>
-              </Box>
-            </Box>
-          </>
-        )}
-
-        {saving && (
-          <Box marginTop={1}>
-            <Spinner text="Saving config…" />
           </Box>
-        )}
-        {error && (
-          <Box marginTop={1}>
-            <Text color={COLORS.danger}>✖ {error}</Text>
-          </Box>
-        )}
-      </Box>
-    </FullBox>
+        </>
+      )}
+
+      {saving && (
+        <Box marginTop={1}>
+          <Spinner text="Saving config…" />
+        </Box>
+      )}
+      <ConfigModalError message={error} />
+    </ConfigModalShell>
   );
 };

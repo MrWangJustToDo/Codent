@@ -9,7 +9,15 @@ import { useCommandOutput } from "./dist/hooks/use-command-output.mjs";
 import { useConfigEditor } from "./dist/hooks/use-config-editor.mjs";
 import { useConfig } from "./dist/hooks/use-config.mjs";
 
-export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, frameLines, record: report, render }) {
+export async function runGlobalConfigSmoke({
+  FakeStdout,
+  fakeStdin,
+  settle,
+  frameLines,
+  record: report,
+  render,
+  resizeAndPaint,
+}) {
   const configPath = "/global-smoke/.agents/config/models.json";
   const original = {
     $schema: "keep",
@@ -120,9 +128,26 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await enter();
     record(
       "Global opens a separate section selector",
-      /Global settings/.test(frame()) && /Web search/.test(frame()) && /─{8,}/.test(frame()),
+      /Global settings\s+Step 1\/3/.test(frame()) &&
+        /Choose a settings group/.test(frame()) &&
+        /Web search/.test(frame()) &&
+        /Esc back to models/.test(frame()) &&
+        /─{8,}/.test(frame()),
       {}
     );
+    const frame80 = await resizeAndPaint(stdout, 80);
+    record(
+      "Global chrome keeps the step title and hint at 80 columns",
+      /Choose a settings group\s+\(↑↓ navigate, Enter accept, Esc back to models\)/.test(frame80),
+      { frame: frame80 }
+    );
+    const frame79 = await resizeAndPaint(stdout, 79);
+    record(
+      "Global chrome collapses hints below the 80-column boundary",
+      /Choose a settings group/.test(frame79) && /\(↑↓ Enter Esc\)/.test(frame79),
+      { frame: frame79 }
+    );
+    await resizeAndPaint(stdout, 120);
     await back();
     record(
       "Global Back returns to the model and Append selector",
@@ -133,9 +158,9 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await enter();
     record(
       "search is seeded from file without exposing any key",
-      /Web search settings/.test(frame()) &&
+      /Web search\s+\(↑↓ navigate, Enter accept, Esc back to Global\)/.test(frame()) &&
+        /Step 2\/3/.test(frame()) &&
         /Provider: configured/.test(frame()) &&
-        /Esc back to Global settings/.test(frame()) &&
         !/secret-sentinel/.test(frame()),
       {}
     );
@@ -148,7 +173,10 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await choose(3);
     record(
       "search confirmation has no secrets and requires restart",
-      /Review Web search changes/.test(frame()) && /Restart required/.test(frame()) && !/secret-sentinel/.test(frame()),
+      /Review Web search changes\s+\(↑↓ navigate, Enter accept, Esc back\)/.test(frame()) &&
+        /Step 3\/3 · Web search/.test(frame()) &&
+        /Restart required/.test(frame()) &&
+        !/secret-sentinel/.test(frame()),
       {}
     );
     await back();
@@ -160,7 +188,9 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await choose(1); // visit image without discarding search
     record(
       "another section can be edited without leaking the hidden search draft",
-      /Image generation settings/.test(frame()) && !/replacement-secret/.test(frame()),
+      /Image generation\s+\(↑↓ navigate, Enter accept, Esc back to Global\)/.test(frame()) &&
+        /Step 2\/3/.test(frame()) &&
+        !/replacement-secret/.test(frame()),
       {}
     );
     await back();
@@ -286,7 +316,13 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     );
     await send("\u001b[A");
     await enter();
-    record("remote workspace still opens file search settings", /Web search settings/.test(frame()), {});
+    record(
+      "remote workspace still opens file search settings",
+      /Web search\s+\(↑↓ navigate, Enter accept, Esc back to Global\)/.test(frame()) &&
+        /Step 2\/3 · Web search/.test(frame()) &&
+        /Provider: configured/.test(frame()),
+      {}
+    );
     actions.close();
     await settle(150);
     env.remote = false;

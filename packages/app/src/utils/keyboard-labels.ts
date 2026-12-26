@@ -255,9 +255,16 @@ export function approvalKeysHint(): string {
   return `${KeyLabel.y}: approve | ${KeyLabel.n}: deny`;
 }
 
-/** e.g. "↑↓ navigate, Enter open, Esc back" */
-export function listNavHint(action: string, back = "back"): string {
+/** e.g. "↑↓ navigate, Enter open, Esc back"; compact drops the wording for narrow terminals. */
+export function listNavHint(action: string, back = "back", compact = false): string {
+  if (compact) return `(${KeyLabel.upDown} ${KeyLabel.enter} ${KeyLabel.esc})`;
   return `(${KeyLabel.upDown} navigate, ${KeyLabel.enter} ${action}, ${KeyLabel.esc} ${back})`;
+}
+
+/** e.g. "Enter to continue, Esc to cancel"; compact drops the wording for narrow terminals. */
+export function textNavHint(back: string, compact = false): string {
+  if (compact) return `(${KeyLabel.enter} · ${KeyLabel.esc})`;
+  return `(${KeyLabel.enter} to continue, ${KeyLabel.esc} ${back})`;
 }
 
 export function pressEscToReturnHint(): string {

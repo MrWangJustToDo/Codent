@@ -39,6 +39,19 @@ export function welcomeTierForWidth(width: number): WelcomeTier {
   return "narrow";
 }
 
+export interface WelcomeLayout {
+  tier: WelcomeTier;
+  paddingX: number;
+  innerWidth: number;
+}
+
+/** Shared welcome/modal width metrics derived from the same logo tier thresholds. */
+export function welcomeLayoutForWidth(width: number): WelcomeLayout {
+  const tier = welcomeTierForWidth(width);
+  const paddingX = tier === "narrow" ? 1 : 3;
+  return { tier, paddingX, innerWidth: Math.max(0, width - paddingX * 2) };
+}
+
 /** Horizontal gap between two tips (Ink `gap`, in columns) for a layout tier. */
 export function tipsRowGapForTier(tier: WelcomeTier): number {
   return tier === "wide" ? 3 : 2;
@@ -257,9 +270,7 @@ export const WelcomePanel = ({
   loadingText = LOADING_STATUS_TEXT,
   errorMessage,
 }: WelcomePanelProps) => {
-  const tier = welcomeTierForWidth(screenWidth);
-  const paddingX = tier === "narrow" ? 1 : 3;
-  const innerWidth = Math.max(0, screenWidth - paddingX * 2);
+  const { tier, paddingX, innerWidth } = welcomeLayoutForWidth(screenWidth);
 
   const badge = remotePlanes.join(" · ");
 

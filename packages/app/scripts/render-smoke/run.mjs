@@ -2717,7 +2717,7 @@ console.error = realConsoleError;
 await runArtifactPlacementSmoke({ FakeStdout, fakeStdin, settle, record });
 await runSelectPickerScopeSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
-await runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
+await runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render, resizeAndPaint });
 await runWorkspaceNavigationSmoke({ FakeStdout, fakeStdin, settle, frameLines, record });
 
 const pass = results.every((r) => r.pass);
