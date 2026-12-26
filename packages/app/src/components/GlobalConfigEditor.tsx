@@ -122,6 +122,7 @@ export function GlobalConfigEditor({
       meta={progress}
       subtitle="This workspace · .agents/config/models.json · credentials are masked"
     >
+      <Box height={1} />
       {blocked ? (
         <GlobalConfigChoice
           key="blocked"
