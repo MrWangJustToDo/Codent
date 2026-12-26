@@ -112,3 +112,12 @@ export async function updateImageGeneration(
     return { ok: true, data: { ...status, ok: true, message: status.reason ?? "Image Generation is available." } };
   });
 }
+
+/** Reconcile an already committed catalog; this command never performs a second settings write. */
+export async function refreshImageModels(managed: ManagedAgent): Promise<AgentSessionCommandResult> {
+  const reason = blocked(managed);
+  if (reason) return { ok: false, code: "unsupported", error: reason };
+  if (!(await refreshImageGeneration(managed)))
+    return { ok: false, code: "failed", error: "Image settings saved, but availability refresh failed." };
+  return { ok: true, data: await imageModelsStatus(managed) };
+}

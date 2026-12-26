@@ -20,6 +20,7 @@ Shared UI layer for the CLI, Chrome extension, and browser playground. The bundl
 | Model types | `DEFAULT_BASE_URLS`, `DEFAULT_LOCAL_OPENAI_BASE_URL`, `ModelStyle` / `ModelInfo` / `ModelCapability` / `ModelPricing` / `ReasoningConfig`; iteration limits `DEFAULT_AGENT_MAX_ITERATIONS` / `MAX_AGENT_ITERATIONS` (single source for the CLI/app default and help text) |
 | Summary stream protocol | `agentStreamKey`, display-window helpers, `AgentStreamEvent` types |
 | Edit preview (CoreEnv) | `previewEdit` (workspace read; no ManagedAgent) |
+| Workspace config editing (CoreEnv) | `GlobalConfigPatch`, `globalConfigSection`, `readGlobalConfigEdit` / `saveGlobalConfigEdit`, `mergeGlobalConfigEdit`; image domain `validateImageEndpoint` / `IMAGE_ENDPOINT_FIELDS`; section label, activation, and ID guards. These are typed domain edits and pure configuration helpers; app still reads/writes only through its host-supplied `CoreEnv`. |
 
 ### Allowed only in Local adapter bootstrap
 
@@ -132,3 +133,23 @@ With `pnpm start:cli` in a real workspace:
 3. `/compact` after enough context
 4. Spawn a `task` subagent → `Ctrl+T` panel lists child + preview
 5. Start with resume picker (`--resume` / picker mode) → list via Session, resume one session
+
+## Workspace Global settings
+
+Open `/settings config`, select **Global settings**, then Web search or Image generation.
+“Global” means this workspace’s `.agents/config/models.json`, not a machine-wide configuration.
+Model entries and Append retain their existing behavior; first-run setup remains a model wizard.
+
+Web search edits the file’s provider preference and Brave, Exa, Parallel, and Tavily keys.
+Keys are masked: Keep leaves the file value alone, Replace sets a new value, and Clear removes
+only the file value. Host/environment overrides are identified without showing their secrets;
+clearing a file key does not clear a host override. Automatic selection writes `provider: "auto"`.
+Restart the host after saving search settings. Neither `/models` nor a new conversation in the
+same process applies these changes.
+
+Changes are staged until confirmation. Save patches only edited fields into the latest raw
+document, preserving unknown fields, other keys, chat models, and active chat selection.
+A touched-field conflict requires reloading; a write failure keeps the draft for retry.
+Unrelated in-process writes are serialized, but this is not a cross-process filesystem lock.
+Remote-session/provider configurations remain server-owned. Remote-env alone edits search
+settings through the remote workspace, never a client-local file; image editing remains local-only.

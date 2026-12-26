@@ -43,3 +43,11 @@ export { modelsConfigFileKey } from "../models/config/update-models-config.js";
 export { workspaceIdentityKey } from "../utils/env-identity.js";
 export { requestImage } from "../agent/image-generation/openai-image.js";
 export { createImageGenerationExtension } from "../agent/image-generation/extension.js";
+
+export { isImageModelsConfigBlock } from "../models/config/image-endpoint.js";
+export {
+  GLOBAL_CONFIG_SECTIONS,
+  GLOBAL_CONFIG_SECTION_IDS,
+  globalConfigDocumentKey,
+} from "../models/config/global-config-sections.js";
+export { searchConfigSchema } from "../models/config/search-config-schema.js";

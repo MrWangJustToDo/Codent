@@ -40,11 +40,8 @@ import type { ModelsConfig, ModelsConfigEntry, ModelStyle } from "@codent/core";
 // - `append` (chosen inside `/settings config`): a blank connection appended to the existing
 //   file without replacing entries or changing the active selection.
 //
-// TODO(models-config): this wizard is the file's only UI, and it can only reach `models[i]`
-// (connection, models and per-model metadata). It has NO field
-// for `global.toolConfig` (websearch keys/provider), so that block is hand-edit-only; `firstRun`
-// also writes a document with neither `global` nor `active` (`parseDraft` below), so a fresh
-// install has no place for it to live.
+// Mid-session Global settings are delegated to a separate form by the host overlay.
+// The first-run wizard still writes only a chat connection.
 //
 // It also only ever emits a `direct` entry, so the schema's other member — `remote-provider`
 // (`RemoteProviderConfigEntry`: a server URL that holds the keys) — has no UI at all and must be
@@ -91,6 +88,7 @@ export interface ConfigEditorProps {
     metadataEdits?: ModelMetadataEdits
   ) => void;
   onCancel: () => void;
+  onGlobal?: () => void;
   /**
    * Persist a validated config to the file source. Injected by the host so the
    * app package does not depend on a specific storage implementation.
@@ -251,6 +249,7 @@ const SummaryRow = ({ label, value }: { label: string; value: string }) => (
 export const ConfigEditor = ({
   onDone,
   onCancel,
+  onGlobal,
   saveModelsConfig,
   parseModelsConfig,
   mode = "firstRun",
@@ -286,13 +285,25 @@ export const ConfigEditor = ({
       value: String(i),
     })),
     { label: "＋ Append new configuration", value: "append" },
+    ...(onGlobal ? [{ label: "Global settings", value: "global" }] : []),
   ];
   const configPicker = useSelectPicker({
     options: configOptions,
     initialIndex: activeEntryIndex,
     onCancel,
-    onSelect: (_option, index) => {
-      const selected = configEntries[index];
+    onSelect: (option) => {
+      const target =
+        option.value === "global"
+          ? { kind: "global" as const }
+          : option.value === "append"
+            ? { kind: "append" as const }
+            : { kind: "entry" as const, index: Number(option.value) };
+      if (target.kind === "global") {
+        onGlobal?.();
+        return;
+      }
+      const index = target.kind === "entry" ? target.index : configEntries.length;
+      const selected = target.kind === "entry" ? configEntries[index] : undefined;
       setEditorMode(selected ? "edit" : "append");
       setSelectedEntryIndex(index);
       setDraft(draftFromEntry(selected));

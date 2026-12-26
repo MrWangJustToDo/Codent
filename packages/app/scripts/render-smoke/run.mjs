@@ -43,6 +43,7 @@ import { runArtifactPlacementSmoke } from "./artifact-placement.mjs";
 import { awaitStableMarker } from "./await-stable-marker.mjs";
 import { checks as budgetChecks } from "./budget-fixtures.mjs";
 import { runConfigAppendSmoke } from "./config-append.mjs";
+import { runGlobalConfigSmoke } from "./config-global.mjs";
 import { ConfigEditor } from "./dist/components/ConfigEditor.mjs";
 import { ExitSummary } from "./dist/components/ExitSummary.mjs";
 import { MessageList, selectVisibleRows, MAX_STATIC_LINES } from "./dist/components/MessageList.mjs";
@@ -2716,6 +2717,7 @@ console.error = realConsoleError;
 await runArtifactPlacementSmoke({ FakeStdout, fakeStdin, settle, record });
 await runSelectPickerScopeSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
+await runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, frameLines, record, render });
 await runWorkspaceNavigationSmoke({ FakeStdout, fakeStdin, settle, frameLines, record });
 
 const pass = results.every((r) => r.pass);

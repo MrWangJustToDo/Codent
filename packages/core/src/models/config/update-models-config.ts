@@ -27,7 +27,7 @@ export async function modelsConfigFileKey(env: CoreEnv): Promise<string> {
  */
 export async function updateModelsConfigFile<T>(
   env: CoreEnv | undefined,
-  transform: (raw: RawModelsConfig | null) => { config: unknown; result: T },
+  transform: (raw: RawModelsConfig | null) => { config: unknown; result: T; skipWrite?: boolean },
   strict = false,
   options?: { allowMalformed?: boolean }
 ): Promise<T> {
@@ -41,8 +41,9 @@ export async function updateModelsConfigFile<T>(
       if (!options?.allowMalformed || !(error instanceof SyntaxError)) throw error;
       raw = null;
     }
-    const { config, result } = transform(raw);
-    await writeModelsConfigFile(config, undefined, resolved, strict ? { onError: "throw", mode: 0o600 } : undefined);
+    const { config, result, skipWrite } = transform(raw);
+    if (!skipWrite)
+      await writeModelsConfigFile(config, undefined, resolved, strict ? { onError: "throw", mode: 0o600 } : undefined);
     return result;
   });
 }

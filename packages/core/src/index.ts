@@ -600,3 +600,28 @@ export {
   readBodyBounded,
   readBodyTextBounded,
 } from "./agent/tools/builtin/web/fetch/bounded-body.js";
+
+export { IMAGE_ENDPOINT_FIELDS, validateImageEndpoint } from "./models/config/image-endpoint.js";
+export type { ImageEndpointConfig } from "./models/config/image-endpoint.js";
+export type { SearchConfigFields } from "./models/config/search-config-schema.js";
+export type {
+  GlobalConfigPatch,
+  GlobalFieldEdit,
+  SearchConfigPatch,
+  ImageEndpointPatch,
+  ImageEntryEdit,
+} from "./models/config/global-config-edit-types.js";
+
+export {
+  globalConfigSection,
+  mergeGlobalConfigEdit,
+  saveGlobalConfigEdit,
+  readGlobalConfigEdit,
+} from "./models/config/global-config-edit.js";
+
+export {
+  globalConfigSectionLabel,
+  globalConfigSectionActivation,
+  isGlobalConfigSectionId,
+} from "./models/config/global-config-sections.js";
+export type { GlobalConfigSectionId } from "./models/config/global-config-sections.js";

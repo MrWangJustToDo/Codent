@@ -102,6 +102,8 @@ export const RUNTIME_DEPENDENCIES: Array<string | RegExp> = [
 
 /** Emitted as one file per entry, so a host can pull a single helper without the whole UI. */
 export const ENTRIES = [
+  "src/utils/apply-global-config-edit.ts",
+  "src/utils/search-config-overrides.ts",
   "src/index.ts",
   "src/utils/lite-diff.ts",
   "src/utils/lite-diff-highlight.ts",

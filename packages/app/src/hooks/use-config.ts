@@ -18,6 +18,7 @@ import {
 import { createState } from "reactivity-store";
 
 import { applyOptionalAppConfig, clearOptionalAppConfig } from "../utils/apply-app-config.js";
+import { searchConfigOverrides } from "../utils/search-config-overrides.js";
 
 import type { AppConfig } from "../adapter/types.js";
 
@@ -46,6 +47,7 @@ export const useConfig = createState(
       continueSession: false,
       resumeSession: "",
     } as AppConfig,
+    searchOverrides: {} as Record<string, boolean>,
     initialized: false,
     helpRequested: false,
     key: "",
@@ -55,6 +57,7 @@ export const useConfig = createState(
   {
     withActions: (state) => ({
       init: async (config: Partial<AppConfig>, env?: CoreEnv) => {
+        state.searchOverrides = searchConfigOverrides(config.toolConfig);
         state.config.model = config.model || "";
         state.config.style = config.style || DEFAULT_STYLE;
         state.config.baseURL = config.baseURL || (config.remoteSession ? "" : DEFAULT_LOCAL_OPENAI_BASE_URL);
@@ -275,6 +278,7 @@ export const useConfig = createState(
       },
 
       reset: () => {
+        state.searchOverrides = {};
         state.config.model = "";
         state.config.style = DEFAULT_STYLE;
         state.config.baseURL = DEFAULT_LOCAL_OPENAI_BASE_URL;

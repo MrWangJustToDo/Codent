@@ -3,6 +3,7 @@ import { FileError } from "../../env/types.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { isRecord } from "../../utils/is-record.js";
 
+import { isImageModelsConfigBlock, safeImageEndpointId as safeId, validateImageEndpoint } from "./image-endpoint.js";
 import { MODELS_CONFIG_DIR, readModelsConfigFile } from "./models-config.js";
 import { updateModelsConfigFile } from "./update-models-config.js";
 
@@ -55,34 +56,13 @@ export function imageGenerationHostReason(env: CoreEnv, mode?: { remoteProvider?
   return undefined;
 }
 
-function safeId(value: unknown): value is string {
-  return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value) && value !== "off";
-}
-
-function safeText(value: unknown): value is string {
-  return typeof value === "string" && !!value.trim() && !/\p{Cc}/u.test(value);
-}
-
-function baseURL(value: unknown): string | undefined {
-  if (typeof value !== "string") return;
-  try {
-    const url = new URL(value);
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) return;
-    // A local HTTP gateway may be keyless; never send configured credentials to a remote HTTP URL.
-    if (url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return;
-    return url.href.replace(/\/+$/, "");
-  } catch {
-    return undefined;
-  }
-}
-
 function parseCatalog(raw: unknown): EffectiveImageSelection {
   const invalid = (reason: string): EffectiveImageSelection => ({ entries: [], active: undefined, reason });
   if (raw === null) return invalid(missingCatalog);
   if (!isRecord(raw) || (raw.global !== undefined && !isRecord(raw.global))) return invalid(invalidCatalog);
   const block = isRecord(raw.global) ? raw.global.imageModels : undefined;
   if (block === undefined) return invalid(missingCatalog);
-  if (!isRecord(block) || !Array.isArray(block.entries)) return invalid(invalidCatalog);
+  if (!isImageModelsConfigBlock(block)) return invalid(invalidCatalog);
   const { active } = block;
   const ids = new Set<string>();
   const entries: ImageEndpoint[] = [];
@@ -90,19 +70,10 @@ function parseCatalog(raw: unknown): EffectiveImageSelection {
     if (!isRecord(entry) || !safeId(entry.id)) continue;
     if (ids.has(entry.id)) return invalid("Image endpoint IDs must be unique.");
     ids.add(entry.id);
-    const url = baseURL(entry.baseURL);
-    if (entry.provider !== "openai" || !url || !safeText(entry.model) || typeof entry.apiKey !== "string") continue;
-    if (/\p{Cc}/u.test(entry.apiKey)) continue;
-    const apiKey = entry.apiKey.trim();
-    if (entry.apiKey !== "" && !apiKey) continue;
-    if (entry.name !== undefined && !safeText(entry.name)) continue;
-    entries.push({
-      id: entry.id,
-      name: entry.name?.trim() ?? entry.id,
-      model: entry.model.trim(),
-      baseURL: url,
-      apiKey,
-    });
+    const parsed = validateImageEndpoint(entry);
+    if (!parsed.ok) continue;
+    const endpoint = parsed.value;
+    entries.push({ ...endpoint, name: endpoint.name ?? endpoint.id });
   }
   if (active !== undefined && active !== null && !safeId(active)) {
     return { entries, active: undefined, reason: "The selected image endpoint ID is invalid." };

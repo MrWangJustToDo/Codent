@@ -184,7 +184,8 @@ export async function runConfigAppendSmoke({ FakeStdout, fakeStdin, settle, fram
 
     actions.open();
     await settle(150);
-    await send("\u001b[A"); // wrap from the first row to append
+    await send("\u001b[A"); // wrap from the first row to Global
+    await send("\u001b[A"); // Append is before Global
     await send("\r");
     await send("\u001b");
     record("cancelling append never writes", writes === 1 && useConfigEditor.getReadonlyState().view === "closed", {

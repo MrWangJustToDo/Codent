@@ -1,4 +1,5 @@
 import { AGENT_DATA_DIR, parseModelsConfig } from "@codent/core";
+import { useState } from "react";
 
 import { useCoreEnv } from "../context/core-env-context.js";
 import { useCommandOutput } from "../hooks/use-command-output.js";
@@ -7,6 +8,7 @@ import { useConfig } from "../hooks/use-config.js";
 import { applyModelsConfigEdit, describeEditedEntry } from "../utils/apply-models-config-edit.js";
 
 import { ConfigEditor } from "./ConfigEditor.js";
+import { GlobalConfigEditor } from "./GlobalConfigEditor.js";
 
 import type { ModelMetadataEdits } from "../utils/model-metadata-edits.js";
 import type { ModelsConfig } from "@codent/core";
@@ -24,6 +26,7 @@ import type { ModelsConfig } from "@codent/core";
  * one modal's lifecycle.
  */
 export const ConfigEditorOverlay = () => {
+  const [global, setGlobal] = useState(false);
   const close = useConfigEditor.getActions().close;
   const showOutput = useCommandOutput.getActions().show;
   // The workspace being edited is the host's env, not whatever was registered last process-wide.
@@ -89,8 +92,20 @@ export const ConfigEditorOverlay = () => {
     });
   };
 
+  if (global)
+    return (
+      <GlobalConfigEditor
+        onBack={() => setGlobal(false)}
+        onCancel={close}
+        onSaved={(message) => {
+          close();
+          showOutput(command, message);
+        }}
+      />
+    );
   return (
     <ConfigEditor
+      onGlobal={() => setGlobal(true)}
       mode={mode}
       configEntries={configEntries}
       activeEntryIndex={activeEntryIndex}

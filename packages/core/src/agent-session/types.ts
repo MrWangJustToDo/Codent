@@ -256,6 +256,7 @@ export type AgentSessionCommand =
   | { type: "plan.list" }
   | { type: "plan.complete" }
   | { type: "mcp.refresh" }
+  | { type: "imageModels.refresh" }
   | { type: "imageModels.status" }
   | { type: "imageModels.select"; selection: string | null }
   | { type: "extension.toggle"; id: string; enabled: boolean }
@@ -340,6 +341,7 @@ export interface AgentSessionCommandResultData {
   "plan.list": { files: string[] };
   "plan.complete": undefined;
   "mcp.refresh": AgentSessionMcpSummary;
+  "imageModels.refresh": ImageModelsStatus;
   "imageModels.status": ImageModelsStatus;
   "imageModels.select": ImageModelsStatus;
   "extension.toggle": { ok: boolean; message: string };

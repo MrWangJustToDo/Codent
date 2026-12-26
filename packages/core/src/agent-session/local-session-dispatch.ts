@@ -7,7 +7,12 @@ import { IMAGE_GENERATION_EXTENSION_ID } from "../agent/image-generation/extensi
 import { describeToolPresentations } from "../agent/tools/presentation/describe.js";
 import { errorMessage } from "../utils/errors.js";
 
-import { imageModelsStatus, refreshImageGeneration, updateImageGeneration } from "./image-model-commands.js";
+import {
+  imageModelsStatus,
+  refreshImageGeneration,
+  refreshImageModels,
+  updateImageGeneration,
+} from "./image-model-commands.js";
 import {
   applySessionRename,
   branchSession,
@@ -322,6 +327,8 @@ export async function dispatchLocalAgentSessionCommand(
         managed.getEventBus()?.emit("session:mcp", payload);
         return { ok: true, data: payload };
       }
+      case "imageModels.refresh":
+        return await refreshImageModels(managed);
       case "imageModels.status":
         return { ok: true, data: await imageModelsStatus(managed) };
       case "imageModels.select":

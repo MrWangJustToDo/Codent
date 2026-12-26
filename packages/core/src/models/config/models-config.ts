@@ -43,6 +43,7 @@ import {
 } from "./model-connection.js";
 import { selectModel } from "./model-selection.js";
 import { resolveDirectStartupModel } from "./model-startup.js";
+import { searchConfigSchema } from "./search-config-schema.js";
 
 import type { CoreEnv, ResolvedCoreEnv } from "../../env";
 import type { ModelProvider } from "../../provider/model-provider.js";
@@ -60,19 +61,7 @@ export type ModelInfoOverride = NonNullable<ResolveModelConfigInput["modelInfoOv
 
 const modelStyleSchema = z.enum(MODEL_STYLES);
 
-const globalSchema = z.object({
-  toolConfig: z
-    .object({
-      braveApiKey: z.string().optional(),
-      exaApiKey: z.string().optional(),
-      parallelApiKey: z.string().optional(),
-      tavilyApiKey: z.string().optional(),
-      provider: z.string().optional(),
-      /** Legacy name for `provider`; read for backward compatibility, rewritten as `provider`. */
-      websearchProvider: z.string().optional(),
-    })
-    .optional(),
-});
+const globalSchema = z.object({ toolConfig: searchConfigSchema.optional() });
 
 const modelInfoOverrideSchema = z.object({
   name: z.string().optional(),

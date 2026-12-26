@@ -163,10 +163,24 @@ try {
   assert.equal((await select("one")).ok, true);
   assert.deepEqual(info().tools, []);
   assert.deepEqual(peerInfo().tools, []);
+  const catalogPath = "/image-workspace/.agents/config/models.json";
+  const catalogBeforeRefresh = files.get(catalogPath);
+  assert.equal((await session.dispatch({ type: "imageModels.refresh" })).ok, true);
+  assert.equal(files.get(catalogPath), catalogBeforeRefresh, "refresh must not rewrite the catalog");
+  assert.deepEqual(info().tools, [], "refresh preserves manual disable intent");
   assert.equal((await toggle(true)).ok, true);
   assert.deepEqual(info().tools, ["generate_image"]);
   assert.deepEqual(peerInfo().tools, ["generate_image"]);
   assert.equal((await select("two")).ok, true);
+  const editedCatalog = JSON.parse(files.get(catalogPath));
+  editedCatalog.global.imageModels.active = null;
+  files.set(catalogPath, JSON.stringify(editedCatalog));
+  assert.equal((await session.dispatch({ type: "imageModels.refresh" })).ok, true);
+  assert.deepEqual(info().tools, [], "refresh withdraws tool after an external Off save");
+  editedCatalog.global.imageModels.active = "two";
+  files.set(catalogPath, JSON.stringify(editedCatalog));
+  assert.equal((await session.dispatch({ type: "imageModels.refresh" })).ok, true);
+  assert.deepEqual(info().tools, ["generate_image"], "refresh restores the selected configured tool");
   const runner = makeRunner();
   try {
     await runner.loadExtension(
