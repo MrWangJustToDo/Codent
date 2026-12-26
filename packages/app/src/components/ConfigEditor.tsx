@@ -285,7 +285,12 @@ export const ConfigEditor = ({
       value: String(i),
     })),
     { label: "＋ Append new configuration", value: "append" },
-    ...(onGlobal ? [{ label: "Global settings", value: "global" }] : []),
+    ...(onGlobal
+      ? [
+          { label: "", value: "global-divider", kind: "separator" as const, disabled: true },
+          { label: "Global settings", value: "global" },
+        ]
+      : []),
   ];
   const configPicker = useSelectPicker({
     options: configOptions,

@@ -1,5 +1,7 @@
 import { createState } from "reactivity-store";
 
+import { isSelectableOption, nextSelectableOptionIndex } from "../utils/select-options.js";
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -7,6 +9,9 @@ import { createState } from "reactivity-store";
 export interface SelectOption {
   label: string;
   value: string;
+  /** Non-interactive visual row, such as a section divider. */
+  kind?: "option" | "separator";
+  disabled?: boolean;
 }
 
 export interface SelectState {
@@ -41,7 +46,7 @@ export const useSelect = createState(() => ({ ...initialState }), {
     open: (options: SelectOption[], multiSelect: boolean, freeformEnabled: boolean) => {
       state.visible = true;
       state.options = options;
-      state.selectedIndex = 0;
+      state.selectedIndex = nextSelectableOptionIndex(options, 0, 1);
       state.selectedSet = [];
       state.multiSelect = multiSelect;
       state.freeformEnabled = freeformEnabled;
@@ -60,18 +65,19 @@ export const useSelect = createState(() => ({ ...initialState }), {
 
     selectNext: () => {
       if (state.options.length === 0) return;
-      state.selectedIndex = (state.selectedIndex + 1) % state.options.length;
+      state.selectedIndex = nextSelectableOptionIndex(state.options, state.selectedIndex + 1, 1);
     },
 
     selectPrev: () => {
       if (state.options.length === 0) return;
-      state.selectedIndex = (state.selectedIndex - 1 + state.options.length) % state.options.length;
+      state.selectedIndex = nextSelectableOptionIndex(state.options, state.selectedIndex - 1, -1);
     },
 
     /** Toggle current item in multi-select mode */
     toggle: () => {
       if (!state.multiSelect) return;
       const idx = state.selectedIndex;
+      if (!isSelectableOption(state.options[idx])) return;
       // Allow toggling the freeform option only when it has a draft value
       if (state.freeformEnabled && idx === state.options.length - 1) {
         if (!state.freeformDraft) return;

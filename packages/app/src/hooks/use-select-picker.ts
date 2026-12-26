@@ -1,5 +1,7 @@
 import { useState } from "react";
 
+import { isSelectableOption, nextSelectableOptionIndex } from "../utils/select-options.js";
+
 import type { SelectOption } from "./use-select.js";
 import type { Key } from "ink";
 
@@ -13,19 +15,27 @@ interface SelectPickerOptions {
 /** Local selection state and key handling only. The owning screen chooses the input scope and activation. */
 export function useSelectPicker({ options, initialIndex = 0, onSelect, onCancel }: SelectPickerOptions) {
   const [cursorIndex, setCursorIndex] = useState(initialIndex);
-  const selectedIndex = Math.max(0, Math.min(cursorIndex, options.length - 1));
+  const clampCursor = (index: number) => Math.max(0, Math.min(index, options.length - 1));
+  const selectedIndex = nextSelectableOptionIndex(options, clampCursor(cursorIndex), 1);
+
+  function move(direction: 1 | -1): void {
+    setCursorIndex((index) => {
+      const current = nextSelectableOptionIndex(options, clampCursor(index), 1);
+      return nextSelectableOptionIndex(options, current + direction, direction);
+    });
+  }
 
   function handleInput(_input: string, key: Key): void {
     if (key.escape) {
       onCancel();
     } else if (options.length > 0) {
       if (key.upArrow) {
-        setCursorIndex((i) => (Math.min(Math.max(i, 0), options.length - 1) - 1 + options.length) % options.length);
+        move(-1);
       } else if (key.downArrow) {
-        setCursorIndex((i) => (Math.min(Math.max(i, 0), options.length - 1) + 1) % options.length);
+        move(1);
       } else if (key.return) {
         const option = options[selectedIndex];
-        if (option) onSelect(option, selectedIndex);
+        if (isSelectableOption(option)) onSelect(option, selectedIndex);
       }
     }
   }

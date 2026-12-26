@@ -106,10 +106,21 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
   };
   try {
     await settle(200);
-    await choose(2);
+    await down();
+    await down();
+    const selectorLines = frameLines(stdout);
+    const appendRow = selectorLines.findIndex((line) => /Append new configuration/.test(line));
+    record(
+      "config selector separates Global settings and skips the divider",
+      appendRow >= 0 &&
+        /^\s*─{40,}\s*$/.test(selectorLines[appendRow + 1] ?? "") &&
+        />\s*Global settings/.test(frame()),
+      {}
+    );
+    await enter();
     record(
       "Global opens a separate section selector",
-      /Global settings — this workspace/.test(frame()) && /Web search/.test(frame()),
+      /Global settings/.test(frame()) && /Web search/.test(frame()) && /─{8,}/.test(frame()),
       {}
     );
     await back();
@@ -122,8 +133,9 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await enter();
     record(
       "search is seeded from file without exposing any key",
-      /Web search — file values only/.test(frame()) &&
+      /Web search settings/.test(frame()) &&
         /Provider: configured/.test(frame()) &&
+        /Esc back to Global settings/.test(frame()) &&
         !/secret-sentinel/.test(frame()),
       {}
     );
@@ -132,10 +144,11 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await send("replacement-secret-sentinel");
     record("replacement input masks credentials", !/replacement-secret/.test(frame()), {});
     await enter();
-    await choose(5);
+    record("returning from search key editing focuses the edited field", />\s*Exa API key: edited/.test(frame()), {});
+    await choose(3);
     record(
       "search confirmation has no secrets and requires restart",
-      /Confirm Web search/.test(frame()) && /Restart required/.test(frame()) && !/secret-sentinel/.test(frame()),
+      /Review Web search changes/.test(frame()) && /Restart required/.test(frame()) && !/secret-sentinel/.test(frame()),
       {}
     );
     await back();
@@ -147,7 +160,7 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await choose(1); // visit image without discarding search
     record(
       "another section can be edited without leaking the hidden search draft",
-      /Image generation — changes/.test(frame()) && !/replacement-secret/.test(frame()),
+      /Image generation settings/.test(frame()) && !/replacement-secret/.test(frame()),
       {}
     );
     await back();
@@ -160,7 +173,7 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     record(
       "write failure retains confirmation without leaking exceptions",
       /Could not save global settings/.test(frame()) &&
-        /Confirm Web search/.test(frame()) &&
+        /Review Web search changes/.test(frame()) &&
         writes === 0 &&
         !/secret-sentinel/.test(frame()),
       {}
@@ -195,23 +208,26 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await choose(1); // replace, stage a temporary key
     await send("temporary-image-secret-sentinel");
     await enter();
-    await choose(5);
+    record("returning from an endpoint field focuses the edited field", />\s*API key: configured/.test(frame()), {});
+    await enter(); // reopen the focused key field
     await enter(); // Keep file key explicitly restores the file value
     record(
       "Keep file key discards the staged replacement without displaying either key",
       !/secret-sentinel/.test(frame()),
       {}
     );
-    await choose(3);
+    await send("\u001b[A");
+    await send("\u001b[A");
+    await enter(); // model
     await send("\u0001");
     await send("\u000b");
     await send("next-image");
     await enter();
-    await choose(6);
+    await choose(3); // accept endpoint changes from the focused model field
     await choose(3);
     record(
       "image confirmation does not leak endpoint credentials",
-      /Confirm Image generation/.test(frame()) && !/secret-sentinel/.test(frame()),
+      /Review Image generation changes/.test(frame()) && !/secret-sentinel/.test(frame()),
       {}
     );
     await enter();
@@ -234,12 +250,13 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await choose(3);
     await send("new-image");
     await enter(); // model
-    await choose(5);
+    await choose(2); // API key field from the focused model field
     await choose(2); // explicit keyless choice
-    await choose(6); // accept new endpoint
-    await choose(3); // explicit selection
+    await choose(1); // accept new endpoint from the focused API key field
+    record("new endpoint opens with focus on the add action", />\s*Add endpoint/.test(frame()), {});
+    await choose(1); // explicit selection
     await choose(3); // endpoint whose ID is keep, not the Keep action
-    await choose(4);
+    await choose(1); // review from the focused selection action
     await enter();
     record(
       "new keyless endpoint with a reserved-looking ID is selectable explicitly",
@@ -252,7 +269,7 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     await enter();
     await choose(2);
     await choose(2);
-    await choose(5);
+    await choose(3);
     await choose(3);
     record(
       "cancelled global edit writes nothing",
@@ -269,7 +286,7 @@ export async function runGlobalConfigSmoke({ FakeStdout, fakeStdin, settle, fram
     );
     await send("\u001b[A");
     await enter();
-    record("remote workspace still opens file search settings", /Web search — file values only/.test(frame()), {});
+    record("remote workspace still opens file search settings", /Web search settings/.test(frame()), {});
     actions.close();
     await settle(150);
     env.remote = false;

@@ -14,10 +14,17 @@ import { useRef, useState } from "react";
 import { useCoreEnv } from "../context/core-env-context.js";
 import { useConfig } from "../hooks/use-config.js";
 import { applyGlobalConfigEdit } from "../utils/apply-global-config-edit.js";
+import { searchConfigFieldLabel } from "../utils/search-config-fields.js";
 import { getActiveSession } from "../utils/session-resolve.js";
 
 import { FullBox } from "./FullBox.js";
-import { GlobalConfigActive, GlobalConfigChoice, GlobalConfigPanel } from "./GlobalConfigControls.js";
+import {
+  GlobalConfigActive,
+  GlobalConfigChoice,
+  GlobalConfigHeader,
+  GlobalConfigPanel,
+  GlobalConfigStep,
+} from "./GlobalConfigControls.js";
 import { GlobalImageEditor } from "./GlobalImageEditor.js";
 import { GlobalSearchEditor } from "./GlobalSearchEditor.js";
 
@@ -101,13 +108,18 @@ export function GlobalConfigEditor({
   }
   return (
     <FullBox flexDirection="column" paddingX={2} paddingY={1}>
-      <Text bold>Global settings — this workspace</Text>
-      <Text dimColor>.agents/config/models.json · credentials are masked</Text>
+      <GlobalConfigHeader
+        title="Global settings"
+        subtitle="This workspace · .agents/config/models.json · credentials are masked"
+      />
       {error && <Text color="red">{error}</Text>}
       {busy && <Text>Working…</Text>}
       {blocked ? (
         <GlobalConfigChoice
           key="blocked"
+          title="Global settings are unavailable"
+          description="This host mode owns configuration outside the local workspace editor."
+          backLabel="model configurations"
           options={[{ label: blocked, value: "back" }]}
           onSelect={onBack}
           onBack={onBack}
@@ -143,6 +155,9 @@ export function GlobalConfigEditor({
           )}
           <GlobalConfigPanel active={!busy && !pending && section === null}>
             <GlobalConfigChoice
+              title="Choose a settings group"
+              description="Workspace-wide settings are edited independently from chat model entries."
+              backLabel="model configurations"
               key="sections"
               onBack={onBack}
               onSelect={(value) => {
@@ -164,44 +179,52 @@ export function GlobalConfigEditor({
           {pending && (
             <GlobalConfigActive.Provider value={!busy}>
               <Box flexDirection="column">
-                <Text>Confirm {globalConfigSectionLabel(pending.section)} changes</Text>
-                <Text dimColor>
-                  {globalConfigSectionActivation(pending.section) === "restart"
-                    ? "Restart required. Host/environment overrides remain effective."
-                    : "Refresh availability after saving; manual disable is preserved."}
-                </Text>
-                {pending.section === "search" ? (
-                  Object.entries(pending.fields).map(([field, edit]) => (
-                    <Text key={field}>
-                      {field}: {edit?.kind === "delete" ? "clear file value" : "replace file value"}
-                    </Text>
-                  ))
-                ) : (
-                  <Text>
-                    {pending.entries.length} endpoint operation(s); selection:{" "}
-                    {pending.selection === undefined
-                      ? "keep current"
-                      : pending.selection === null
-                        ? "Off"
-                        : "explicit endpoint"}
+                <GlobalConfigStep
+                  title={`Review ${globalConfigSectionLabel(pending.section)} changes`}
+                  description="Confirm the staged draft before writing the workspace file."
+                >
+                  <Text dimColor>
+                    {globalConfigSectionActivation(pending.section) === "restart"
+                      ? "Restart required. Host/environment overrides remain effective."
+                      : "Refresh availability after saving; manual disable is preserved."}
                   </Text>
-                )}
-                <GlobalConfigChoice
-                  key="confirm"
-                  onBack={() => setPending(null)}
-                  onSelect={(value) => {
-                    if (value === "save") void save();
-                    else if (value === "cancel") onCancel();
-                    else if (value === "reload" && section) void open(section, true);
-                    else setPending(null);
-                  }}
-                  options={[
-                    { label: "Save changes", value: "save" },
-                    { label: "Back to form", value: "back" },
-                    { label: "Reload file (discard this draft)", value: "reload" },
-                    { label: "Cancel without saving", value: "cancel" },
-                  ]}
-                />
+                  {pending.section === "search" ? (
+                    Object.entries(pending.fields).map(([field, edit]) => (
+                      <Text key={field}>
+                        {searchConfigFieldLabel(field)}:{" "}
+                        {edit?.kind === "delete" ? "clear file value" : "replace file value"}
+                      </Text>
+                    ))
+                  ) : (
+                    <Text>
+                      {pending.entries.length} endpoint operation(s); selection:{" "}
+                      {pending.selection === undefined
+                        ? "keep current"
+                        : pending.selection === null
+                          ? "Off"
+                          : "explicit endpoint"}
+                    </Text>
+                  )}
+                  <Box marginTop={1}>
+                    <GlobalConfigChoice
+                      backLabel={globalConfigSectionLabel(pending.section)}
+                      key="confirm"
+                      onBack={() => setPending(null)}
+                      onSelect={(value) => {
+                        if (value === "save") void save();
+                        else if (value === "cancel") onCancel();
+                        else if (value === "reload" && section) void open(section, true);
+                        else setPending(null);
+                      }}
+                      options={[
+                        { label: "Save changes", value: "save" },
+                        { label: "Back to form", value: "back" },
+                        { label: "Reload file (discard this draft)", value: "reload" },
+                        { label: "Cancel without saving", value: "cancel" },
+                      ]}
+                    />
+                  </Box>
+                </GlobalConfigStep>
               </Box>
             </GlobalConfigActive.Provider>
           )}

@@ -1,7 +1,7 @@
 import { Box, Text } from "ink";
 
 import { useSelect } from "../hooks/use-select.js";
-import { COLORS } from "../theme/colors.js";
+import { BG, COLORS } from "../theme/colors.js";
 
 import { calcScrollOffset, ScrollableList } from "./ScrollableList.js";
 
@@ -57,6 +57,22 @@ export const SelectListView = ({
   const freeformIdx = freeformEnabled ? options.length - 1 : -1;
 
   const renderItem = (opt: SelectOption, index: number) => {
+    if (opt.kind === "separator") {
+      return (
+        <Box flexDirection="row" width="100%">
+          <Box
+            width="100%"
+            borderStyle="single"
+            borderTop
+            borderBottom={false}
+            borderLeft={false}
+            borderRight={false}
+            borderTopColor={BG.border}
+            borderTopDimColor
+          />
+        </Box>
+      );
+    }
     const isCursor = index === selectedIndex;
     const isChecked = selectedSet.includes(index);
     const cursor = isCursor ? ">" : " ";

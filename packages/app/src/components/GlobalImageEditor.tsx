@@ -2,6 +2,8 @@ import { IMAGE_ENDPOINT_FIELDS, validateImageEndpoint } from "@codent/core";
 import { Box, Text } from "ink";
 import { useState } from "react";
 
+import { optionIndexByValue } from "../utils/select-options.js";
+
 import { GlobalConfigChoice } from "./GlobalConfigControls.js";
 import { GlobalImageEndpointEditor } from "./GlobalImageEndpointEditor.js";
 
@@ -33,8 +35,11 @@ export function GlobalImageEditor({
   const [editing, setEditing] = useState<number | "add" | null>(null);
   const [detail, setDetail] = useState<number | null>(null);
   const [selecting, setSelecting] = useState(false);
+  const [catalogFocus, setCatalogFocus] = useState("0");
   const [selection, setSelection] = useState<string | null | undefined>();
   const [error, setError] = useState("");
+  const visibleRows = rows.flatMap((row, index) => (row.removed ? [] : [{ row, index }]));
+  const endpointNumber = (index: number) => visibleRows.findIndex((entry) => entry.index === index) + 1;
   function review() {
     const operations: ImageEntryEdit[] = [];
     for (const row of rows) {
@@ -103,6 +108,9 @@ export function GlobalImageEditor({
   if (selecting)
     return (
       <GlobalConfigChoice
+        title="Image generation · Active endpoint"
+        description="Choose the endpoint used for image generation, or turn it Off."
+        backLabel="image generation settings"
         key="selection"
         onBack={() => setSelecting(false)}
         onSelect={(value) => {
@@ -113,18 +121,25 @@ export function GlobalImageEditor({
         options={[
           { label: "Keep current selection", value: "keep" },
           { label: "Off", value: "off" },
-          ...rows
-            .filter((row) => !row.removed && validateImageEndpoint(row.value).ok)
-            .map((row, index) => ({
-              label: `Endpoint ${index + 1}: ${row.value.id}`,
-              value: `endpoint:${row.value.id}`,
-            })),
+          ...visibleRows.flatMap(({ row }, position) =>
+            validateImageEndpoint(row.value).ok
+              ? [
+                  {
+                    label: `Endpoint ${position + 1}: ${row.value.id}`,
+                    value: `endpoint:${row.value.id}`,
+                  },
+                ]
+              : []
+          ),
         ]}
       />
     );
   if (detail !== null)
     return (
       <GlobalConfigChoice
+        title={`Image generation · Endpoint ${endpointNumber(detail)}`}
+        description="Delete is staged and can still be reviewed before saving."
+        backLabel="image generation settings"
         key={`detail-${detail}`}
         onBack={() => setDetail(null)}
         onSelect={(value) => {
@@ -140,31 +155,33 @@ export function GlobalImageEditor({
         ]}
       />
     );
+  const catalogOptions = [
+    ...visibleRows.map(({ row, index }, position) => ({
+      label: `Endpoint ${position + 1}: ${row.value.id}`,
+      value: String(index),
+    })),
+    { label: "Add endpoint", value: "add" },
+    { label: "Select endpoint or Off", value: "select" },
+    { label: "Review and save image settings", value: "review" },
+  ];
   return (
     <Box flexDirection="column">
-      <Text>Image generation — changes are staged until Save</Text>
-      <Text dimColor>
-        Endpoint edits do not select it. Selection:{" "}
-        {selection === undefined ? "keep current" : selection === null ? "Off" : "explicit endpoint"}.
-      </Text>
       {error && <Text color="red">{error}</Text>}
       <GlobalConfigChoice
+        title="Image generation settings"
+        description={`Changes staged until Save. Selection: ${selection === undefined ? "keep current" : selection === null ? "Off" : "explicit endpoint"}.`}
+        backLabel="Global settings"
         key="catalog"
+        initialIndex={optionIndexByValue(catalogOptions, catalogFocus)}
         onBack={onBack}
         onSelect={(value) => {
+          setCatalogFocus(value);
           if (value === "add") setEditing("add");
           else if (value === "select") setSelecting(true);
           else if (value === "review") review();
           else setDetail(Number(value));
         }}
-        options={[
-          ...rows.flatMap((row, index) =>
-            row.removed ? [] : [{ label: `Endpoint ${index + 1}: ${row.value.id}`, value: String(index) }]
-          ),
-          { label: "Add endpoint", value: "add" },
-          { label: "Select endpoint or Off", value: "select" },
-          { label: "Review and save image settings", value: "review" },
-        ]}
+        options={catalogOptions}
       />
     </Box>
   );

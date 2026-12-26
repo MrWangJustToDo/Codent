@@ -2,8 +2,22 @@ import { IMAGE_ENDPOINT_FIELDS, validateImageEndpoint } from "@codent/core";
 import { Box, Text } from "ink";
 import { useContext, useState } from "react";
 
-import { GlobalConfigActive, GlobalConfigChoice } from "./GlobalConfigControls.js";
+import { optionIndexByValue } from "../utils/select-options.js";
+
+import { GlobalConfigActive, GlobalConfigChoice, GlobalConfigStep } from "./GlobalConfigControls.js";
 import { TextInput } from "./TextInput.js";
+
+type EndpointField = (typeof IMAGE_ENDPOINT_FIELDS)[number];
+
+const FIELD_LABELS: Record<EndpointField, string> = {
+  id: "Endpoint ID",
+  name: "Display name",
+  provider: "Provider",
+  model: "Model",
+  baseURL: "Base URL",
+  apiKey: "API key",
+};
+const fieldLabel = (field: string) => FIELD_LABELS[field as EndpointField] ?? field;
 
 export function GlobalImageEndpointEditor({
   initial,
@@ -16,7 +30,8 @@ export function GlobalImageEndpointEditor({
 }) {
   const active = useContext(GlobalConfigActive);
   const [draft, setDraft] = useState(initial);
-  const [field, setField] = useState<string | null>(null);
+  const [field, setField] = useState<EndpointField | null>(null);
+  const [fieldFocus, setFieldFocus] = useState<EndpointField>(IMAGE_ENDPOINT_FIELDS[0]);
   const [text, setText] = useState("");
   const [replace, setReplace] = useState(false);
   const [error, setError] = useState("");
@@ -34,6 +49,9 @@ export function GlobalImageEndpointEditor({
   if (field === "apiKey" && !replace)
     return (
       <GlobalConfigChoice
+        title="Image endpoint · API key"
+        description="Choose whether to keep, replace, or clear the workspace file key."
+        backLabel="endpoint fields"
         key="key"
         onBack={() => setField(null)}
         onSelect={(value) => {
@@ -57,6 +75,9 @@ export function GlobalImageEndpointEditor({
   if (field === "provider")
     return (
       <GlobalConfigChoice
+        title="Image endpoint · Provider"
+        description="Choose the provider supported by this endpoint type."
+        backLabel="endpoint fields"
         key="provider"
         onBack={() => setField(null)}
         onSelect={() => update("openai")}
@@ -65,8 +86,14 @@ export function GlobalImageEndpointEditor({
     );
   if (field)
     return (
-      <Box flexDirection="column">
-        <Text>Image endpoint: {field}</Text>
+      <GlobalConfigStep
+        title={`Image endpoint · ${fieldLabel(field)}`}
+        description={
+          field === "apiKey"
+            ? "The replacement key is masked while typing."
+            : "Changes stay staged until you accept this endpoint."
+        }
+      >
         <TextInput
           disabled={!active}
           value={text}
@@ -82,35 +109,44 @@ export function GlobalImageEndpointEditor({
             update(field === "name" && !value ? undefined : value);
           }}
         />
-      </Box>
+        <Text dimColor wrap="truncate">
+          Enter to stage · Esc back to endpoint fields
+        </Text>
+      </GlobalConfigStep>
     );
+  const fieldOptions = [
+    ...IMAGE_ENDPOINT_FIELDS.map((value) => ({
+      value,
+      label: `${FIELD_LABELS[value]}: ${draft[value] === undefined ? "unset" : "configured"}`,
+    })),
+    { label: "Accept endpoint changes", value: "done" },
+  ];
   return (
     <Box flexDirection="column">
-      <Text>Image endpoint fields (key is always masked)</Text>
       {error && <Text color="red">{error}</Text>}
       <GlobalConfigChoice
+        title="Image endpoint · Fields"
+        description="Edit the endpoint draft. Changes are staged until you accept the endpoint."
+        backLabel="image generation settings"
         key="fields"
+        initialIndex={optionIndexByValue(fieldOptions, fieldFocus)}
         onBack={onBack}
         onSelect={(value) => {
           if (value === "done") {
             const result = validateImageEndpoint(draft);
             if (!result.ok) {
-              setError(`${result.field}: ${result.error}`);
+              setError(`${fieldLabel(result.field)}: ${result.error}`);
               return;
             }
             onDone(draft);
             return;
           }
-          setField(value);
+          const nextField = value as EndpointField;
+          setFieldFocus(nextField);
+          setField(nextField);
           setText(value === "apiKey" ? "" : typeof draft[value] === "string" ? (draft[value] as string) : "");
         }}
-        options={[
-          ...IMAGE_ENDPOINT_FIELDS.map((value) => ({
-            value,
-            label: `${value}: ${draft[value] === undefined ? "unset" : "configured"}`,
-          })),
-          { label: "Accept endpoint changes", value: "done" },
-        ]}
+        options={fieldOptions}
       />
     </Box>
   );

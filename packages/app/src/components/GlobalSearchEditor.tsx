@@ -1,19 +1,14 @@
 import { Box, Text } from "ink";
 import { useContext, useState } from "react";
 
-import { GlobalConfigActive, GlobalConfigChoice } from "./GlobalConfigControls.js";
+import { SEARCH_CONFIG_FIELDS, searchConfigFieldLabel } from "../utils/search-config-fields.js";
+import { optionIndexByValue } from "../utils/select-options.js";
+
+import { GlobalConfigActive, GlobalConfigChoice, GlobalConfigStep } from "./GlobalConfigControls.js";
 import { TextInput } from "./TextInput.js";
 
+import type { SearchConfigField as Field } from "../utils/search-config-fields.js";
 import type { SearchConfigPatch } from "@codent/core";
-
-type Field = "provider" | "braveApiKey" | "exaApiKey" | "parallelApiKey" | "tavilyApiKey";
-const labels: Record<Field, string> = {
-  provider: "Provider",
-  braveApiKey: "Brave API key",
-  exaApiKey: "Exa API key",
-  parallelApiKey: "Parallel API key",
-  tavilyApiKey: "Tavily API key",
-};
 
 export function GlobalSearchEditor({
   block,
@@ -29,6 +24,7 @@ export function GlobalSearchEditor({
   const active = useContext(GlobalConfigActive);
   const [fields, setFields] = useState<SearchConfigPatch>({});
   const [field, setField] = useState<Field | null>(null);
+  const [fieldFocus, setFieldFocus] = useState<Field>("provider");
   const [replacing, setReplacing] = useState(false);
   const [text, setText] = useState("");
   const current = (key: Field) =>
@@ -56,26 +52,35 @@ export function GlobalSearchEditor({
   if (field && replacing)
     return (
       <Box flexDirection="column">
-        <Text>{labels[field]} — replacement (masked)</Text>
-        <TextInput
-          disabled={!active}
-          value={text}
-          onChange={setText}
-          mask
-          onEscape={() => {
-            setReplacing(false);
-            setText("");
-          }}
-          onSubmit={(value) => {
-            if (value) update(field, value);
-          }}
-        />
-        <Text dimColor>Enter a nonempty replacement · Esc back. Clear is a separate action.</Text>
+        <GlobalConfigStep
+          title={`${searchConfigFieldLabel(field)} · Replace`}
+          description="Masked value; replaces only the workspace file key."
+        >
+          <TextInput
+            disabled={!active}
+            value={text}
+            onChange={setText}
+            mask
+            onEscape={() => {
+              setReplacing(false);
+              setText("");
+            }}
+            onSubmit={(value) => {
+              if (value) update(field, value);
+            }}
+          />
+          <Text dimColor wrap="truncate">
+            Enter a nonempty replacement · Esc back to {searchConfigFieldLabel(field)} actions.
+          </Text>
+        </GlobalConfigStep>
       </Box>
     );
   if (field === "provider")
     return (
       <GlobalConfigChoice
+        title="Web search · Provider"
+        description="Choose the preferred provider stored in this workspace."
+        backLabel="Web search fields"
         key="provider"
         onBack={() => setField(null)}
         onSelect={(value) => {
@@ -97,6 +102,9 @@ export function GlobalSearchEditor({
   if (field)
     return (
       <GlobalConfigChoice
+        title={`Web search · ${searchConfigFieldLabel(field)}`}
+        description="Choose whether to keep, replace, or clear the workspace file value."
+        backLabel="Web search fields"
         key={field}
         onBack={() => setField(null)}
         onSelect={(value) => {
@@ -117,24 +125,30 @@ export function GlobalSearchEditor({
         ]}
       />
     );
+  const fieldOptions = [
+    ...SEARCH_CONFIG_FIELDS.map(({ key, label }) => ({
+      value: key,
+      label: `${label}: ${fields[key] ? "edited" : current(key) === undefined ? "unset" : "configured"}${overrides[key] ? " · host/environment override" : ""}`,
+    })),
+    { label: "Review and save search settings", value: "review" },
+  ];
   return (
     <Box flexDirection="column">
-      <Text>Web search — file values only</Text>
-      <Text dimColor>Restart the host after saving. Host/environment overrides still win.</Text>
       <GlobalConfigChoice
+        title="Web search settings"
+        description="File values only. Restart the host after saving; overrides still win."
+        backLabel="Global settings"
         key="fields"
+        initialIndex={optionIndexByValue(fieldOptions, fieldFocus)}
         onBack={onBack}
         onSelect={(value) => {
           if (value === "review") onConfirm(fields);
-          else setField(value as Field);
+          else {
+            setFieldFocus(value as Field);
+            setField(value as Field);
+          }
         }}
-        options={[
-          ...Object.entries(labels).map(([key, label]) => ({
-            value: key,
-            label: `${label}: ${fields[key as Field] ? "edited" : current(key as Field) === undefined ? "unset" : "configured"}${overrides[key] ? " · host/environment override" : ""}`,
-          })),
-          { label: "Review and save search settings", value: "review" },
-        ]}
+        options={fieldOptions}
       />
     </Box>
   );
